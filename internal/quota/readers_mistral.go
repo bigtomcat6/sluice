@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"strings"
 	"time"
+
+	"sluice/internal/mistralkey"
 )
 
 const (
@@ -15,6 +18,37 @@ const (
 	mistralBudgetURL       = "https://api.mistral.ai/v1/billing/budget"
 	mistralSubscriptionURL = "https://api.mistral.ai/v1/billing/subscription"
 )
+
+// MistralKeyKind performs the one fixed whoami lookup used by the request
+// attribution registry. It shares the service's outbound client, proxy rule
+// and timeout; no key, response body or error text escapes this method.
+func (s *Service) MistralKeyKind(ctx context.Context, key string) (string, error) {
+	b, code, _ := s.fetchDirectStatus(ctx, mistralWhoamiURL, key)
+	if code != "" {
+		return "", errors.New(code)
+	}
+	kind, ok := readMistralWhoamiKind(b)
+	if !ok {
+		return "", errors.New("invalid_response")
+	}
+	return kind, nil
+}
+
+// readMistralWhoamiKind extracts only the two billing kinds this feature can
+// act on. A missing, empty or unknown plan type is not a usable answer.
+func readMistralWhoamiKind(b []byte) (string, bool) {
+	var whoami struct {
+		PlanType *string `json:"plan_type"`
+	}
+	if json.Unmarshal(b, &whoami) != nil || whoami.PlanType == nil {
+		return "", false
+	}
+	kind := strings.ToLower(strings.TrimSpace(*whoami.PlanType))
+	if kind != "chat" && kind != "api" {
+		return "", false
+	}
+	return kind, true
+}
 
 // mistralPlanTitles are the billing plan names the console reports, as Vibe
 // titles them. An unknown name is omitted rather than shown verbatim.
@@ -69,6 +103,7 @@ func (s *Service) mistral(ctx context.Context, r Report, key string) Report {
 	if kind != "chat" && kind != "api" {
 		return applyError(r, "no_subscription")
 	}
+	mistralkey.Remember(key, kind)
 
 	b, code, status = s.fetchDirectStatus(ctx, mistralBudgetURL, key)
 	if code != "" {

@@ -202,6 +202,11 @@ type RequestMeta struct {
 	BaseURL     string
 	Agent       string
 	StartedAt   time.Time
+	// VibeAttribution records that the final request body carries the four
+	// metadata values Sluice generated for a Mistral Vibe key. It is request
+	// context, not a wire payload, and only those generated values may skip
+	// ordinary scanning.
+	VibeAttribution bool
 }
 
 func (m RequestMeta) String() string {

@@ -19,6 +19,7 @@ import (
 	"sluice/internal/gateway"
 	"sluice/internal/health"
 	"sluice/internal/imagecapability"
+	"sluice/internal/mistralkey"
 	"sluice/internal/outbound"
 	"sluice/internal/privacy"
 	"sluice/internal/privacy/journal"
@@ -201,6 +202,12 @@ func (d *Dispatcher) validateAdmitted(body []byte, limits requestbudget.Limits) 
 // prepareBody freezes one target's final body under the request's shared
 // reservation. An injected preparation seam keeps its own contract.
 func (d *Dispatcher) prepareBody(ctx context.Context, route configured.Route, body json.RawMessage, stream bool, key, sessionHMAC string) (upstream.PreparedRequest, error) {
+	// A Mistral Chat target needs its saved key kind before preparation can
+	// decide whether to add Vibe attribution. Ensure is bounded and always
+	// falls back to the exact unmodified body when the kind stays unknown.
+	if upstream.IsMistralChat(route) {
+		mistralkey.Ensure(ctx, key)
+	}
 	if d.prepare != nil {
 		return d.prepare(route, body, stream, key, sessionHMAC)
 	}

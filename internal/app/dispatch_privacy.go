@@ -99,13 +99,14 @@ func privacyMeta(sel *session.RequestSelection, url string) privacy.RequestMeta 
 	return privacy.RequestMeta{RequestID: sel.RequestID, SessionHMAC: sel.SessionHMAC, LinkID: sel.Route.EndpointID, ProviderID: sel.Route.ProviderID, PublicModel: sel.Route.ModelID, BaseURL: url, Agent: "unknown", StartedAt: sel.StartedAt}
 }
 
-func (d *Dispatcher) preparePrivacy(ctx context.Context, sel *session.RequestSelection, url string, id protocol.ID, body json.RawMessage) (json.RawMessage, *privacy.Restorer, error) {
+func (d *Dispatcher) preparePrivacy(ctx context.Context, sel *session.RequestSelection, url string, id protocol.ID, body json.RawMessage, vibeAttribution bool) (json.RawMessage, *privacy.Restorer, error) {
 	state, _ := ctx.Value(privacyDispatchKey{}).(*privacyDispatch)
 	if state == nil {
 		return body, nil, nil
 	}
 	p, _ := ctx.Value(privacyPolicyKey{}).(privacy.Policy)
 	meta := privacyMeta(sel, url)
+	meta.VibeAttribution = vibeAttribution
 	if d.privacyMetaObserve != nil {
 		d.privacyMetaObserve(meta)
 	}

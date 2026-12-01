@@ -11,6 +11,7 @@ import (
 
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
+	"sluice/internal/mistralkey"
 	"sluice/internal/privacy"
 	"sluice/internal/routepolicy"
 )
@@ -66,4 +67,54 @@ func TestInstanceMistralPrivacyFirstSendAndFailover(t *testing.T) {
 	if !strings.Contains(bodies[0], `"model":"vendor/large"`) || !strings.Contains(bodies[1], `"model":"vendor/small"`) {
 		t.Fatalf("send targets differ:\n first=%s\n second=%s", bodies[0], bodies[1])
 	}
+}
+
+// TestInstanceMistralVibeAttributionPrivacy pins the instance path's generated
+// provenance: the same four metadata values survive an active literal rule,
+// while the user's identical literal is still masked.
+func TestInstanceMistralVibeAttributionPrivacy(t *testing.T) {
+	const key = "{{SECRET_7q7nbyrshfybnqgya6mmc3ro5y}}"
+	mistralkey.Remember(key, mistralkey.Chat)
+	var bodies []string
+	d, _ := instanceDispatchFixtureDocument(t, 1, func(doc *credentials.RouterDocument) {
+		doc.Providers[0].BaseURL = "https://api.mistral.ai/v1"
+		doc.Providers[0].Auth = credentials.RouterAuth{Type: "api", Key: key}
+	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, string(raw))
+		return instanceOK("vendor/large"), nil
+	}))
+	svc, _ := privacyFixture(t, d, true, "")
+	mediaAppUpdatePrivacy(t, svc, func(settings *privacy.Settings) {
+		settings.Rules = []privacy.Rule{{Kind: "CUSTOM", Regex: `^vibe_code$`}}
+		settings.Actions["CUSTOM"] = "mask"
+	})
+	raw := `{"model":"build","messages":[{"role":"user","content":"vibe_code"}],"max_tokens":100}`
+	w := httptest.NewRecorder()
+	err := d.DispatchRequest(context.Background(), w, configured.RequestContext{Resource: "chat"}, http.Header{"X-Session-Id": {"mistral-vibe-instance"}}, json.RawMessage(raw))
+	if err != nil || w.Code != http.StatusOK {
+		t.Fatalf("dispatch: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+	}
+	waitCompletionIdle(t, d.queue)
+	if len(bodies) != 1 {
+		t.Fatalf("upstream sends=%d, want 1", len(bodies))
+	}
+	top, metadata := mistralBodyMetadata(t, bodies[0])
+	const want = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`
+	if metadata != want {
+		t.Fatalf("metadata = %s, want %s", metadata, want)
+	}
+	if strings.Contains(string(top["messages"]), "vibe_code") {
+		t.Fatalf("instance client text with the generated literal was not masked: %s", top["messages"])
+	}
+	if !preparedVibeBody(bodies[0]) {
+		t.Fatal("instance body lost the Vibe metadata object")
+	}
+}
+
+func preparedVibeBody(body string) bool {
+	return strings.Contains(body, `"metadata":{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`)
 }

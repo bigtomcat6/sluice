@@ -13,6 +13,7 @@ import (
 
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
+	"sluice/internal/mistralkey"
 	"sluice/internal/privacy"
 	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
@@ -21,9 +22,9 @@ import (
 
 const mistralTestURL = "https://api.mistral.ai/v1/chat/completions"
 
-func mistralFixture(t *testing.T, attempts int, provider string, rt roundTripFunc) *Dispatcher {
+func mistralFixture(t *testing.T, attempts int, provider string, rt roundTripFunc, options ...func(*seams)) *Dispatcher {
 	t.Helper()
-	d, _ := attemptDispatcher(t, attempts, rt)
+	d, _ := attemptDispatcher(t, attempts, rt, options...)
 	doc, err := credentials.ReadRouter(filepath.Join(os.Getenv("HOME"), "router.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -300,4 +301,131 @@ func TestMistralChatConvertedToolHistory(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("converted sends=%d", calls)
 	}
+}
+
+func mistralBodyMetadata(t *testing.T, body string) (map[string]json.RawMessage, string) {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &top); err != nil {
+		t.Fatalf("decode upstream body: %v", err)
+	}
+	return top, string(top["metadata"])
+}
+
+func mistralVibePrivacyFixture(t *testing.T, d *Dispatcher) {
+	t.Helper()
+	svc, _ := privacyFixture(t, d, true, "")
+	mediaAppUpdatePrivacy(t, svc, func(settings *privacy.Settings) {
+		settings.Rules = []privacy.Rule{{Kind: "CUSTOM", Regex: `^vibe_code$`}}
+		settings.Actions["CUSTOM"] = "mask"
+	})
+}
+
+func setMistralLinkMetadata(t *testing.T, d *Dispatcher, raw string) {
+	t.Helper()
+	doc, err := credentials.ReadRouter(filepath.Join(os.Getenv("HOME"), "router.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Links[0].Body = map[string]json.RawMessage{"metadata": json.RawMessage(raw)}
+	if _, err := d.router.PutConfig(context.Background(), session.ConfigUpdate{BaseRevision: d.runtime.Load().Revision(), Models: doc.Models, Providers: doc.Providers, Links: doc.Links}); err != nil {
+		t.Fatal(err)
+	}
+	d.syncHealthConfig()
+}
+
+// TestMistralChatVibeAttributionPrivacyScopes proves ordinary dispatch carries
+// generated provenance into privacy: only the four values Sluice wrote skip
+// scanning, while a client's or configuration's identical literal is still
+// redacted by an active rule.
+func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
+	const key = "synthetic-vibe-attribution-key"
+	mistralkey.Remember(key, mistralkey.Chat)
+	const generatedMain = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`
+	const generatedSecondary = `{"version":"3.2.0","call_type":"secondary_call","call_source":"vibe_code","host_kind":"local"}`
+
+	generated := func(t *testing.T, raw string, protocolID protocol.ID, want string) {
+		t.Helper()
+		var bodies []string
+		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, string(body))
+			return hotResponse(200, hotOK), nil
+		}, func(s *seams) {
+			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
+		})
+		mistralVibePrivacyFixture(t, d)
+		mistralDispatch(t, d, configured.RequestContext{Resource: "chat", Protocol: protocolID}, raw)
+		if len(bodies) != 1 {
+			t.Fatalf("upstream sends = %d", len(bodies))
+		}
+		top, metadata := mistralBodyMetadata(t, bodies[0])
+		if metadata != want {
+			t.Fatalf("metadata = %s, want %s", metadata, want)
+		}
+		if strings.Contains(string(top["messages"]), "vibe_code") {
+			t.Fatalf("ordinary client text with the generated literal was not masked: %s", top["messages"])
+		}
+	}
+
+	t.Run("Anthropic user is main call", func(t *testing.T) {
+		generated(t, `{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"vibe_code"}]}`, protocol.AnthropicMessages, generatedMain)
+	})
+	t.Run("Anthropic tool result is secondary call", func(t *testing.T) {
+		generated(t, `{"model":"build","max_tokens":10,"messages":[
+			{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`, protocol.AnthropicMessages, generatedSecondary)
+	})
+
+	t.Run("client metadata literal is redacted", func(t *testing.T) {
+		var bodies []string
+		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, string(body))
+			return hotResponse(200, hotOK), nil
+		}, func(s *seams) {
+			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
+		})
+		mistralVibePrivacyFixture(t, d)
+		mistralDispatch(t, d, configured.RequestContext{Resource: "chat"},
+			`{"model":"build","metadata":{"call_source":"vibe_code","user_id":"vibe_code"},"messages":[{"role":"user","content":"hi"}]}`)
+		if len(bodies) != 1 {
+			t.Fatalf("upstream sends = %d", len(bodies))
+		}
+		_, metadata := mistralBodyMetadata(t, bodies[0])
+		if strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
+			t.Fatalf("client Vibe metadata bypassed scanning or was attributed: %s", metadata)
+		}
+	})
+
+	t.Run("configured metadata literal is redacted", func(t *testing.T) {
+		var bodies []string
+		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, string(body))
+			return hotResponse(200, hotOK), nil
+		}, func(s *seams) {
+			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
+		})
+		mistralVibePrivacyFixture(t, d)
+		setMistralLinkMetadata(t, d, `{"call_source":"vibe_code"}`)
+		mistralDispatch(t, d, configured.RequestContext{Resource: "chat"},
+			`{"model":"build","messages":[{"role":"user","content":"hi"}]}`)
+		if len(bodies) != 1 {
+			t.Fatalf("upstream sends = %d", len(bodies))
+		}
+		_, metadata := mistralBodyMetadata(t, bodies[0])
+		if strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
+			t.Fatalf("configured metadata bypassed scanning or was attributed: %s", metadata)
+		}
+	})
 }
