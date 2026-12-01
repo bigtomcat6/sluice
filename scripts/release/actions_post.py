@@ -415,7 +415,7 @@ def package(env:Mapping[str,str],deps:ActionsDeps)->dict:
         def updater_hook(app,identity_,out,*,same_as):
             return updater_artifacts.make_updater_artifacts(app,identity_,out,env=env,same_as=same_as)
     report=release_dmg(archive,identity,deps.signing,package_root,deadline,
-                       updater=updater_hook,smoke=False)
+                       updater=updater_hook,smoke=False,work_parent=deps.work)
     if deps.teardown_credentials is not None:deps.teardown_credentials()
     check_budget()
     image=Path(report['dmg_path']);expected_name='Sluice-'+identity.version+'-macos-arm64.dmg'

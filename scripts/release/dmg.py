@@ -53,7 +53,7 @@ def mounted_readonly(image:Path,parent:Path):
             print(json.dumps({'status':'failed','cleanup_code':cleanup.code if isinstance(cleanup,ReleaseError) else 'cancelled'}),file=sys.stderr,flush=True)
 
 
-def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,deadline:float,*,prepare=None,updater=None,smoke=True)->dict:
+def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,deadline:float,*,prepare=None,updater=None,smoke=True,work_parent=None)->dict:
     """Sign and staple once; both the DMG and updater archive use that App.
 
     prepare(app) runs before the outer signature for release-time metadata that
@@ -62,7 +62,8 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
     read back from that DMG, so the updater archive can prove it ships the same
     bytes. Its description enters the report only after cleanup succeeds. With
     smoke=False the report omits candidate execution checks; a separate
-    credential-free step must mount and smoke the final image.
+    credential-free step must mount and smoke the final image. work_parent keeps
+    transient keychains and mounts under the caller's private cleanup root.
     """
     report=inspect_archive(archive,identity,require_guard=True)
     out.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -70,7 +71,7 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
     package_report=out/'package-report.json'
     if image.exists() or package_report.exists():raise ReleaseError('release_output_exists')
     complete=False
-    work=Path(tempfile.mkdtemp(prefix='release-package-',dir=out))
+    work=Path(tempfile.mkdtemp(prefix='release-package-',dir=work_parent or out))
     failure=None
     try:
         app=work/'Sluice.app'

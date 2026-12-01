@@ -207,6 +207,7 @@ class ActionsPostTests(unittest.TestCase):
             value=json.loads((root/module.PACKAGE_RECEIPT).read_text())
             self.assertEqual(result['status'],'packaged')
             self.assertIs(calls[0]['smoke'],False)
+            self.assertEqual(calls[0]['work_parent'],root)
             self.assertEqual(events,['prepare','teardown'])
             self.assertEqual(set(value['checks']),set(module.PACKAGE_CHECKS))
             self.assertNotIn('core_prepared',value['checks'])
