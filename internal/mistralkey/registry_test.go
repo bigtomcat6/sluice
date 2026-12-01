@@ -184,6 +184,33 @@ func TestEnsureLateSuccessStaysUnknownAndBacksOff(t *testing.T) {
 	}
 }
 
+// pendingDeadlineContext models a deadline whose cancellation has not been
+// delivered yet, without relying on when the runtime schedules a timer.
+type pendingDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestResolveExpiredDeadlineBeforeCancellation(t *testing.T) {
+	r := newRegistry()
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	const key = "synthetic-expired-deadline-key"
+	digest := sha256.Sum256([]byte(key))
+	ctx := pendingDeadlineContext{Context: context.Background(), deadline: now.Add(-time.Second)}
+	wait := &flight{done: make(chan struct{}), ctx: ctx, cancel: func() {}}
+	r.flights[digest] = wait
+	r.resolve(digest, key, wait, func(context.Context, string) (string, error) { return "CHAT", nil })
+	if got := r.Kind(key); got != "" {
+		t.Fatalf("expired lookup published kind %q before cancellation arrived", got)
+	}
+	if retry := r.retryAt[digest]; !retry.Equal(now.Add(failureBackoff)) {
+		t.Fatalf("retry = %v, want ten minutes of backoff", retry)
+	}
+}
+
 func TestEnsureAlreadyCancelledDoesNotStartLookup(t *testing.T) {
 	r := newRegistry()
 	var calls atomic.Int32

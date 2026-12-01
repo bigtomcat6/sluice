@@ -246,18 +246,22 @@ func finishChatBody(top map[string]json.RawMessage, limit int64) (json.RawMessag
 	return body, nil
 }
 
-// AssembleNativeSourceBodyWithin is AssembleNativeBodyWithin for a body that
-// must first be decoded as its frozen source protocol. A direct final Mistral
-// Chat target owns a configured top-level metadata member after conversion:
-// omitting it here keeps the source codec from rejecting a target-only field,
-// and the Chat conversion reapplies it before its final size check.
-func AssembleNativeSourceBodyWithin(route configured.Route, raw json.RawMessage, limit int64) (json.RawMessage, error) {
-	if IsMistralChat(route) {
+// NativeSourceOverlayRoute selects the overlays for source-protocol assembly.
+// A direct Mistral Chat target owns configured metadata after conversion, so
+// the source codec must not see that target-only overlay.
+func NativeSourceOverlayRoute(route configured.Route) configured.Route {
+	if mistralMetadataOverridden(route) && IsMistralChat(route) {
 		route.ProviderBody = withoutBodyMember(route.ProviderBody, "metadata")
 		route.ModelBody = withoutBodyMember(route.ModelBody, "metadata")
 		route.EndpointBody = withoutBodyMember(route.EndpointBody, "metadata")
 	}
-	return AssembleNativeBodyWithin(route, raw, limit)
+	return route
+}
+
+// AssembleNativeSourceBodyWithin applies only the overlays the frozen source
+// protocol should see. Conversion reapplies target-owned metadata afterward.
+func AssembleNativeSourceBodyWithin(route configured.Route, raw json.RawMessage, limit int64) (json.RawMessage, error) {
+	return AssembleNativeBodyWithin(NativeSourceOverlayRoute(route), raw, limit)
 }
 
 // withoutBodyMember returns overlay without one top-level member, keeping every

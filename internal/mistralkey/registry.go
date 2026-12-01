@@ -158,18 +158,16 @@ func (r *registry) resolve(digest [32]byte, key string, wait *flight, lookup loo
 	} else {
 		kind = ""
 	}
-	late := wait.ctx.Err() != nil
 	r.mu.Lock()
-	if kind != "" && !late {
-		// A quota read that completed while this lookup was in flight is newer
-		// authoritative evidence; never replace it with a stale answer.
-		if r.kinds[digest] == "" {
+	// A quota read that completed during the flight takes precedence.
+	if r.kinds[digest] == "" {
+		deadline, _ := wait.ctx.Deadline() // Every flight has its own timeout.
+		// Cancellation can lag the deadline, including while acquiring r.mu.
+		if kind != "" && wait.ctx.Err() == nil && time.Now().Before(deadline) {
 			r.kinds[digest] = kind
+		} else {
+			r.retryAt[digest] = r.now().Add(failureBackoff)
 		}
-	} else {
-		// A failed lookup or an answer past the flight's single deadline leaves
-		// the kind unknown and suppresses another lookup for ten minutes.
-		r.retryAt[digest] = r.now().Add(failureBackoff)
 	}
 	delete(r.flights, digest)
 	r.mu.Unlock()

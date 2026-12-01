@@ -13,6 +13,7 @@ import (
 	"sluice/internal/credentials"
 	"sluice/internal/mistralkey"
 	"sluice/internal/privacy"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 )
 
@@ -113,6 +114,37 @@ func TestInstanceMistralVibeAttributionPrivacy(t *testing.T) {
 	}
 	if !preparedVibeBody(bodies[0]) {
 		t.Fatal("instance body lost the Vibe metadata object")
+	}
+}
+
+func TestInstanceMistralTranslatedConfiguredMetadata(t *testing.T) {
+	const key = "synthetic-instance-configured-metadata-key"
+	mistralkey.Remember(key, "CHAT")
+	var models []string
+	d, _ := instanceDispatchFixtureDocument(t, 2, func(doc *credentials.RouterDocument) {
+		doc.Providers[0].BaseURL = "https://api.mistral.ai/v1"
+		doc.Providers[0].Auth = credentials.RouterAuth{Type: "api", Key: key}
+		doc.Links[0].Body = map[string]json.RawMessage{"metadata": json.RawMessage(`{"configured":true,"call_source":"vibe_code"}`)}
+	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		top, metadata := mistralBodyMetadata(t, string(raw))
+		if !strings.Contains(metadata, `"configured":true`) || !strings.Contains(metadata, `"call_source":"{{CUSTOM_`) || strings.Contains(metadata, `"host_kind"`) {
+			t.Fatalf("configured metadata was lost, unmasked, or replaced by attribution: %s", metadata)
+		}
+		models = append(models, string(top["model"]))
+		if len(models) == 1 {
+			return hotResponse(http.StatusServiceUnavailable, `{}`), nil
+		}
+		return instanceOK("vendor/small"), nil
+	}))
+	mistralVibePrivacyFixture(t, d)
+	mistralDispatch(t, d, configured.RequestContext{Resource: string(protocol.AnthropicMessages), Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	if len(models) != 2 || models[0] != `"vendor/large"` || models[1] != `"vendor/small"` {
+		t.Fatalf("expected two instance sends in plan order, got %v", models)
 	}
 }
 
