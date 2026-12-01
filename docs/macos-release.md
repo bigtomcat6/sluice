@@ -52,13 +52,13 @@ GUI 设置通常位于 `~/Library/Application Support/local.sluice.gui/gui-setti
 
 | 类型 | 名称 | 用途 |
 | --- | --- | --- |
-| Environment variable | `ASC_ISSUER_ID` | App Store Connect API issuer |
-| Environment variable | `ASC_KEY_ID` | App Store Connect API key ID |
-| Environment variable | `APPLE_DEVELOPER_TEAM_ID` | Developer ID Team ID |
+| Environment variable | `APP_STORE_CONNECT_ISSUER_ID` | App Store Connect API issuer |
+| Environment variable | `APP_STORE_CONNECT_KEY_ID` | App Store Connect API key ID |
+| Environment variable | `APPLE_TEAM_ID` | Developer ID Team ID |
 | Environment variable | `APPLE_SIGNING_IDENTITY` | 已核验证书的 SHA-1 identity |
-| Environment secret | `ASC_PRIVATE_KEY_P8` | App Store Connect `.p8`，用于公证认证 |
-| Environment secret | `APPLE_CERTIFICATE_P12_BASE64` | Developer ID Application `.p12` 的 base64 |
-| Environment secret | `APPLE_CERTIFICATE_PASSWORD` | 上述 `.p12` 的密码 |
+| Environment secret | `APP_STORE_CONNECT_API_KEY_P8` | App Store Connect `.p8`，用于公证认证 |
+| Environment secret | `MACOS_CERTIFICATE_P12_BASE64` | Developer ID Application `.p12` 的 base64 |
+| Environment secret | `MACOS_CERTIFICATE_PASSWORD` | 上述 `.p12` 的密码 |
 | 可选 environment secret | `TAURI_SIGNING_PRIVATE_KEY` | 更新包签名私钥；存在时启用 manifest v2 和更新包 |
 | 可选 environment secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥有密码时使用 |
 
@@ -83,9 +83,9 @@ branches="$(gh api "repos/$repo/environments/release/deployment-branch-policies"
 [ "$branches" = "branch:main" ] || { echo 'release environment must allow exactly branch main' >&2; exit 1; }
 
 # 非秘密变量。值按实际账号替换，不要把这些命令写成含 secret 的脚本。
-gh variable set ASC_ISSUER_ID --env release --repo "$repo" --body '<issuer-uuid>'
-gh variable set ASC_KEY_ID --env release --repo "$repo" --body '<key-id>'
-gh variable set APPLE_DEVELOPER_TEAM_ID --env release --repo "$repo" --body '<team-id>'
+gh variable set APP_STORE_CONNECT_ISSUER_ID --env release --repo "$repo" --body '<issuer-uuid>'
+gh variable set APP_STORE_CONNECT_KEY_ID --env release --repo "$repo" --body '<key-id>'
+gh variable set APPLE_TEAM_ID --env release --repo "$repo" --body '<team-id>'
 gh variable set APPLE_SIGNING_IDENTITY --env release --repo "$repo" --body '<sha1-identity>'
 
 # 预校验文件存在、可读且非空；失败不会进入 gh。
@@ -97,16 +97,16 @@ done
 # 先在内存中确认非空，再通过 stdin 上传；值不进入 argv 或 history。
 asc_key="$(< "$ASC_KEY_FILE")"
 [ -n "$asc_key" ] || { echo 'ASC key is empty' >&2; exit 1; }
-printf '%s' "$asc_key" | gh secret set ASC_PRIVATE_KEY_P8 --env release --repo "$repo"
+printf '%s' "$asc_key" | gh secret set APP_STORE_CONNECT_API_KEY_P8 --env release --repo "$repo"
 unset asc_key
 
 p12_b64="$(base64 < "$P12_FILE" | tr -d '\n')"
 [ -n "$p12_b64" ] || { echo 'P12 base64 is empty' >&2; exit 1; }
-printf '%s' "$p12_b64" | gh secret set APPLE_CERTIFICATE_P12_BASE64 --env release --repo "$repo"
+printf '%s' "$p12_b64" | gh secret set MACOS_CERTIFICATE_P12_BASE64 --env release --repo "$repo"
 unset p12_b64
 
 # 只把密码粘贴到 gh 的隐藏提示；不要用 --body 或命令行参数。
-gh secret set APPLE_CERTIFICATE_PASSWORD --env release --repo "$repo"
+gh secret set MACOS_CERTIFICATE_PASSWORD --env release --repo "$repo"
 
 # 可选更新包；没有更新签名私钥时跳过整段。
 if [ -n "${UPDATER_KEY_FILE:-}" ]; then

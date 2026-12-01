@@ -189,13 +189,13 @@ jobs:
           SLUICE_ARCHIVE_PATH: ${{ runner.temp }}/Sluice.xcarchive
           RELEASE_TOOLS_DIR: ${{ runner.temp }}/sluice-release-tools
           MODELROUTER_RELEASE_UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '1' || '' }}
-          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
-          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
-          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
-          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          ASC_ISSUER_ID: ${{ vars.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_KEY_ID: ${{ vars.APP_STORE_CONNECT_KEY_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: python3 -m scripts.release.actions_post package
@@ -220,7 +220,7 @@ jobs:
           SLUICE_CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
           SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
           SLUICE_DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
-          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: python3 -m scripts.release.actions_post smoke
       - name: Upload the exact packaged and smoked candidate
@@ -296,7 +296,7 @@ jobs:
           # This public Team ID is also fixed in the app's updater. The Linux
           # verifier deliberately has no environment, so an environment-scoped
           # variable is unavailable here; keep a repository variable override.
-          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID || 'XD63JV858G' }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_TEAM_ID || 'XD63JV858G' }}
         run: python3 -m scripts.release.orchestrate
       # Export only a new attempt's verification fingerprint. Manual resume is
       # already a completed action and must not fail later on output plumbing.
@@ -378,5 +378,5 @@ jobs:
           RELEASE_PINNED_DMG_SHA256: ${{ inputs.resume == false && needs.release.outputs.dmg_sha256 || '' }}
           RELEASE_PINNED_PROOF_SHA256: ${{ inputs.resume == false && needs.release.outputs.proof_sha256 || '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: python3 -m scripts.release.orchestrate
