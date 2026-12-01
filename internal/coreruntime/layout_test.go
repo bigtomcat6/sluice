@@ -156,7 +156,7 @@ func TestExecutableLayoutKeepsCustomManualAuthorityExceptHistoricalRouters(t *te
 		})
 	}
 	for name, raw := range map[string][]byte{
-		"legacy-local-llm-router":   buildLayoutExecutable(t, "local-llm-router", "cmd/router"),
+		"legacy pre-Sluice layout":  buildLayoutExecutable(t, "local-llm-router", "cmd/router"),
 		"transitional-model-router": buildLayoutExecutable(t, "model-router", "cmd/router"),
 		"previous-model-router":     buildLayoutExecutable(t, "model-router", "cmd/model-router"),
 	} {

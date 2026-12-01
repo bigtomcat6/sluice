@@ -181,7 +181,7 @@ func TestSchema3StartupRequiresExplicitMigrationWithAuthPath(t *testing.T) {
 	raw := strings.Replace(hotConfig, "schema_version = 3", "schema_version = 3\nopencode_auth_file = \""+sentinel+"\"", 1)
 	_, err := ParseLoaded([]byte(raw))
 	var ce *Error
-	if !errors.As(err, &ce) || ce.Code != CodeInvalidSchema || !strings.Contains(ce.Detail, "router migrate") {
+	if !errors.As(err, &ce) || ce.Code != CodeInvalidSchema || !strings.Contains(ce.Detail, "sluice migrate") {
 		t.Fatalf("schema 3 started without explicit migration: %v", err)
 	}
 	if strings.Contains(err.Error(), sentinel) {
