@@ -75,11 +75,14 @@ var legacyResidueAllowedLiterals = map[string][]string{
 	// spelling.
 	"README.md":             {legacyArchive, legacyAppDirName},
 	"docs/release-notes.md": {legacyArchive, legacyAppDirName},
+	// The macOS release runbook names the pre-rename App because upgrade
+	// compatibility keeps reading it unchanged.
+	"docs/macos-release.md": {legacyAppDirName},
 
 	// The retired macOS application-directory spelling. PR3 renames these
 	// paths together with the on-disk directory.
 	"apps/gui/src-tauri/src/core/tests.rs":                         {legacyAppDirName},
-	"apps/gui/src-tauri/src/lifecycle_probe.rs":                    {legacyAppDirName},
+	"apps/gui/src-tauri/src/lifecycle_probe.rs":                    {legacyAppDirName, legacyGoCommand, legacyQuotedProduct},
 	"apps/gui/src-tauri/src/manager/bootstrap.rs":                  {legacyAppDirName},
 	"apps/gui/src-tauri/src/manager/coordination_process_tests.rs": {legacyAppDirName},
 	"apps/gui/src-tauri/src/paths.rs":                              {legacyAppDirName},
@@ -94,7 +97,7 @@ var legacyResidueAllowedLiterals = map[string][]string{
 	"internal/outbound/outboundtest/outboundtest_test.go":   {legacyQuotedProduct},
 	"internal/platform/app_names.go":                        {legacyQuotedProduct, legacyAppDirName},
 	"internal/coreruntime/provenance_fixture.go":            {legacyGoCommand, legacyQuotedProduct},
-	"internal/coreruntime/provenance_fixture_names_test.go": {legacyGoCommand, legacyQuotedProduct},
+	"internal/coreruntime/provenance_fixture_names_test.go": {legacyGoCommand, legacyQuotedProduct, legacyAppDirName},
 	"internal/app/rename_migration_test.go":                 {legacyAppDirName},
 	"internal/privacy/repository.go":                        {legacyPrivacyDomain},
 	"internal/session/configured_identity_test.go":          {legacyEndpointDomain},
@@ -104,7 +107,9 @@ var legacyResidueAllowedLiterals = map[string][]string{
 	"scripts/live_opencode/tests/test_plan.py":              {legacyPythonProduct, legacyUnrecognizedProduct},
 	"scripts/pkgbuild/manifest_compat_test.go":              {legacyQuotedProduct, legacyNextProduct},
 	"scripts/pkgbuild/target.go":                            {legacyQuotedProduct},
-	"scripts/release/runtime_manifest.py":                   {legacyPythonProduct, legacyPythonCommand},
+	"scripts/release/archive.py":                            {legacyAppDirName},
+	"scripts/release/live_core_upgrade.py":                  {legacyPythonProduct, legacyPythonCommand},
+	"scripts/release/runtime_manifest.py":                   {legacyPythonProduct, legacyPythonCommand, legacyAppDirName},
 	"scripts/release/smoke.py":                              {legacyLifecycleDomain, legacyAppDirName},
 	"scripts/release/tests/test_runtime_manifest.py":        {legacyPythonProduct, legacyPythonCommand},
 	"scripts/smoke/package-smoke.sh":                        {legacyQuotedProduct, legacyAppDirName},
@@ -113,8 +118,9 @@ var legacyResidueAllowedLiterals = map[string][]string{
 	// The execution gate refuses a Core whose compiled build information still
 	// records the pre-rename module or command package. These are that
 	// refusal's own constants and its negative fixtures, not a new default.
-	"internal/coreruntime/layout.go":      {legacyQuotedProduct, legacyGoCommand},
-	"internal/coreruntime/layout_test.go": {legacyQuotedProduct},
+	"internal/coreruntime/layout.go":      {legacyQuotedProduct, legacyGoCommand, legacyAppDirName},
+	"internal/coreruntime/layout_test.go": {legacyQuotedProduct, legacyAppDirName},
+	"internal/coreruntime/stage.go":       {legacyAppDirName},
 
 	// The Tart managed-switch acceptance probe independently recomputes Core's
 	// endpoint-session HMAC to verify the recorded session hash. The frozen
@@ -151,9 +157,12 @@ var legacyProviderResidueEnforcedFiles = map[string]bool{
 var legacyProviderResidueAllowedLiterals = map[string][]string{
 	"tests/probe/manifest_test.go":                      {legacyProviderPrefix},
 	"tests/integration/strict_loop/strict-loop.test.ts": {legacyProviderPrefix},
-	"README.md":                           {legacyProviderPrefix},
-	"apps/gui/README.md":                  {legacyProviderPrefix},
-	"apps/gui/scripts/c4_trial/README.md": {legacyProviderPrefix},
+	"README.md":          {legacyProviderPrefix},
+	"apps/gui/README.md": {legacyProviderPrefix},
+	// The macOS release runbook names the old provider prefix only to state
+	// that existing entries stay unchanged.
+	"docs/macos-release.md":                                              {legacyProviderPrefix},
+	"apps/gui/scripts/c4_trial/README.md":                                {legacyProviderPrefix},
 	"apps/gui/src-tauri/resources/opencode-strict-switch/index.js":       {legacyProviderPrefix},
 	"apps/gui/src-tauri/resources/opencode-strict-switch/index.test.mjs": {legacyProviderPrefix},
 	"apps/gui/src-tauri/src/opencode.rs":                                 {legacyProviderPrefix},
