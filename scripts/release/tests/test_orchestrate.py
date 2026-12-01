@@ -515,12 +515,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for name,block in [('receipt',receipt),('package',package),('smoke',smoke)]:
             self.assertNotIn('GITHUB_TOKEN',block,name)
         for name,block in [('receipt',receipt),('smoke',smoke),('upload',upload)]:
-            for secret in ['ASC_PRIVATE_KEY_P8','APPLE_CERTIFICATE_P12_BASE64',
-                           'APPLE_CERTIFICATE_PASSWORD','TAURI_SIGNING_PRIVATE_KEY']:
+            for secret in ['ASC_PRIVATE_KEY_P8','APP_STORE_CONNECT_API_KEY_P8',
+                           'APPLE_CERTIFICATE_P12_BASE64','MACOS_CERTIFICATE_P12_BASE64',
+                           'APPLE_CERTIFICATE_PASSWORD','MACOS_CERTIFICATE_PASSWORD',
+                           'TAURI_SIGNING_PRIVATE_KEY']:
                 self.assertNotIn(secret,block, name+' '+secret)
         self.assertIn('GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}',upload)
-        self.assertIn('ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}',package)
-        self.assertIn('APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}',package)
+        self.assertIn('ASC_ISSUER_ID: ${{ vars.APP_STORE_CONNECT_ISSUER_ID }}',package)
+        self.assertIn('ASC_KEY_ID: ${{ vars.APP_STORE_CONNECT_KEY_ID }}',package)
+        self.assertIn('ASC_PRIVATE_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}',package)
+        self.assertIn('APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}',package)
+        self.assertIn('APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}',package)
+        self.assertIn('APPLE_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}',package)
         self.assertIn('TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}',package)
         self.assertIn('Remove signing material before the credential-free smoke',build)
 
