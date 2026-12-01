@@ -110,7 +110,7 @@ func TestHotUseOffline(t *testing.T) {
 			return control.SelectionResult{}, errors.New("FILE_CONTENT_SENTINEL")
 		},
 	})
-	if code != 3 || !strings.Contains(stderr.String(), "router serve") || out.Len() != 0 || posts.Load() != 0 || strings.Contains(stderr.String(), "SENTINEL") {
+	if code != 3 || !strings.Contains(stderr.String(), "sluice serve") || out.Len() != 0 || posts.Load() != 0 || strings.Contains(stderr.String(), "SENTINEL") {
 		t.Fatal(code, out.String(), stderr.String())
 	}
 	if _, err := os.Stat(filepath.Join(state, platform.DatabaseName)); !errors.Is(err, os.ErrNotExist) {
@@ -230,7 +230,7 @@ func TestHotUseTokenUnavailableDoesNotCreateState(t *testing.T) {
 			return control.SelectionResult{}, nil
 		},
 	})
-	if code != 3 || out.Len() != 0 || !strings.Contains(stderr.String(), "control token") || !strings.Contains(stderr.String(), "router serve") {
+	if code != 3 || out.Len() != 0 || !strings.Contains(stderr.String(), "control token") || !strings.Contains(stderr.String(), "sluice serve") {
 		t.Fatal(code, stderr.String())
 	}
 	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {

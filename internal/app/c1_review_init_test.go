@@ -142,7 +142,7 @@ func TestC1ReviewInitSchema3RequiresMigrationWithoutProvisioning(t *testing.T) {
 				}
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				if code, out, stderr := c1CLI(path, state, "init"); code != ExitInput || !strings.Contains(stderr, "router migrate") || strings.Contains(out+stderr, "C1_MIGRATION_FAKE") {
+				if code, out, stderr := c1CLI(path, state, "init"); code != ExitInput || !strings.Contains(stderr, "sluice migrate") || strings.Contains(out+stderr, "C1_MIGRATION_FAKE") {
 					t.Errorf("init must require explicit migration: code=%d %s%s", code, out, stderr)
 				}
 				absent := []string{router, path + ".schema3.bak", accounts + ".v1.bak"}
