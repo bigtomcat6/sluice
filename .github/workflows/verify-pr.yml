@@ -1,22 +1,28 @@
 name: verify-pr
 
-# The pull_request entry for Sluice verification. Every pull request runs
-# the two checks in verify.yml from this same commit: opened, new commits,
-# reopened, and leaving draft all trigger it, and drafts are not filtered out.
-# There is no base-branch or same-repository filter. The checks therefore appear
-# on the pull request itself, where `gh pr checks` can watch them.
+# The verification entry for Sluice. Every listed pull request event
+# (`opened`, `synchronize`, `reopened`, `ready_for_review`, drafts included)
+# runs the two checks in verify.yml from the pull request's test merge commit.
+# A push to a MergeSpan candidate branch runs the same checks from the
+# candidate commit. The caller and called job names stay unchanged, so the
+# check names remain exactly:
+#   verify / fast (internal Go + locked Bun TUI)
+#   verify / integration (offline full-Core fault/security suite)
 #
-# GitHub runs a pull_request workflow from the pull request's test merge commit,
-# which combines the base and the head, not merely from the base branch, so the
-# checks cover the merged result. Fork pull requests also run from that merge
-# commit but receive the read-only token below and no repository secret; keep
-# GitHub workflow approval enabled for all external contributors. Review the
-# current head (including workflow changes) before adding the `queue` label to
-# an external pull request, because queueing may merge it into main.
+# MergeSpan creates `mergespan/queue/<n>` at current `main` A and then
+# pushes candidate C (current main plus the pull request) as an update to the
+# same ref, so one queue entry produces two pushes. Skip the creation push A
+# and the later deletion push; only C runs and produces the required check runs
+# on the candidate SHA.
 #
-# Mergify normally checks a queued pull request in place by merging current main
-# into its branch, which triggers `synchronize` and this workflow again. A newer
-# run for the same pull request cancels the older one.
+# On a pull_request event GitHub runs from the test merge commit of base and
+# head; on a push it runs from the candidate branch commit, which is also a
+# merge result. Both verify the merged result, not just one side. Pull request
+# runs stay informational once MergeSpan is the merge gate.
+#
+# Fork pull requests still run on ephemeral hosted runners with the read-only
+# token and no repository secret; keep GitHub workflow approval enabled for all
+# external contributors. MergeSpan queues only same-repository pull requests.
 
 on:
   pull_request:
@@ -25,18 +31,41 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  push:
+    branches:
+      - 'mergespan/queue/**'
 
 permissions:
   contents: read
 
-# A newer push to the same pull request supersedes the older run, whether it is
-# a contributor's push or Mergify updating the branch in place. Cancel the stale
-# run so it does not hold a hosted runner.
+# Pull request events are grouped by the pull request ref
+# (refs/pull/<n>/merge), not by SHA, so a newer run supersedes the older one
+# even though every test merge commit has a different SHA. A push run is
+# grouped by its immutable candidate SHA as well, so a delayed delivery or a
+# manually rerun older candidate cannot cancel the current candidate's checks
+# on the same MergeSpan ref. The created/deleted flags keep the branch-creation
+# push A and the deletion push in their own groups.
 concurrency:
-  group: verify-pr-${{ github.event.pull_request.number }}
+  group: >-
+    ${{
+      github.event_name == 'pull_request'
+      && format('verify-pr-pull-request-{0}', github.ref)
+      || format('verify-pr-push-{0}-{1}-{2}-{3}',
+                github.ref, github.sha, github.event.created, github.event.deleted)
+    }}
   cancel-in-progress: true
 
 jobs:
   verify:
     name: verify
+    # Pull request events run as before, drafts included. A push runs only for
+    # the candidate update, not for the base-only branch creation or the later
+    # deletion, and only in the MergeSpan candidate namespace. On a deletion
+    # push GitHub reports the default branch commit, so it must never verify.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       github.event.deleted == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
     uses: ./.github/workflows/verify.yml
