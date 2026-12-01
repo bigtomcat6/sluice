@@ -28,7 +28,7 @@ from .archive import inspect_app,inspect_archive,require_verification
 from .build_macos import sha256
 from .contract import ReleaseError,parse_candidate_tag
 from .dmg import mounted_readonly,release_dmg
-from .github import GitHubClient,REQUIRED_CHECKS,EXTERNAL_REGRESSION
+from .github import GitHubClient,REQUIRED_CHECKS,EXTERNAL_REGRESSION,asset_fingerprint
 from .http import CurlTransport
 from .signing import SigningConfig,command as signing_command,verify_signature
 from .smoke import smoke_app
@@ -381,6 +381,30 @@ def _package_updater(report,identity):
     return description
 
 
+def _upload_record(path:Path,asset):
+    """Bind one uploaded asset's GitHub descriptor to its local bytes."""
+    if not isinstance(asset,dict):
+        raise ReleaseError('actions_asset_upload_mismatch')
+    asset_id=asset.get('id');size=asset.get('size')
+    if (type(asset_id) is not int or not 1<=asset_id<=MAX_DECIMAL_ID
+            or type(size) is not int or size<=0 or size>MAX_DECIMAL_ID
+            or asset.get('name')!=path.name or asset.get('state')!='uploaded'
+            or path.is_symlink() or not path.is_file() or path.stat().st_size!=size):
+        raise ReleaseError('actions_asset_upload_mismatch')
+    return {'name':path.name,'id':asset_id,'size':size,'sha256':sha256(path)}
+
+
+def _write_step_output(env:Mapping[str,str],name,value):
+    """Append one line to GITHUB_OUTPUT only after the whole step succeeded."""
+    path=env.get('GITHUB_OUTPUT','')
+    if not path:raise ReleaseError('actions_output_missing')
+    try:
+        with open(path,'a',encoding='ascii',newline='\n') as stream:
+            stream.write(name+'='+value+'\n')
+    except (OSError,UnicodeError):
+        raise ReleaseError('actions_output_invalid') from None
+
+
 def package(env:Mapping[str,str],deps:ActionsDeps)->dict:
     release_context=context(env,require_source=True,require_archive=True)
     if release_context is None:return {'status':'skipped'}
@@ -568,11 +592,20 @@ def upload(env:Mapping[str,str],deps:ActionsDeps)->dict:
     if updater is not None:
         assets.extend([package_root/updater['filename'],package_root/updater['signature_filename']])
     assets.append(manifest_path)
+    records=[]
     for path in assets:
-        check_budget();deps.github.upload_asset(release['id'],path);check_budget()
+        check_budget()
+        asset=deps.github.upload_asset(release['id'],path)
+        check_budget()
+        records.append(_upload_record(path,asset))
+    fingerprint=asset_fingerprint(sorted(records,key=lambda record:record['name']))
+    if not isinstance(fingerprint,str) or re.fullmatch('[0-9a-f]{64}',fingerprint,flags=re.ASCII) is None:
+        raise ReleaseError('actions_asset_fingerprint_invalid')
+    _write_step_output(env,'asset_fingerprint',fingerprint)
     return {'status':'uploaded','version':identity.version,'commit':identity.commit,
             'release_id':release['id'],'schema_version':manifest['schema_version'],
             'dmg_sha256':manifest['dmg_sha256'],'manifest_sha256':sha256(manifest_path),
+            'asset_fingerprint':fingerprint,
             'actions_run_id':build.run_id,'actions_run_attempt':build.run_attempt,
             'actions_job':build.job}
 

@@ -33,7 +33,8 @@ def env(root=Path('/fixture'),**extra):
             'SLUICE_CANDIDATE_SHA':CANDIDATE_SHA,'SLUICE_DRAFT_ID':str(DRAFT_ID),
             'SLUICE_CANDIDATE_ROOT':str(root/'candidate'),
             'SLUICE_ARCHIVE_PATH':str(root/'Sluice.xcarchive'),
-            'RUNNER_TEMP':str(root),'APPLE_SIGNING_IDENTITY':'A'*40,
+            'RUNNER_TEMP':str(root),'GITHUB_OUTPUT':str(root/'github-output'),
+            'APPLE_SIGNING_IDENTITY':'A'*40,
             'APPLE_DEVELOPER_TEAM_ID':'TESTTEAM01'}
     values.update(extra)
     return values
@@ -122,12 +123,13 @@ def deps(*,github=None,events=None,clock=None,signing_value=None,work=None):
 
 
 class FakeGitHub:
-    def __init__(self,journal_value=None,draft=DRAFT_ID,assets=None):
+    def __init__(self,journal_value=None,draft=DRAFT_ID,assets=None,upload_transform=None):
         self.journal_value=journal() if journal_value is None else journal_value
         self.draft=draft
         self.assets=[] if assets is None else assets
         self.uploads=[]
         self.calls=[]
+        self.upload_transform=upload_transform
 
     def existing_draft(self,value):
         self.calls.append('existing_draft');return {'id':self.draft}
@@ -140,8 +142,9 @@ class FakeGitHub:
 
     def upload_asset(self,draft,path):
         self.calls.append('upload_asset');self.uploads.append(path.name)
-        return {'id':100+len(self.uploads),'name':path.name,'state':'uploaded',
-                'size':path.stat().st_size}
+        asset={'id':100+len(self.uploads),'name':path.name,'state':'uploaded',
+               'size':path.stat().st_size}
+        return self.upload_transform(path,asset) if self.upload_transform else asset
 
     def verify_assets(self,*args,**kwargs):
         raise AssertionError('the hosted build must not call the retired verifier')
@@ -258,6 +261,10 @@ class ActionsPostTests(unittest.TestCase):
             github=FakeGitHub()
             result=upload(values,ActionsDeps(github=github,clock=lambda:0))
             manifest=json.loads((root/module.PACKAGE_DIRECTORY/'release-manifest.json').read_text())
+            output=(root/'github-output').read_text()
+            self.assertEqual(output,'asset_fingerprint='+result['asset_fingerprint']+'\n')
+            self.assertRegex(result['asset_fingerprint'],'^[0-9a-f]{64}$')
+            self.assertNotIn('fixture-github-token',output)
             self.assertEqual(result['status'],'uploaded')
             self.assertEqual(manifest['schema_version'],2)
             self.assertEqual(manifest['updater']['platform'],module.UPDATER_PLATFORM)
@@ -274,6 +281,51 @@ class ActionsPostTests(unittest.TestCase):
                                              'Sluice-0.1.0-macos-arm64.app.tar.gz.sig',
                                              'release-manifest.json'])
             self.assertNotIn('verify_assets',github.calls)
+
+    def test_upload_fingerprints_exact_local_assets_before_writing_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);values=env(root);package_value=package_receipt(values,updater=True)
+            smoke_receipt(values,package_value['dmg_sha256'])
+            seen=[]
+            real=module.asset_fingerprint
+            def capture(records):
+                seen.extend(records);return real(records)
+            with patch.object(module,'asset_fingerprint',side_effect=capture):
+                result=upload(values,ActionsDeps(github=FakeGitHub(),clock=lambda:0))
+            package_root=root/module.PACKAGE_DIRECTORY
+            expected=['Sluice-0.1.0-macos-arm64.app.tar.gz',
+                      'Sluice-0.1.0-macos-arm64.app.tar.gz.sig',
+                      'Sluice-0.1.0-macos-arm64.dmg',
+                      'Sluice-0.1.0-macos-arm64.dmg.sha256',
+                      'release-manifest.json']
+            ids={'Sluice-0.1.0-macos-arm64.dmg':101,
+                 'Sluice-0.1.0-macos-arm64.dmg.sha256':102,
+                 'Sluice-0.1.0-macos-arm64.app.tar.gz':103,
+                 'Sluice-0.1.0-macos-arm64.app.tar.gz.sig':104,
+                 'release-manifest.json':105}
+            self.assertEqual([record['name'] for record in seen],expected)
+            for record in seen:
+                path=package_root/record['name']
+                self.assertEqual(set(record),{'name','id','size','sha256'})
+                self.assertEqual((record['id'],record['size']),
+                                 (ids[record['name']],path.stat().st_size))
+                self.assertEqual(record['sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual((root/'github-output').read_text(),
+                             'asset_fingerprint='+result['asset_fingerprint']+'\n')
+
+    def test_upload_rejects_tampered_descriptors_without_writing_an_output(self):
+        cases={'id':lambda path,asset:{**asset,'id':'1'},
+               'name':lambda path,asset:{**asset,'name':'other'},
+               'size':lambda path,asset:{**asset,'size':asset['size']+1},
+               'state':lambda path,asset:{**asset,'state':'starter'}}
+        for name,transform in cases.items():
+            with self.subTest(field=name),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp);values=env(root);package_value=package_receipt(values)
+                smoke_receipt(values,package_value['dmg_sha256'])
+                github=FakeGitHub(upload_transform=transform)
+                with self.assertRaisesRegex(ReleaseError,'actions_asset_upload_mismatch'):
+                    upload(values,ActionsDeps(github=github,clock=lambda:0))
+                self.assertFalse((root/'github-output').exists())
 
     def test_upload_refuses_a_journal_mismatch_or_missing_smoke_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
