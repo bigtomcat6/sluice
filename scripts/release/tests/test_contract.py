@@ -9,12 +9,12 @@ class ContractTests(unittest.TestCase):
         tag=candidate_tag(identity,'12345')
         self.assertEqual(tag,'sluice-candidate/0.1.19/'+'a'*40+'-12345')
         self.assertEqual(parse_candidate_tag(tag,identity.commit),identity)
-        self.assertEqual(build_identity({'CI_XCODE_CLOUD':'TRUE','CI_TAG':tag,'CI_COMMIT':identity.commit}),identity)
+        self.assertEqual(build_identity({'SLUICE_CANDIDATE_TAG':tag,'SLUICE_CANDIDATE_SHA':identity.commit}),identity)
         for invalid in ['v0.1.19',tag+'\n',tag.replace('0.1.19','0.2.0'),tag.replace('12345','../bad')]:
             with self.subTest(tag=invalid),self.assertRaises(ReleaseError):parse_candidate_tag(invalid,identity.commit)
         with self.assertRaises(ReleaseError):parse_candidate_tag(tag,'b'*40)
-        with self.assertRaises(ReleaseError):build_identity({'CI_XCODE_CLOUD':'TRUE','CI_TAG':'v0.1.19','CI_COMMIT':identity.commit})
-        with self.assertRaises(ReleaseError):build_identity({'CI_XCODE_CLOUD':'TRUE','CI_TAG':tag,'CI_GIT_REF':'refs/tags/v0.1.19','CI_COMMIT':identity.commit})
+        with self.assertRaises(ReleaseError):build_identity({'SLUICE_CANDIDATE_TAG':tag,'RELEASE_VERSION':'0.1.20','SLUICE_CANDIDATE_SHA':identity.commit})
+        with self.assertRaises(ReleaseError):build_identity({'SLUICE_CANDIDATE_TAG':tag,'CI_GIT_REF':'refs/tags/v0.1.19','SLUICE_CANDIDATE_SHA':identity.commit})
 
     def test_distribution_policy_requires_stable_0_1_patch_versions(self):
         from scripts.release.contract import require_distribution_version

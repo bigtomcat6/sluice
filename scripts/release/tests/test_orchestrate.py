@@ -1,4 +1,6 @@
 import contextlib
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -6,288 +8,333 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock,patch
 from scripts.release import orchestrate
-from scripts.release.apple import BuildOutcomeUnknown
-from scripts.release.contract import parse_identity,ReleaseError,candidate_tag
-from scripts.release.github import GitHubClient,EXTERNAL_REGRESSION_CONTEXT
-from scripts.release.tests.test_github import Api
+from scripts.release.contract import ReleaseError,parse_identity,candidate_tag
+from scripts.release.github import PIN_FIELDS,asset_fingerprint,proof_sha256,verification_proof
 
-RUN='00000000-0000-0000-0000-000000000001'
-class GateClock:
+IDENTITY=parse_identity('0.1.0','a'*40)
+HELPER='b'*40
+RUN_ID='42'
+DISPATCH='c'*40
+
+
+def _verified(identity=IDENTITY,producer=None,release_id=1,**overrides):
+    producer=producer or {'dispatch_sha':DISPATCH,'actions_run_id':int(RUN_ID),
+                          'actions_run_attempt':1,'actions_job':'build-macos','actions_job_id':77}
+    name='Sluice-'+identity.version+'-macos-arm64.dmg'
+    dmg=b'immutable candidate bytes';sidecar=(hashlib.sha256(dmg).hexdigest()+'  '+name+'\n').encode()
+    manifest=b'{"fixture":"manifest"}'
+    assets=[
+        {'name':name,'id':11,'size':len(dmg),'sha256':hashlib.sha256(dmg).hexdigest()},
+        {'name':name+'.sha256','id':12,'size':len(sidecar),'sha256':hashlib.sha256(sidecar).hexdigest()},
+        {'name':'release-manifest.json','id':13,'size':len(manifest),'sha256':hashlib.sha256(manifest).hexdigest()}]
+    return {'schema_version':1,'release_id':release_id,'checks':{'unit_regression':False},
+            **producer,'dmg_sha256':assets[0]['sha256'],'assets':assets,
+            'manifest_sha256':assets[2]['sha256'],'sidecar_sha256':assets[1]['sha256'],
+            **overrides}
+
+
+def _proof(identity=IDENTITY,**overrides):
+    return verification_proof(_verified(identity,**overrides),identity)
+
+
+def _journal(identity=IDENTITY,tag=None,phase='prepared',**overrides):
+    values={'request_id':'fixture','phase':phase,'commit':identity.commit,
+            'dispatch_sha':DISPATCH,'candidate_tag':tag or candidate_tag(identity,RUN_ID+'-1'),
+            'actions_run_id':int(RUN_ID),'actions_run_attempt':1,
+            'actions_job':'build-macos','release_id':1}
+    values.update(overrides)
+    return values
+
+
+class GitHub:
+    def __init__(self,identity=IDENTITY):
+        self.base='fixture';self.candidate_tag=candidate_tag(identity,RUN_ID+'-1')
+        self.journal=None;self.drafts=0;self.writes=0;self.verified=0;self.promoted=0
+        self.proved=0;self.promote_kwargs=None;self.promote_pin=None
+        self.fail_job=False;self.verify_result=None;self.promote_result={'status':'published','tag':'v0.1.0'}
+        self.gates={'external_regression':{'state':'ready','code':'external_regression_not_verified'},
+                    'linux_race':{'state':'ready','code':'linux_race_not_verified'}}
+        self.identity=identity
+    def _json(self,*args,**kwargs):return {'default_branch':'main'}
+    def ensure_draft(self,identity):self.drafts+=1;return 1
+    def existing_draft(self,identity):return {'id':self.journal.get('release_id',1) if isinstance(self.journal,dict) else 1}
+    def read_journal(self,id):return json.loads(json.dumps(self.journal)) if self.journal is not None else None
+    def write_journal(self,id,journal):
+        if self.journal and self.journal.get('phase')=='verified':raise ReleaseError('release_journal_conflict')
+        self.writes+=1;self.journal=json.loads(json.dumps(journal))
+    def actions_journal(self,journal,*,require_verified=False):
+        if not isinstance(journal,dict):raise ReleaseError('release_actions_journal_required')
+        if journal.get('phase') not in (['verified'] if require_verified else ['prepared','verified']):
+            raise ReleaseError('release_actions_journal_unverified' if require_verified else 'release_actions_journal_required')
+        if not isinstance(journal.get('actions_run_id'),int) or not isinstance(journal.get('actions_run_attempt'),int):
+            raise ReleaseError('release_actions_journal_invalid')
+        if require_verified and not isinstance(journal.get('actions_job_id'),int):
+            raise ReleaseError('release_actions_journal_invalid')
+        return {'commit':journal['commit'],'dispatch_sha':journal['dispatch_sha'],
+                'actions_run_id':journal['actions_run_id'],
+                'actions_run_attempt':journal['actions_run_attempt'],
+                'actions_job':journal['actions_job'],
+                **({'actions_job_id':journal['actions_job_id']} if 'actions_job_id' in journal else {})}
+    def require_actions_job(self,expected):
+        self.proved+=1
+        if self.fail_job:raise ReleaseError('actions_job_proof_invalid')
+        return {**expected,'actions_job_id':expected.get('actions_job_id',77)}
+    def verify_assets(self,release,identity,producer,work):
+        self.verified+=1
+        result=dict(self.verify_result) if self.verify_result is not None else _verified(identity,producer)
+        result.setdefault('asset_fingerprint',asset_fingerprint(result['assets']))
+        result.setdefault('proof_sha256',proof_sha256(verification_proof(result,identity)))
+        return result
+    def bound_identity(self,version,*,require_verified=False):
+        if self.journal is None:raise ReleaseError('release_missing_or_ambiguous')
+        if require_verified and self.journal.get('phase')!='verified':raise ReleaseError('release_actions_journal_unverified')
+        return parse_identity(version,self.journal['commit'])
+    def external_regression_state(self,identity):return dict(self.gates['external_regression'])
+    def linux_race_state(self,identity):return dict(self.gates['linux_race'])
+    def promote(self,release,identity,producer,work,**kwargs):
+        self.promoted+=1;self.promote_kwargs=kwargs;self.promote_pin=kwargs.get('pinned_proof')
+        return dict(self.promote_result)
+
+
+class Clock:
     def __init__(self):self.value=0
     def now(self):return self.value
     def sleep(self,seconds):self.value+=seconds
-class Apple:
-    workflow_id='workflow';product_id='product'
-    def __init__(self):self.posts=0;self.unknown=False;self.ambiguous=False;self.status='SUCCEEDED';self.sha='a'*40;self.ids=[]
-    def clock(self):return 1700000000
-    def resolve_reference(self,*args):return 'ref'
-    def start_build(self,*args):
-        self.posts+=1;self.ids=[self.build(RUN)]
-        if self.ambiguous:self.ids.append(self.build('00000000-0000-0000-0000-000000000002'))
-        if self.unknown:raise BuildOutcomeUnknown()
-        return RUN
-    def build(self,id):return {'id':id,'attributes':{'createdDate':'2023-11-14T22:13:20Z','sourceCommit':{'commitSha':self.sha},'isPullRequestBuild':False,'executionProgress':'COMPLETE','completionStatus':self.status},'relationships':{'workflow':{'data':{'id':'workflow'}},'product':{'data':{'id':'product'}},'sourceBranchOrTag':{'data':{'id':'ref'}}}}
-    def list_builds(self,*args):return self.ids
-    def read_build(self,id):return self.build(id)
-class GitHub:
-    def __init__(self):
-        self.journal=None;self.verified=0;self.candidate_tag=candidate_tag(parse_identity('0.1.0','a'*40),'fixture');self.promoted=0;self.promote_kwargs=None
-        self.gates={'external_regression':{'state':'ready','code':'external_regression_not_verified'},
-                    'linux_race':{'state':'ready','code':'linux_race_not_verified'}}
-    def ensure_draft(self,*args):return 1
-    def existing_draft(self,*args):return {'id':1}
-    def read_journal(self,*args):return self.journal
-    def write_journal(self,id,journal):self.journal=dict(journal)
-    def verify_assets(self,id,identity,run,work):self.verified+=1;return {'cloud_run_id':run,'commit':identity.commit}
-    def external_regression_state(self,identity):return dict(self.gates['external_regression'])
-    def linux_race_state(self,identity):return dict(self.gates['linux_race'])
-    def promote(self,*args,**kwargs):self.promoted+=1;self.promote_kwargs=kwargs;return {'status':'published'}
 
-class OrchestrateTests(unittest.TestCase):
-    def test_only_successful_full_cloud_build_can_promote(self):
-        for status in ['FAILED','CANCELED','SUCCEEDED']:
-            apple=Apple();github=GitHub();apple.status=status
-            github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-            with tempfile.TemporaryDirectory() as tmp:
-                if status=='SUCCEEDED':orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),resume_only=True,promote=True)
-                else:
-                    with self.assertRaises(ReleaseError):orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),resume_only=True,promote=True)
-            self.assertEqual(github.promoted,int(status=='SUCCEEDED'))
 
-    def test_auto_promotion_rechecks_a_newer_invalid_proof_after_snapshot_ready(self):
-        from unittest.mock import patch
-        clock=GateClock();apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        calls={'linux':0}
-        def macos(identity):return {'state':'ready'}
-        def linux(identity):
-            calls['linux']+=1
-            return {'state':'ready'} if calls['linux']==1 else {'state':'failed','code':'linux_race_not_verified'}
-        github.external_regression_state=macos;github.linux_race_state=linux
+def _pin_from_journal(journal):
+    values={field:journal['proof'][field] for field in PIN_FIELDS if field!='proof_sha256'}
+    values['proof_sha256']=journal['proof_sha256']
+    return values
+
+
+class PrepareTests(unittest.TestCase):
+    def test_prepare_creates_the_draft_and_a_prepared_journal(self):
+        github=GitHub()
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ReleaseError,'linux_race_not_verified'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,clock.now,10000,Path(tmp),
-                                resume_only=True,promote=True,wait_for_gates=True)
-        self.assertEqual((github.verified,github.promoted),(1,0))
+            result=orchestrate.prepare(IDENTITY,github,lambda:0,100,Path(tmp),
+                                       dispatch_sha=DISPATCH,run_id=RUN_ID,run_attempt='1')
+            written=Path(tmp,'request.json')
+        self.assertEqual(github.drafts,1);self.assertEqual(github.writes,1)
+        self.assertEqual((github.journal['phase'],github.journal['commit'],github.journal['dispatch_sha']),
+                         ('prepared',IDENTITY.commit,DISPATCH))
+        self.assertEqual((github.journal['actions_run_id'],github.journal['actions_run_attempt'],
+                          github.journal['actions_job']),(42,1,'build-macos'))
+        self.assertEqual(github.journal['candidate_tag'],github.candidate_tag)
+        self.assertEqual((result['status'],result['commit']),( 'prepared_candidate',IDENTITY.commit))
+        self.assertFalse(written.exists())
 
-    def test_auto_promotion_waits_for_pending_gates_then_promotes_the_original_candidate(self):
-        from unittest.mock import patch
-        clock=GateClock();apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        reads={'macos_regression':0,'linux_race':0}
-        def macos_regression(identity):
-            reads['macos_regression']+=1
-            return {'state':'pending','code':'external_regression_not_verified'} if reads['macos_regression']<2 else {'state':'ready'}
-        def linux_race(identity):
-            reads['linux_race']+=1
-            return {'state':'pending','code':'linux_race_not_verified'} if reads['linux_race']<3 else {'state':'ready'}
-        github.external_regression_state=macos_regression;github.linux_race_state=linux_race
-        with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',clock.sleep):
-            result=orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,clock.now,10000,Path(tmp),
-                                   resume_only=True,promote=True,wait_for_gates=True)
-        self.assertEqual((apple.posts,github.verified,github.promoted),(0,1,1))
-        self.assertEqual(result['candidate_tag'],github.candidate_tag)
-        self.assertGreaterEqual(clock.value,120)
-        self.assertEqual((reads['macos_regression'],reads['linux_race']),(3,3))
-
-    def test_gates_ready_before_the_candidate_promote_without_waiting(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',side_effect=AssertionError('waited for ready gates')):
-            result=orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),
-                                   resume_only=True,promote=True,wait_for_gates=True)
-        self.assertEqual((github.verified,github.promoted),(1,1))
-        self.assertEqual(result['status'],'published')
-
-    def test_trusted_gate_failure_stops_without_waiting_or_publishing(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        github.gates['external_regression']={'state':'failed','code':'external_regression_not_verified'}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',side_effect=AssertionError('waited after failure')):
-            with self.assertRaisesRegex(ReleaseError,'external_regression_not_verified'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),
-                                resume_only=True,promote=True,wait_for_gates=True)
-        self.assertEqual((github.verified,github.promoted),(1,0))
-
-    def test_pending_gates_fail_closed_at_the_deadline_without_publishing(self):
-        from unittest.mock import patch
-        clock=GateClock();apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        github.gates={'external_regression':{'state':'pending','code':'external_regression_not_verified'},
-                      'linux_race':{'state':'pending','code':'linux_race_not_verified'}}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',clock.sleep):
-            with self.assertRaisesRegex(ReleaseError,'release_deadline_exceeded'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,clock.now,100,Path(tmp),
-                                resume_only=True,promote=True,wait_for_gates=True)
-        self.assertEqual((github.verified,github.promoted),(1,0))
-        self.assertGreaterEqual(clock.value,100)
-
-    def test_gate_wait_requires_promotion_and_has_no_side_effects(self):
-        apple=Apple();github=GitHub()
+    def test_prepare_is_idempotent_only_for_the_same_request(self):
+        github=GitHub();github.journal=_journal(tag=github.candidate_tag)
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ReleaseError,'gate_wait_requires_promotion'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),wait_for_gates=True)
-        self.assertEqual((apple.posts,github.verified,github.promoted),(0,0,0))
+            orchestrate.prepare(IDENTITY,github,lambda:0,100,Path(tmp),
+                                dispatch_sha=DISPATCH,run_id=RUN_ID,run_attempt='1')
+        self.assertEqual(github.writes,0)
+        github.journal=_journal(tag=github.candidate_tag,actions_run_id=43)
+        with tempfile.TemporaryDirectory() as tmp,self.assertRaisesRegex(ReleaseError,'journal_conflict'):
+            orchestrate.prepare(IDENTITY,github,lambda:0,100,Path(tmp),
+                                dispatch_sha=DISPATCH,run_id=RUN_ID,run_attempt='1')
 
-    def test_new_attempt_refuses_an_active_cloud_build_before_creating_a_draft(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub();build=apple.build(RUN);build['attributes']['executionProgress']='RUNNING';apple.ids=[build]
-        with tempfile.TemporaryDirectory() as tmp,patch.object(github,'ensure_draft',side_effect=AssertionError('created draft')):
-            with self.assertRaisesRegex(ReleaseError,'cloud_build_already_active'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp))
+    def test_prepare_rejects_invalid_dispatch_source_and_run_before_creating_a_draft(self):
+        for changes,code in [({'dispatch_sha':'c'*39},'dispatch_sha_invalid'),
+                             ({'run_id':'0'},'actions_run_identity_invalid'),
+                             ({'run_attempt':'0'},'actions_run_identity_invalid')]:
+            github=GitHub()
+            values={'dispatch_sha':DISPATCH,'run_id':RUN_ID,'run_attempt':'1'};values.update(changes)
+            with self.subTest(code=code),tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ReleaseError,code):
+                    orchestrate.prepare(IDENTITY,github,lambda:0,100,Path(tmp),**values)
+            self.assertEqual(github.drafts,0)
 
-    def test_main_resume_keeps_helper_checkout_binding_and_selects_existing_source(self):
+    def test_full_workflow_rerun_is_refused_before_git_or_github(self):
+        env={'RELEASE_PHASE':'prepare','RELEASE_VERSION':'0.1.0','RELEASE_COMMIT':HELPER,
+             'RELEASE_RESUME':'false','RELEASE_PROMOTE':'false','GITHUB_RUN_ATTEMPT':'2',
+             'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_REPOSITORY':'bigtomcat6/sluice'}
+        with patch.dict(orchestrate.os.environ,env,clear=True), \
+             patch.object(orchestrate.subprocess,'check_output',side_effect=AssertionError('git ran')), \
+             patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')), \
+             patch.object(orchestrate,'prepare',side_effect=AssertionError('prepare ran')):
+            with self.assertRaisesRegex(ReleaseError,'new_candidate_rerun_refused'):orchestrate.main()
+
+    def test_prepare_uses_the_selected_ancestor_but_keeps_the_dispatch_helper(self):
         import io
         from contextlib import redirect_stdout
-        from unittest.mock import Mock,patch
-        github=GitHub();github.base='fixture';github._json=Mock(return_value={'default_branch':'main'})
-        github.bound_identity=Mock(return_value=parse_identity('0.1.0','a'*40))
-        env={'RELEASE_VERSION':'0.1.0','RELEASE_COMMIT':'b'*40,'RELEASE_RESUME':'true','GITHUB_REPOSITORY':'bigtomcat6/sluice','GITHUB_REF':'refs/heads/main','ASC_PRIVATE_KEY_P8':'public-fixture','ASC_ISSUER_ID':'issuer','ASC_KEY_ID':'key','XCODE_CLOUD_PRODUCT_ID':'product','XCODE_CLOUD_WORKFLOW_ID':'workflow'}
-        result={'version':'0.1.0','commit':'a'*40,'cloud_run_id':RUN,'dmg_sha256':'0'*64,'release_id':1}
-        with patch.dict(orchestrate.os.environ,env,clear=True),patch.object(orchestrate.subprocess,'check_output',return_value='b'*40),patch.object(orchestrate,'GitHubClient',return_value=github),patch.object(orchestrate,'AppleClient'),patch.object(orchestrate,'run',return_value=result) as run,redirect_stdout(io.StringIO()):
-            orchestrate.main()
-        github.bound_identity.assert_called_once_with('0.1.0')
-        self.assertEqual(run.call_args.args[0].commit,'a'*40)
-        self.assertIs(run.call_args.kwargs['resume_only'],True)
-
-    def test_resume_never_bypasses_checkout_default_branch_or_boolean_validation(self):
-        from unittest.mock import Mock,patch
-        github=GitHub();github.base='fixture';github._json=Mock(return_value={'default_branch':'main'});github.bound_identity=Mock()
-        base={'RELEASE_VERSION':'0.1.0','RELEASE_COMMIT':'b'*40,'RELEASE_RESUME':'true','GITHUB_REPOSITORY':'bigtomcat6/sluice','GITHUB_REF':'refs/heads/main'}
-        for changes,checkout,code in [({},'c'*40,'checkout_source_mismatch'),({'GITHUB_REF':'refs/heads/other'},'b'*40,'default_branch_context_required'),({'RELEASE_RESUME':'yes'},'b'*40,'invalid_resume_mode')]:
-            with self.subTest(code=code),patch.dict(orchestrate.os.environ,{**base,**changes},clear=True),patch.object(orchestrate.subprocess,'check_output',return_value=checkout),patch.object(orchestrate,'GitHubClient',return_value=github),patch.object(orchestrate,'run') as run:
-                with self.assertRaisesRegex(ReleaseError,code):orchestrate.main()
-                run.assert_not_called()
-        github.bound_identity.assert_not_called()
-
-    def test_resume_only_verifies_the_bound_run_without_creating_or_rewriting(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(github,'ensure_draft',side_effect=AssertionError('new draft')),patch.object(github,'write_journal',side_effect=AssertionError('journal rewrite')):
-            result=orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),resume_only=True)
-        self.assertEqual(result['cloud_run_id'],RUN);self.assertEqual(apple.posts,0);self.assertEqual(github.verified,1)
-
-    def test_resume_only_refuses_missing_unbound_or_wrong_resource_journals(self):
-        from unittest.mock import patch
-        for journal in [None,{'run_id':None,'phase':'prepared'},{'run_id':RUN,'phase':'bound','commit':'a'*40,'reference_id':'wrong','workflow_id':'workflow','product_id':'product'}]:
-            apple=Apple();github=GitHub();github.journal=journal
-            with self.subTest(journal=journal),tempfile.TemporaryDirectory() as tmp,patch.object(github,'ensure_draft',side_effect=AssertionError('new draft')):
-                with self.assertRaises(ReleaseError):orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),resume_only=True)
-            self.assertEqual((apple.posts,github.verified),(0,0))
-
-    def test_membership_proof_never_overrides_a_conflicting_product(self):
-        apple=Apple();build=apple.build(RUN);build['_verified_product_id']='product'
-        build['relationships']['product']['data']['id']='other'
-        with self.assertRaisesRegex(ReleaseError,'resource_mismatch'):
-            orchestrate.validate_build(build,parse_identity('0.1.0','a'*40),'workflow','product','ref')
-        build['relationships']['product']['data']=None
-        self.assertTrue(orchestrate.validate_build(build,parse_identity('0.1.0','a'*40),'workflow','product','ref'))
-
-    def test_non_stable_or_out_of_series_version_has_no_release_side_effects(self):
-        from unittest.mock import patch
-        for version in ['0.1.0-beta.1','0.2.0','1.0.0']:
-            with self.subTest(version=version),tempfile.TemporaryDirectory() as tmp:
-                apple=Apple();github=GitHub()
-                with patch.object(github,'ensure_draft',side_effect=AssertionError('created release')):
-                    with self.assertRaisesRegex(ReleaseError,'stable_0_1_x_version_required'):
-                        orchestrate.run(parse_identity(version,'a'*40),apple,github,lambda:0,100,Path(tmp))
-                self.assertEqual(apple.posts,0)
-
-    def test_final_asset_verification_cannot_succeed_after_total_deadline(self):
-        ticks=[0];apple=Apple();github=GitHub()
-        def verify(*args):ticks[0]=101;return {'status':'late'}
-        github.verify_assets=verify
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ReleaseError,'deadline_exceeded'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:ticks[0],100,Path(tmp))
-            self.assertFalse((Path(tmp)/'verified-release.json').exists())
+            candidate,helper,_,_,_=_history(Path(tmp))
+            github=GitHub();github.candidate_tag=candidate_tag(parse_identity('0.1.0',candidate),RUN_ID+'-1')
+            env=_main_env(helper,phase='prepare',sha=candidate)
+            with _inside(tmp),patch.dict(orchestrate.os.environ,env,clear=True), \
+                 patch.object(orchestrate,'GitHubClient',return_value=github), \
+                 patch.object(orchestrate,'prepare',return_value={'status':'prepared_candidate'}) as prepare, \
+                 redirect_stdout(io.StringIO()):
+                orchestrate.main()
+        self.assertEqual(prepare.call_args.args[0].commit,candidate)
+        self.assertEqual(prepare.call_args.kwargs['dispatch_sha'],helper)
 
-    def run_flow(self,apple,github):
-        with tempfile.TemporaryDirectory() as tmp:return orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp))
-    def test_unknown_response_is_reconciled_without_a_second_post_even_on_retry(self):
-        apple=Apple();github=GitHub();apple.unknown=True
-        self.assertEqual(self.run_flow(apple,github)['cloud_run_id'],RUN)
-        self.assertEqual(self.run_flow(apple,github)['cloud_run_id'],RUN)
-        self.assertEqual(apple.posts,1)
-    def test_ambiguous_new_builds_fail_without_guessing_or_reposting(self):
-        apple=Apple();github=GitHub();apple.unknown=True;apple.ambiguous=True
-        with self.assertRaisesRegex(ReleaseError,'ambiguous'):self.run_flow(apple,github)
-        self.assertEqual(apple.posts,1);self.assertEqual(github.verified,0)
-    def test_failure_cancellation_and_wrong_source_never_verify_assets(self):
-        for status,sha in [('FAILED','a'*40),('CANCELED','a'*40),('SUCCEEDED','b'*40)]:
-            apple=Apple();github=GitHub();apple.status=status;apple.sha=sha
-            with self.assertRaises(ReleaseError):self.run_flow(apple,github)
-            self.assertEqual(github.verified,0)
-    def test_deadline_prevents_any_cloud_creation(self):
-        apple=Apple();github=GitHub()
+
+class VerifyTests(unittest.TestCase):
+    def _verify(self,github=None,*,candidate=None,phase='verify',resume=False,producer_fingerprint=None):
+        github=github or GitHub();tag=candidate or github.candidate_tag
+        if producer_fingerprint is None:
+            producer_fingerprint=asset_fingerprint(_verified()['assets'])
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ReleaseError):orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:101,100,Path(tmp))
-        self.assertEqual(apple.posts,0)
+            if phase=='verify':
+                result=orchestrate.verify_new(IDENTITY,github,lambda:0,100,Path(tmp),
+                                              candidate=tag,dispatch_sha=DISPATCH,
+                                              producer_fingerprint=producer_fingerprint)
+            else:
+                result=orchestrate.verify_resume(IDENTITY,github,lambda:0,100,Path(tmp),candidate=tag)
+        return github,result
 
-    def test_poll_timeout_can_resume_the_same_build_without_reposting(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub();original=apple.read_build
-        def pending(id):
-            build=original(id);build['attributes'].update(executionProgress='RUNNING',completionStatus=None);return build
-        apple.read_build=pending
-        ticks=iter(range(0,1000,20))
-        with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',lambda _:None):
-            with self.assertRaisesRegex(ReleaseError,'deadline'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:next(ticks),100,Path(tmp))
-        self.assertEqual(apple.posts,1);self.assertEqual(github.verified,0)
-        apple.read_build=original
-        self.assertEqual(self.run_flow(apple,github)['cloud_run_id'],RUN)
-        self.assertEqual(apple.posts,1)
+    def test_verify_new_binds_the_numeric_job_and_durable_fingerprint(self):
+        github=GitHub();github.journal=_journal()
+        github,result=self._verify(github)
+        proof=_proof()
+        self.assertEqual((github.verified,github.writes),(1,1))
+        self.assertEqual((github.journal['phase'],github.journal['actions_job_id']),
+                         ('verified',77))
+        self.assertEqual(github.journal['proof'],proof)
+        self.assertEqual(github.journal['proof_sha256'],proof_sha256(proof))
+        self.assertEqual((result['status'],result['actions_job_id'],result['proof_sha256']),
+                         ('verified_candidate',77,proof_sha256(proof)))
 
-    def test_unknown_response_waits_for_a_queued_build_source_within_the_total_budget(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub();apple.unknown=True
-        class Clock:
-            value=0
-            def now(self):return self.value
-            def sleep(self,seconds):self.value+=seconds
-        clock=Clock();original=apple.list_builds
-        apple.list_builds=lambda *args:[] if apple.posts and clock.value<70 else original(*args)
+    def test_verify_new_requires_the_prepared_journal_and_dispatch_binding(self):
+        github=GitHub()
+        with tempfile.TemporaryDirectory() as tmp, \
+             self.assertRaisesRegex(ReleaseError,'release_actions_journal_required'):
+            orchestrate.verify_new(IDENTITY,github,lambda:0,100,Path(tmp),
+                                   candidate=github.candidate_tag,dispatch_sha=DISPATCH,
+                                   producer_fingerprint=asset_fingerprint(_verified()['assets']))
+        proof=_proof();github=GitHub()
+        github.journal=_journal(phase='verified',actions_job_id=77,proof=proof,
+                                proof_sha256=proof_sha256(proof))
+        github,result=self._verify(github)
+        self.assertEqual(result['status'],'verified_candidate')
+        github=GitHub();github.journal=_journal()
+        with tempfile.TemporaryDirectory() as tmp, \
+             self.assertRaisesRegex(ReleaseError,'journal_identity_mismatch'):
+            orchestrate.verify_new(IDENTITY,github,lambda:0,100,Path(tmp),
+                                   candidate=github.candidate_tag,dispatch_sha='d'*40,
+                                   producer_fingerprint=asset_fingerprint(_verified()['assets']))
+
+    def test_verify_new_requires_the_uploaded_asset_fingerprint_before_journaling(self):
+        github=GitHub();github.journal=_journal()
+        with tempfile.TemporaryDirectory() as tmp, \
+             self.assertRaisesRegex(ReleaseError,'release_producer_fingerprint_mismatch'):
+            orchestrate.verify_new(IDENTITY,github,lambda:0,100,Path(tmp),
+                                   candidate=github.candidate_tag,dispatch_sha=DISPATCH,
+                                   producer_fingerprint='0'*64)
+        self.assertEqual((github.writes,github.journal['phase']),(0,'prepared'))
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(github,'existing_draft',side_effect=AssertionError('draft read')):
+            with self.assertRaisesRegex(ReleaseError,'release_producer_fingerprint_invalid'):
+                orchestrate.verify_new(IDENTITY,github,lambda:0,100,Path(tmp),
+                                       candidate=github.candidate_tag,dispatch_sha=DISPATCH,
+                                       producer_fingerprint='not-a-digest')
+
+    def test_verified_journal_is_idempotent_only_for_the_same_proof(self):
+        proof=_proof();github=GitHub()
+        github.journal=_journal(phase='verified',actions_job_id=77,proof=proof,
+                                proof_sha256=proof_sha256(proof))
+        github,result=self._verify(github)
+        self.assertEqual((github.verified,github.writes,result['status']),(1,0,'verified_candidate'))
+        github.verify_result=_verified(release_id=2)
+        with self.assertRaisesRegex(ReleaseError,'release_proof_mismatch'):
+            self._verify(github)
+
+    def test_resume_requires_an_already_bound_verified_fingerprint(self):
+        github=GitHub();github.journal=_journal()
+        with self.assertRaisesRegex(ReleaseError,'journal_unverified'):
+            self._verify(github,phase='resume')
+        proof=_proof();github.journal=_journal(phase='verified',actions_job_id=77,
+                                               proof=proof,proof_sha256=proof_sha256(proof))
+        github,result=self._verify(github,phase='resume')
+        self.assertEqual((github.verified,github.writes,result['status']),(1,0,'verified_candidate'))
+        github.verify_result=_verified(actions_job_id=78)
+        with self.assertRaises(ReleaseError):
+            self._verify(github,phase='resume')
+
+    def test_resume_never_mints_evidence_from_a_changed_draft(self):
+        proof=_proof();github=GitHub()
+        github.journal=_journal(phase='verified',actions_job_id=77,proof=proof,
+                                proof_sha256=proof_sha256(proof))
+        github.verify_result=_verified(release_id=2)
+        with self.assertRaisesRegex(ReleaseError,'release_proof_mismatch'):
+            self._verify(github,phase='resume')
+
+
+class PromoteTests(unittest.TestCase):
+    def _journal(self):
+        proof=_proof()
+        return _journal(phase='verified',actions_job_id=77,proof=proof,
+                        proof_sha256=proof_sha256(proof))
+
+    def test_promote_uses_the_journal_fingerprint_and_updater_verifier(self):
+        github=GitHub();github.journal=self._journal()
+        pin=_pin_from_journal(github.journal)
+        with tempfile.TemporaryDirectory() as tmp:
+            result=orchestrate.promote(IDENTITY,github,lambda:0,100,Path(tmp),
+                                       candidate=github.candidate_tag)
+        self.assertEqual((github.promoted,result['status']),(1,'published'))
+        self.assertEqual(github.promote_pin,pin)
+        self.assertIs(github.promote_kwargs['verify_updater'],orchestrate.updater_artifacts.verify_promoted)
+
+    def test_auto_promotion_waits_for_gates_and_never_skips_the_pin(self):
+        clock=Clock();github=GitHub();github.journal=self._journal()
+        calls={'macos':0,'linux':0}
+        def macos(identity):
+            calls['macos']+=1
+            return {'state':'ready'}
+        def linux(identity):
+            calls['linux']+=1
+            return {'state':'pending'} if calls['linux']<2 else {'state':'ready'}
+        github.external_regression_state=macos;github.linux_race_state=linux
         with tempfile.TemporaryDirectory() as tmp,patch.object(orchestrate,'sleep',clock.sleep):
-            result=orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,clock.now,200,Path(tmp))
-        self.assertEqual(result['cloud_run_id'],RUN);self.assertEqual(apple.posts,1)
+            orchestrate.promote(IDENTITY,github,clock.now,10000,Path(tmp),
+                                candidate=github.candidate_tag,wait_for_gates=True,
+                                pinned_proof=_pin_from_journal(github.journal))
+        self.assertEqual(github.promoted,1);self.assertGreaterEqual(clock.value,60)
+        self.assertEqual((calls['macos'],calls['linux']),(2,2))
 
-    def test_new_tag_visibility_is_retried_without_creating_a_build_early(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub();attempts=[]
-        def resolve(*args):
-            attempts.append(1)
-            if len(attempts)<3:raise ReleaseError('cloud_tag_reference_missing')
-            return 'ref'
-        apple.resolve_reference=resolve
-        with patch.object(orchestrate,'sleep',lambda _:None):result=self.run_flow(apple,github)
-        self.assertEqual(result['cloud_run_id'],RUN);self.assertEqual(apple.posts,1);self.assertEqual(len(attempts),3)
+    def test_gate_failure_and_pin_mismatch_never_publish(self):
+        github=GitHub();github.journal=self._journal()
+        github.gates['external_regression']={'state':'failed','code':'external_regression_not_verified'}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ReleaseError,'external_regression_not_verified'):
+                orchestrate.promote(IDENTITY,github,lambda:0,100,Path(tmp),
+                                    candidate=github.candidate_tag,wait_for_gates=True,
+                                    pinned_proof=_pin_from_journal(github.journal))
+        self.assertEqual(github.promoted,0)
+        github=GitHub();github.journal=self._journal()
+        wrong={**_pin_from_journal(github.journal),'dmg_sha256':'0'*64}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ReleaseError,'release_proof_mismatch'):
+                orchestrate.promote(IDENTITY,github,lambda:0,100,Path(tmp),
+                                    candidate=github.candidate_tag,pinned_proof=wrong)
+        self.assertEqual(github.promoted,0)
 
-    def test_pending_empty_source_waits_but_terminal_missing_or_wrong_source_fails(self):
-        from unittest.mock import patch
-        apple=Apple();github=GitHub();reads=[]
-        def read(id):
-            build=apple.build(id);reads.append(id)
-            if len(reads)==1:
-                build['attributes'].update(executionProgress='PENDING',completionStatus=None,sourceCommit={'commitSha':''})
-            return build
-        apple.read_build=read
-        with patch.object(orchestrate,'sleep',lambda _:None):self.run_flow(apple,github)
-        self.assertEqual((apple.posts,len(reads),github.verified),(1,2,1))
-        for progress,sha in [('COMPLETE',''),('RUNNING','b'*40)]:
-            build=apple.build(RUN);build['attributes'].update(executionProgress=progress,sourceCommit={'commitSha':sha})
-            with self.assertRaisesRegex(ReleaseError,'source_mismatch'):
-                orchestrate.validate_build(build,parse_identity('0.1.0','a'*40),'workflow','product','ref',allow_pending=True)
+    def test_waiting_for_gates_requires_a_complete_pinned_fingerprint(self):
+        github=GitHub();github.journal=self._journal()
+        with tempfile.TemporaryDirectory() as tmp, \
+             self.assertRaisesRegex(ReleaseError,'release_proof_pin_incomplete'):
+            orchestrate.promote(IDENTITY,github,lambda:0,100,Path(tmp),
+                                candidate=github.candidate_tag,wait_for_gates=True)
+
+    def test_promotion_rejects_a_prepared_journal(self):
+        github=GitHub();github.journal=_journal()
+        with tempfile.TemporaryDirectory() as tmp, \
+             self.assertRaisesRegex(ReleaseError,'journal_unverified'):
+            orchestrate.promote(IDENTITY,github,lambda:0,100,Path(tmp),
+                                candidate=github.candidate_tag)
 
 
+# Git-history helpers for the requested-candidate tests.
 def _git(root,*args):
     environment={**os.environ,'GIT_AUTHOR_NAME':'release-fixture','GIT_AUTHOR_EMAIL':'release-fixture@example.com',
                  'GIT_COMMITTER_NAME':'release-fixture','GIT_COMMITTER_EMAIL':'release-fixture@example.com'}
-    options=['-c','commit.gpgsign=false','-c','tag.gpgsign=false']
+    options=['-c','commit.gpgsign=false','-c','tag.gpgsign=false','-c','core.hooksPath=/dev/null']
     return subprocess.check_output(['git',*options,*args],cwd=root,text=True,stderr=subprocess.DEVNULL,env=environment).strip()
 
 
@@ -297,7 +344,6 @@ def _commit(root,message):
 
 
 def _history(root):
-    """Two main commits, one unmerged commit, one annotated tag and one blob."""
     _git(root,'init','-b','main')
     candidate=_commit(root,'candidate')
     while not re.search('[a-f]',candidate):candidate=_commit(root,'candidate-letter')
@@ -319,360 +365,179 @@ def _inside(root):
     finally:os.chdir(previous)
 
 
-class MainClient:
-    def __init__(self,transport,repository,token_ref,*,expected_team_id=None,candidate_tag=None):
-        self.base='fixture';self.candidate_tag=candidate_tag
-    def _json(self,*args):return {'default_branch':'main'}
-
-
-def _main_env(commit,*,resume='false',promote='false',sha=None):
-    environment={'RELEASE_VERSION':'0.1.0','RELEASE_COMMIT':commit,'RELEASE_RESUME':resume,'RELEASE_PROMOTE':promote,
+def _main_env(commit,*,phase='verify',resume='false',promote='false',sha=None,candidate=None):
+    environment={'RELEASE_PHASE':phase,'RELEASE_VERSION':'0.1.0','RELEASE_COMMIT':commit,
+                 'RELEASE_RESUME':resume,'RELEASE_PROMOTE':promote,
+                 'GITHUB_EVENT_NAME':'workflow_dispatch',
                  'GITHUB_REPOSITORY':'bigtomcat6/sluice','GITHUB_REF':'refs/heads/main',
-                 'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'1','ASC_PRIVATE_KEY_P8':'public-fixture',
-                 'ASC_ISSUER_ID':'issuer','ASC_KEY_ID':'key','XCODE_CLOUD_PRODUCT_ID':'product',
-                 'XCODE_CLOUD_WORKFLOW_ID':'workflow'}
+                 'GITHUB_RUN_ID':RUN_ID,'GITHUB_RUN_ATTEMPT':'1'}
     if sha is not None:environment['RELEASE_REQUESTED_SHA']=sha
+    if candidate is not None:environment['RELEASE_CANDIDATE']=candidate
     return environment
 
 
-def _run_result(commit):
-    return {'version':'0.1.0','commit':commit,'cloud_run_id':RUN,'dmg_sha256':'0'*64,'release_id':1}
-
-
-class ReleaseWorkflowTests(unittest.TestCase):
-    def test_the_trusted_workflow_waits_and_auto_promotes_only_a_new_attempt(self):
-        root=Path(__file__).resolve().parents[3]
-        workflow=(root/'.github/workflows/release-macos.yml').read_text()
-        self.assertIn('auto-promote:',workflow)
-        self.assertIn('needs.release.outputs.candidate_tag',workflow)
-        self.assertIn("RELEASE_WAIT_FOR_GATES: 'true'",workflow)
-        self.assertIn("RELEASE_DEADLINE_MINUTES: '330'",workflow)
-        self.assertIn('timeout-minutes: 350',workflow)
-        self.assertIn('needs.release.result == \'success\' && inputs.resume == false && inputs.promote == false',workflow)
-        self.assertIn('Export the candidate tag for automatic promotion',workflow)
-        for output in ['release_id','cloud_run_id','dmg_sha256','proof_sha256']:
-            self.assertIn('needs.release.outputs.'+output,workflow)
-            self.assertIn('RELEASE_PINNED_',workflow)
-        self.assertIn("RELEASE_PINNED_PROOF_SHA256: ${{ needs.release.outputs.proof_sha256 }}",workflow)
-        self.assertIn('new_candidate_rerun_refused',workflow)
-
-
-class GateWaitTests(unittest.TestCase):
-    def test_linux_status_turning_pending_during_proof_waits_for_a_new_proof(self):
-        from unittest.mock import patch
-        for phase in ('poll','after-tag'):
-            with self.subTest(phase=phase),tempfile.TemporaryDirectory() as tmp, \
-                 patch.dict(os.environ,{'FIXTURE_GH_TOKEN':'fixture'}):
-                identity=parse_identity('0.1.0','a'*40);clock=GateClock();api=Api()
-                client=GitHubClient(api,orchestrate.TARGET_REPOSITORY,'FIXTURE_GH_TOKEN',
-                                    candidate_tag=candidate_tag(identity,'fixture'))
-                release=client.ensure_draft(identity)
-                client.write_journal(release,{'commit':identity.commit,'reference_id':'ref','workflow_id':'workflow',
-                                              'product_id':'product','run_id':RUN,'phase':'bound'})
-                api.calls.clear()
-                old=api.statuses[0]
-                api.statuses.append({'context':EXTERNAL_REGRESSION_CONTEXT,'state':'success',
-                                     'creator':{'login':'bigtomcat6'}})
-                def pending():api.statuses.insert(0,{**old,'state':'pending'})
-                if phase=='poll':api.on_run=pending
-                else:
-                    original=api.request
-                    def request(method,url,**kwargs):
-                        response=original(method,url,**kwargs)
-                        if method=='POST' and url.endswith('/git/refs'):api.on_run=pending
-                        return response
-                    api.request=request
-                def sleep_for_new_proof(seconds):
-                    self.assertTrue(api.releases[0]['draft'])
-                    api.statuses.insert(0,{**old,'target_url':old['target_url'][:-1]+'2'})
-                    api.run={**api.run,'id':2}
-                    clock.sleep(seconds)
-                with patch.object(orchestrate,'sleep',sleep_for_new_proof), \
-                     patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':False}}):
-                    result=orchestrate.run(identity,Apple(),client,clock.now,1000,Path(tmp),
-                                           resume_only=True,promote=True,wait_for_gates=True)
-                self.assertGreater(clock.value,0)
-                self.assertTrue(any(url.endswith('/actions/runs/2') for _,url,_ in api.calls))
-                self.assertEqual([method for method,_,_ in api.calls if method!='GET'],['POST','PATCH'])
-                self.assertEqual(result['status'],'published')
-
-    def test_transient_status_reads_are_retried_within_the_bound(self):
-        from unittest.mock import patch
-        clock=GateClock()
-        reads={'linux':0}
-        def ready(identity):return {'state':'ready'}
-        def retry_then_ready(identity):
-            reads['linux']+=1
-            if reads['linux']==1:raise ReleaseError('github_http_502')
-            return {'state':'ready'}
-        with patch.object(orchestrate,'sleep',clock.sleep):
-            orchestrate.wait_for_promotion_gates(parse_identity('0.1.0','a'*40),
-                type('GitHub',(),{'external_regression_state':staticmethod(ready),
-                                  'linux_race_state':staticmethod(retry_then_ready)})(),
-                clock.now,10000)
-        self.assertEqual(reads['linux'],2)
-        self.assertGreaterEqual(clock.value,60)
-
-    def test_permanent_or_trusted_errors_fail_immediately(self):
-        from unittest.mock import patch
-        clock=GateClock()
-        for code in ['github_http_401','github_json_invalid','external_regression_proof_invalid']:
-            def failing(identity,code=code):raise ReleaseError(code)
-            with self.subTest(code=code),patch.object(orchestrate,'sleep',side_effect=AssertionError('waited after permanent error')):
-                with self.assertRaisesRegex(ReleaseError,code):
-                    orchestrate.wait_for_promotion_gates(parse_identity('0.1.0','a'*40),
-                        type('GitHub',(),{'external_regression_state':staticmethod(failing),
-                                          'linux_race_state':lambda self,identity:{'state':'ready'}})(),
-                        clock.now,10000)
-
-    def test_promotion_binds_the_staged_updater_verifier(self):
-        apple=Apple();github=GitHub()
-        github.journal={'commit':'a'*40,'reference_id':'ref','workflow_id':'workflow','product_id':'product','run_id':RUN,'phase':'bound'}
-        with tempfile.TemporaryDirectory() as tmp:
-            orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),
-                            resume_only=True,promote=True)
-        self.assertEqual(github.promoted,1)
-        # The updater verification hooks into promotion; a v2 candidate can
-        # only publish after it consumes the exact staged archive and signature.
-        # Promotion runs on the Linux release runner, so it must use the
-        # portable verifier, never the pinned-macOS-toolchain one.
-        self.assertIs(github.promote_kwargs['verify_updater'],
-                      orchestrate.updater_artifacts.verify_promoted)
-        self.assertIsNone(github.promote_kwargs['pinned_proof'])
-
-
 class RequestedCandidateTests(unittest.TestCase):
-    def test_empty_requested_sha_keeps_the_dispatch_helper_as_identity(self):
-        import io
-        from contextlib import redirect_stdout
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp:
-            _,helper,_,_,_=_history(Path(tmp))
-            with _inside(tmp),patch.dict(orchestrate.os.environ,_main_env(helper),clear=True), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=MainClient) as client, \
-                 patch.object(orchestrate,'AppleClient'), \
-                 patch.object(orchestrate,'run',return_value=_run_result(helper)) as run, \
-                 redirect_stdout(io.StringIO()):
-                orchestrate.main()
-        self.assertEqual(run.call_args.args[0].commit,helper)
-        self.assertEqual(client.call_args.kwargs['candidate_tag'],
-                         candidate_tag(parse_identity('0.1.0',helper),'42-1'))
-
-    def test_requested_ancestor_sha_is_normalized_and_used_for_identity_and_candidate_tag(self):
-        import io
-        from contextlib import redirect_stdout
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp:
-            candidate,helper,_,_,_=_history(Path(tmp))
-            with _inside(tmp),patch.dict(orchestrate.os.environ,_main_env(helper,sha=candidate.upper()),clear=True), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=MainClient) as client, \
-                 patch.object(orchestrate,'AppleClient'), \
-                 patch.object(orchestrate,'run',return_value=_run_result(candidate)) as run, \
-                 redirect_stdout(io.StringIO()):
-                orchestrate.main()
-        self.assertNotEqual(candidate.upper(),candidate)
-        self.assertEqual(run.call_args.args[0].commit,candidate)
-        self.assertEqual(client.call_args.kwargs['candidate_tag'],
-                         candidate_tag(parse_identity('0.1.0',candidate),'42-1'))
-
-    def test_requested_sha_equal_to_the_helper_is_accepted(self):
-        import io
-        from contextlib import redirect_stdout
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp:
-            _,helper,_,_,_=_history(Path(tmp))
-            with _inside(tmp),patch.dict(orchestrate.os.environ,_main_env(helper,sha=helper.upper()),clear=True), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=MainClient) as client, \
-                 patch.object(orchestrate,'AppleClient'), \
-                 patch.object(orchestrate,'run',return_value=_run_result(helper)) as run, \
-                 redirect_stdout(io.StringIO()):
-                orchestrate.main()
-        self.assertEqual(run.call_args.args[0].commit,helper)
-        self.assertEqual(client.call_args.kwargs['candidate_tag'],
-                         candidate_tag(parse_identity('0.1.0',helper),'42-1'))
-
-    def test_candidate_identity_is_used_for_reference_draft_and_verification(self):
-        identity=parse_identity('0.1.0','d'*40)
-        apple=Apple();apple.sha=identity.commit
-        github=GitHub();github.candidate_tag=candidate_tag(identity,'fixture')
-        references=[];drafts=[];verified=[]
-        original_resolve=apple.resolve_reference
-        def resolve(*args):references.append(args);return original_resolve(*args)
-        apple.resolve_reference=resolve
-        def ensure_draft(value):drafts.append(value);return 1
-        github.ensure_draft=ensure_draft
-        def verify_assets(release,value,run,work):verified.append((value.commit,run));return {'cloud_run_id':run,'commit':value.commit}
-        github.verify_assets=verify_assets
-        with tempfile.TemporaryDirectory() as tmp:
-            result=orchestrate.run(identity,apple,github,lambda:0,100,Path(tmp))
-        self.assertEqual(result['commit'],identity.commit)
-        self.assertEqual(drafts,[identity])
-        self.assertEqual(references[0],('refs/tags/'+github.candidate_tag,identity.commit))
-        self.assertEqual(verified,[(identity.commit,RUN)])
-
-    def test_requested_sha_rejects_invalid_lengths_objects_and_non_ancestors(self):
-        from unittest.mock import patch
+    def test_requested_sha_rejects_invalid_objects_non_ancestors_before_github(self):
         with tempfile.TemporaryDirectory() as tmp:
             _,helper,sibling,tag_object,blob=_history(Path(tmp))
-            cases=[('a'*39,'requested_sha_invalid'),('a'*41,'requested_sha_invalid'),
-                   ('g'*40,'requested_sha_invalid'),('a'*40+'\n','requested_sha_invalid'),
-                   ('Ａ'*40,'requested_sha_invalid'),(tag_object,'requested_sha_not_commit'),
-                   (blob,'requested_sha_not_commit'),('f'*40,'requested_sha_not_commit'),
-                   (sibling,'requested_sha_not_ancestor')]
+            cases=[('a'*39,'requested_sha_invalid'),('g'*40,'requested_sha_invalid'),
+                   (tag_object,'requested_sha_not_commit'),(blob,'requested_sha_not_commit'),
+                   ('f'*40,'requested_sha_not_commit'),(sibling,'requested_sha_not_ancestor')]
             for requested,code in cases:
-                with self.subTest(code=code,requested=requested), \
-                     patch.dict(orchestrate.os.environ,_main_env(helper,sha=requested),clear=True), \
-                     patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github client created')), \
-                     patch.object(orchestrate,'AppleClient',side_effect=AssertionError('apple client created')), \
-                     patch.object(orchestrate,'run',side_effect=AssertionError('run started')), \
+                with self.subTest(code=code),patch.dict(orchestrate.os.environ,_main_env(helper,phase='prepare',sha=requested),clear=True), \
+                     patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')), \
+                     patch.object(orchestrate,'prepare',side_effect=AssertionError('prepare ran')), \
                      _inside(tmp):
                     with self.assertRaises(ReleaseError) as raised:orchestrate.main()
                 self.assertEqual(raised.exception.code,code)
 
-    def test_main_auto_promotion_mode_waits_with_an_aligned_deadline_and_exports_the_candidate_tag(self):
-        import io
-        from contextlib import redirect_stdout
-        from unittest.mock import Mock,patch
-        identity=parse_identity('0.1.0','a'*40);tag=candidate_tag(identity,'fixture')
-        github=GitHub();github.base='fixture';github._json=Mock(return_value={'default_branch':'main'})
-        github.bound_identity=Mock(return_value=identity)
-        env=_main_env('b'*40,resume='true',promote='true')
-        env.update({'RELEASE_CANDIDATE':tag,'RELEASE_WAIT_FOR_GATES':'true','RELEASE_DEADLINE_MINUTES':'330',
-                    'RELEASE_PINNED_RELEASE_ID':'1','RELEASE_PINNED_CLOUD_RUN_ID':RUN,
-                    'RELEASE_PINNED_DMG_SHA256':'0'*64,'RELEASE_PINNED_PROOF_SHA256':'1'*64})
-        result={'version':'0.1.0','commit':identity.commit,'cloud_run_id':RUN,'dmg_sha256':'0'*64,
-                'release_id':1,'status':'published','candidate_tag':tag,'proof_sha256':'1'*64}
-        with tempfile.TemporaryDirectory() as tmp:
-            result_path=Path(tmp)/'result.json';env['RELEASE_RESULT_PATH']=str(result_path)
-            before=orchestrate.time.monotonic()
-            with patch.dict(orchestrate.os.environ,env,clear=True), \
-                 patch.object(orchestrate.subprocess,'check_output',return_value='b'*40), \
-                 patch.object(orchestrate,'GitHubClient',return_value=github), \
-                 patch.object(orchestrate,'AppleClient'), \
-                 patch.object(orchestrate,'run',return_value=result) as run, \
-                 redirect_stdout(io.StringIO()):
-                orchestrate.main()
-            deadline=run.call_args.args[4]
-            written=json.loads(result_path.read_text())
-        self.assertIs(run.call_args.kwargs['wait_for_gates'],True)
-        self.assertEqual(run.call_args.kwargs['pinned_proof'],
-                         {'release_id':1,'cloud_run_id':RUN,'dmg_sha256':'0'*64,'proof_sha256':'1'*64})
-        self.assertTrue(329*60<=deadline-before<=331*60)
-        self.assertEqual(written['candidate_tag'],tag)
-        self.assertEqual(written['proof_sha256'],'1'*64)
-        self.assertEqual(written['status'],'published')
+    def test_resume_and_promotion_require_the_existing_candidate_tag(self):
+        base=_main_env(HELPER,resume='true')
+        for phase,promote in [('verify','false'),('promote','true')]:
+            env={**base,'RELEASE_PHASE':phase,'RELEASE_PROMOTE':promote}
+            with self.subTest(phase=phase),patch.dict(orchestrate.os.environ,env,clear=True), \
+                 patch.object(orchestrate.subprocess,'check_output',return_value=HELPER), \
+                 patch.object(orchestrate,'GitHubClient') as client:
+                with self.assertRaisesRegex(ReleaseError,'candidate_reference_required'):orchestrate.main()
+            client.assert_not_called()
 
-    def test_main_rejects_partial_or_invalid_pinned_proof_before_release_work(self):
-        from unittest.mock import patch
-        base=_main_env('b'*40,resume='true',promote='true')
-        pin={'RELEASE_PINNED_RELEASE_ID':'1','RELEASE_PINNED_CLOUD_RUN_ID':RUN,
-             'RELEASE_PINNED_DMG_SHA256':'0'*64,'RELEASE_PINNED_PROOF_SHA256':'1'*64}
-        cases=[({**pin,'RELEASE_PINNED_PROOF_SHA256':''},'release_proof_pin_incomplete'),
-               ({**pin,'RELEASE_PINNED_RELEASE_ID':'-1'},'release_proof_pin_invalid'),
-               ({**pin,'RELEASE_PINNED_DMG_SHA256':'0'*63},'release_proof_pin_invalid'),
-               ({**pin,'RELEASE_PINNED_PROOF_SHA256':'g'*64},'release_proof_pin_invalid'),
-               ({**pin,'RELEASE_PINNED_CLOUD_RUN_ID':''},'release_proof_pin_incomplete'),
-               ({'RELEASE_WAIT_FOR_GATES':'true'},'release_proof_pin_incomplete')]
-        for pin_values,code in cases:
-            with self.subTest(code=code),patch.dict(orchestrate.os.environ,{**base,**pin_values},clear=True), \
-                 patch.object(orchestrate.subprocess,'check_output',side_effect=AssertionError('git ran')), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github client created')), \
-                 patch.object(orchestrate,'run',side_effect=AssertionError('run started')):
-                with self.assertRaisesRegex(ReleaseError,code):orchestrate.main()
-
-    def test_new_candidate_full_rerun_is_refused_before_github_or_cloud_side_effects(self):
-        from unittest.mock import patch
-        env=_main_env('b'*40);env['GITHUB_RUN_ATTEMPT']='2'
+    def test_manual_resume_never_accepts_a_requested_sha(self):
+        env=_main_env(HELPER,resume='true',sha='a'*40)
         with patch.dict(orchestrate.os.environ,env,clear=True), \
              patch.object(orchestrate.subprocess,'check_output',side_effect=AssertionError('git ran')), \
-             patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github client created')), \
-             patch.object(orchestrate,'AppleClient',side_effect=AssertionError('apple client created')), \
-             patch.object(orchestrate,'run',side_effect=AssertionError('run started')):
-            with self.assertRaisesRegex(ReleaseError,'new_candidate_rerun_refused'):orchestrate.main()
+             patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')):
+            with self.assertRaisesRegex(ReleaseError,'requested_sha_resume_conflict'):orchestrate.main()
 
-    def test_manual_resume_keeps_working_on_a_later_run_attempt(self):
-        env=_main_env('b'*40,resume='true');env['GITHUB_RUN_ATTEMPT']='2'
-        self.assertEqual(orchestrate._new_candidate_attempt(env),None)
-        self.assertEqual(orchestrate._new_candidate_attempt(_main_env('b'*40)),'1')
-        rerun=_main_env('b'*40);rerun['GITHUB_RUN_ATTEMPT']='2'
-        with self.assertRaisesRegex(ReleaseError,'new_candidate_rerun_refused'):
-            orchestrate._new_candidate_attempt(rerun)
-
-    def test_run_refuses_a_pinned_proof_without_a_candidate_resume(self):
-        apple=Apple();github=GitHub()
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ReleaseError,'release_proof_pin_requires_candidate_resume'):
-                orchestrate.run(parse_identity('0.1.0','a'*40),apple,github,lambda:0,100,Path(tmp),
-                                pinned_proof={'release_id':1,'cloud_run_id':RUN,'dmg_sha256':'0'*64,'proof_sha256':'1'*64})
-        self.assertEqual((apple.posts,github.verified,github.promoted),(0,0,0))
-
-    def test_auto_promotion_requires_the_build_fingerprint_to_match_the_reverified_candidate(self):
-        import hashlib
-        from scripts.release.github import verification_proof,proof_sha256
-        identity=parse_identity('0.1.0','a'*40)
-        image=b'immutable candidate bytes';digest=hashlib.sha256(image).hexdigest()
-        filename='Sluice-0.1.0-macos-arm64.dmg'
-        sidecar=(digest+'  '+filename+'\n').encode();manifest=b'{"fixture":"manifest"}'
-        assets=[{'name':filename,'id':11,'size':len(image),'sha256':digest},
-                {'name':filename+'.sha256','id':12,'size':len(sidecar),
-                 'sha256':hashlib.sha256(sidecar).hexdigest()},
-                {'name':'release-manifest.json','id':13,'size':len(manifest),
-                 'sha256':hashlib.sha256(manifest).hexdigest()}]
-        verified={'version':'0.1.0','commit':identity.commit,'cloud_run_id':RUN,'dmg_sha256':digest,
-                  'release_id':1,'checks':{'unit_regression':False},'assets':assets}
-        proof=verification_proof(verified,identity)
-        pin={'release_id':1,'cloud_run_id':RUN,'dmg_sha256':digest,
-             'proof_sha256':proof_sha256(proof)}
-        def github_fixture():
-            apple=Apple();github=GitHub()
-            github.journal={'commit':identity.commit,'reference_id':'ref','workflow_id':'workflow',
-                            'product_id':'product','run_id':RUN,'phase':'bound'}
-            def verify_assets(*args):github.verified+=1;return json.loads(json.dumps(verified))
-            def promote(*args,**kwargs):
-                github.promoted+=1
-                return {**verified,'status':'published','proof_sha256':proof_sha256(proof)}
-            github.verify_assets=verify_assets
-            github.promote=promote
-            return apple,github
-        apple,github=github_fixture()
-        with tempfile.TemporaryDirectory() as tmp:
-            result=orchestrate.run(identity,apple,github,lambda:0,100,Path(tmp),
-                                   resume_only=True,promote=True,pinned_proof=pin)
-        self.assertEqual((github.verified,github.promoted),(1,1))
-        self.assertEqual(result['proof_sha256'],pin['proof_sha256'])
-        invalid=[{**pin,'release_id':2},
-                 {**pin,'dmg_sha256':'0'*64},
-                 {**pin,'proof_sha256':'0'*64}]
-        for changed in invalid:
-            apple,github=github_fixture()
-            with self.subTest(changed=changed),tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaisesRegex(ReleaseError,'release_proof_mismatch'):
-                    orchestrate.run(identity,apple,github,lambda:0,100,Path(tmp),
-                                    resume_only=True,promote=True,pinned_proof=changed)
-            self.assertEqual((github.verified,github.promoted),(1,0))
-
-    def test_main_rejects_invalid_gate_wait_mode_or_deadline_before_release_work(self):
-        from unittest.mock import patch
-        base=_main_env('b'*40)
-        cases=[({'RELEASE_WAIT_FOR_GATES':'yes'},'invalid_gate_wait_mode'),
-               ({'RELEASE_WAIT_FOR_GATES':'true'},'gate_wait_requires_promotion'),
-               ({'RELEASE_DEADLINE_MINUTES':'0'},'release_deadline_invalid'),
-               ({'RELEASE_DEADLINE_MINUTES':'351'},'release_deadline_invalid'),
-               ({'RELEASE_DEADLINE_MINUTES':'1.5'},'release_deadline_invalid')]
+    def test_phase_and_mode_validation_happens_before_side_effects(self):
+        cases=[
+            ({'RELEASE_PHASE':'unknown'},'release_phase_invalid'),
+            ({'RELEASE_PHASE':'prepare','RELEASE_RESUME':'true'},'prepare_requires_new_attempt'),
+            ({'RELEASE_PHASE':'verify','RELEASE_PROMOTE':'true'},'promotion_requires_promotion_phase'),
+            ({'RELEASE_PHASE':'promote','RELEASE_RESUME':'true','RELEASE_PROMOTE':'false'},'promotion_requires_candidate_resume'),
+            ({'RELEASE_PHASE':'verify','RELEASE_WAIT_FOR_GATES':'true'},'gate_wait_requires_promotion'),
+            ({'RELEASE_PHASE':'verify','RELEASE_PINNED_DMG_SHA256':'0'*64},'release_proof_pin_incomplete')]
         for changes,code in cases:
-            with self.subTest(code=code),patch.dict(orchestrate.os.environ,{**base,**changes},clear=True), \
+            env={**_main_env(HELPER),**changes}
+            with self.subTest(code=code),patch.dict(orchestrate.os.environ,env,clear=True), \
                  patch.object(orchestrate.subprocess,'check_output',side_effect=AssertionError('git ran')), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github client created')), \
-                 patch.object(orchestrate,'run',side_effect=AssertionError('run started')):
+                 patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')):
                 with self.assertRaisesRegex(ReleaseError,code):orchestrate.main()
 
-    def test_resume_rejects_any_requested_sha_before_git_or_release_work(self):
-        from unittest.mock import patch
-        for requested in ['a'*40,'not-a-sha']:
-            with self.subTest(requested=requested), \
-                 patch.dict(orchestrate.os.environ,_main_env('b'*40,resume='true',sha=requested),clear=True), \
-                 patch.object(orchestrate.subprocess,'check_output',side_effect=AssertionError('git ran')), \
-                 patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github client created')), \
-                 patch.object(orchestrate,'run',side_effect=AssertionError('run started')):
-                with self.assertRaises(ReleaseError) as raised:orchestrate.main()
-            self.assertEqual(raised.exception.code,'requested_sha_resume_conflict')
+    def test_main_requires_the_upload_fingerprint_before_github_for_a_new_verify(self):
+        github=GitHub();github.journal=_journal()
+        env=_main_env(HELPER,candidate=github.candidate_tag)
+        env['GITHUB_REF']='refs/heads/main'
+        with patch.dict(orchestrate.os.environ,env,clear=True), \
+             patch.object(orchestrate.subprocess,'check_output',return_value=HELPER), \
+             patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')):
+            with self.assertRaisesRegex(ReleaseError,'release_producer_fingerprint_invalid'):
+                orchestrate.main()
+        env['RELEASE_PRODUCER_ASSET_FINGERPRINT']='0'*64
+        with patch.dict(orchestrate.os.environ,env,clear=True), \
+             patch.object(orchestrate.subprocess,'check_output',return_value=HELPER), \
+             patch.object(orchestrate,'GitHubClient') as client:
+            client.return_value._json=Mock(return_value={'default_branch':'main'})
+            with self.assertRaises(ReleaseError):
+                orchestrate.main()
+
+    def test_prepare_rejects_a_dispatch_supplied_candidate_before_github(self):
+        env=_main_env(HELPER,phase='prepare',candidate='sluice-candidate/0.1.0/'+'a'*40+'-1-1')
+        with patch.dict(orchestrate.os.environ,env,clear=True), \
+             patch.object(orchestrate.subprocess,'check_output',return_value=HELPER), \
+             patch.object(orchestrate,'GitHubClient',side_effect=AssertionError('github created')):
+            with self.assertRaisesRegex(ReleaseError,'new_attempt_candidate_is_generated'):
+                orchestrate.main()
+
+    def test_main_resume_reuses_the_journal_identity_and_never_prepares(self):
+        github=GitHub();github.journal=_journal(phase='verified')
+        env=_main_env(HELPER,resume='true',candidate=github.candidate_tag)
+        with patch.dict(orchestrate.os.environ,env,clear=True), \
+             patch.object(orchestrate.subprocess,'check_output',return_value=HELPER), \
+             patch.object(orchestrate,'GitHubClient',return_value=github), \
+             patch.object(orchestrate,'prepare',side_effect=AssertionError('prepare ran')), \
+             patch.object(orchestrate,'verify_resume',return_value={'status':'verified_candidate'}) as resume, \
+             patch.object(orchestrate,'verify_new',side_effect=AssertionError('new verify ran')), \
+             contextlib.redirect_stdout(io.StringIO()):
+            orchestrate.main()
+        self.assertEqual(resume.call_args.args[0],IDENTITY)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        root=Path(__file__).resolve().parents[3]
+        self.workflow=(root/'.github/workflows/release-macos.yml').read_text()
+
+    def test_the_workflow_has_the_four_release_jobs_and_no_cloud_path(self):
+        for job in ['prepare:','build-macos:','release:','auto-promote:']:
+            self.assertIn('\n  '+job,self.workflow)
+        self.assertEqual(self.workflow.count('\n  prepare:'),1)
+        for marker in ['XCODE'+'_CLOUD','CI_'+'XCODE'+'_CLOUD','ci'+'Products','ci'+'Workflows',
+                       'RELEASE_'+'UPLOAD_TOKEN','cloud'+'_run_id']:
+            self.assertNotIn(marker,self.workflow)
+        self.assertNotIn('self-hosted',self.workflow)
+
+    def test_the_macos_producer_is_pinned_to_macos_26_and_the_release_environment(self):
+        self.assertIn('runs-on: macos-26',self.workflow)
+        self.assertIn('environment: release',self.workflow)
+        self.assertIn('DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer',self.workflow)
+        self.assertIn("grep -Fx 'Xcode 26.6'",self.workflow)
+        self.assertIn('26.*',self.workflow)
+        self.assertIn('xcodebuild -project apps/gui/macos/Sluice.xcodeproj',self.workflow)
+        self.assertIn('-scheme Sluice',self.workflow)
+        self.assertIn('persist-credentials: false',self.workflow)
+        self.assertIn('promote requires resume',self.workflow)
+        build=self.workflow.split('\n  build-macos:',1)[1].split('\n  release:',1)[0]
+        package=build.split('- name: Package,',1)[1].split('- name: Remove signing material',1)[0]
+        smoke=build.split('- name: Smoke the final DMG',1)[1].split('- name: Upload the exact',1)[0]
+        self.assertIn('DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer',package)
+        self.assertIn('DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer',smoke)
+
+    def test_the_macos_producer_publishes_the_upload_fingerprint_to_linux(self):
+        build=self.workflow.split('\n  build-macos:',1)[1].split('\n  release:',1)[0]
+        self.assertIn('asset_fingerprint: ${{ steps.upload.outputs.asset_fingerprint }}',build)
+        self.assertIn('id: upload',build)
+        release=self.workflow.split('\n  release:',1)[1].split('\n  auto-promote:',1)[0]
+        self.assertIn('RELEASE_PRODUCER_ASSET_FINGERPRINT: ${{ needs.build-macos.outputs.asset_fingerprint }}',release)
+        prepare=self.workflow.split('\n  prepare:',1)[1].split('\n  build-macos:',1)[0]
+        self.assertIn('RELEASE_CANDIDATE: ${{ inputs.candidate_tag }}',prepare)
+
+    def test_the_macos_pipeline_uses_the_credential_free_modes(self):
+        for command in ['actions_post receipt','actions_post package',
+                        'actions_post smoke','actions_post upload']:
+            self.assertIn('python3 -m scripts.release.'+command,self.workflow)
+        self.assertIn('sluice-release-signing',self.workflow)
+        self.assertIn('if: always()',self.workflow)
+        build=self.workflow.split('\n  build-macos:',1)[1].split('\n  release:',1)[0]
+        receipt=build.split('- name: Bind the archive',1)[1].split('- name: Package,',1)[0]
+        package=build.split('- name: Package,',1)[1].split('- name: Remove signing material',1)[0]
+        smoke=build.split('- name: Smoke the final DMG',1)[1].split('- name: Upload the exact',1)[0]
+        upload=build.split('- name: Upload the exact',1)[1].split('- name: Remove temporary',1)[0]
+        for name,block in [('receipt',receipt),('package',package),('smoke',smoke)]:
+            self.assertNotIn('GITHUB_TOKEN',block,name)
+        for name,block in [('receipt',receipt),('smoke',smoke),('upload',upload)]:
+            for secret in ['ASC_PRIVATE_KEY_P8','APPLE_CERTIFICATE_P12_BASE64',
+                           'APPLE_CERTIFICATE_PASSWORD','TAURI_SIGNING_PRIVATE_KEY']:
+                self.assertNotIn(secret,block, name+' '+secret)
+        self.assertIn('GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}',upload)
+        self.assertIn('ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}',package)
+        self.assertIn('APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}',package)
+        self.assertIn('TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}',package)
+        self.assertIn('Remove signing material before the credential-free smoke',build)
+
+    def test_auto_promotion_is_the_only_publishing_job_and_waits_with_a_pin(self):
+        auto=self.workflow.split('\n  auto-promote:',1)[1]
+        self.assertIn('environment: release',auto)
+        self.assertIn("RELEASE_WAIT_FOR_GATES: ${{ inputs.resume == false && 'true' || 'false' }}",auto)
+        self.assertIn("RELEASE_DEADLINE_MINUTES: ${{ inputs.resume == false && '330' || '120' }}",auto)
+        for field in ['release_id','dispatch_sha','actions_run_id','actions_run_attempt',
+                      'actions_job','actions_job_id','dmg_sha256','proof_sha256']:
+            self.assertIn('RELEASE_PINNED_'+field.upper()+':',auto)
+        self.assertIn('inputs.resume == true && inputs.promote == true',auto)
+        release=self.workflow.split('\n  release:',1)[1].split('\n  auto-promote:',1)[0]
+        self.assertNotIn('environment:',release)
+        self.assertNotIn('APPLE_CERTIFICATE',release)
+        self.assertNotIn('ASC_PRIVATE_KEY',release)
+
+
+if __name__=='__main__':
+    unittest.main()

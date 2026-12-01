@@ -31,54 +31,279 @@ concurrency:
   group: sluice-macos-release
   cancel-in-progress: false
 jobs:
-  release:
+  # Linux-side preparation: exact default-branch workflow_dispatch identity,
+  # version/tag policy, private draft and durable journal before any macOS job.
+  # A full workflow re-run increments GITHUB_RUN_ATTEMPT and is refused here,
+  # so it cannot mint a second candidate or write another draft.
+  prepare:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
-    timeout-minutes: 130
+    timeout-minutes: 20
     outputs:
-      candidate_tag: ${{ steps.candidate.outputs.candidate_tag }}
-      release_id: ${{ steps.candidate.outputs.release_id }}
-      cloud_run_id: ${{ steps.candidate.outputs.cloud_run_id }}
-      dmg_sha256: ${{ steps.candidate.outputs.dmg_sha256 }}
-      proof_sha256: ${{ steps.candidate.outputs.proof_sha256 }}
+      candidate_tag: ${{ steps.result.outputs.candidate_tag }}
+      commit: ${{ steps.result.outputs.commit }}
+      draft_id: ${{ steps.result.outputs.draft_id }}
+    permissions:
+      contents: write
+    steps:
+      # A resume verification is valid without a build; a bare promote is not.
+      # Keep the manual recovery inputs from silently doing nothing.
+      - name: Validate the dispatch mode
+        env:
+          RELEASE_RESUME: ${{ inputs.resume }}
+          RELEASE_PROMOTE: ${{ inputs.promote }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_RESUME" = false ] && [ "$RELEASE_PROMOTE" = true ]; then
+            echo 'promote requires resume' >&2
+            exit 1
+          fi
+      # Helpers run from this dispatch commit; full history lets them prove an
+      # optional older candidate commit is still in the default-branch history.
+      - name: Check out the default-branch dispatch commit with full history
+        if: inputs.resume == false && inputs.promote == false
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the candidate draft and journal
+        if: inputs.resume == false && inputs.promote == false
+        env:
+          RELEASE_PHASE: prepare
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_REQUESTED_SHA: ${{ inputs.sha }}
+          RELEASE_RESUME: 'false'
+          RELEASE_PROMOTE: 'false'
+          # A new attempt never accepts a dispatch-supplied candidate tag.
+          RELEASE_CANDIDATE: ${{ inputs.candidate_tag }}
+          RELEASE_DEADLINE_MINUTES: '15'
+          RELEASE_RESULT_PATH: ${{ runner.temp }}/sluice-release-prepare.json
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -m scripts.release.orchestrate
+      - name: Export the prepared candidate for the macOS build
+        id: result
+        if: inputs.resume == false && inputs.promote == false
+        env:
+          RELEASE_RESULT_PATH: ${{ runner.temp }}/sluice-release-prepare.json
+        run: |
+          python3 - "$RELEASE_RESULT_PATH" >> "$GITHUB_OUTPUT" <<'PY'
+          import json,re,sys
+          from scripts.release.contract import parse_candidate_tag
+          result=json.load(open(sys.argv[1]))
+          if result.get('status')!='prepared_candidate':raise SystemExit('prepare status invalid')
+          tag=str(result['candidate_tag']);version=str(result['version'])
+          commit=str(result['commit']);dispatch=str(result['dispatch_sha'])
+          identity=parse_candidate_tag(tag,commit)
+          if identity.version!=version:raise SystemExit('prepare candidate mismatch')
+          if not re.fullmatch('[0-9a-f]{40}',dispatch):raise SystemExit('prepare dispatch invalid')
+          draft=int(result['release_id'])
+          if draft<=0:raise SystemExit('prepare draft invalid')
+          if int(result['actions_run_id'])<=0 or int(result['actions_run_attempt'])<=0:raise SystemExit('prepare run invalid')
+          if result['actions_job']!='build-macos':raise SystemExit('prepare job invalid')
+          print('candidate_tag='+tag)
+          print('commit='+commit)
+          print('draft_id='+str(draft))
+          PY
+  # The only macOS producer. It never receives Apple credentials: the pinned
+  # ad-hoc archive phase runs without environment secrets, then actions_post
+  # consumes the environment-scoped variables and secrets for packaging,
+  # signing, notarization and upload. always() cleanup removes the exact
+  # private staging directory even if Python cannot finish.
+  build-macos:
+    needs: prepare
+    if: needs.prepare.result == 'success' && github.run_attempt == 1 && inputs.resume == false && inputs.promote == false
+    runs-on: macos-26
+    timeout-minutes: 150
+    environment: release
+    outputs:
+      asset_fingerprint: ${{ steps.upload.outputs.asset_fingerprint }}
+    env:
+      # xcodebuild, notarytool and stapler all resolve through this pin.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the trusted dispatch helper with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the exact candidate source in a separate worktree
+        env:
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case "$SLUICE_CANDIDATE_SHA" in
+            ''|*[!0-9a-f]*) echo 'candidate source invalid' >&2; exit 1 ;;
+          esac
+          [ "${#SLUICE_CANDIDATE_SHA}" -eq 40 ]
+          candidate_root="$RUNNER_TEMP/sluice-candidate"
+          rm -rf "$candidate_root"
+          git worktree add --detach "$candidate_root" "$SLUICE_CANDIDATE_SHA"
+      - name: Verify the pinned Xcode toolchain and runner architecture
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ]
+          [ -d "$DEVELOPER_DIR" ]
+          xcodebuild -version | head -n 1 | grep -Fx 'Xcode 26.6'
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            26.*) ;;
+            *) echo "unexpected macOS SDK: $sdk" >&2; exit 1 ;;
+          esac
+      - name: Archive the Sluice app without distribution credentials
+        env:
+          SLUICE_CANDIDATE_ROOT: ${{ runner.temp }}/sluice-candidate
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_BUILD_NUMBER: ${{ github.run_number }}
+          RELEASE_TOOLS_DIR: ${{ runner.temp }}/sluice-release-tools
+        run: |
+          set -euo pipefail
+          cd "$SLUICE_CANDIDATE_ROOT"
+          xcodebuild -project apps/gui/macos/Sluice.xcodeproj \
+            -scheme Sluice -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath "$RUNNER_TEMP/Sluice.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/Sluice-derived" \
+            -quiet archive
+      - name: Bind the archive without credentials
+        env:
+          SLUICE_CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+          SLUICE_CANDIDATE_ROOT: ${{ runner.temp }}/sluice-candidate
+          SLUICE_DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+          SLUICE_ARCHIVE_PATH: ${{ runner.temp }}/Sluice.xcarchive
+        run: python3 -m scripts.release.actions_post receipt
+      - name: Package, sign and notarize the candidate
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+          SLUICE_CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+          SLUICE_CANDIDATE_ROOT: ${{ runner.temp }}/sluice-candidate
+          SLUICE_DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+          SLUICE_ARCHIVE_PATH: ${{ runner.temp }}/Sluice.xcarchive
+          RELEASE_TOOLS_DIR: ${{ runner.temp }}/sluice-release-tools
+          MODELROUTER_RELEASE_UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '1' || '' }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python3 -m scripts.release.actions_post package
+      - name: Remove signing material before the credential-free smoke
+        if: always()
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib,shutil,subprocess
+          root=pathlib.Path(os.environ.get('RUNNER_TEMP',''))/'sluice-release-signing'
+          if root.is_symlink():root.unlink()
+          elif root.is_dir():
+              for keychain in root.glob('**/*.keychain-db'):
+                  subprocess.run(['/usr/bin/security','delete-keychain',str(keychain)],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
+              shutil.rmtree(root,ignore_errors=True)
+          PY
+      - name: Smoke the final DMG without credentials
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+          SLUICE_CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+          SLUICE_DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: python3 -m scripts.release.actions_post smoke
+      - name: Upload the exact packaged and smoked candidate
+        id: upload
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLUICE_CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
+          SLUICE_CANDIDATE_SHA: ${{ needs.prepare.outputs.commit }}
+          SLUICE_DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+        run: python3 -m scripts.release.actions_post upload
+      - name: Remove temporary signing material
+        if: always()
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib,shutil,subprocess
+          root=pathlib.Path(os.environ.get('RUNNER_TEMP',''))/'sluice-release-signing'
+          if root.is_symlink():root.unlink()
+          elif root.is_dir():
+              for keychain in root.glob('**/*.keychain-db'):
+                  subprocess.run(['/usr/bin/security','delete-keychain',str(keychain)],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
+              shutil.rmtree(root,ignore_errors=True)
+          PY
+  # Linux-only verification checkpoint. It proves the exact dispatch workflow
+  # run and original attempt, the unique fixed build-macos job, and the same
+  # Release id/tag/commit/attachments before writing the durable fingerprint.
+  # Manual resume uses the journal and writes nothing; resume=false never runs
+  # on a re-run attempt that could create another candidate.
+  release:
+    needs: [prepare, build-macos]
+    if: |
+      always() && !cancelled() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (inputs.resume == true || (needs.prepare.result == 'success' && needs.build-macos.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      candidate_tag: ${{ steps.result.outputs.candidate_tag }}
+      release_id: ${{ steps.result.outputs.release_id }}
+      dispatch_sha: ${{ steps.result.outputs.dispatch_sha }}
+      actions_run_id: ${{ steps.result.outputs.actions_run_id }}
+      actions_run_attempt: ${{ steps.result.outputs.actions_run_attempt }}
+      actions_job: ${{ steps.result.outputs.actions_job }}
+      actions_job_id: ${{ steps.result.outputs.actions_job_id }}
+      dmg_sha256: ${{ steps.result.outputs.dmg_sha256 }}
+      proof_sha256: ${{ steps.result.outputs.proof_sha256 }}
     permissions:
       actions: read
       contents: write
-      statuses: read
     steps:
-      # Helpers run from this dispatch commit; full history lets them prove an
-      # optional older candidate commit is still in the default-branch history.
       - name: Check out the default-branch dispatch commit with full history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Build, verify or promote the Xcode Cloud candidate
+      - name: Verify the candidate build and attachments
         env:
+          RELEASE_PHASE: verify
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_COMMIT: ${{ github.sha }}
           RELEASE_REQUESTED_SHA: ${{ inputs.sha }}
           RELEASE_RESUME: ${{ inputs.resume }}
-          RELEASE_CANDIDATE: ${{ inputs.candidate_tag }}
-          RELEASE_PROMOTE: ${{ inputs.promote }}
+          RELEASE_PROMOTE: 'false'
+          RELEASE_CANDIDATE: ${{ inputs.resume && inputs.candidate_tag || needs.prepare.outputs.candidate_tag }}
           RELEASE_DEADLINE_MINUTES: '120'
           RELEASE_RESULT_PATH: ${{ runner.temp }}/sluice-release-result.json
+          # Bind the exact upload-step output into the verified journal.
+          RELEASE_PRODUCER_ASSET_FINGERPRINT: ${{ needs.build-macos.outputs.asset_fingerprint }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
-          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
-          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
-          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
-          XCODE_CLOUD_PRODUCT_ID: ${{ vars.XCODE_CLOUD_PRODUCT_ID }}
-          XCODE_CLOUD_WORKFLOW_ID: ${{ vars.XCODE_CLOUD_WORKFLOW_ID }}
+          # This public Team ID is also fixed in the app's updater. The Linux
+          # verifier deliberately has no environment, so an environment-scoped
+          # variable is unavailable here; keep a repository variable override.
+          APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID || 'XD63JV858G' }}
         run: python3 -m scripts.release.orchestrate
-      # Export only a new attempt's verification fingerprint. Manual
-      # resume/promote is already a completed release action and must not fail
-      # later on output plumbing. A full workflow re-run is refused by the
-      # orchestrator before this step with `new_candidate_rerun_refused`, so it
-      # cannot mint another candidate; use a manual resume/promote instead.
-      - name: Export the candidate tag for automatic promotion
-        id: candidate
+      # Export only a new attempt's verification fingerprint. Manual resume is
+      # already a completed action and must not fail later on output plumbing.
+      # A full workflow re-run is refused by prepare before this job can bind a
+      # second candidate; use a manual resume/promote instead.
+      - name: Export the verified candidate fingerprint
+        id: result
         if: success() && inputs.resume == false && inputs.promote == false
         env:
           RELEASE_RESULT_PATH: ${{ runner.temp }}/sluice-release-result.json
@@ -87,33 +312,42 @@ jobs:
           import json,re,sys
           from scripts.release.contract import parse_candidate_tag
           result=json.load(open(sys.argv[1]))
-          tag=result['candidate_tag']
-          identity=parse_candidate_tag(tag,result['commit'])
-          if identity.version!=result['version']:raise SystemExit('candidate version mismatch')
-          release_id=int(result['release_id']);run_id=str(result['cloud_run_id'])
+          if result.get('status')!='verified_candidate':raise SystemExit('candidate status invalid')
+          tag=str(result['candidate_tag']);commit=str(result['commit']);version=str(result['version'])
+          identity=parse_candidate_tag(tag,commit)
+          if identity.version!=version:raise SystemExit('candidate version mismatch')
+          release_id=int(result['release_id']);job_id=int(result['actions_job_id'])
+          run_id=int(result['actions_run_id']);attempt=int(result['actions_run_attempt'])
+          dispatch=str(result['dispatch_sha']);job=str(result['actions_job'])
           dmg_sha256=str(result['dmg_sha256']);proof_sha256=str(result['proof_sha256'])
-          if release_id<=0:raise SystemExit('candidate release id invalid')
-          if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9-]{0,127}',run_id):raise SystemExit('candidate cloud run invalid')
+          if release_id<=0 or job_id<=0 or run_id<=0 or attempt<=0:raise SystemExit('candidate ids invalid')
+          if job!='build-macos':raise SystemExit('candidate producer invalid')
+          if not re.fullmatch('[0-9a-f]{40}',dispatch):raise SystemExit('candidate dispatch invalid')
           if not re.fullmatch('[0-9a-f]{64}',dmg_sha256):raise SystemExit('candidate dmg digest invalid')
           if not re.fullmatch('[0-9a-f]{64}',proof_sha256):raise SystemExit('candidate proof digest invalid')
-          print('candidate_tag='+tag)
-          print('release_id='+str(release_id))
-          print('cloud_run_id='+run_id)
-          print('dmg_sha256='+dmg_sha256)
-          print('proof_sha256='+proof_sha256)
+          for name,value in [('candidate_tag',tag),('release_id',str(release_id)),
+                             ('dispatch_sha',dispatch),('actions_run_id',str(run_id)),
+                             ('actions_run_attempt',str(attempt)),('actions_job',job),
+                             ('actions_job_id',str(job_id)),('dmg_sha256',dmg_sha256),
+                             ('proof_sha256',proof_sha256)]:
+              print(name+'='+value)
           PY
+  # The only publishing job. A new attempt waits within this job's budget for
+  # the same-SHA macOS regression and Linux race proofs, then promotes the
+  # original candidate. Manual promote=true publishes only after an explicit
+  # resume=true verification. Both paths run behind the restricted `release`
+  # environment and revalidate the journal fingerprint before every write.
   auto-promote:
-    # A new attempt is the only manual dispatch. Once its Cloud candidate and
-    # assets are verified, this job waits within its own budget for the exact-SHA
-    # macOS regression and nightly Linux race proofs, then promotes the original
-    # candidate and bytes through the same guarded resume/promote path. The
-    # build job's fingerprint pins the draft, Cloud run, asset ids and byte
-    # digests. Manual resume/promote dispatches remain available and never start
-    # this job; a full workflow re-run is refused instead of minting a candidate.
     needs: release
-    if: needs.release.result == 'success' && inputs.resume == false && inputs.promote == false
+    if: |
+      always() && !cancelled() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.release.result == 'success' &&
+      ((inputs.resume == false && inputs.promote == false) ||
+       (inputs.resume == true && inputs.promote == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    environment: release
     permissions:
       actions: read
       contents: write
@@ -125,24 +359,24 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Wait for the trusted gates and promote the original candidate
+      - name: Wait for trusted gates and promote the original candidate
         env:
+          RELEASE_PHASE: promote
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_COMMIT: ${{ github.sha }}
           RELEASE_RESUME: 'true'
-          RELEASE_CANDIDATE: ${{ needs.release.outputs.candidate_tag }}
           RELEASE_PROMOTE: 'true'
-          RELEASE_WAIT_FOR_GATES: 'true'
-          RELEASE_DEADLINE_MINUTES: '330'
-          RELEASE_PINNED_RELEASE_ID: ${{ needs.release.outputs.release_id }}
-          RELEASE_PINNED_CLOUD_RUN_ID: ${{ needs.release.outputs.cloud_run_id }}
-          RELEASE_PINNED_DMG_SHA256: ${{ needs.release.outputs.dmg_sha256 }}
-          RELEASE_PINNED_PROOF_SHA256: ${{ needs.release.outputs.proof_sha256 }}
+          RELEASE_CANDIDATE: ${{ inputs.promote && inputs.candidate_tag || needs.release.outputs.candidate_tag }}
+          RELEASE_WAIT_FOR_GATES: ${{ inputs.resume == false && 'true' || 'false' }}
+          RELEASE_DEADLINE_MINUTES: ${{ inputs.resume == false && '330' || '120' }}
+          RELEASE_PINNED_RELEASE_ID: ${{ inputs.resume == false && needs.release.outputs.release_id || '' }}
+          RELEASE_PINNED_DISPATCH_SHA: ${{ inputs.resume == false && needs.release.outputs.dispatch_sha || '' }}
+          RELEASE_PINNED_ACTIONS_RUN_ID: ${{ inputs.resume == false && needs.release.outputs.actions_run_id || '' }}
+          RELEASE_PINNED_ACTIONS_RUN_ATTEMPT: ${{ inputs.resume == false && needs.release.outputs.actions_run_attempt || '' }}
+          RELEASE_PINNED_ACTIONS_JOB: ${{ inputs.resume == false && needs.release.outputs.actions_job || '' }}
+          RELEASE_PINNED_ACTIONS_JOB_ID: ${{ inputs.resume == false && needs.release.outputs.actions_job_id || '' }}
+          RELEASE_PINNED_DMG_SHA256: ${{ inputs.resume == false && needs.release.outputs.dmg_sha256 || '' }}
+          RELEASE_PINNED_PROOF_SHA256: ${{ inputs.resume == false && needs.release.outputs.proof_sha256 || '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
-          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
-          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
           APPLE_DEVELOPER_TEAM_ID: ${{ vars.APPLE_DEVELOPER_TEAM_ID }}
-          XCODE_CLOUD_PRODUCT_ID: ${{ vars.XCODE_CLOUD_PRODUCT_ID }}
-          XCODE_CLOUD_WORKFLOW_ID: ${{ vars.XCODE_CLOUD_WORKFLOW_ID }}
         run: python3 -m scripts.release.orchestrate
