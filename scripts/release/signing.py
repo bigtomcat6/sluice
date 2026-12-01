@@ -94,10 +94,17 @@ class SigningConfig:
     notary_key_ref:str
     issuer_id:str
     key_id:str
+    # The certificate password may be supplied in memory instead of an
+    # ambient environment variable, so unrelated children never inherit it.
+    password:object=None
 
     def __post_init__(self):
         if not re.fullmatch('[A-F0-9]{40}',self.identity) or not re.fullmatch('[A-Z0-9]{10}',self.team_id):
             raise ReleaseError('signing_identity_invalid')
+        if self.password is not None and (
+                not isinstance(self.password,str) or not self.password
+                or len(self.password)>4096 or any(c in self.password for c in '\r\n\0')):
+            raise ReleaseError('certificate_password_missing_or_invalid')
 
 
 def _private_reference(reference:str)->Path:
@@ -128,8 +135,9 @@ def _remove_search_entry(keychain:Path):
 @contextmanager
 def temporary_identity(config:SigningConfig,parent:Path):
     certificate=_private_reference(config.certificate_ref)
-    password=os.environ.get(config.password_ref,'')
-    if not password or len(password)>4096 or any(c in password for c in '\r\n\0'):
+    password=config.password if config.password is not None else os.environ.get(config.password_ref,'')
+    if (not isinstance(password,str) or not password or len(password)>4096
+            or any(c in password for c in '\r\n\0')):
         raise ReleaseError('certificate_password_missing_or_invalid')
     root=Path(tempfile.mkdtemp(prefix='release-keychain-',dir=parent));root.chmod(0o700)
     keychain=root/'signing.keychain-db';key_password=secrets.token_urlsafe(32);created=False

@@ -64,7 +64,7 @@ class UpgradeTests(unittest.TestCase):
         before=self.hashes();report=smoke_upgrade(self.fixture,self.app,self.root/'work')
         for name in ['settings_preserved','custom_path_preserved','records_preserved','bundled_path_relocated','auto_start_preserved']:
             self.assertTrue(report[name],name)
-        self.assertEqual((report['database_schema_before'],report['database_schema_after']),(6,16))
+        self.assertEqual((report['database_schema_before'],report['database_schema_after']),(6,17))
         self.assertTrue(report['key_protection_applied'])
         self.assertEqual(self.hashes(),before)
     def test_corrupt_settings_are_never_reset(self):
