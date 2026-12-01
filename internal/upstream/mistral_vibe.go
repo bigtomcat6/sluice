@@ -92,3 +92,31 @@ func mistralMetadataOverridden(route configured.Route) bool {
 	}
 	return false
 }
+
+// ApplyConfiguredMistralMetadataWithin replaces the final Mistral Chat body's
+// top-level metadata with the highest-priority configured scope. A converted
+// source body cannot carry the target-only member through its own decoder, so
+// the conversion reapplies it here, before the final size and strict-JSON
+// checks. An empty object stays an empty object; non-object and null values are
+// preserved exactly as configuration supplied them.
+func ApplyConfiguredMistralMetadataWithin(route configured.Route, body json.RawMessage, limit int64) (json.RawMessage, error) {
+	if !IsMistralChat(route) {
+		return body, nil
+	}
+	var metadata json.RawMessage
+	configured := false
+	for _, overlay := range []map[string]json.RawMessage{route.ProviderBody, route.ModelBody, route.EndpointBody} {
+		if raw, ok := overlay["metadata"]; ok {
+			metadata, configured = raw, true
+		}
+	}
+	if !configured {
+		return body, nil
+	}
+	top, err := strictBodyObject(body)
+	if err != nil {
+		return nil, err
+	}
+	top["metadata"] = metadata
+	return finishChatBody(top, limit)
+}

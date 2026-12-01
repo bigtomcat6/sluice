@@ -43,7 +43,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		body, err := validateSelectedSystemOne(req, route)
 		return body, upstream.ThinkingSendUnset, err
 	}
-	body, err := upstream.AssembleNativeBodyWithin(route, req.Body, req.bodyLimits().HardCapLimit())
+	body, err := upstream.AssembleNativeSourceBodyWithin(route, req.Body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		if sizeError(err) != nil {
 			return nil, upstream.ThinkingSendUnset, sizeError(err)
@@ -193,6 +193,18 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			}
 			top["include"] = json.RawMessage(carryInclude)
 			out = encodeRawObject(top)
+		}
+	}
+	if upstream.IsMistralChat(route) {
+		// A configured metadata member is target-only: the source decode above
+		// cannot see it, so it is reapplied after every target transformation
+		// and before the final size, strict-JSON and privacy checks.
+		out, err = upstream.ApplyConfiguredMistralMetadataWithin(route, out, req.bodyLimits().HardCapLimit())
+		if err != nil {
+			if sizeError(err) != nil {
+				return nil, upstream.ThinkingSendUnset, sizeError(err)
+			}
+			return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
 	}
 	if err := upstream.ValidateNativeBodyWithin(target, out, req.Stream, req.bodyLimits().HardCapLimit()); err != nil {

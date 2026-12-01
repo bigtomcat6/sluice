@@ -303,6 +303,32 @@ func TestMistralChatConvertedToolHistory(t *testing.T) {
 	}
 }
 
+func TestMistralChatTranslatedConfiguredMetadata(t *testing.T) {
+	const configuredMetadata = `{"configured":true}`
+	var bodies []string
+	d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, string(body))
+		return hotResponse(200, hotOK), nil
+	})
+	setMistralLinkMetadata(t, d, configuredMetadata)
+	mistralDispatch(t, d, configured.RequestContext{Resource: string(protocol.AnthropicMessages), Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	if len(bodies) != 1 {
+		t.Fatalf("upstream sends = %d", len(bodies))
+	}
+	_, metadata := mistralBodyMetadata(t, bodies[0])
+	if metadata != configuredMetadata {
+		t.Fatalf("translated metadata = %s, want configured %s", metadata, configuredMetadata)
+	}
+	if strings.Contains(bodies[0], "host_kind") {
+		t.Fatalf("generated attribution replaced configured metadata: %s", bodies[0])
+	}
+}
+
 func mistralBodyMetadata(t *testing.T, body string) (map[string]json.RawMessage, string) {
 	t.Helper()
 	var top map[string]json.RawMessage
@@ -340,7 +366,8 @@ func setMistralLinkMetadata(t *testing.T, d *Dispatcher, raw string) {
 // redacted by an active rule.
 func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 	const key = "synthetic-vibe-attribution-key"
-	mistralkey.Remember(key, mistralkey.Chat)
+	restoreLookup := mistralkey.SetLookup(func(context.Context, string) (string, error) { return mistralkey.Chat, nil })
+	t.Cleanup(func() { mistralkey.SetLookup(restoreLookup) })
 	const generatedMain = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`
 	const generatedSecondary = `{"version":"3.2.0","call_type":"secondary_call","call_source":"vibe_code","host_kind":"local"}`
 
@@ -426,6 +453,31 @@ func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 		_, metadata := mistralBodyMetadata(t, bodies[0])
 		if strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
 			t.Fatalf("configured metadata bypassed scanning or was attributed: %s", metadata)
+		}
+	})
+
+	t.Run("translated configured metadata is scanned, not attributed", func(t *testing.T) {
+		var bodies []string
+		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, string(body))
+			return hotResponse(200, hotOK), nil
+		}, func(s *seams) {
+			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
+		})
+		mistralVibePrivacyFixture(t, d)
+		setMistralLinkMetadata(t, d, `{"call_source":"vibe_code","configured":true}`)
+		mistralDispatch(t, d, configured.RequestContext{Resource: string(protocol.AnthropicMessages), Protocol: protocol.AnthropicMessages},
+			`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+		if len(bodies) != 1 {
+			t.Fatalf("upstream sends = %d", len(bodies))
+		}
+		_, metadata := mistralBodyMetadata(t, bodies[0])
+		if !strings.Contains(metadata, `"configured":true`) || strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
+			t.Fatalf("translated configured metadata bypassed scanning or was attributed: %s", metadata)
 		}
 	})
 }

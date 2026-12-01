@@ -25,7 +25,14 @@ const (
 
 type lookupFunc func(context.Context, string) (string, error)
 
-type flight struct{ done chan struct{} }
+type flight struct {
+	done   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	// waiters counts callers sharing this flight; tests use it to prove real
+	// coalescing without wall-clock sleeps.
+	waiters int
+}
 
 // registry is deliberately private: production code uses the package-level
 // instance, while tests construct their own isolated registry.
@@ -60,7 +67,8 @@ func Kind(key string) string { return defaultRegistry.Kind(key) }
 
 // Ensure resolves a missing kind once for concurrent callers of the same key.
 // It never waits longer than three seconds and returns early when ctx ends.
-// Failures make the key unknown and suppress another lookup for ten minutes.
+// Failures or answers past the single flight deadline make the key unknown and
+// suppress another lookup for ten minutes.
 func Ensure(ctx context.Context, key string) { defaultRegistry.Ensure(ctx, key) }
 
 // SetLookup installs the whoami adapter and returns the previous one so a
@@ -124,36 +132,43 @@ func (r *registry) Ensure(ctx context.Context, key string) {
 			r.mu.Unlock()
 			return
 		}
-		wait = &flight{done: make(chan struct{})}
+		// The flight owns one deadline from this instant. Every caller waits on
+		// it and the lookup receives it, so a late answer cannot outlive the
+		// callers that already returned unknown.
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		wait = &flight{done: make(chan struct{}), ctx: ctx, cancel: cancel}
 		r.flights[digest] = wait
-		go r.resolve(digest, key, wait, lookup, timeout)
+		go r.resolve(digest, key, wait, lookup)
 	}
+	wait.waiters++
 	r.mu.Unlock()
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case <-wait.done:
 	case <-ctx.Done():
-	case <-timer.C:
+	case <-wait.ctx.Done():
 	}
 }
 
-func (r *registry) resolve(digest [32]byte, key string, wait *flight, lookup lookupFunc, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	kind, err := lookup(ctx, key)
-	cancel()
+func (r *registry) resolve(digest [32]byte, key string, wait *flight, lookup lookupFunc) {
+	defer wait.cancel()
+	kind, err := lookup(wait.ctx, key)
 	if err == nil {
 		kind = normalize(kind)
+	} else {
+		kind = ""
 	}
+	late := wait.ctx.Err() != nil
 	r.mu.Lock()
-	if kind != "" {
+	if kind != "" && !late {
 		// A quota read that completed while this lookup was in flight is newer
 		// authoritative evidence; never replace it with a stale answer.
 		if r.kinds[digest] == "" {
 			r.kinds[digest] = kind
 		}
 	} else {
+		// A failed lookup or an answer past the flight's single deadline leaves
+		// the kind unknown and suppresses another lookup for ten minutes.
 		r.retryAt[digest] = r.now().Add(failureBackoff)
 	}
 	delete(r.flights, digest)

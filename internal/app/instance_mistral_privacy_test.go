@@ -74,7 +74,8 @@ func TestInstanceMistralPrivacyFirstSendAndFailover(t *testing.T) {
 // while the user's identical literal is still masked.
 func TestInstanceMistralVibeAttributionPrivacy(t *testing.T) {
 	const key = "{{SECRET_7q7nbyrshfybnqgya6mmc3ro5y}}"
-	mistralkey.Remember(key, mistralkey.Chat)
+	restoreLookup := mistralkey.SetLookup(func(context.Context, string) (string, error) { return mistralkey.Chat, nil })
+	t.Cleanup(func() { mistralkey.SetLookup(restoreLookup) })
 	var bodies []string
 	d, _ := instanceDispatchFixtureDocument(t, 1, func(doc *credentials.RouterDocument) {
 		doc.Providers[0].BaseURL = "https://api.mistral.ai/v1"

@@ -16,7 +16,8 @@ import (
 // carries the same four metadata values as ordinary dispatch.
 func TestDoctorProbeAddsMistralVibeAttribution(t *testing.T) {
 	const key = "{{SECRET_4hqeyziyho6dr7q37ck4v6pa2a}}"
-	mistralkey.Remember(key, mistralkey.Chat)
+	restoreLookup := mistralkey.SetLookup(func(context.Context, string) (string, error) { return mistralkey.Chat, nil })
+	t.Cleanup(func() { mistralkey.SetLookup(restoreLookup) })
 	var body string
 	deps := cliDeps{probeTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		raw, err := io.ReadAll(r.Body)

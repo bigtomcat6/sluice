@@ -2,6 +2,7 @@ package mistralkey
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -22,13 +23,12 @@ func waitFor(t *testing.T, check func() bool) {
 
 func TestEnsureCoalescesConcurrentLookups(t *testing.T) {
 	r := newRegistry()
+	key := "synthetic-concurrent-key"
+	digest := sha256.Sum256([]byte(key))
 	var calls atomic.Int32
-	started := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
 	r.lookup = func(context.Context, string) (string, error) {
 		calls.Add(1)
-		once.Do(func() { close(started) })
 		<-release
 		return "CHAT", nil
 	}
@@ -37,16 +37,23 @@ func TestEnsureCoalescesConcurrentLookups(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.Ensure(context.Background(), "synthetic-concurrent-key")
+			r.Ensure(context.Background(), key)
 		}()
 	}
-	<-started
+	// Every caller joins the same flight before the lookup is released, so the
+	// test proves real overlap instead of racing a short lookup.
+	waitFor(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		f := r.flights[digest]
+		return f != nil && f.waiters == 8
+	})
 	close(release)
 	wg.Wait()
 	if calls.Load() != 1 {
 		t.Fatalf("whoami calls = %d, want 1", calls.Load())
 	}
-	if got := r.Kind("synthetic-concurrent-key"); got != Chat {
+	if got := r.Kind(key); got != Chat {
 		t.Fatalf("kind = %q, want %q", got, Chat)
 	}
 }
@@ -133,6 +140,47 @@ func TestEnsureTimeoutLeavesKindUnknownAndBacksOff(t *testing.T) {
 	r.Ensure(context.Background(), key)
 	if calls.Load() != 1 {
 		t.Fatalf("timeout did not back off: calls=%d", calls.Load())
+	}
+}
+
+// TestEnsureLateSuccessStaysUnknownAndBacksOff pins the flight deadline: a
+// lookup that ignores its expired context and reports CHAT later must not enter
+// the cache after the waiting caller already returned unknown.
+func TestEnsureLateSuccessStaysUnknownAndBacksOff(t *testing.T) {
+	r := newRegistry()
+	r.timeout = 20 * time.Millisecond
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	r.lookup = func(context.Context, string) (string, error) {
+		calls.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return Chat, nil
+	}
+	key := "synthetic-late-success-key"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Ensure(context.Background(), key)
+	}()
+	<-started
+	<-done
+	// The caller has already timed out; this late answer arrives after the
+	// flight's single deadline and must be rejected like an error.
+	close(release)
+	waitFor(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.flights) == 0
+	})
+	if got := r.Kind(key); got != "" {
+		t.Fatalf("late success entered the cache: kind=%q", got)
+	}
+	r.Ensure(context.Background(), key)
+	if calls.Load() != 1 {
+		t.Fatalf("late success did not back off: calls=%d", calls.Load())
 	}
 }
 
