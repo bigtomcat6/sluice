@@ -21,7 +21,9 @@ new prefix (variants preserved).
 Advertised limits are fixed minima over each link's switchable models.
 
 All links use `POST /v1/chat/completions`; the JSON `model` is the link name.
-`GET /v1/models` lists all links. Both require the data token; `/healthz` does not.
+`GET /v1/models` lists every conversation link; a link whose statically
+reachable providers are all System One is omitted. Both require the data token;
+`/healthz` does not.
 Old `/<link>/v1/...` addresses no longer work. `router` is not a special model;
 it works only when there is a link named `router`.
 

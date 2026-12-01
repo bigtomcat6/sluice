@@ -1658,7 +1658,11 @@ func (h *dataHandler) serveConfigured(w http.ResponseWriter, r *http.Request, vi
 		defer ticket.Finish("completed")
 		w.Header().Set("Content-Type", "application/json")
 		models := []any{}
-		for _, ep := range view.Graph().Endpoints() {
+		graph := view.Graph()
+		for _, ep := range graph.Endpoints() {
+			if !graph.ServesConversation(ep.ID) {
+				continue
+			}
 			models = append(models, map[string]any{"id": ep.ID, "object": "model", "owned_by": "local", "limit": map[string]int64{"context": ep.Limit.Context, "output": ep.Limit.Output}})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
