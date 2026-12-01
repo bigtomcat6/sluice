@@ -83,7 +83,7 @@ func TestC1MigrateBackupsAndIdempotency(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "accounts.json"), []byte(c1LegacyAccounts), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, stderr := c1CLI(path, state, "serve"); code != 2 || !strings.Contains(stderr, "router migrate") {
+	if code, _, stderr := c1CLI(path, state, "serve"); code != 2 || !strings.Contains(stderr, "sluice migrate") {
 		t.Fatalf("schema3 serve=%d %s", code, stderr)
 	}
 	if code, _, stderr := c1CLI(path, state, "migrate"); code != 0 {

@@ -558,7 +558,7 @@ func TestSuperviseMigrationPreflightReportsTheExactRefusalLine(t *testing.T) {
 		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout.String(), stderr.String())
 	}
 	line, _, _ := strings.Cut(stderr.String(), "\n")
-	if !strings.HasPrefix(line, "model-router: "+platform.CodeMigrationFailed+": ") {
+	if !strings.HasPrefix(line, "sluice: "+platform.CodeMigrationFailed+": ") {
 		t.Fatalf("refusal line = %q", line)
 	}
 	requireMigrationSnapshot(t, before, migrationSnapshot(t, home))

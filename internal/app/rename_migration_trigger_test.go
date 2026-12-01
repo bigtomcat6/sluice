@@ -258,7 +258,7 @@ func TestRootCreatingCommandsRequireBothExplicitPathsOrNone(t *testing.T) {
 			if recorder.calls != 0 {
 				t.Fatalf("%s with explicit paths ran the directory migration", command)
 			}
-			if strings.Contains(stderr, "legacy ModelRouter directory") {
+			if strings.Contains(stderr, "legacy Sluice directory") {
 				t.Fatalf("%s refused without a pending legacy root: %s", command, stderr)
 			}
 			legacy, err := platform.LegacyDefaultPaths()
@@ -293,7 +293,7 @@ func TestRootCreatingCommandsRequireBothExplicitPathsOrNone(t *testing.T) {
 			if code != ExitUnavailable || recorder.calls != 0 {
 				t.Fatalf("%s pending legacy root: exit = %d, calls = %d, stderr = %q", command, code, recorder.calls, stderr)
 			}
-			if !strings.Contains(stderr, "legacy ModelRouter directory") {
+			if !strings.Contains(stderr, "legacy Sluice directory") {
 				t.Fatalf("%s pending legacy root stderr = %q", command, stderr)
 			}
 			// Refusing must leave both the pending legacy root and the absent
@@ -334,7 +334,7 @@ func TestRootCreatingCommandsRequireBothExplicitPathsOrNone(t *testing.T) {
 			if recorder.calls != 0 {
 				t.Fatalf("%s with explicit paths ran the directory migration", command)
 			}
-			if strings.Contains(stderr, "legacy ModelRouter directory") {
+			if strings.Contains(stderr, "legacy Sluice directory") {
 				t.Fatalf("%s refused on a log-only legacy root: %s", command, stderr)
 			}
 			if raw, err := os.ReadFile(filepath.Join(logs, "core.log")); err != nil || string(raw) != "legacy log" {
