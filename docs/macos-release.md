@@ -1,15 +1,15 @@
 # macOS DMG 安装与发行
 
-Sluice 的发行目标是 macOS 26+、Apple Silicon（arm64）。DMG 包含同次构建的 Tauri GUI 和 Go Core，不需要另装 Go、Rust、Bun 或 Rosetta。更新方式仍是手动替换 App；没有自动下载更新器。独立 Core 迁移后，退出 GUI 不停止托管 Core。
+Sluice 的发行目标是 macOS 26+、Apple Silicon（arm64）。DMG 包含同次构建的 Tauri GUI 和 Go Core，不需要另装 Go、Rust、Bun 或 Rosetta。带更新包的版本只有在 `release` 环境配置可选更新签名私钥时才生成；GUI 可从设置页显式检查并安装更新，没有更新包时继续手动替换 App。独立 Core 迁移后，退出 GUI 不停止托管 Core。
 
-实现、实际 Cloud 候选和（可选的）自用安装验证是三个独立阶段。晋升门槛为原 Cloud 候选完整成功、同一 SHA 的 macOS 独立回归及其受信任状态记录、同一 SHA 的 Linux race 全部成功；同一候选 run 在附件核验成功后自动等待并执行既有晋升校验，不再需要第二次 dispatch。全新安装与升级验证供本人或用户使用前自查，不是晋升门槛。未完成正式签名和公证前，本地 ad-hoc 包只作开发验证。
+实现、实际托管构建候选和（可选的）自用安装验证是三个独立阶段。晋升门槛为同一 SHA 的 `build-macos` producer 完整成功并通过附件核验、同一 SHA 的 macOS 独立回归及其受信任状态记录、同一 SHA 的 Linux race 全部成功；同一候选 workflow run 在附件和构建身份核验成功后自动等待并执行既有晋升校验，不再需要第二次 dispatch。全新安装与升级验证供本人或用户使用前自查，不是晋升门槛。未完成正式签名和公证前，本地 ad-hoc 包只作开发验证。
 
 ## 下载、首次安装
 
 以下安装与升级步骤供本人或用户自行验证和使用，可跳过而不影响晋升；晋升门槛见[每次发行](#每次发行)。
 
-1. 用具有本私有仓库访问权限的 GitHub 账号打开已晋升的正式 Release（`v0.1.x`）。候选试用期间只有私有草稿，草稿仅对具有相应权限的协作者可见；三项门槛成功后由同一次发行 run 自动晋升，不需要用户先安装验收。
-2. 下载同一版本的 `Sluice-<version>-macos-arm64.dmg`、同名 `.sha256` 和 `release-manifest.json`。执行 `shasum -a 256 <DMG路径>`，与 sidecar 和 manifest 的 `dmg_sha256` 比较；核对版本、源码提交、Cloud run 和 Team。不要用去除 quarantine 或关闭 Gatekeeper 代替这些自查。
+1. 用具有本仓库访问权限的 GitHub 账号打开已晋升的正式 Release（`v0.1.x`）。候选试用期间只有私有草稿，草稿仅对具有写权限的协作者可见；候选证据和两项门禁成功后由同一次发行 run 自动晋升，不需要用户先安装验收。
+2. 下载同一版本的 `Sluice-<version>-macos-arm64.dmg`、同名 `.sha256` 和 `release-manifest.json`；有更新包时再下载同名 `.app.tar.gz` 与 `.sig`。执行 `shasum -a 256 <DMG路径>`，与 sidecar 和 manifest 的 `dmg_sha256` 比较；核对版本、源码提交、manifest 的 `actions_run_id`/`actions_run_attempt`/`actions_job` 和 Team。晋升证明还会绑定该 producer 的数字 job ID；不要用去除 quarantine 或关闭 Gatekeeper 代替这些自查。
 3. 打开 DMG，把 `Sluice.app` 拖入 Applications，然后从 Applications 启动。首次使用选择内置 Core；点击启动会在默认数据目录不存在时调用内置 Core 的 `init`，再启动服务。没有提供商账号时也应能显示空配置。
 4. 如果系统要求相关辅助功能或自动化权限，按实际使用的功能授予。发行签名不替代系统权限授权。
 
@@ -36,69 +36,139 @@ GUI 设置通常位于 `~/Library/Application Support/local.sluice.gui/gui-setti
 
 ## 维护者首次配置
 
-必须先审查并按用户当时授权将实现合入默认分支，再部署。默认分支 workflow 是唯一发行入口，不以 feature 分支绕过。实际资源 ID、镜像 digest、Cloud/Xcode 版本和回滚快照写入验收记录；下表都是配置名称，不是 secret 值。
+必须先审查并按用户当时授权将实现合入默认分支，再部署。默认分支上的 `workflow_dispatch` 是唯一发行入口；不以 feature 分支、tag、push、PR 或 schedule 触发，也没有 dry-run、预演、任意分支/tag 选择器或跳过门槛的输入。实际 runner 映像、Xcode/SDK 版本、签名 identity 和首次配置快照写入验收记录；下表都是配置名称，不是 secret 值。
 
-| 位置 | 配置 |
-| --- | --- |
-| Actions variables | `ASC_ISSUER_ID`, `ASC_KEY_ID`, `APPLE_DEVELOPER_TEAM_ID`, `XCODE_CLOUD_PRODUCT_ID`, `XCODE_CLOUD_WORKFLOW_ID` |
-| Actions secret | `ASC_PRIVATE_KEY_P8` |
-| Cloud variables | 上述五项，以及 `APPLE_SIGNING_IDENTITY`（已核验证书的 SHA-1 identity） |
-| Cloud secrets | `ASC_PRIVATE_KEY_P8`, `APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `RELEASE_UPLOAD_TOKEN` |
+### 保护 main 和发行环境
 
-API `.p8` 用于 Apple API 和公证认证，不能代替 Developer ID Application 的签名私钥。定向导出匹配团队/指纹的 Developer ID identity，配置受保护的 Cloud secret；不导出整个钥匙串。GitHub 上传 token 只授予目标仓库 contents 写权限，不放入仓库、命令行或原始日志。
+1. 在仓库 Settings → Environments 创建本仓库专用的 `release` 环境；发行只使用这一个环境，不要改用组织级环境，也不要把这些凭据放进 repository secrets。
+2. 在 `release` 的 Deployment branches and tags 选择 Selected branches and tags（自定义策略），只添加精确分支 `main`（类型 branch）；不添加 tag 规则、通配符或其它分支，也不要选择 All branches 或 Protected branches。
+3. 先保存并读回上述策略，再上传任何凭据。发行 workflow 只有 `build-macos` 和 `auto-promote` 声明 `environment: release`；Linux `release` 编排 job 不挂环境、不需要 P12。environment 保护才是隔离边界：只把 secret 注入个别 step 或 job 的 `env:` 不构成隔离；也不要把这些 secret 另存为仓库级回退。公开仓库的 fork/PR 运行不获得这些 environment secret。
+4. 所有 job 使用 GitHub-hosted runner：Linux 为 `ubuntu-24.04`；唯一例外是 `release-macos.yml` 的 `build-macos`，使用 GitHub-hosted `macos-26`（arm64）。不要添加 self-hosted 或专用 runner 标签。
+5. 发行入口只允许默认分支上的 `workflow_dispatch`；第三方 action 按仓库惯例钉 commit SHA，所有 `uses` 步骤使用 `persist-credentials: false`。
 
-在 Xcode 中关联目标团队、Bundle ID `local.sluice.gui` 和本仓库源码。工程为 `apps/gui/macos/Sluice.xcodeproj`，共享 Scheme `Sluice`。创建手动 Archive workflow，核验 product/workflow/repository 归属、ARM64 和具体 Xcode/macOS 版本；预算 90 分钟，不增加 push、PR、schedule 或自动 tag 触发。首次引导不是发行标签时，post hook 应跳过签名上传。Cloud 必须能加载 `ci_scripts/release` 资源，真实可用性需要 Cloud 构建证明。
+`build-macos` 固定使用 `/Applications/Xcode_26.6.app/Contents/Developer`（Xcode 26.6，macOS SDK 26.5），并以 deployment target 26.0 构建。runner 必须是 arm64；镜像或 Xcode 不符时停止并更新任务，不降低 deployment target，也不改用未固定工具链。
 
-发行工作流的 `Manual Start - Tag` 只匹配 `sluice-candidate/` 前缀；不配置正式 `v0.1.` 标签、push、branch 或 PR 自动触发。清除引导用的 `RELEASE_VERSION` 环境覆盖。版本从严格绑定版本、完整源码 SHA 和尝试编号的候选标签推导，正式标签不会启动第二次构建。Apple 在切换手动 branch 条件时可能清除原 tag 条件，必须保存后读回确认。保留四项 secret 引用和全部非秘密标识。
+以下变量和 secret 位于 `release` 环境。无 environment 的 Linux `release` 校验不读取 environment 变量，workflow 使用固定的公开 Team ID 回退；不要把 Team ID 设为 secret。
 
-初始 Tauri 归档使用 ad-hoc overlay；包装器只在该子进程中规范化 `CI` 布尔值并移除分发凭证/签名身份。Cloud 的原始上下文与正式凭证仍供后置 hook 使用，不通过修改全局 `CI_XCODE_CLOUD` 或删除全局签名身份来解决 CLI 兼容问题。
+| 类型 | 名称 | 用途 |
+| --- | --- | --- |
+| Environment variable | `ASC_ISSUER_ID` | App Store Connect API issuer |
+| Environment variable | `ASC_KEY_ID` | App Store Connect API key ID |
+| Environment variable | `APPLE_DEVELOPER_TEAM_ID` | Developer ID Team ID |
+| Environment variable | `APPLE_SIGNING_IDENTITY` | 已核验证书的 SHA-1 identity |
+| Environment secret | `ASC_PRIVATE_KEY_P8` | App Store Connect `.p8`，用于公证认证 |
+| Environment secret | `APPLE_CERTIFICATE_P12_BASE64` | Developer ID Application `.p12` 的 base64 |
+| Environment secret | `APPLE_CERTIFICATE_PASSWORD` | 上述 `.p12` 的密码 |
+| 可选 environment secret | `TAURI_SIGNING_PRIVATE_KEY` | 更新包签名私钥；存在时启用 manifest v2 和更新包 |
+| 可选 environment secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥有密码时使用 |
 
-当前专用上传 token 的创建有效期至 `2027-01-23`。到期前按同一仓库和 Contents 读写/Metadata 只读范围更新 `Sluice-Release` 的 `RELEASE_UPLOAD_TOKEN`，继续保持 Secret、Restrict Editing 和仅关联此工作流；不把值保存在本机明文、命令行或 Git。
+API `.p8` 用于 Apple API 和公证认证，不能代替 Developer ID Application 的签名私钥。定向导出匹配团队/指纹的 Developer ID identity，不导出整个钥匙串。`TAURI_SIGNING_PRIVATE_KEY` 不需要额外的 opt-in 变量；workflow 按该 secret 是否存在决定是否生成更新包。没有它时只发布 DMG、sidecar 和 manifest v1。
 
-本仓库的全部 GitHub Actions 都在 GitHub-hosted `ubuntu-24.04` 上运行，不再依赖或创建专用 runner profile；分发编排只做轻量校验、Cloud 调度、附件核对和晋升，macOS 构建、签名和公证由 Xcode Cloud 执行，macOS 回归由维护者在独立环境手动运行。旧 Sengi/专用 runner 的配置和运行记录只保留为历史归档，不再描述当前执行路径；旧 runner 上的本项目服务只在旧仓库完成归档后停止。
+以下脚本只读回策略并写入列出的变量/secret，不创建或修改 environment；先在 Settings 完成上文的环境和分支策略。
 
-启用仓库 Actions 前快照权限和 workflow 状态，先在 workflow 层禁用三个旧 hosted workflow，再启用仓库与新的 `macOS DMG Release`。不要提交用户工作区已有的 workflow 注释修改。检查新入口 active、旧入口 disabled，并确认作业运行在 GitHub-hosted `ubuntu-24.04`。
+```sh
+# 在独立的非 tracing 子 shell 中执行；不要 set -x/bash -x，也不要 GH_DEBUG。
+(
+set -euo pipefail
+repo=bigtomcat6/sluice
+: "${ASC_KEY_FILE:?set ASC_KEY_FILE to the App Store Connect .p8}"
+: "${P12_FILE:?set P12_FILE to the Developer ID Application .p12}"
+
+# 先读回 release environment，证明只允许精确 main 分支；失败则停止，不上传凭据。
+policy="$(gh api "repos/$repo/environments/release" \
+  --jq '.deployment_branch_policy | if . == null then "none" else "\(.protected_branches):\(.custom_branch_policies)" end')"
+[ "$policy" = "false:true" ] || { echo 'release environment must use custom branch policies' >&2; exit 1; }
+branches="$(gh api "repos/$repo/environments/release/deployment-branch-policies" \
+  --jq '[.branch_policies[] | "\(.type):\(.name)"] | sort | join(",")')"
+[ "$branches" = "branch:main" ] || { echo 'release environment must allow exactly branch main' >&2; exit 1; }
+
+# 非秘密变量。值按实际账号替换，不要把这些命令写成含 secret 的脚本。
+gh variable set ASC_ISSUER_ID --env release --repo "$repo" --body '<issuer-uuid>'
+gh variable set ASC_KEY_ID --env release --repo "$repo" --body '<key-id>'
+gh variable set APPLE_DEVELOPER_TEAM_ID --env release --repo "$repo" --body '<team-id>'
+gh variable set APPLE_SIGNING_IDENTITY --env release --repo "$repo" --body '<sha1-identity>'
+
+# 预校验文件存在、可读且非空；失败不会进入 gh。
+for file in "$ASC_KEY_FILE" "$P12_FILE"; do
+  [ -f "$file" ] && [ -r "$file" ] && [ -s "$file" ] \
+    || { echo "missing, unreadable or empty: $file" >&2; exit 1; }
+done
+
+# 先在内存中确认非空，再通过 stdin 上传；值不进入 argv 或 history。
+asc_key="$(< "$ASC_KEY_FILE")"
+[ -n "$asc_key" ] || { echo 'ASC key is empty' >&2; exit 1; }
+printf '%s' "$asc_key" | gh secret set ASC_PRIVATE_KEY_P8 --env release --repo "$repo"
+unset asc_key
+
+p12_b64="$(base64 < "$P12_FILE" | tr -d '\n')"
+[ -n "$p12_b64" ] || { echo 'P12 base64 is empty' >&2; exit 1; }
+printf '%s' "$p12_b64" | gh secret set APPLE_CERTIFICATE_P12_BASE64 --env release --repo "$repo"
+unset p12_b64
+
+# 只把密码粘贴到 gh 的隐藏提示；不要用 --body 或命令行参数。
+gh secret set APPLE_CERTIFICATE_PASSWORD --env release --repo "$repo"
+
+# 可选更新包；没有更新签名私钥时跳过整段。
+if [ -n "${UPDATER_KEY_FILE:-}" ]; then
+  [ -f "$UPDATER_KEY_FILE" ] && [ -r "$UPDATER_KEY_FILE" ] && [ -s "$UPDATER_KEY_FILE" ] \
+    || { echo "missing, unreadable or empty: $UPDATER_KEY_FILE" >&2; exit 1; }
+  updater_key="$(tr -d '\n' < "$UPDATER_KEY_FILE")"
+  [ -n "$updater_key" ] || { echo 'updater key is empty' >&2; exit 1; }
+  printf '%s' "$updater_key" | gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo "$repo"
+  unset updater_key
+  # 仅当私钥有密码时执行；同样只粘贴到隐藏提示。
+  gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo "$repo"
+fi
+)
+```
+
+`gh variable list --env release --repo bigtomcat6/sluice --json name --jq '.[].name'` 和 `gh secret list --env release --repo bigtomcat6/sluice --json name --jq '.[].name'` 只输出名称，不输出值。上述命令不要加 `set -x`、`GH_DEBUG`、`ACTIONS_STEP_DEBUG`；secret 只通过 stdin 或隐藏提示输入，不写入命令行参数、脚本、shell history 或提交。公开仓库的日志对所有人可见，构建、签名和公证步骤也不得打印环境变量或凭据值。
+
+workflow 只在最终打包、签名、公证和更新包签名步骤注入相应 secret；归档、Tauri ad-hoc 构建、Linux `release` 校验和第三方 action 不继承这些值。`build-macos` 把正式签名/公证、无凭据的包内 smoke 和上传拆开：签名/公证只在实际打包步骤接触 Apple 凭据；包内 smoke 只得到最小的 HOME/PATH/TMPDIR，不继承 release secret；上传步骤只使用 `GITHUB_TOKEN`，此时 Apple 凭据已清理。这缩小直接暴露面，但不是沙箱：所有代码仍来自经审查的默认分支提交，runner 是 GitHub-hosted 的临时环境。P12 导入临时 keychain，`.p8` 和 P12 只落地为 0600 临时文件；`if: always()` 的清理步骤删除 keychain 和凭据文件。Xcode Cloud product/workflow、`XCODE_CLOUD_*` 和 `RELEASE_UPLOAD_TOKEN` 已不再是发行配置；不要创建或恢复它们。
+
+启用仓库 Actions 前快照权限和 workflow 状态；启用 `macOS DMG Release`，确认入口 active、旧入口 disabled，并确认作业运行在 GitHub-hosted runner。
 
 ## 每次发行
 
 1. 确认默认分支已包含审查后的提交，工作区/远端来源一致；检查目标版本的 tag/Release 是否占用。
-2. 在 Actions 的 `macOS DMG Release` 手动输入不带 `v` 的正式 `0.1.x` 版本；新尝试保持 `resume=false`、`promote=false`，`candidate_tag` 留空。`sha` 可选：留空等于本次 dispatch 的 main tip；非空必须是本次 dispatch 提交历史中的完整 40 位十六进制 commit（即其祖先），选旧提交时其后改动不进入本次发版。release helpers 仍从 dispatch 提交运行，候选标签与 Xcode Cloud 构建使用选中的提交。入口拒绝测试版后缀、其它版本系列、build metadata 和任意 shell 内容。候选标签为 `sluice-candidate/<version>/<完整SHA>-<Actions run id>-<run attempt>`（`完整SHA` 为选中的提交）；GUI/Core、manifest 和 plist marketing version 保持目标正式版本，bundle build 使用 Cloud build number。
-3. 编排先检查该工作流没有活动 Cloud 构建，再创建绑定候选标签的私有草稿并手动启动一次 Cloud 构建；此时不创建正式 `v0.1.x`。Cloud 使用固定工具链构建归档，不执行回归套件；发行 hook 只接受候选引用，要求同一干净提交的归档来源证明，再接触 P12。回归测试由维护者在独立环境针对相同提交另行发起，不随 Cloud 构建或 GitHub 事件自动开始；nightly 已关闭 schedule，需要 Linux race 证据时由维护者手动 dispatch `nightly.yml`，候选不是当前 main tip 时要显式指定该 SHA；候选草稿标记为试用。
-4. Cloud 执行嵌套代码→App 签名、App 公证/staple、DMG 签名与公证/staple，校验 Team、时间戳、hardened runtime、Gatekeeper、只读挂载中的 App/Core 与正常退出。卸载和私有材料清理成功后，才计算最终字节 hash、上传 DMG/sidecar，最后上传 manifest。Linux 下载附件重新核对来源/run/hash；总预算 120 分钟。
-5. 编排等待整个 Cloud run 为 `SUCCEEDED`，再下载并核对来源/run/hash，保留候选草稿，并由 `release` job 输出本次候选标签及验证指纹。指纹绑定草稿/Release id、Cloud run id 和三个资产的 id、大小与字节 SHA-256 的规范化摘要；`auto-promote` 只接受与之完全一致的重建结果。保存 Actions URL、Cloud URL/run、candidate tag、commit、bundle build、DMG hash 和全部门槛状态。
-6. 同一 workflow run 的 `auto-promote` job 以原 `candidate_tag` 和验证指纹恢复同一草稿，再次核对原 Cloud 完整成功、默认分支祖先、同一草稿的三项资产及其指纹完全匹配，然后等待同一 SHA 的 macOS 独立回归成功状态和同一 SHA 最新一条由 `github-actions[bot]` 发布、可追溯到本仓库 `nightly.yml` 运行的 `ci/linux-race` 成功状态。后两项都缺失或为 `pending` 时按上限等待；出现 `failure`、`error`、其他创建者或无法核实的证据时立即失败、不发布；两项门禁通过后，再按同一指纹复核最后一次预写附件并确认门禁仍为当前记录，才创建正式 `v0.1.x`，把原草稿关联到正式标签并公开为 Latest；不重建、不重新上传、不覆盖资产。发布后再下载核对一次相同的资产字节。带更新包的候选（manifest v2）在这两次核对中都会重新校验更新包签名：公钥取自候选提交的 `apps/gui/src-tauri/resources/updater-public-key.txt`，受信注释必须是本版本和本文件名，签名校验只用 Python 标准库（`scripts/release/minisign.py`），因此 Linux 发布机不需要固定的 macOS 工具链；App 自己的原生校验器已在 Cloud 打包时对同一份字节验过。`auto-promote` 的 Python 总预算为 330 分钟（job 上限 350 分钟），Cloud 复核、附件核对和门禁等待共用该预算，因此 Linux race 的 5 小时等待仍有余量；门禁在 Cloud 前后就绪都走同一条路径，先就绪则直接晋升，后就绪则在等待窗口内晋升。
+2. 在 Actions 的 `macOS DMG Release` 手动输入不带 `v` 的正式 `0.1.x` 版本；新尝试保持 `resume=false`、`promote=false`，`candidate_tag` 留空。`sha` 可选：留空等于本次 dispatch 的 main tip；非空只用于显式选择已在默认分支历史中、经审查且可信的完整 40 位十六进制 commit（即 dispatch 提交的祖先），选旧提交时其后改动不进入本次发版，不得用任意旧 SHA 绕过审查。候选提交必须包含当前 hosted 构建路径（`scripts/release/actions_post.py` 等），只含旧 Xcode Cloud 路径的 SHA 会被拒绝。release helpers 仍从 dispatch 提交运行，候选标签、`prepare` 和 `build-macos` 使用选中的提交。入口拒绝测试版后缀、其它版本系列、build metadata 和任意 shell 内容。候选标签为 `sluice-candidate/<version>/<完整SHA>-<Actions run id>-<run attempt>`（`完整SHA` 为选中的提交）；GUI/Core、manifest 和 plist marketing version 保持目标正式版本。
+3. `prepare` 在 Linux 上校验版本、身份、默认分支和 tag/Release 占用，创建绑定候选标签的私有草稿并写入 journal，然后由同一 run 的 `build-macos` 构建；此时不创建正式 `v0.1.x`。`build-macos` 使用固定 Xcode 工具链建立归档，不执行回归套件；发行 hook 只接受候选引用和已绑定的 journal，要求同一干净提交的归档来源证明，再接触 P12。回归测试仍由维护者在独立环境针对相同提交另行发起，不随构建或 GitHub 事件自动开始；nightly 已关闭 schedule，需要 Linux race 证据时由维护者手动 dispatch `nightly.yml`，候选不是当前 main tip 时要显式指定该 SHA；候选草稿标记为试用。
+4. `build-macos` 在托管 macOS arm64 runner 上导入临时 keychain（P12、`.p8` 和密码文件为 0600），执行嵌套代码→App 签名、App 公证/staple、DMG 签名与公证/staple，校验 Team、时间戳、hardened runtime、Gatekeeper、只读挂载中的 App/Core 与正常退出。`if: always()` 的清理步骤删除 keychain 和凭据文件，日志不输出任何密钥。卸载和私有材料清理成功后，才计算最终字节 hash；包内 smoke 通过后，上传 DMG/sidecar；启用更新包时再上传更新包及其签名，最后上传 manifest。上传步骤只使用本 workflow 的 `GITHUB_TOKEN`（`contents: write`），不接触 Apple 凭据，也不需要 `RELEASE_UPLOAD_TOKEN`。
+5. `release` 在 Linux 上作为附件核对和证明链检查点：下载附件，核对来源、dispatch 提交、构建 run/attempt、该次 `build-macos` job 的唯一数字 ID 和 hash；确认附件完整后，在持久草稿 journal 中绑定草稿/Release id、原构建 run/attempt/job ID 及附件的 id、大小与字节 SHA-256 的规范化摘要。`auto-promote` 只接受与 journal 完全一致的重建结果。保存 Actions URL、candidate tag、commit、构建 run/attempt/job ID、DMG hash 和全部门槛状态。
+6. 同一 workflow run 的 `auto-promote` job 以原 `candidate_tag` 和验证指纹恢复同一草稿，再次核对原 `build-macos` 完整成功、默认分支祖先、同一草稿的附件及其指纹完全匹配，然后等待同一 SHA 的 macOS 独立回归成功状态和同一 SHA 最新一条由 `github-actions[bot]` 发布、可追溯到本仓库 `nightly.yml` 运行的 `ci/linux-race` 成功状态。后两项都缺失或为 `pending` 时按上限等待；出现 `failure`、`error`、其他创建者或无法核实的证据时立即失败、不发布；两项门禁通过后，再按同一指纹复核最后一次预写附件并确认门禁仍为当前记录，才创建正式 `v0.1.x`，把原草稿关联到正式标签并公开为 Latest；不重建、不重新上传、不覆盖资产。发布后再下载核对一次相同的资产字节。带更新包的候选（manifest v2）在这两次核对中都会重新校验更新包签名：公钥取自候选提交的 `apps/gui/src-tauri/resources/updater-public-key.txt`，受信注释必须是本版本和本文件名，签名校验只用 Python 标准库（`scripts/release/minisign.py`），因此 Linux 发布机不需要固定的 macOS 工具链；App 自己的原生校验器已在 `build-macos` 打包时对同一份字节验过。`auto-promote` 的 Python 总预算为 330 分钟（job 上限 350 分钟），原构建/附件复核和门禁等待共用该预算，因此 Linux race 的 5 小时等待仍有余量；门禁在复核前后就绪都走同一条路径，先就绪则直接晋升，后就绪则在等待窗口内晋升。
 
-晋升不需要先做全新安装或升级验收；需要自用时可按上文安装与升级步骤执行。三项一旦全部成功即自动晋升，不再等待额外的人工验收确认；任一门槛失败或等待超时后，工作流报告失败项并保留候选草稿，不自动创建新候选，也不自动重派 nightly 或回归，修正后由维护者手动发起新的候选或显式重跑对应门槛。
+晋升不需要先做全新安装或升级验收；需要自用时可按上文安装与升级步骤执行。候选 producer 证据和两项外部门禁（macOS 独立回归、Linux race）全部成功后自动晋升，不再等待额外的人工验收确认；任一门槛失败或等待超时后，工作流报告失败项并保留候选草稿，不自动创建新候选，也不自动重派 nightly 或回归，修正后由维护者手动发起新的候选或显式重跑对应门槛。晋升门禁与迁移前相同，没有放宽：托管构建成功、签名/公证通过、安装验收或 PR 合并都不能替代任一外部门禁。
 
-试用 manifest 的 `checks.unit_regression` 为 `false`，`regression` 明确标记回归在 Cloud 外执行；这不是测试通过的声明。Core 接受严格匹配的 `not_run / external / gates:[]` 构建标记，但仍核对签名、Team、来源、代码与二进制摘要。独立环境必须保存本文所列回归的证据，核对候选提交及工作区后，才可由 `bigtomcat6` 账户为该 commit 创建 `modelrouter/release-regression/v1` 的 GitHub commit status `success`。同一提交已通过的检查不重复；若验证后只做了局部修复，人工审查差异、补跑受影响的检查，并记录基线 SHA、原结果、目标 SHA 和补充结果，未受影响的结果可继续复用。新入口只自动复用同一提交，跨提交的复用必须有上述明确依据，不能伪称所有测试都在目标 SHA 重新执行。测试未完成、失败或身份无法核实时不得创建成功状态；如重跑，应先将同一 context 标记为 pending，失败时标记 failure。正式晋升会拒绝缺失、失败、其他账户或其他 commit 的证明。历史上 Cloud 已完成回归的候选继续按原证明验证。
+试用 manifest 的 `checks.unit_regression` 为 `false`，`regression` 明确标记回归在 `build-macos` 之外执行；这不是测试通过的声明。Core 接受严格匹配的 `not_run / external / gates:[]` 构建标记，但仍核对签名、Team、来源、代码与二进制摘要。独立环境必须保存本文所列回归的证据，核对候选提交及工作区后，才可由 `bigtomcat6` 账户为该 commit 创建 `modelrouter/release-regression/v1` 的 GitHub commit status `success`。同一提交已通过的检查不重复；若验证后只做了局部修复，人工审查差异、补跑受影响的检查，并记录基线 SHA、原结果、目标 SHA 和补充结果，未受影响的结果可继续复用。新入口只自动复用同一提交，跨提交的复用必须有上述明确依据，不能伪称所有测试都在目标 SHA 重新执行。测试未完成、失败或身份无法核实时不得创建成功状态；如重跑，应先将同一 context 标记为 pending，失败时标记 failure。正式晋升会拒绝缺失、失败、其他账户或其他 commit 的证明。历史回归状态仍按其记录核对；新入口只处理包含当前 hosted 构建证据的候选，不复用旧 Cloud 构建或产物。
 
 同一提交还必须具备最新一条 `ci/linux-race` 状态为 `success`、创建者为 `github-actions[bot]`，且可追溯到本仓库的 Actions 运行：状态的目标 URL 必须正好是 `https://github.com/<owner>/<repo>/actions/runs/<id>`；晋升只提取其中的数字 run id，再通过同一仓库的 Actions API 核对 workflow 为 `.github/workflows/nightly.yml`（可带 `@refs/heads/main` 后缀）、`head_branch` 为 `main`、事件为 `schedule` 或 `workflow_dispatch`（`schedule` 仅用于识别历史状态；当前 workflow 已无 schedule，新证据一律由手动 dispatch 产生）。运行的 `head_sha` 必须等于候选提交；若不同，则只接受候选提交为 `head_sha` 祖先的单向比较（`candidate...head` 为 `ahead`，且比较的 base 与 merge base 都是候选提交）。核对运行后、第一次写入前会立即重新读取同一 SHA 的最新状态；只有仍是刚核实的同一条记录才继续，期间出现的更新状态（即使也是成功）都拒绝，不回退到旧成功。缺失、非成功、被较旧成功记录掩盖的失败、其他创建者、非规范或指向其它仓库/对象的 URL、无法读取的运行，以及其它仓库、分支、事件的运行，都会拒绝晋升并输出重跑命令；任何无法核实的结果同样拒绝。状态在运行尚未结束时即可发布，因此以状态本身为准，不要求该次运行已结束或结论为 `success`。macOS 回归门槛已不运行 Go race，race 覆盖由 Linux CI 对应同一提交的状态承担。不得手工补造成功状态。查最近成功 nightly 可执行 `gh run list --workflow nightly.yml --branch main --status success --limit 1 --json headSha,event`：当前手动 dispatch 的运行以 resolve 步骤日志中的 `Selected <sha>` 为准，`headSha` 只是本次 main 事件提交；历史 `schedule` 运行的 `headSha` 才是实际检查的提交（需要 run ID 时在 `--json` 中加入 `databaseId`）；需要发旧提交时，可用这里查到的实际检查提交作为新尝试的 `sha`。候选提交已有最新成功状态时晋升直接复用，不需要为发版另派 nightly；需要重跑时执行 `gh workflow run nightly.yml --ref main -f sha=<commit>`；晋升拒绝时也会打印同一命令。在取得来源、运行元数据与 SHA 都满足要求的成功状态前，不能给出端到端计时结论。记录耗时时，从 `race` job 日志读取 `go-race-internal` 和 `go-race-integration` 各自的耗时，并用 GitHub 记录的该 job 开始和完成时间（`started_at`、`completed_at`）计算总时长，不累加 step 耗时。`resolve` 只用于确认 SHA，不是测试阶段。本次迁移只在新的公开仓库用 GitHub-hosted runner 运行 race 并计时，不在旧私有仓重跑。
 
-整个 workflow 的 Re-run all jobs（`GITHUB_RUN_ATTEMPT` 大于 1）会在创建草稿或 Cloud 构建前被拒绝为 `new_candidate_rerun_refused`，不会生成第二个候选。受支持的恢复是手动 resume/promote：Cloud 已完成时先 dispatch `resume=true`、`promote=false` 核对原候选，门禁就绪后再 `resume=true`、`promote=true` 晋升同一候选；只重跑失败的 job（不重跑 `release` job）可继续原 `auto-promote`，其构建指纹仍来自原 run。
+整个 workflow 的 Re-run all jobs（`GITHUB_RUN_ATTEMPT` 大于 1）仍会在创建草稿或启动构建前被拒绝为 `new_candidate_rerun_refused`，不会生成第二个候选，也不会重建。受支持的恢复是手动 resume/promote：原 `build-macos` 已成功并写入已核验 journal 时，先 dispatch `resume=true`、`promote=false` 核对原候选（不重建、不创建 tag/草稿、不重传附件），门禁就绪后再 `resume=true`、`promote=true` 晋升同一候选；只重跑失败的 `auto-promote` job 可继续原 run，构建指纹仍来自原 `release` job。
 
-如果自动晋升失败、被取消，或 Linux 编排中断而同一草稿已绑定 Cloud run，也可手动恢复：在默认分支选择 `resume=true`、`promote=false` 并填写原 `candidate_tag`，先核对原候选与原附件；门禁就绪后再选择 `resume=true`、`promote=true` 晋升同一候选。`sha` 必须留空，提交取自 draft journal，门禁不变。该模式只读取既有草稿、候选标签及 journal，要求产物源码仍在默认分支历史上，并继续核对原 run/附件；不会创建 tag、草稿或 Cloud 构建，也不重写已绑定 journal。缺失绑定、已发布 Release、移动后的标签、分叉源码、失败/取消的 Cloud 或不完整附件仍然失败。历史的正式标签草稿可留空 `candidate_tag` 进行只读恢复，但不能用新入口重建或晋升。当前 helper checkout（dispatch 提交）与产物历史源码（journal 选中的提交）分别记录。若原 workflow run 的 `auto-promote` 仍在等待，手动 dispatch 会被同名 concurrency 排队；需要提前恢复时先取消该 run，Cloud 已完成，候选草稿和附件不会回滚。取消 workflow 不等于取消 Cloud；两边状态分别核对。
+如果自动晋升失败、被取消，或 Linux 检查点中断而同一草稿已绑定原构建，也可手动恢复：在默认分支选择 `resume=true`、`promote=false` 并填写原 `candidate_tag`，先核对原候选、原构建 run/attempt/job ID 与原附件；该模式不启动 `auto-promote`，也不会自动晋升。门禁就绪后再选择 `resume=true`、`promote=true`，由同一个 `auto-promote` job 晋升同一候选；该路径不等待门禁，门禁未就绪会失败。`sha` 必须留空，提交取自 draft journal，门禁不变。该模式只读取既有草稿、候选标签及 journal，要求产物源码仍在默认分支历史上，并继续核对原构建与附件；不会创建 tag、草稿或新构建，也不重写已绑定 journal。缺失绑定、已发布 Release、移动后的标签、分叉源码、失败/取消且未写入已核验 journal 的构建或不完整附件仍然失败。当前 helper commit（dispatch 提交）与产物历史源码（journal 选中的提交）分别记录。若原 workflow run 的 `auto-promote` 仍在等待，手动 dispatch 会被同名 concurrency 排队；需要提前恢复时先取消该 run，已完成的构建、候选草稿和附件不会回滚；取消 workflow 会取消尚未完成的 job。手动 resume/promote 不重建，仍检查同一 macOS 回归和 `ci/linux-race` 门禁。
 
 晋升请求响应不明确时，先读回同一 Release 核对公开状态、正式标签和资产；不会第二次发布。如果公开后进程中断或最终下载检查失败，候选恢复入口会拒绝已发布 Release，应只读核验既有正式 Release 和原资产，不能重新晋升或改写已发布内容。
 
 GitHub journal 更新显式保留已核验的 tag、source 和 draft 状态，并检查返回的 journal 与请求一致。附件上传使用二进制请求体及 `application/octet-stream`，同时以 `Accept: application/vnd.github+json` 请求上传结果；下载资产才使用二进制响应类型。见 [GitHub 资产 API](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)。
 
-取消 Actions 不代表 Cloud 已取消；分别核对两边状态。创建响应未知时按持久草稿 journal 对账，不盲目再发启动请求。同一候选已有附件不得覆盖；部分上传或失败候选保留用于定位。确认原 Cloud 终态后，新尝试使用新的候选引用，继续使用同一未发布 marketing version；无需消耗下一个正式版本。不能移动正式 tag 或更新已发布 Release 附件来掩盖来源冲突；不清理历史失败标签或草稿。
+取消 workflow 会取消尚未完成的 job，但不会回滚已完成的 `build-macos` 草稿、附件或已核验 journal；`build-macos` 中途取消时附件可能不完整，此时不能 resume，确认没有可复用产物后以同一未发布版本发起新尝试。构建或上传响应不明确时按持久草稿 journal 和 Actions API 对账，不盲目再跑一次构建。同一候选已有附件不得覆盖；部分上传或失败候选保留用于定位。确认原构建终态后，新尝试使用新的候选引用，继续使用同一未发布 marketing version；无需消耗下一个正式版本。不能移动正式 tag 或更新已发布 Release 附件来掩盖来源冲突；不清理历史失败标签或草稿。
 
 ### 等待与自动继续
 
-执行发行的会话等外部结果时不结束本轮，也不等人回来说"继续"：每个等待点用后台 shell 蹲守，等待期间先做不依赖它的事（Cloud 候选、Linux race 和 macOS 回归可同时进行），结果出来后自行判断并继续下一步。macOS 回归由维护者在独立环境手动运行，Linux race 由维护者按需手动 dispatch `nightly.yml` 产生（schedule 已关闭）；两者任一成功都会由同一 workflow run 的 `auto-promote` job 自动读取，三项到齐后自动晋升，不需要第二次 dispatch。所在环境不会因后台命令结束而唤醒会话时，用前台命令分段等待，直到后台命令退出。
+执行发行的会话等外部结果时不结束本轮，也不等人回来说"继续"：每个等待点用后台 shell 蹲守，等待期间先做不依赖它的事（托管构建、Linux race 和 macOS 回归可同时进行），结果出来后自行判断并继续下一步。macOS 回归由维护者在独立环境手动运行，Linux race 由维护者按需手动 dispatch `nightly.yml` 产生（schedule 已关闭）；两者任一成功都会由同一 workflow run 的 `auto-promote` job 自动读取，候选 producer 证据与两项门禁到齐后自动晋升，不需要第二次 dispatch。所在环境不会因后台命令结束而唤醒会话时，用前台命令分段等待，直到后台命令退出。
 
 | 等待点 | 蹲守方式 | 上限 | 结束后 |
 | --- | --- | --- | --- |
-| `macOS DMG Release` run（新尝试或恢复） | 触发前记下 UTC 时间，用 `gh run list --workflow release-macos.yml --event workflow_dispatch --limit 5 --json databaseId,createdAt` 取在此之后创建的 run，不复用旧 run；再运行 `gh run watch <id> --exit-status --interval 30` | 新尝试 8 小时（候选 job 130 分钟 + 自动晋升 job 350 分钟）；手动恢复 30 分钟 | 成功：确认正式 Release 和原资产，汇报；失败：读日志并汇报原因（含 `release_proof_mismatch` / `promotion_gate_failed` / `promotion_gates_wait` / `release_deadline_exceeded`） |
+| `macOS DMG Release` run（新尝试或恢复） | 触发前记下 UTC 时间，用 `gh run list --workflow release-macos.yml --event workflow_dispatch --limit 5 --json databaseId,createdAt` 取在此之后创建的 run，不复用旧 run；再运行 `gh run watch <id> --exit-status --interval 30` | 新尝试：`prepare` 20 + `build-macos` 150 + `release` 120 + `auto-promote` 350 = 640 分钟；手动恢复：`release` 120 分钟；手动 promote 的 `auto-promote` 预算 120 分钟（job 上限 350） | 成功：确认正式 Release 和原资产，汇报；失败：读日志并汇报原因（含 `release_proof_mismatch` / `actions_job_proof_invalid` / `promotion_gate_failed` / `promotion_gates_wait` / `release_deadline_exceeded`） |
 | 同一 SHA 的 `ci/linux-race` | 每 60 秒运行 `gh api repos/{owner}/{repo}/commits/<sha>/statuses --jq 'map(select(.context=="ci/linux-race"))[0].state'`，直到 `success`、`failure` 或 `error` | 5 小时（含 hosted runner 排队） | `success`：自动晋升 job 会核验；其它结果：汇报并等待人工处理 |
 | 同一 SHA 的 macOS 独立回归 | 后台运行回归入口（使用 Tart 时为驱动 guest 的命令），等它退出 | 90 分钟 | 通过：由主机加 `--record-status` 记录受信任状态；失败：汇报失败的门槛 |
 
+- 新链路不使用旧的 8 小时（候选 job 130 + 自动晋升 job 350）预算；当前 job 上限为 `prepare` 20、`build-macos` 150、`release` 120、`auto-promote` 350 分钟，合计 640 分钟。`build-macos` 的打包预算为 90 分钟，`auto-promote` 为 330 分钟（手动 promote 使用 120 分钟预算）。
 - 等 `ci/linux-race` 状态本身，不等 nightly run 结束：race 结束即写状态，之后的 report job 可能还要排队等 hosted runner。
-- Cloud 候选、macOS 回归和 Linux race 三项成功后无需用户验收确认：`auto-promote` job 自动按原 `candidate_tag` 和 `resume=true`、`promote=true` 晋升；全新安装与升级仅供自用自查，不是晋升条件。
+- 候选 producer 证据已由 `release` 核验，且 macOS 回归和 Linux race 均成功后，无需用户验收确认：`auto-promote` job 自动按原 `candidate_tag`、验证指纹和 `resume=true`、`promote=true` 晋升；全新安装与升级仅供自用自查，不是晋升条件。
 - 缺少或 `pending` 的门禁状态会在自动晋升 job 的总预算内重试；`failure`、`error`、其他创建者或无法核实的证据立即失败并保留候选。任一门槛失败或超过上限时报告后停下；不自动创建新候选，也不自动重派回归或 nightly（nightly 自身会对丢失 runner 重试一次）。
-- 完整 Re-run all jobs 会被拒绝为 `new_candidate_rerun_refused`，不产生第二个候选；需要恢复时按上文手动 resume/promote，或只重跑失败的 job。自动晋升还会比对 `release` job 输出的验证指纹，重建的草稿/run/资产 id/字节不一致时拒绝发布。
-- 需要提前手动恢复时，先取消仍在等待的 run 以释放 concurrency，再按上文恢复步骤 dispatch；不会回滚已完成的 Cloud 候选或附件。
+- 完整 Re-run all jobs 会被拒绝为 `new_candidate_rerun_refused`，不产生第二个候选，也不重建；需要恢复时按上文手动 resume/promote，或只重跑失败的 `auto-promote` job。自动晋升还会比对 `release` job 输出的验证指纹，草稿/Release、原构建 run/attempt/job ID、资产 id/大小/字节不一致时不得发布。
+- 需要提前手动恢复时，先取消仍在等待的 run 以释放 concurrency，再按上文恢复步骤 dispatch；不会回滚已完成的构建产物或附件。
 
 ## 验证与恢复部署
 
@@ -106,7 +176,7 @@ GitHub journal 更新显式保留已核验的 tag、source 和 draft 状态，�
 
 ### 本地结果复用（试用）
 
-Cloud 只构建、签名、公证和运行发行包最小 smoke；不重复本地单元或集成测试。macOS 回归门槛为 `gui-types`、`gui-build`、`rust-tests`、`gui-tests`、`release-python`、`go-fast`、`go-integration`、`go-platform`，不包含 race。历史归档内嵌的 `passed` 证明仍按原九项（含 `go-race`）校验，仅用于旧归档完整性兼容，不是当前执行清单。
+`build-macos` 只构建、签名、公证和运行发行包最小 smoke；不重复本地单元或集成测试。macOS 回归门槛为 `gui-types`、`gui-build`、`rust-tests`、`gui-tests`、`release-python`、`go-fast`、`go-integration`、`go-platform`，不包含 race。历史归档内嵌的 `passed` 证明仍按原九项（含 `go-race`）校验，仅用于旧归档完整性兼容，不是当前执行清单。
 本地使用真实登录账号 HOME 下的短路径，例如：
 
 ```sh
@@ -172,9 +242,9 @@ canonical 私有 debug/tag 流程：独立根中实际 A→B→A 数据读取通
 旧 `smoke_upgrade` 的锁检查与正常停止前提保留。入口源码已实现，当前未执行这条原生
 流程；不能据此宣称真实覆盖/切换、正式签名配对、签名/公证或系统登录验收通过。
 
-部署回滚按首次配置快照恢复本仓库 Actions 权限/workflow 状态；本仓库不再新增或依赖 runner profile。旧专用 runner 上的本项目服务只在旧仓库完成归档后停止；停止旧 loop 不证明槽为空，继续只读检查占槽容器和错误。不强制终止其它任务。停用本项目 Cloud workflow/撤回专用上传凭证需按实际资源记录执行；不删除其它项目资源、不回滚已发布字节、不删除失败现场。
+部署回滚按首次配置快照恢复本仓库 Actions 权限/workflow 状态；本仓库不再新增或依赖 runner profile。旧专用 runner 上的本项目服务只在旧仓库完成归档后停止；停止旧 loop 不证明槽为空，继续只读检查占槽容器和错误。不强制终止其它任务。停用本项目 `macOS DMG Release` workflow、撤销 `release` environment 凭据需按实际资源记录执行；不删除其它项目资源、不回滚已发布字节、不删除失败现场。
 
-参考：[Xcode Cloud 设置](https://developer.apple.com/documentation/xcode/setting-up-your-project-to-use-xcode-cloud)、[Cloud 环境变量](https://developer.apple.com/documentation/xcode/environment-variable-reference)、[自定义公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。
+参考：[GitHub-hosted runners](https://docs.github.com/en/actions/using-github-hosted-runners)、[GitHub Actions 部署环境](https://docs.github.com/en/actions/deployment/targeting-different-environments/managing-environments-for-deployment)、[macOS runner 镜像与预装 Xcode](https://github.com/actions/runner-images)、[自定义公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。
 
 ### Privacy-container release regression fixtures
 
