@@ -15,7 +15,7 @@ const (
 
 // ValidateSystemOneRequest strictly validates one native System One request:
 //
-//	{"model": string, "state": object, "questions": {name: question}}
+//	{"model": string, "state": string|object|array, "questions": {name: question}}
 //
 // state is opaque JSON and keeps its original tokens. Only the top-level
 // model/state/questions members and the question type/instructions/criteria
@@ -63,8 +63,8 @@ func ValidateSystemOneRequestWithin(body []byte, limit int64) error {
 	if !ok {
 		return invalidf("state is required")
 	}
-	if _, err := decodeObject(state, "state"); err != nil {
-		return err
+	if !systemOneValueKind(state, false) {
+		return invalidf("state must be a string, object or array")
 	}
 
 	rawQuestions, ok := top["questions"]
@@ -110,18 +110,11 @@ func validateSystemOneQuestion(raw json.RawMessage) error {
 	default:
 		return unsupportedf("question type is not supported")
 	}
-	if _, err := question.str("instructions", "question instructions"); err != nil {
-		return err
+	if instructions, ok := question.get("instructions"); ok && !systemOneValueKind(instructions, true) {
+		return invalidf("question instructions must be a string, object, array or null")
 	}
 
 	criteria, hasCriteria := question.get("criteria")
-	if hasCriteria {
-		switch firstByte(criteria) {
-		case '{', '[':
-		default:
-			return invalidf("criteria must be a JSON object or array")
-		}
-	}
 	switch kind {
 	case systemOneChoice:
 		if !hasCriteria || firstByte(criteria) != '{' {
@@ -131,15 +124,41 @@ func validateSystemOneQuestion(raw json.RawMessage) error {
 		if err != nil {
 			return err
 		}
-		if len(options) < 2 {
-			return invalidf("choice criteria must contain at least two members")
+		if len(options) == 0 || len(options) > 255 {
+			return invalidf("choice criteria must contain between 1 and 255 members")
+		}
+		for _, option := range options {
+			if !systemOneValueKind(option, true) {
+				return invalidf("choice criteria values must be strings, objects, arrays or null")
+			}
 		}
 	case systemOneScore:
 		if !hasCriteria || firstByte(criteria) != '[' {
 			return invalidf("score question requires array criteria")
 		}
+		if _, err := decodeArrayCount(criteria, 10, "score criteria"); err != nil {
+			return err
+		}
+	case systemOneNoul:
+		if hasCriteria && firstByte(criteria) != '{' {
+			return invalidf("noul criteria must be an object")
+		}
 	}
 	return nil
+}
+
+// systemOneValueKind reports whether raw is one of the open JSON value kinds the
+// System One request schema accepts for a field. The structural scan has already
+// proven the document is strict JSON, so its first token identifies the kind.
+func systemOneValueKind(raw json.RawMessage, allowNull bool) bool {
+	switch firstByte(raw) {
+	case '"', '{', '[':
+		return true
+	case 'n':
+		return allowNull && isNull(raw)
+	default:
+		return false
+	}
 }
 
 // ValidateSystemOneResponse strictly validates the answers of one complete

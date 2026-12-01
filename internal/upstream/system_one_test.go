@@ -112,6 +112,22 @@ func TestSystemOneTargetRawAssembly(t *testing.T) {
 		}
 	})
 
+	t.Run("string_state_and_single_choice", func(t *testing.T) {
+		raw := json.RawMessage(`{"model":"route","state":"plain text","questions":{` +
+			`"kind":{"type":"choice","instructions":{"task":"Pick one."},"criteria":{"a":"only"}}}}`)
+		out, err := AssembleSystemOneBody(configured.Route{API: "system-one", UpstreamModel: "wire"}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		top := systemOneTop(t, out)
+		if string(top["state"]) != `"plain text"` {
+			t.Fatalf("string state = %s", top["state"])
+		}
+		if !bytes.Contains(out, []byte(`"criteria":{"a":"only"}`)) {
+			t.Fatalf("single choice was rewritten: %s", out)
+		}
+	})
+
 	t.Run("empty_state_nested_criteria", func(t *testing.T) {
 		raw := json.RawMessage(`{"model":"route","state":{},"questions":{"q":{"type":"noul","criteria":{"nested":{"value":123456789012345678901234567890}}}}}`)
 		out, err := AssembleSystemOneBody(configured.Route{API: "system-one", UpstreamModel: "wire"}, raw)
@@ -207,15 +223,14 @@ func TestSystemOneTargetRawAssembly(t *testing.T) {
 
 	t.Run("rejects_invalid_profile", func(t *testing.T) {
 		for name, raw := range map[string]string{
-			"malformed":          `{`,
-			"non_object":         `[]`,
-			"duplicate_top_key":  `{"model":"route","model":"route","state":{},"questions":{"q":{"type":"noul"}}}`,
-			"missing_state":      `{"model":"route","questions":{"q":{"type":"noul"}}}`,
-			"null_state":         `{"model":"route","state":null,"questions":{"q":{"type":"noul"}}}`,
-			"empty_questions":    `{"model":"route","state":{},"questions":{}}`,
-			"unknown_type":       `{"model":"route","state":{},"questions":{"q":{"type":"ranking"}}}`,
-			"unknown_question":   `{"model":"route","state":{},"questions":{"q":{"type":"noul","extra":true}}}`,
-			"choice_single_item": `{"model":"route","state":{},"questions":{"q":{"type":"choice","criteria":{"a":"only"}}}}`,
+			"malformed":         `{`,
+			"non_object":        `[]`,
+			"duplicate_top_key": `{"model":"route","model":"route","state":{},"questions":{"q":{"type":"noul"}}}`,
+			"missing_state":     `{"model":"route","questions":{"q":{"type":"noul"}}}`,
+			"null_state":        `{"model":"route","state":null,"questions":{"q":{"type":"noul"}}}`,
+			"empty_questions":   `{"model":"route","state":{},"questions":{}}`,
+			"unknown_type":      `{"model":"route","state":{},"questions":{"q":{"type":"ranking"}}}`,
+			"unknown_question":  `{"model":"route","state":{},"questions":{"q":{"type":"noul","extra":true}}}`,
 		} {
 			t.Run(name, func(t *testing.T) {
 				out, err := AssembleSystemOneBody(configured.Route{API: "system-one", UpstreamModel: "wire"}, json.RawMessage(raw))
