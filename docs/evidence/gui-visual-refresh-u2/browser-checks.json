@@ -1,0 +1,104 @@
+{
+  "url": "http://127.0.0.1:14210/tests/workspace-preview.html",
+  "browser": "Chrome 156.0.8078.48",
+  "playwright": "1.58.1 (existing cached runtime)",
+  "fixtureOnly": true,
+  "screenshots": [
+    "routes-light-1280.png",
+    "live-light-1280.png",
+    "usage-light-1280.png",
+    "providers-light-1280.png",
+    "routes-light-760.png",
+    "live-light-760.png",
+    "usage-light-760.png",
+    "providers-light-760.png",
+    "routes-dark-1280.png",
+    "live-dark-1280.png",
+    "usage-dark-1280.png",
+    "providers-dark-1280.png",
+    "routes-dark-760.png",
+    "live-dark-760.png",
+    "usage-dark-760.png",
+    "providers-dark-760.png",
+    "providers-system-light-1280.png",
+    "providers-system-dark-1280.png",
+    "live-system-dark-640.png",
+    "core-warning-system-dark-1280.png"
+  ],
+  "measurements": [
+    {
+      "appearance": "light",
+      "ink": "rgb(79, 70, 229)",
+      "panel": "rgb(255, 255, 255)",
+      "primary": {
+        "color": "rgb(255, 255, 255)",
+        "background": "rgb(79, 70, 229)"
+      },
+      "bodyContrast": 6.287528596095884,
+      "buttonContrast": 6.287528596095884
+    },
+    {
+      "appearance": "dark",
+      "ink": "rgb(171, 166, 243)",
+      "panel": "rgb(36, 36, 36)",
+      "primary": {
+        "color": "rgb(20, 20, 24)",
+        "background": "rgb(171, 166, 243)"
+      },
+      "bodyContrast": 7.007696382012107,
+      "buttonContrast": 8.294239153869885
+    },
+    {
+      "appearance": "system-light",
+      "ink": "rgb(79, 70, 229)",
+      "panel": "rgb(255, 255, 255)",
+      "primary": {
+        "color": "rgb(255, 255, 255)",
+        "background": "rgb(79, 70, 229)"
+      },
+      "bodyContrast": 6.287528596095884,
+      "buttonContrast": 6.287528596095884
+    },
+    {
+      "appearance": "system-dark",
+      "ink": "rgb(171, 166, 243)",
+      "panel": "rgb(36, 36, 36)",
+      "primary": {
+        "color": "rgb(20, 20, 24)",
+        "background": "rgb(171, 166, 243)"
+      },
+      "bodyContrast": 7.007696382012107,
+      "buttonContrast": 8.294239153869885
+    }
+  ],
+  "checks": {
+    "pageIdentity": true,
+    "meaningfulContent": true,
+    "noOverlay": true,
+    "noConsoleErrors": true,
+    "noRemoteRequests": true,
+    "noHorizontalOverflow": true,
+    "allLocalImagesLoaded": true,
+    "explicitAndSystemAppearance": true,
+    "monochromeOnlyInversion": true,
+    "requestFilterAndKeyboardDetails": true,
+    "iconOnlySidebar": true,
+    "readableRequestColumns": true,
+    "singleAccentTabs": true,
+    "bannerCoreFocus": true,
+    "editingInert": true,
+    "noWindowErrors": false
+  },
+  "errors": [],
+  "outside": [],
+  "windowErrorAudit": {
+    "status": "existing_baseline_warning_reproduced",
+    "message": "ResizeObserver loop completed with undelivered notifications.",
+    "comparison": "resize-observer-baseline.json",
+    "current_reproduced_count": 4,
+    "baseline_reproduced_count": 4,
+    "baseline_sha": "20ea514c6fef414a38afef0eda7ba871fc46d18e",
+    "observer_source_unchanged": true
+  },
+  "result": "passed_with_existing_resize_observer_warning"
+}

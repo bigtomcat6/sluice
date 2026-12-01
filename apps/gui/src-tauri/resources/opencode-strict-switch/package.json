@@ -1,0 +1,10 @@
+{
+  "name": "modelrouter-strict-switch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in ModelRouter strict API per-turn selection for OpenCode V2",
+  "exports": {
+    ".": "./index.js"
+  }
+}

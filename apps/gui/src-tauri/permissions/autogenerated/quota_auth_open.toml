@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quota-auth-open"
+description = "Enables the quota_auth_open command without any pre-configured scope."
+commands.allow = ["quota_auth_open"]
+
+[[permission]]
+identifier = "deny-quota-auth-open"
+description = "Denies the quota_auth_open command without any pre-configured scope."
+commands.deny = ["quota_auth_open"]

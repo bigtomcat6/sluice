@@ -1,0 +1,400 @@
+{
+  "schema_version": 3,
+  "probe": "opencode_local_synthetic_upstream",
+  "status": "PASS",
+  "evidence_level": "local_real_opencode",
+  "opencode_version": "1.18.31",
+  "observed_on": "2026-09-21",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "os_version": "26.3.1"
+  },
+  "isolation": {
+    "xdg_dirs_isolated": true,
+    "credential_source": "synthetic_probe_credential",
+    "upstream": "local_synthetic_http_probe",
+    "paid_upstream_called": false,
+    "real_auth_file_read": false
+  },
+  "sanitization": {
+    "version": 1,
+    "rules": [
+      "header_names_only",
+      "structural_body_counts",
+      "no_prompt_text",
+      "no_session_values",
+      "no_credentials",
+      "no_tool_arguments"
+    ]
+  },
+  "runs": [
+    {
+      "run": "built_in_provider",
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "command": {
+        "binary": "opencode",
+        "subcommand": "run",
+        "model_ref": "opencode-go/deepseek-v4.1-flash",
+        "format": "json",
+        "thinking": false
+      },
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-opencode-client",
+              "x-opencode-project",
+              "x-opencode-request",
+              "x-opencode-session"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-opencode-session"
+            ],
+            "session_headers_equal": null,
+            "body": {
+              "model": "deepseek-v4.1-flash",
+              "stream": true,
+              "message_count": 3,
+              "tool_count": 0,
+              "tool_choice": null,
+              "reasoning_effort": "low",
+              "temperature": 0.5,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-opencode-client",
+              "x-opencode-project",
+              "x-opencode-request",
+              "x-opencode-session"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-opencode-session"
+            ],
+            "session_headers_equal": null,
+            "body": {
+              "model": "deepseek-v4.1-flash",
+              "stream": true,
+              "message_count": 2,
+              "tool_count": 11,
+              "tool_choice": "auto",
+              "reasoning_effort": null,
+              "temperature": null,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        }
+      ],
+      "client_outcome": {
+        "exit_code": 0,
+        "event_counts": {
+          "step-start": 1,
+          "text": 1,
+          "step-finish": 1
+        },
+        "reasoning_part_present": false,
+        "content_part_present": true,
+        "reasoning_text_equals_content": false,
+        "reasoning_merged_into_content": false
+      }
+    },
+    {
+      "run": "custom_provider",
+      "provider": "local-router",
+      "model": "deepseek-auto",
+      "command": {
+        "binary": "opencode",
+        "subcommand": "run",
+        "model_ref": "local-router/deepseek-auto",
+        "format": "json",
+        "thinking": false
+      },
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-session-affinity",
+              "x-session-id"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-session-affinity",
+              "x-session-id"
+            ],
+            "session_headers_equal": true,
+            "body": {
+              "model": "deepseek-auto",
+              "stream": true,
+              "message_count": 3,
+              "tool_count": 0,
+              "tool_choice": null,
+              "reasoning_effort": null,
+              "temperature": null,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-session-affinity",
+              "x-session-id"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-session-affinity",
+              "x-session-id"
+            ],
+            "session_headers_equal": true,
+            "body": {
+              "model": "deepseek-auto",
+              "stream": true,
+              "message_count": 2,
+              "tool_count": 10,
+              "tool_choice": "auto",
+              "reasoning_effort": null,
+              "temperature": null,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        }
+      ],
+      "client_outcome": {
+        "exit_code": 0,
+        "event_counts": {
+          "step-start": 1,
+          "text": 1,
+          "step-finish": 1
+        },
+        "reasoning_part_present": false,
+        "content_part_present": true,
+        "reasoning_text_equals_content": false,
+        "reasoning_merged_into_content": false
+      }
+    },
+    {
+      "run": "built_in_provider_thinking",
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "command": {
+        "binary": "opencode",
+        "subcommand": "run",
+        "model_ref": "opencode-go/deepseek-v4.1-flash",
+        "format": "json",
+        "thinking": true
+      },
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-opencode-client",
+              "x-opencode-project",
+              "x-opencode-request",
+              "x-opencode-session"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-opencode-session"
+            ],
+            "session_headers_equal": null,
+            "body": {
+              "model": "deepseek-v4.1-flash",
+              "stream": true,
+              "message_count": 3,
+              "tool_count": 0,
+              "tool_choice": null,
+              "reasoning_effort": "low",
+              "temperature": 0.5,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "header_names": [
+              "accept",
+              "accept-encoding",
+              "authorization",
+              "connection",
+              "content-length",
+              "content-type",
+              "host",
+              "user-agent",
+              "x-opencode-client",
+              "x-opencode-project",
+              "x-opencode-request",
+              "x-opencode-session"
+            ],
+            "sensitive_headers_present": [
+              "authorization"
+            ],
+            "session_headers_present": [
+              "x-opencode-session"
+            ],
+            "session_headers_equal": null,
+            "body": {
+              "model": "deepseek-v4.1-flash",
+              "stream": true,
+              "message_count": 2,
+              "tool_count": 11,
+              "tool_choice": "auto",
+              "reasoning_effort": null,
+              "temperature": null,
+              "max_tokens": 32000,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          },
+          "response": {
+            "http_status": 200,
+            "content_type": "text/event-stream",
+            "streamed": true,
+            "sse_event_count": 3,
+            "done_sent": true
+          }
+        }
+      ],
+      "client_outcome": {
+        "exit_code": 0,
+        "event_counts": {
+          "step-start": 1,
+          "reasoning": 1,
+          "text": 1,
+          "step-finish": 1
+        },
+        "reasoning_part_present": true,
+        "content_part_present": true,
+        "reasoning_text_equals_content": false,
+        "reasoning_merged_into_content": false
+      }
+    }
+  ],
+  "finding_ids": [
+    "builtin_single_session_header",
+    "custom_session_header_pair",
+    "auxiliary_title_request",
+    "stream_default_with_tools",
+    "reasoning_part_separate_from_content",
+    "upstream_wire_not_run"
+  ]
+}

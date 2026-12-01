@@ -1,0 +1,781 @@
+{
+  "server_epoch": "epoch-a",
+  "query_identity": "4b4ce439da38f25f8c945e0288a9d38f0869b320baaa6f1122f9965ed9aacff2",
+  "resolved_from": "2026-10-30T00:00:00Z",
+  "resolved_to": "2026-10-30T12:00:00Z",
+  "timezone": "UTC",
+  "read_started": "2026-10-30T12:00:00Z",
+  "read_finished": "2026-10-30T12:00:00Z",
+  "resolved_query": {
+    "time": {
+      "kind": "custom",
+      "timezone": "UTC",
+      "from": "2026-10-30T00:00:00Z",
+      "to": "2026-10-30T12:00:00Z"
+    },
+    "endpoint": {
+      "mode": "all"
+    },
+    "provider": {
+      "mode": "all"
+    },
+    "model": {
+      "mode": "all"
+    },
+    "bucket": "hour",
+    "sort": "tokens"
+  },
+  "coverage": {
+    "detail_retention_hours": 72,
+    "terminal_cap": null,
+    "history_retention_days": 1000,
+    "live": true,
+    "completeness": "unknown",
+    "evidence": "utc_72h_detail_plus_1000d_facts",
+    "detail_from_ms": 1793102400000,
+    "detail_to_ms": 1793361600000
+  },
+  "metrics": {
+    "logical_requests": {
+      "value": 1,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "completed": {
+      "value": 1,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "failed": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "cancelled": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "interrupted": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "inflight": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "retry_succeeded": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "retry_unknown": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "dispatch_confirmed": {
+      "value": 1,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "dispatch_false": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "dispatch_unknown": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "dispatch_coverage": {
+      "value": 1,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "attempt_failed": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "attempt_cancelled": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "attempt_interrupted": {
+      "value": 0,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "input": {
+      "value": 20,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "output": {
+      "value": 8,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "cached": {
+      "value": 5,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "known_tokens": {
+      "value": 28,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "input_output_coverage": {
+      "value": 1,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "cache_rate": {
+      "value": 0.25,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "logical_elapsed": {
+      "value": 800,
+      "known_samples": 1,
+      "candidate_samples": 1,
+      "unknown_samples": 0,
+      "availability": "available"
+    },
+    "attempt_ttft": {
+      "value": null,
+      "known_samples": 0,
+      "candidate_samples": 1,
+      "unknown_samples": 1,
+      "availability": "unknown"
+    },
+    "throughput": {
+      "value": null,
+      "known_samples": 0,
+      "candidate_samples": 1,
+      "unknown_samples": 1,
+      "availability": "unknown"
+    },
+    "answer_throughput": {
+      "value": null,
+      "known_samples": 0,
+      "candidate_samples": 1,
+      "unknown_samples": 1,
+      "availability": "unknown"
+    }
+  },
+  "series": [
+    {
+      "bucket": {
+        "from_ms": 1793318400000,
+        "to_ms": 1793322000000,
+        "label": "2026-10-30T00:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793322000000,
+        "to_ms": 1793325600000,
+        "label": "2026-10-30T01:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793325600000,
+        "to_ms": 1793329200000,
+        "label": "2026-10-30T02:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793329200000,
+        "to_ms": 1793332800000,
+        "label": "2026-10-30T03:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793332800000,
+        "to_ms": 1793336400000,
+        "label": "2026-10-30T04:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793336400000,
+        "to_ms": 1793340000000,
+        "label": "2026-10-30T05:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793340000000,
+        "to_ms": 1793343600000,
+        "label": "2026-10-30T06:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793343600000,
+        "to_ms": 1793347200000,
+        "label": "2026-10-30T07:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793347200000,
+        "to_ms": 1793350800000,
+        "label": "2026-10-30T08:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793350800000,
+        "to_ms": 1793354400000,
+        "label": "2026-10-30T09:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793354400000,
+        "to_ms": 1793358000000,
+        "label": "2026-10-30T10:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 0,
+        "dispatch_confirmed": 0,
+        "dispatch_unknown": 0,
+        "counts_availability": "empty",
+        "input": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "output": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        },
+        "known_tokens": {
+          "value": 0,
+          "known_samples": 0,
+          "candidate_samples": 0,
+          "unknown_samples": 0,
+          "availability": "empty"
+        }
+      },
+      "approx": false
+    },
+    {
+      "bucket": {
+        "from_ms": 1793358000000,
+        "to_ms": 1793361600000,
+        "label": "2026-10-30T11:00:00Z"
+      },
+      "metrics": {
+        "logical_requests": 1,
+        "dispatch_confirmed": 1,
+        "dispatch_unknown": 0,
+        "counts_availability": "available",
+        "input": {
+          "value": 20,
+          "known_samples": 1,
+          "candidate_samples": 1,
+          "unknown_samples": 0,
+          "availability": "available"
+        },
+        "output": {
+          "value": 8,
+          "known_samples": 1,
+          "candidate_samples": 1,
+          "unknown_samples": 0,
+          "availability": "available"
+        },
+        "known_tokens": {
+          "value": 28,
+          "known_samples": 1,
+          "candidate_samples": 1,
+          "unknown_samples": 0,
+          "availability": "available"
+        }
+      },
+      "approx": false
+    }
+  ],
+  "providers": {
+    "items": [
+      {
+        "selector": {
+          "mode": "key",
+          "key": "a"
+        },
+        "metrics": {
+          "logical_requests": 1,
+          "dispatch_confirmed": 1,
+          "dispatch_false": 0,
+          "dispatch_unknown": 0,
+          "counts_availability": "available",
+          "input": {
+            "value": 20,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "output": {
+            "value": 8,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "cached": {
+            "value": 5,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "known_tokens": {
+            "value": 28,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          }
+        }
+      }
+    ],
+    "availability": "available"
+  },
+  "models": {
+    "items": [
+      {
+        "selector": {
+          "mode": "key",
+          "key": "m"
+        },
+        "metrics": {
+          "logical_requests": 1,
+          "dispatch_confirmed": 1,
+          "dispatch_false": 0,
+          "dispatch_unknown": 0,
+          "counts_availability": "available",
+          "input": {
+            "value": 20,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "output": {
+            "value": 8,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "cached": {
+            "value": 5,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "known_tokens": {
+            "value": 28,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          }
+        }
+      }
+    ],
+    "availability": "available"
+  },
+  "endpoints": {
+    "items": [
+      {
+        "selector": {
+          "mode": "key",
+          "key": "build"
+        },
+        "metrics": {
+          "logical_requests": 1,
+          "dispatch_confirmed": 1,
+          "dispatch_false": 0,
+          "dispatch_unknown": 0,
+          "counts_availability": "available",
+          "input": {
+            "value": 20,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "output": {
+            "value": 8,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "cached": {
+            "value": 5,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          },
+          "known_tokens": {
+            "value": 28,
+            "known_samples": 1,
+            "candidate_samples": 1,
+            "unknown_samples": 0,
+            "availability": "available"
+          }
+        }
+      }
+    ],
+    "availability": "available"
+  },
+  "approx": false,
+  "cache": {
+    "timezone": "UTC",
+    "stats_version": 1,
+    "data_version": "20acfae5c817bd6119df44ed62c3c73f9de43726ba1b23566a7a1d527389b659"
+  }
+}

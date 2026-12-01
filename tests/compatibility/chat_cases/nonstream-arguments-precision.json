@@ -1,0 +1,36 @@
+{
+  "id": "nonstream-arguments-precision",
+  "category": "supported_preserved",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic precision fixture"}],
+    "synthetic_integer": 9007199254740993
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "application/json"
+  },
+  "chunks": [
+    "{\"id\":\"compat-1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"path\\\":\\\"合成.txt\\\",\\\"escaped_unicode\\\":\\\"\\\\u5408\\\\u6210\\\",\\\"exact\\\":9007199254740993,\\\"escaped\\\":\\\"line\\\\nquote\\\\\\\"slash\\\\\\\\\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":1}}}"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "completed",
+    "commit_state": "yes",
+    "ordered_semantic_events": [
+      "role:assistant",
+      "tool_call",
+      "finish:tool_calls",
+      "usage"
+    ],
+    "preserved_fields": {
+      "upstream_request.synthetic_integer": "9007199254740993",
+      "upstream_request.messages[0].content": "\"synthetic precision fixture\"",
+      "downstream.choices[0].message.tool_calls[0].function.arguments": "\"{\\\"path\\\":\\\"合成.txt\\\",\\\"escaped_unicode\\\":\\\"\\\\u5408\\\\u6210\\\",\\\"exact\\\":9007199254740993,\\\"escaped\\\":\\\"line\\\\nquote\\\\\\\"slash\\\\\\\\\\\"}\"",
+      "downstream_arguments": "{\"path\":\"合成.txt\",\"escaped_unicode\":\"\\u5408\\u6210\",\"exact\":9007199254740993,\"escaped\":\"line\\nquote\\\"slash\\\\\"}"
+    },
+    "usage_state": "complete",
+    "error_code": ""
+  }
+}

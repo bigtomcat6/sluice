@@ -1,0 +1,32 @@
+{
+  "id": "conflicting-id-after-prefix",
+  "category": "failed_after_commit",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic conflicting committed identity fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-b\",\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "failed",
+    "commit_state": "yes",
+    "ordered_semantic_events": ["role:assistant", "tool_call"],
+    "preserved_fields": {
+      "downstream_event_0.raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+      "downstream_arguments": "{\"a\":",
+      "downstream_arguments_by_index[0]": "{\"a\":"
+    },
+    "usage_state": "missing",
+    "error_code": "upstream_protocol_mismatch"
+  }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-gui-quit"
+description = "Enables the gui_quit command without any pre-configured scope."
+commands.allow = ["gui_quit"]
+
+[[permission]]
+identifier = "deny-gui-quit"
+description = "Denies the gui_quit command without any pre-configured scope."
+commands.deny = ["gui_quit"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-enable"
+description = "Enables the managed_enable command without any pre-configured scope."
+commands.allow = ["managed_enable"]
+
+[[permission]]
+identifier = "deny-managed-enable"
+description = "Denies the managed_enable command without any pre-configured scope."
+commands.deny = ["managed_enable"]

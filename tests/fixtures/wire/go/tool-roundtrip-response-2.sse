@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-synth-go-5","object":"chat.completion.chunk","created":1758384000,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"5"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-go-5","object":"chat.completion.chunk","created":1758384000,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

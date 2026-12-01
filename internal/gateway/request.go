@@ -1,0 +1,382 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"unicode/utf8"
+
+	"sluice/internal/config"
+	"sluice/internal/configured"
+	"sluice/internal/jsonstrict"
+	"sluice/internal/protocol"
+	"sluice/internal/requestbudget"
+	"sluice/internal/upstream"
+)
+
+// ValidateRequest checks the local structural boundary, not provider policy.
+// Other top-level values remain raw until the selected configuration overlays
+// them. In particular, output limits and usage flags are checked afterwards.
+func ValidateRequest(raw []byte) (ValidatedRequest, error) {
+	limits := requestbudget.Limits{HardCap: config.MaxRequestBodyBytes}
+	if err := reserveInput(limits, raw); err != nil {
+		return ValidatedRequest{}, err
+	}
+	return validateChatRequest(raw, limits)
+}
+
+// ValidateRequestWithin is ValidateRequest for a request that already carries a
+// shared byte reservation from the HTTP edge.
+func ValidateRequestWithin(raw []byte, limits requestbudget.Limits) (ValidatedRequest, error) {
+	if err := reserveInput(limits, raw); err != nil {
+		return ValidatedRequest{}, err
+	}
+	return validateChatRequest(raw, limits)
+}
+
+func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequest, error) {
+	if limits.HardCap <= 0 {
+		limits.HardCap = config.MaxRequestBodyBytes
+	}
+	if !utf8.Valid(raw) {
+		return ValidatedRequest{}, errf(CodeInvalidJSON, "body is not valid UTF-8 JSON")
+	}
+	if err := jsonstrict.CheckNoDuplicateKeys(raw); err != nil {
+		code := CodeInvalidJSON
+		if errors.Is(err, jsonstrict.ErrDuplicateKey) {
+			code = CodeDuplicateField
+		} else if errors.Is(err, jsonstrict.ErrTooDeep) {
+			code = CodeDepthExceeded
+		}
+		return ValidatedRequest{}, errf(code, "body fails strict JSON validation")
+	}
+	// A tool message's image is moved, not dropped, into one user message
+	// after the complete tool-result batch. Chat's own tool slot is text-only,
+	// but several clients return a tool image that a vision model should see.
+	// The original turn kind is preserved: the synthesized trailing user message
+	// describes the tool result, so it does not make the request a new turn.
+	normalized, appended, err := protocol.NormalizeChatToolImagesWithin(raw, limits.HardCapLimit())
+	if err != nil {
+		return ValidatedRequest{}, gatewayMediaError(err)
+	}
+	if len(normalized) != len(raw) {
+		if err := reserveInput(limits, normalized); err != nil {
+			return ValidatedRequest{}, err
+		}
+	}
+	top, err := decodeTopLevel(normalized)
+	if err != nil {
+		return ValidatedRequest{}, configuredError(err)
+	}
+	for _, key := range []string{"provider", "models", "route", "transforms", "plugins", "base_url", "api_key"} {
+		if _, exists := top[key]; exists {
+			return ValidatedRequest{}, &Error{Code: CodeUnsupportedParam, Detail: "routing override is not allowed", reason: reasonRoutingOverride}
+		}
+	}
+	model, err := requiredString(top, "model")
+	if err != nil {
+		return ValidatedRequest{}, configuredError(err)
+	}
+	if model == "" {
+		return ValidatedRequest{}, errf(CodeInvalidRequest, "model must be a nonempty string")
+	}
+	stream, err := optionalBool(top, "stream")
+	if err != nil {
+		return ValidatedRequest{}, configuredError(err)
+	}
+	if err := singleChoice(top); err != nil {
+		return ValidatedRequest{}, err
+	}
+	if err := validateMessages(top["messages"]); err != nil {
+		return ValidatedRequest{}, configuredError(err)
+	}
+	// The shared inspector owns the exact Chat media slots and wire source
+	// forms, including data URL unwrapping. It cannot be bypassed by a raw
+	// content part that the text whitelist alone would accept.
+	if _, err := protocol.InspectRequestMediaWithin(protocol.OpenAIChat, normalized, limits.HardCap); err != nil {
+		return ValidatedRequest{}, gatewayMediaError(err)
+	}
+	if err := validateTools(top); err != nil {
+		return ValidatedRequest{}, configuredError(err)
+	}
+	var messages []json.RawMessage
+	_ = json.Unmarshal(top["messages"], &messages)
+	var role string
+	_ = decodeStructuralFields(messages[len(messages)-1], map[string]any{"role": &role})
+	turn := "continuation"
+	// A synthesized trailing user message belongs to the tool-result batch it
+	// describes. The admitted turn stays whatever the original final role said,
+	// exactly as if no relocation had happened.
+	if !appended && (role == "user" || role == "system") {
+		turn = "new_turn"
+	}
+	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits}, nil
+}
+
+// SelectedRequest is one effective target body together with the thinking send
+// requirement frozen by the same assembly. The requirement must travel with the
+// body: relay and response handling must never re-infer it from the wire body.
+// ThinkingSendUnset means the target's default-on behavior is unknown, which is
+// distinct from a determined ThinkingSendNotRequired.
+type SelectedRequest struct {
+	Body     json.RawMessage
+	Thinking upstream.ThinkingSendRequirement
+}
+
+// ValidateSelectedRequest returns the effective, owned frozen body. It consumes
+// the selected model limit; it does not look up credentials or persist anything.
+func ValidateSelectedRequest(req ValidatedRequest, route configured.Route) (json.RawMessage, error) {
+	selected, err := ValidateSelectedRequestResult(req, route)
+	return selected.Body, err
+}
+
+// ValidateSelectedRequestResult is ValidateSelectedRequest with the thinking
+// requirement frozen while the target body was built. It is the internal
+// companion a caller that must observe thinking uses instead of the byte-only
+// wrapper.
+func ValidateSelectedRequestResult(req ValidatedRequest, route configured.Route) (SelectedRequest, error) {
+	return validateSelectedWithin(req, route, true, nil)
+}
+
+// ValidateSelectedRequestPolicy checks client/endpoint policy without borrowing
+// a possibly unavailable account's template, precision, reasoning or limits.
+// The actual account's full assembly remains mandatory after route determination.
+//
+// The policy route keeps the selected target's exact wire identity and resolved
+// thinking level. Replacing them with the client's public model and an implied
+// follow made this probe reinterpret an already-overridden client control
+// against a target that the actual send never uses. Account-scoped template,
+// precision and limit values stay excluded.
+func ValidateSelectedRequestPolicy(req ValidatedRequest, route configured.Route) error {
+	policy := configured.Route{
+		ModelID:       route.ModelID,
+		UpstreamModel: route.UpstreamModel,
+		API:           route.API,
+		BaseURL:       route.BaseURL,
+		Thinking:      route.Thinking,
+		ThinkingStyle: route.ThinkingStyle,
+		EndpointBody:  route.EndpointBody,
+	}
+	if policy.UpstreamModel == "" {
+		// A structural/policy-only route may not carry a wire model, while the
+		// assemblies require one. The client model keeps that probe usable.
+		policy.UpstreamModel = req.Model
+	}
+	_, err := validateSelectedWithin(req, policy, false, nil)
+	return err
+}
+
+// ValidateSelectedMedia checks only the selected target's media representation.
+func ValidateSelectedMedia(req ValidatedRequest, route configured.Route) error {
+	if d, ok := protocol.Lookup(sourceProtocol(req)); !ok || d.Family != protocol.FamilyConversation {
+		return nil
+	}
+	body, err := assembleCandidateSource(req, route)
+	if err != nil {
+		return err
+	}
+	return validateMediaTarget(req, route, body)
+}
+
+func validateMediaTarget(req ValidatedRequest, route configured.Route, body json.RawMessage) error {
+	source := sourceProtocol(req)
+	target, ok := configured.ProtocolForAPI(route.API)
+	if route.API == "" {
+		target, ok = protocol.OpenAIChat, true
+	}
+	if !ok {
+		return errf(CodeInvalidRequest, "the selected target is not supported")
+	}
+	limits := req.bodyLimits()
+	if err := limits.ReserveConservative(requestbudget.ConversionBound(int64(len(body)))); err != nil {
+		return sizeRefusal(err)
+	}
+	if err := protocol.ValidateMediaTargetWithin(source, target, body, limits.HardCapLimit()); err != nil {
+		return selectedProtocolError(err)
+	}
+	return nil
+}
+
+// validateSelectedWithin reserves the conservative peak envelope of the
+// candidate the selection will build, then runs the ordinary validation. A
+// body whose envelope the budget cannot hold is refused before a codec
+// allocates its output; the measured result is checked again afterwards.
+func validateSelectedWithin(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
+	limits := req.bodyLimits()
+	if err := limits.ReserveConservative(assemblyEnvelope(req, route)); err != nil {
+		return SelectedRequest{}, sizeRefusal(err)
+	}
+	return validateSelectedRequest(req, route, checkOutputBound, output)
+}
+
+// assemblyEnvelope is the conservative peak bound for one selected candidate.
+// A cross-protocol selection decodes, re-encodes and then overlays, so it needs
+// the wider conversion envelope; a Chat-to-Chat selection only assembles the
+// raw body with overlays and target policy.
+func assemblyEnvelope(req ValidatedRequest, route configured.Route) int64 {
+	overlay := RouteOverlayBytes(route)
+	source := req.Protocol
+	if source == "" {
+		source = protocol.OpenAIChat
+	}
+	if source == protocol.OpenAIChat && (route.API == "" || route.API == "openai-compatible") {
+		return requestbudget.AssemblyBound(int64(len(req.Body)), overlay)
+	}
+	return requestbudget.ConversionBound(int64(len(req.Body)) + overlay)
+}
+
+// RouteOverlayBytes is the raw byte size of the configured body values one
+// route may place into the selected request. It sizes the conservative
+// envelope a caller reserves before an assembly allocates.
+func RouteOverlayBytes(route configured.Route) int64 {
+	var n int64
+	for _, overlay := range []map[string]json.RawMessage{route.ProviderBody, route.ModelBody, route.EndpointBody} {
+		for key, value := range overlay {
+			n += int64(len(key) + len(value) + 4)
+		}
+	}
+	for _, value := range route.OpenRouterQuantizations {
+		n += int64(len(value) + 3)
+	}
+	return n
+}
+
+// validateSelectedRequest keeps Chat-to-Chat on the raw assembled body and
+// converts every other source/target pair through the audited protocol codecs,
+// using the stream mode already frozen on the validated request.
+func validateSelectedRequest(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
+	if checkOutputBound || output != nil {
+		if err := req.Carry.checkTarget(route); err != nil {
+			return SelectedRequest{}, err
+		}
+	}
+	source := req.Protocol
+	if source == "" {
+		source = protocol.OpenAIChat
+	}
+	if source == protocol.OpenAIChat && (route.API == "" || route.API == "openai-compatible") {
+		return validateSelectedChat(req, route, checkOutputBound, output)
+	}
+	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output)
+	if err == nil {
+		err = CheckRouteBodyCapabilitiesWithin(route, body, req.bodyLimits().HardCapLimit())
+	}
+	return SelectedRequest{Body: body, Thinking: requirement}, err
+}
+
+func validateSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
+	body, requirement, err := upstream.AssembleBodyWithThinkingRequirementWithin(route, req.Body, req.bodyLimits().HardCapLimit())
+	return finishSelectedChat(req, route, checkOutputBound, output, body, requirement, err)
+}
+
+func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, body json.RawMessage, requirement upstream.ThinkingSendRequirement, err error) (SelectedRequest, error) {
+	if err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return SelectedRequest{}, refusal
+		}
+		var thinking *upstream.ThinkingUnsupportedError
+		if errors.As(err, &thinking) {
+			// Only this typed refusal may let routing try another frozen
+			// candidate. Its safe target/field metadata is preserved for the
+			// terminal message.
+			return SelectedRequest{}, thinking
+		}
+		if ue, ok := err.(*upstream.Error); ok && ue.Code == upstream.CodeReasoningFieldCollision {
+			return SelectedRequest{}, &Error{Code: CodeInvalidRequest, Detail: "selected request could not be assembled", reason: reasonReasoningCollision}
+		}
+		return SelectedRequest{}, errf(CodeInvalidRequest, "selected request could not be assembled")
+	}
+	if err := checkSelectedSource(req, route, protocol.OpenAIChat, body, output != nil); err != nil {
+		return SelectedRequest{}, err
+	}
+	top, err := decodeTopLevel(body)
+	if err != nil {
+		return SelectedRequest{}, configuredError(err)
+	}
+	if err := singleChoice(top); err != nil {
+		return SelectedRequest{}, err
+	}
+	if output != nil {
+		official := upstream.IsOfficialTarget(route, protocol.OpenAIChat)
+		if err := setChatOutputBudget(top, *output, official); err != nil {
+			return SelectedRequest{}, err
+		}
+		body = encodeRawObject(top)
+	}
+	if _, a := top["max_tokens"]; a {
+		if _, b := top["max_completion_tokens"]; b {
+			return SelectedRequest{}, errf(CodeConflictingTokens, "output token limits conflict")
+		}
+	}
+	for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+		if raw, exists := top[key]; exists {
+			var value int64
+			if json.Unmarshal(raw, &value) != nil || value < 1 || checkOutputBound && value > route.Limit.Output {
+				return SelectedRequest{}, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
+			}
+		}
+	}
+	// AssembleBody already checked effective stream_options/include_usage without
+	// rejecting vendor options or looking back at the pre-overlay client value.
+	if err := auditSelectedBodyWithin(protocol.OpenAIChat, body, req.bodyLimits().HardCapLimit()); err != nil {
+		return SelectedRequest{}, err
+	}
+	return SelectedRequest{Body: body, Thinking: requirement}, nil
+}
+
+// auditSelectedBody re-applies the exact media whitelist and the ingress size
+// bound to the effective candidate body. Admission checked the client body;
+// this check stops a configured overlay from introducing media or media
+// positions that the target protocol never admitted.
+func auditSelectedBody(id protocol.ID, body json.RawMessage) error {
+	return auditSelectedBodyWithin(id, body, 0)
+}
+
+// auditSelectedBodyWithin is auditSelectedBody with the admitted decoded bound.
+// Zero keeps the production hard cap for a direct internal caller.
+func auditSelectedBodyWithin(id protocol.ID, body json.RawMessage, limit int64) error {
+	_, err := selectedMedia(id, body, limit)
+	return err
+}
+
+func selectedMedia(id protocol.ID, body json.RawMessage, limit int64) (protocol.MediaSummary, error) {
+	if limit <= 0 {
+		limit = config.MaxRequestBodyBytes
+	}
+	if int64(len(body)) > limit {
+		return protocol.MediaSummary{}, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
+	media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+	if err != nil {
+		if conversion, ok := err.(*protocol.Error); ok {
+			switch conversion.Code {
+			case protocol.CodeTooLarge:
+				return protocol.MediaSummary{}, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+			case protocol.CodeUnsupported, protocol.CodeInvalidBody:
+				return protocol.MediaSummary{}, errf(CodeUnsupportedContent, "the selected request carries unsupported media")
+			}
+		}
+		return protocol.MediaSummary{}, errf(CodeInvalidRequest, "the selected request carries invalid media")
+	}
+	return media, nil
+}
+
+func singleChoice(top map[string]json.RawMessage) error {
+	if raw, exists := top["n"]; exists && string(bytes.TrimSpace(raw)) != "1" {
+		return &Error{Code: CodeUnsupportedParam, Detail: "n must be omitted or 1", reason: reasonSingleChoice}
+	}
+	return nil
+}
+
+// configuredError preserves a helper's category without returning wire values
+// embedded in its diagnostic detail.
+func configuredError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return &Error{Code: e.Code, Detail: "configured request is not supported"}
+	}
+	return &Error{Code: CodeInvalidRequest, Detail: "configured request is invalid"}
+}

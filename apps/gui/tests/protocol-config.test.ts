@@ -1,0 +1,145 @@
+import { describe, expect, it } from "vitest";
+import { buildConfigPut, configIssues, decodeConfig, ConfigUpgradeRequiredError, PROTOCOLS, PROTOCOL_META, putConfig, type Protocol } from "../src/control/config-client";
+import type { FetchLike } from "../src/control/api/client";
+import { configFixture } from "./config-fixture";
+
+describe("protocol config version gate", () => {
+  it("requires router_version 6 even when there are no providers", () => {
+    const missing = configFixture() as unknown as Record<string, unknown>;
+    delete missing.router_version;
+    expect(() => decodeConfig(missing)).toThrow(ConfigUpgradeRequiredError);
+
+    const empty = configFixture();
+    empty.providers = [];
+    delete (empty as { router_version?: number }).router_version;
+    expect(() => decodeConfig(empty)).toThrow(ConfigUpgradeRequiredError);
+
+    const wrong = configFixture();
+    (wrong as { router_version: number }).router_version = 5;
+    expect(() => decodeConfig(wrong)).toThrow("配置数据无效");
+  });
+
+  it("treats a missing provider protocol as an old Core document, not as Chat", () => {
+    const raw = configFixture();
+    delete (raw.providers[1] as { protocol?: string }).protocol;
+    expect(() => decodeConfig(raw)).toThrow(ConfigUpgradeRequiredError);
+  });
+
+  it.each(["", "openai-compatible", "anthropic", "OpenAI-Chat", "gemini ", "systemone", "system_one", "System-One", "system-one "])("rejects unknown protocol %j without falling back to Chat", protocol => {
+    const raw = configFixture();
+    (raw.providers[1] as { protocol: string }).protocol = protocol;
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+  });
+
+  it("accepts system-one as a native non-stream decision protocol with reference-only examples", () => {
+    expect(PROTOCOL_META["system-one"]).toMatchObject({
+      label: "System One",
+      base: "https://api.typesafe.ai/v1",
+      path: "/systemone",
+      family: "decision",
+      streaming: false,
+    });
+    // The base is only an illustrative example: there is no model default and
+    // no writable snapshot api field in the configuration document.
+    expect(PROTOCOL_META["system-one"]).not.toHaveProperty("model");
+    const base = decodeConfig(configFixture());
+    const draft = structuredClone(base);
+    draft.providers[1]!.protocol = "system-one";
+    draft.providers[1]!.base_url = PROTOCOL_META["system-one"].base;
+    expect(configIssues(draft)).toEqual([]);
+    const put = buildConfigPut(base, draft);
+    expect(put).toMatchObject({ router_version: 6, base_revision: base.revision });
+    expect(put.providers[1]).toMatchObject({ protocol: "system-one", base_url: "https://api.typesafe.ai/v1" });
+    expect(put.providers[1]).not.toHaveProperty("api");
+    expect(JSON.stringify(put)).not.toMatch(/has_key|key_hint/);
+  });
+
+  it("rejects a writable api spelling even when the protocol is system-one", () => {
+    const raw = configFixture();
+    const provider = raw.providers[1] as Record<string, unknown>;
+    provider.protocol = "system-one";
+    provider.api = "system-one";
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+  });
+
+  it("roundtrips every canonical protocol and always writes router_version 6", () => {
+    const base = decodeConfig(configFixture());
+    base.providers[1].limits = { concurrency: 2 };
+    base.providers[1].models[0]!.limits = { rates: [{ unit: "requests", per: "minute", limit: 60 }] };
+    for (const protocol of PROTOCOLS) {
+      const draft = structuredClone(base);
+      draft.providers[1].protocol = protocol;
+      draft.providers[1].base_url = PROTOCOL_META[protocol].base;
+      expect(configIssues(draft)).toEqual([]);
+      const put = buildConfigPut(base, draft);
+      expect(put.router_version).toBe(6);
+      expect(put.providers[1].protocol).toBe(protocol);
+      expect(put.providers[1].limits).toEqual({ concurrency: 2 });
+      expect(put.providers[1].models[0]!.limits).toEqual({ rates: [{ unit: "requests", per: "minute", limit: 60 }] });
+      expect(put.providers[0].protocol).toBe("openai-chat");
+    }
+  });
+
+  it("always writes a keep union for saved providers and never includes saved key metadata", () => {
+    const base = decodeConfig(configFixture());
+    const put = buildConfigPut(base, base, { b: { type: "api", key: "PRIVATE_TRANSIENT" } });
+    expect(put.router_version).toBe(6);
+    expect(put.providers.map(provider => provider.protocol)).toEqual(["openai-chat", "openai-chat", "openai-chat"]);
+    expect(put.providers.map(provider => provider.auth)).toEqual([{ type: "keep" }, { type: "api", key: "PRIVATE_TRANSIENT" }, { type: "keep" }]);
+    expect(JSON.stringify(put)).not.toMatch(/has_key|key_hint/);
+    const empty = structuredClone(base);
+    empty.providers = []; empty.links = []; empty.models = [];
+    expect(buildConfigPut(empty, empty)).toMatchObject({ router_version: 6, providers: [] });
+  });
+
+  it("blocks Chat-only preset and thinking fields on other protocols without clearing the draft", () => {
+    const base = decodeConfig(configFixture());
+    const cases: [Protocol, (provider: Record<string, unknown>) => void, string][] = [
+      ["openai-responses", provider => { provider.preset = "openrouter"; }, "预设仅用于 OpenAI Chat"],
+      ["anthropic-messages", provider => { provider.thinking_style = "deepseek"; }, "thinking_style"],
+      ["gemini", provider => { provider.openrouter_quantizations = ["fp16"]; }, "OpenRouter quantizations"],
+      ["system-one", provider => { provider.preset = "openrouter"; }, "预设仅用于 OpenAI Chat"],
+      ["system-one", provider => { provider.thinking_style = "deepseek"; }, "thinking_style"],
+      ["system-one", provider => { provider.openrouter_quantizations = ["fp16"]; }, "OpenRouter quantizations"],
+    ];
+    for (const [protocol, mutate, reason] of cases) {
+      const draft = structuredClone(base) as unknown as { providers: Record<string, unknown>[] };
+      mutate(draft.providers[1]!);
+      draft.providers[1]!.protocol = protocol;
+      const before = structuredClone(draft.providers[1]);
+      expect(configIssues(draft as never).join(" ")).toContain(reason);
+      expect(() => buildConfigPut(base, draft as never)).toThrow();
+      expect(draft.providers[1]).toEqual(before);
+    }
+  });
+
+  it("does not optimistically save system-one when a router_version 6 Core rejects the new enum", async () => {
+    const base = decodeConfig(configFixture());
+    const draft = structuredClone(base);
+    draft.providers[1]!.protocol = "system-one";
+    draft.providers[1]!.base_url = PROTOCOL_META["system-one"].base;
+    const put = buildConfigPut(base, draft);
+    const frozen = structuredClone(draft);
+    for (const [status, body] of [
+      [400, '{"error":{"code":"config_invalid","path":"providers[1].protocol","message":"PRIVATE_KEY_ECHO"}}'],
+      [409, '{"error":{"code":"config_upgrade_required","message":"PRIVATE_KEY_ECHO"}}'],
+    ] as const) {
+      const sent: string[] = [];
+      const options = {
+        baseUrl: "http://fake",
+        token: "PRIVATE_CONTROL_TOKEN",
+        signal: new AbortController().signal,
+        fetch: async (_url: string, init: Parameters<FetchLike>[1]) => {
+          sent.push(init.body!);
+          return new Response(body, { status });
+        },
+      };
+      await expect(putConfig(options, put)).rejects.toMatchObject({ status });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toBe(JSON.stringify(put));
+      expect(sent[0]).not.toMatch(/has_key|key_hint|PRIVATE_CONTROL_TOKEN/);
+    }
+    // Rejection never mutates the local draft or substitutes a Chat fallback.
+    expect(draft).toEqual(frozen);
+  });
+});

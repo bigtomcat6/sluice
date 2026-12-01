@@ -1,0 +1,1109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>路由页改版示意</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<!-- 规格 2026-10-19-config-management-design.md「路由页改版」的示意页：假数据，只示意版式和交互，不是实现。 -->
+<style>
+/* 版式：每条路由一行流水线「路由 → 模型 → 目标」；编辑时框住正在改的区域，其余盖灰，框上方是待生效的修改和按钮。沿用 GUI 的系统字体、灰色和蓝色强调色。 */
+:root {
+  --bg: #f5f6f8; --card: #ffffff; --fg: #20242c; --muted: #646b78; --line: #dce0e6; --line-strong: #c3c8d1;
+  --soft: #eef1f5; --accent: #265cb9; --accent-soft: #dfe8f7; --accent-fg: #ffffff;
+  --bad: #c2362b; --bad-soft: #fbe9e7; --on-bad: #ffffff;
+  --peak: #8c450d; --peak-soft: #fbeedd; --off: #1d7347; --off-soft: #e2f2e8;
+  --mask: rgba(32, 36, 44, .46); --shadow: 0 14px 36px rgba(20, 24, 32, .18);
+  --toast: #20242c; --toast-fg: #ffffff;
+  --font: system-ui, -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #16181c; --card: #20242b; --fg: #e2e5eb; --muted: #9aa1ad; --line: #363c46; --line-strong: #4f5664;
+    --soft: #2a2f38; --accent: #8cb9ff; --accent-soft: #2c3a52; --accent-fg: #0f1d33;
+    --bad: #ff8a80; --bad-soft: #3b2325; --on-bad: #2a0f0d;
+    --peak: #f1b67c; --peak-soft: #3a2c1c; --off: #6fd49a; --off-soft: #1c3226;
+    --mask: rgba(0, 0, 0, .6); --shadow: 0 14px 36px rgba(0, 0, 0, .5);
+    --toast: #e2e5eb; --toast-fg: #16181c; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #16181c; --card: #20242b; --fg: #e2e5eb; --muted: #9aa1ad; --line: #363c46; --line-strong: #4f5664;
+  --soft: #2a2f38; --accent: #8cb9ff; --accent-soft: #2c3a52; --accent-fg: #0f1d33;
+  --bad: #ff8a80; --bad-soft: #3b2325; --on-bad: #2a0f0d;
+  --peak: #f1b67c; --peak-soft: #3a2c1c; --off: #6fd49a; --off-soft: #1c3226;
+  --mask: rgba(0, 0, 0, .6); --shadow: 0 14px 36px rgba(0, 0, 0, .5);
+  --toast: #e2e5eb; --toast-fg: #16181c; color-scheme: dark;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--font); -webkit-text-size-adjust: 100%; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code { font-family: var(--mono); font-size: 12px; background: var(--soft); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+.btn { border: 1px solid var(--line-strong); border-radius: 7px; padding: 6px 12px; background: var(--card); white-space: nowrap; }
+.btn:hover { background: var(--soft); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.btn.primary.warn, .btn.danger { background: var(--bad); border-color: var(--bad); color: var(--on-bad); font-weight: 600; }
+.btn.danger-outline { color: var(--bad); border-color: var(--bad); }
+.btn.small { padding: 2px 9px; font-size: 12px; }
+.btn:disabled { opacity: .45; cursor: default; }
+.btnrow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+.page { max-width: 1120px; margin: 0 auto; padding-block: 24px 220px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+.head { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px 24px; margin-bottom: 16px; }
+.head h1 { font-size: 24px; margin: 0 0 4px; letter-spacing: .02em; }
+.lede { margin: 0; color: var(--muted); max-width: 62ch; }
+.head-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.demo { border: 1px dashed var(--line-strong); border-radius: 10px; padding: 10px 14px; margin: 0 0 26px; color: var(--muted); font-size: 13px; }
+.demo summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+.demo ul { margin: 8px 0 4px; padding-left: 18px; display: grid; gap: 3px; }
+.demo b { color: var(--fg); font-weight: 600; }
+.notice { border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 12px 14px; margin-bottom: 18px; }
+.notice ol { margin: 6px 0 4px; padding-left: 20px; }
+
+/* 流水线：路由 | 箭头 | 区域（模型 | 箭头 | 目标）。区域和路由格常备 2px 透明边框，框选时只换颜色，不跳动。 */
+.cols, .row { display: grid; grid-template-columns: minmax(0, .82fr) 28px minmax(0, 2.18fr); }
+.region, .cols-r { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr); }
+.cols { font-size: 12px; color: var(--muted); letter-spacing: .1em; margin-bottom: 2px; }
+.cols > span, .cols-r > span { padding: 0 8px; }
+.rows { display: grid; gap: 12px; }
+.rcell, .region { position: relative; padding: 6px; border: 2px solid transparent; border-radius: 14px; min-width: 0; }
+.cell { position: relative; min-width: 0; }
+.arr { display: flex; align-items: center; justify-content: center; color: var(--line-strong); }
+.arr svg { width: 28px; height: 12px; overflow: visible; }
+
+/* 流水线卡片：只有标题的胶囊。展开按钮固定在右端，鼠标靠近（或键盘聚焦）才出现，箭头指向浮窗打开的方向。 */
+.cell::before { content: ""; position: absolute; inset: -8px -10px; }
+.card { position: relative; z-index: 1; display: flex; align-items: center; height: 40px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; transition: border-color .15s, box-shadow .15s; }
+.card:hover { border-color: var(--line-strong); }
+.card.changed { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.card.bad { border-color: var(--bad); }
+.card.bad .t { color: var(--bad); }
+.card.empty { border-style: dashed; border-color: var(--accent); }
+.card.empty .t { color: var(--accent); font-weight: 500; }
+.card.empty.off { border-color: var(--line-strong); }
+.card.empty.off .t { color: var(--muted); }
+.card .main { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; padding: 0 16px; border: 0; border-radius: inherit; background: none; text-align: left; }
+.card[data-open] .main { padding-right: 16px; transition: padding-right .15s ease; }
+.cell:hover .card[data-open] .main, .cell:focus-within .card[data-open] .main, .card[data-open]:has(.exp[aria-expanded="true"]) .main { padding-right: 42px; }
+.region.listing .cell .card[data-open] .main { padding-right: 16px; }
+.card .main:disabled { cursor: default; }
+.card .main:focus-visible { outline-offset: -3px; }
+.exp { position: absolute; top: 50%; width: 28px; height: 28px; margin-top: -14px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--soft); color: var(--muted); display: grid; place-items: center; opacity: 0; transition: opacity .15s ease, color .15s, background .15s; }
+.card[data-open] .exp { right: 6px; }
+.cell:hover .exp, .cell:focus-within .exp, .exp[aria-expanded="true"] { opacity: 1; }
+.exp:hover, .exp[aria-expanded="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.exp svg { width: 16px; height: 16px; transition: transform .15s ease; }
+.exp[data-dir="left"] svg { transform: rotate(180deg); }
+.exp[data-dir="below"] svg { transform: rotate(90deg); }
+@media (hover: none) { .exp { opacity: 1; } .card[data-open] .main { padding-right: 42px; } }
+.listing .exp { visibility: hidden; }
+.body { display: grid; min-width: 0; gap: 1px; }
+.t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t.mono { font-size: 14.5px; }
+.t.accent { color: var(--accent); }
+.s { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.s.mono { font-size: 11.5px; }
+.tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.tag { font-size: 11px; line-height: 17px; padding: 0 6px; border-radius: 4px; background: var(--soft); color: var(--muted); white-space: nowrap; }
+.tag.cur { background: var(--accent-soft); color: var(--accent); }
+.tag.add { background: none; border: 1px dashed var(--line-strong); line-height: 15px; }
+.tag.peak { background: var(--peak-soft); color: var(--peak); }
+.tag.off { background: var(--off-soft); color: var(--off); }
+.tag.bad { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+.red { color: var(--bad); font-weight: 650; }
+.hint-red { display: block; margin-top: 3px; font-size: 11.5px; line-height: 1.4; color: var(--bad); white-space: normal; }
+.ini { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--soft); display: grid; place-items: center; font-size: 10px; font-weight: 700; color: var(--muted); letter-spacing: .02em; }
+
+/* 框选：被框住的部分浮在灰色蒙版上面；框上方贴着一条"待生效"栏。 */
+#mask { position: fixed; inset: 0; z-index: 20; background: var(--mask); animation: fade .18s ease; }
+@keyframes fade { from { opacity: 0; } }
+.framed { z-index: 30; border-color: var(--accent) !important; background: var(--bg); border-top-left-radius: 0 !important; border-top-right-radius: 0 !important; }
+.row.framed { position: relative; margin: 0 -8px; padding: 0 6px; border: 2px solid var(--accent); border-radius: 14px; }
+.bar { position: absolute; left: -2px; right: -2px; bottom: 100%; z-index: 2; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px; padding: 10px 12px 9px; background: var(--bg); border: 2px solid var(--accent); border-bottom: 0; border-radius: 14px 14px 0 0; }
+.bar-text { flex: 1 1 260px; min-width: 0; font-size: 13px; }
+.bar-text > b { font-weight: 650; }
+.chg { margin: 4px 0 0; padding-left: 18px; }
+.chg li + li { margin-top: 1px; }
+.bar .w { margin: 6px 0 0; color: var(--bad); }
+.bar .n { margin: 6px 0 0; color: var(--muted); }
+.bar .blk { margin: 6px 0 0; color: var(--peak); }
+.bar-hint { margin: 6px 0 0; color: var(--accent); font-weight: 600; }
+.bar-btns { display: flex; gap: 6px; flex: none; }
+.bar.pulse { animation: flash .6s ease; }
+@keyframes flash { 30% { background: var(--accent-soft); } }
+.stashed { border: 2px dashed var(--line-strong); }
+.legend { position: absolute; top: -11px; left: 12px; z-index: 1; max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; line-height: 18px; padding: 0 8px; border-radius: 9px; border: 1px solid var(--line-strong); background: var(--bg); color: var(--muted); }
+.legend:hover { color: var(--accent); border-color: var(--accent); }
+
+/* 切换列表：从卡片的位置展开成一条长浮窗，最上面是搜索框。 */
+.pop { position: absolute; z-index: 40; top: -9px; left: -9px; width: max(calc(100% + 18px), 320px); max-height: min(600px, 72vh); display: flex; flex-direction: column; gap: 8px; padding: 8px; background: var(--card); border: 1px solid var(--line-strong); border-radius: 20px; box-shadow: var(--shadow);
+  clip-path: inset(9px calc(100% - 9px - var(--w, 240px)) calc(100% - 9px - var(--h, 40px)) 9px round 20px); transition: clip-path .32s cubic-bezier(.2, .8, .2, 1); }
+.pop.open { clip-path: inset(0 0 0 0 round 20px); }
+.pop-search input { width: 100%; height: 40px; padding: 0 16px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--bg); outline: none; }
+.pop-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.items { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 0; }
+.item-wrap { display: grid; gap: 2px; }
+.item { width: 100%; gap: 10px; padding: 0 10px 0 16px; text-align: left; }
+.item .t { flex: 0 1 auto; max-width: 70%; min-width: 0; }
+/* 徽标只放数值和图标。一行放不下的整枚折到第二行，第二行被裁掉，所以只会少几枚，不会出现半枚。 */
+.item .tags { flex: 1 1 0; min-width: 0; height: 18px; overflow: hidden; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin: 0; }
+.bdg { flex: none; height: 18px; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--soft); color: var(--muted); font-size: 11px; line-height: 18px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bdg.cur { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+.bdg.live { background: none; color: var(--accent); }
+.bdg.add { background: none; border: 1px dashed var(--line-strong); line-height: 16px; font-weight: 700; }
+.bdg.bad { background: var(--bad-soft); color: var(--bad); font-weight: 650; }
+/* 有高低峰价的目标（DeepSeek 官方）：只在高峰时段在名字后面放一个涨价图标，低峰什么都不显示。 */
+.pk { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; margin-left: 6px; border-radius: 50%; background: var(--peak-soft); color: var(--peak); }
+.pk svg { width: 12px; height: 12px; }
+.item .pk { margin-left: -4px; }
+/* 模型名后面：最终生效的思考程度（本次 > 全局 > 跟随 OpenCode）。 */
+.thb { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 18px; margin-left: 6px; padding: 0 6px 0 4px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; line-height: 18px; white-space: nowrap; }
+.thb svg { width: 11px; height: 11px; }
+.thb.follow { background: var(--soft); color: var(--muted); font-weight: 500; }
+.item .thb { margin-left: -6px; }
+.logo { flex: none; width: 16px; height: 16px; margin-right: 6px; }
+/* 卡片右侧的徽标组：靠右对齐，思考程度在最右。 */
+.end { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding-left: 8px; }
+.end .thb { margin-left: 0; }
+.item:hover { border-color: var(--accent); }
+.item.sel { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.item:focus-visible { outline-offset: -4px; }
+.item-wrap .hint-red { margin: 0 16px 2px; }
+.pop .item-wrap, .pop .pop-foot { transition: opacity .18s ease, transform .18s ease; transition-delay: calc(90ms + var(--i, 0) * 28ms); }
+.pop:not(.open) .item-wrap, .pop:not(.open) .pop-foot { opacity: 0; transform: translateY(-4px); }
+.pop-foot { margin: 0 4px 2px; font-size: 12px; color: var(--muted); }
+.none { margin: 6px 4px; font-size: 13px; color: var(--muted); }
+/* 切换列表里鼠标停住（或键盘聚焦）的那一项：详细信息贴在列表旁边（模型列表在右，目标列表在左），只看不点，不挡鼠标。 */
+.peek { position: fixed; z-index: 50; width: 264px; padding: 11px 14px 3px; background: var(--card); border: 1px solid var(--line-strong); border-radius: 12px; box-shadow: var(--shadow); pointer-events: none; animation: fade .12s ease; }
+.peek::before { content: ""; position: absolute; top: var(--caret, 20px); width: 12px; height: 12px; background: var(--card); border: 1px solid var(--line-strong); transform: rotate(45deg); }
+.peek[data-place="right"]::before { left: -7px; border-top: 0; border-right: 0; }
+.peek[data-place="left"]::before { right: -7px; border-bottom: 0; border-left: 0; }
+.peek h3 { margin: 0; font-size: 14px; line-height: 1.35; }
+.peek .s { display: block; margin: 1px 0 8px; }
+.peek .f { padding: 7px 0; }
+.btn.has-stash::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 7px; border-radius: 50%; background: currentColor; vertical-align: 2px; }
+
+/* 新建路由那一行 */
+.name-card { padding: 0 16px; }
+.name-card:focus-within { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.name-card input { width: 100%; height: 100%; border: 0; background: transparent; outline: none; font-family: var(--mono); font-size: 14px; }
+.addr { margin: 6px 2px 0; font-size: 12px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.addr b { color: var(--fg); }
+.err { margin: 2px 2px 0; font-size: 12px; color: var(--bad); }
+.err.info { color: var(--muted); }
+
+/* 详细配置浮窗：贴在卡片旁边（模型卡、路由卡在右侧，目标卡在左侧；两边都放不下时放到卡片下面），内容竖排。 */
+.dpanel { position: absolute; z-index: 45; top: 0; width: max-content; min-width: 232px; max-width: 320px; min-height: 96px; background: var(--card); border: 1px solid var(--line-strong); border-radius: 12px; box-shadow: var(--shadow); }
+.dpanel[data-place="right"] { left: calc(100% + 14px); transform-origin: left top; }
+.dpanel[data-place="left"] { right: calc(100% + 14px); transform-origin: right top; }
+.dpanel[data-place="below"] { top: calc(100% + 12px); left: 0; right: 0; width: auto; max-width: none; transform-origin: center top; }
+.dpanel::before { content: ""; position: absolute; width: 12px; height: 12px; background: var(--card); border: 1px solid var(--line-strong); transform: rotate(45deg); }
+.dpanel[data-place="right"]::before { left: -7px; top: var(--caret, 28px); border-top: 0; border-right: 0; }
+.dpanel[data-place="left"]::before { right: -7px; top: var(--caret, 28px); border-bottom: 0; border-left: 0; }
+.dpanel[data-place="below"]::before { top: -7px; left: 28px; border-right: 0; border-bottom: 0; }
+.dpanel.in { animation: pop-in .2s cubic-bezier(.2, .8, .2, 1); }
+@keyframes pop-in { from { opacity: 0; transform: scale(.96); } }
+.dp-scroll { position: relative; padding: 12px 14px; }
+.dpanel:not([data-kind="model"]) .dp-scroll { max-height: calc(100vh - 24px); overflow-y: auto; padding-bottom: 4px; }
+.dh-t { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.info { position: relative; display: inline-flex; flex: none; }
+.info-btn { width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid var(--line-strong); background: var(--card); color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1; display: grid; place-items: center; }
+.info-btn:hover, .info.open .info-btn { color: var(--accent); border-color: var(--accent); }
+.tip { position: absolute; z-index: 5; top: calc(100% + 8px); left: -14px; width: 280px; padding: 2px 12px; background: var(--card); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow); visibility: hidden; opacity: 0; transition: opacity .12s ease; }
+.tip::before { content: ""; position: absolute; left: 0; right: 0; top: -10px; height: 10px; }
+.info:hover .tip, .info:focus-within .tip, .info.open .tip { visibility: visible; opacity: 1; }
+.tip .f:first-child { border-top: 0; }
+.thk-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
+.thk-row select { flex: 1; min-width: 150px; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--card); }
+.scope-btns { display: grid; gap: 4px; flex: none; }
+.dh { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding-bottom: 9px; }
+.dh h2 { margin: 0; font-size: 15px; line-height: 1.35; text-wrap: balance; }
+.f { display: grid; gap: 4px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 13px; min-width: 0; }
+.fl { font-size: 11.5px; color: var(--muted); letter-spacing: .04em; }
+.fv { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.f select { width: 100%; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--card); }
+.f select + .fl { margin-top: 4px; }
+.mini { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.mini li { display: flex; align-items: center; gap: 6px; min-height: 28px; min-width: 0; }
+.mini .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini .up { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.mini li.gone .nm { text-decoration: line-through; opacity: .55; }
+.ph { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+.ph h2 { margin: 2px 0 0; font-size: 18px; text-wrap: balance; }
+.x { flex: none; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--muted); font-size: 16px; line-height: 1; }
+.x:hover { background: var(--soft); }
+.copyrow { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.copyrow code { flex: 1; min-width: 0; }
+.small { font-size: 12px; color: var(--muted); margin: 0; }
+.warnline { color: var(--peak); }
+.rm { flex: none; width: 26px; height: 26px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 16px; line-height: 1; }
+.rm:hover { background: var(--bad-soft); color: var(--bad); }
+.now { border-radius: 9px; padding: 9px 12px; display: grid; gap: 1px; margin-bottom: 9px; }
+.now.off { background: var(--off-soft); color: var(--off); }
+.now.peak { background: var(--peak-soft); color: var(--peak); }
+.now-label { font-size: 15px; font-weight: 700; }
+.now-sub { font-size: 12.5px; color: var(--fg); }
+.now-sub b { font-variant-numeric: tabular-nums; }
+.price { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.price th, .price td { text-align: right; padding: 3px 4px; white-space: nowrap; }
+.price th:first-child, .price td:first-child { text-align: left; }
+.price th { color: var(--muted); font-weight: 500; }
+.price tr.on td { font-weight: 650; background: var(--soft); }
+
+.modal { position: fixed; inset: 0; z-index: 60; background: var(--mask); display: grid; place-items: center; padding: 24px max(16px, env(safe-area-inset-right, 0px)) 24px max(16px, env(safe-area-inset-left, 0px)); }
+.modal-box { width: min(660px, 100%); max-height: calc(100vh - 48px); overflow: auto; background: var(--card); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+.modal pre { margin: 0; max-height: 46vh; overflow: auto; background: var(--soft); padding: 12px; border-radius: 8px; font: 12px/1.5 var(--mono); }
+.toast { position: fixed; z-index: 70; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); width: max-content; max-width: min(580px, calc(100vw - 32px)); }
+.toast > div { background: var(--toast); color: var(--toast-fg); border-radius: 10px; padding: 10px 14px; font-size: 13px; box-shadow: var(--shadow); }
+
+@media (max-width: 760px) {
+  .cols { display: none; }
+  .row, .region { grid-template-columns: minmax(0, 1fr); }
+  .arr { height: 26px; }
+  .arr svg { transform: rotate(90deg); }
+  .rows { gap: 26px; }
+  .pop { width: calc(100% + 18px); }
+  .card .exp svg { transform: rotate(90deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pop, .pop .item-wrap, .pop .pop-foot, .page, .card, .card .main, .exp, .exp svg { transition: none !important; }
+  .dpanel.in, .bar.pulse, #mask, .peek { animation: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="page" id="page">
+  <header class="head">
+    <div>
+      <h1>路由</h1>
+      <p class="lede">每条路由是 OpenCode 里 local-router 下的一个模型。点模型或目标切换；鼠标移到卡片附近会出现展开按钮，点它看详细配置。</p>
+    </div>
+    <div class="head-btns">
+      <button class="btn" type="button" data-act="snippet">OpenCode 接入片段</button>
+      <button class="btn primary" type="button" data-act="new-route">新建路由</button>
+    </div>
+  </header>
+  <div id="notice"></div>
+  <details class="demo" open>
+    <summary>示意页：假数据，可以随便点</summary>
+    <ul>
+      <li>点 <b>build</b> 的模型卡：框住模型和目标，其余盖灰。在列表里选 <b>GPT OSS 120B</b>，看上下文标红和框上的提醒；改完点框上的 <b>生效 / 暂存 / 丢弃</b>；点灰色区域等于暂存。</li>
+      <li>选 <b>GLM 4.6</b>：DeepSeek 官方不提供它，目标列表会自动打开。</li>
+      <li>流水线模型卡上，品牌名换成了 logo（列表里仍是文字）；右侧徽标是最终生效的思考程度，用英文简写，下拉和详情里用全称。DeepSeek 官方只在高峰时段在名字后面出现涨价图标（可以点下面的「模拟高峰时段」看）。</li>
+      <li>列表打开时，鼠标停在某一项上，旁边会显示它的详细信息。徽标只放数值和图标：<b>1M</b> 是上下文，<b>↑32K</b> 是输出，<b>+</b> 是选后加入，<b>✓</b> 是已选；只显示和已选模型不同的部分，放不下的不显示。</li>
+      <li>鼠标移到卡片附近，会出现展开按钮，箭头指向浮窗打开的方向（模型、路由向右，DeepSeek 官方目标向左）。模型浮窗里只有思考程度：第一项「全局（…）」是跟随全局，选了别的档位后点「本次」或「全局」；鼠标放到模型名旁的 <b>!</b> 上看其他信息。</li>
+      <li><b>review</b> 有一份暂存的修改，点虚线框上的标签接着改。点路由卡：OpenCode 里的模型名、移除模型或目标、删除路由。</li>
+      <li>点右上角 <b>新建路由</b>，页面最下面会多出一行。</li>
+    </ul>
+    <div class="btnrow"><button class="btn small" type="button" data-act="reset">重置示意数据</button><button class="btn small" type="button" data-act="demo-peak" id="demoPeak">模拟高峰时段</button></div>
+  </details>
+  <div class="cols" aria-hidden="true"><span>路由</span><span></span><div class="cols-r"><span>模型</span><span></span><span>目标</span></div></div>
+  <div class="rows" id="rows"></div>
+</div>
+<div id="mask" hidden></div>
+<div id="modal" class="modal" hidden></div>
+<div id="toast" class="toast" aria-live="polite"></div>
+<div id="peek" class="peek" role="tooltip" hidden></div>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const uniq = a => [...new Set(a)];
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const ADDR = "127.0.0.1:8787";
+const RESERVED = ["v1", "healthz", "api", "control"];
+
+// 思考档位：已收录的模型用自己的档位，没收录的给默认 5 档。
+const LEVEL_NAMES = { inherit: "跟随全局", follow: "跟随 OpenCode", off: "关闭", low: "低", medium: "中", high: "高", max: "最高", on: "开启" };
+const LEVEL_SETS = { default: ["follow", "off", "low", "high", "max"], toggle: ["follow", "off", "on"], effort3: ["follow", "low", "medium", "high"] };
+
+const MODELS = {
+  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", brand: "deepseek", short: "V4.1 Flash", ctx: 1048576, out: 393216, levels: "default", known: true, ups: { deepseek: "deepseek-v4.1-flash", "opencode-go": "deepseek-v4.1-flash", openrouter: "deepseek/deepseek-v4.1-flash" } },
+  "deepseek-v4.1-pro": { name: "DeepSeek V4.1 Pro", brand: "deepseek", short: "V4.1 Pro", ctx: 1048576, out: 393216, levels: "default", known: true, ups: { deepseek: "deepseek-v4.1-pro", openrouter: "deepseek/deepseek-v4.1-pro" } },
+  "glm-4.6": { name: "GLM 4.6", brand: "zhipu", short: "4.6", ctx: 204800, out: 131072, levels: "toggle", known: true, ups: { "opencode-go": "glm-4.6", openrouter: "z-ai/glm-4.6" } },
+  "kimi-k2.5": { name: "Kimi K2.5", brand: "kimi", short: "K2.5", ctx: 262144, out: 65536, levels: "default", known: false, ups: { "opencode-go": "kimi-k2.5", openrouter: "moonshotai/kimi-k2.5" } },
+  "qwen3-coder-plus": { name: "Qwen3 Coder Plus", brand: "qwen", short: "3 Coder Plus", ctx: 1048576, out: 65536, levels: "default", known: false, ups: { "opencode-go": "qwen3-coder-plus", openrouter: "qwen/qwen3-coder-plus" } },
+  "minimax-m2": { name: "MiniMax M2", brand: "minimax", short: "M2", ctx: 196608, out: 131072, levels: "default", known: false, ups: { "opencode-go": "minimax-m2", commandcode: "minimax-m2" } },
+  "gpt-oss-120b": { name: "GPT OSS 120B", brand: "openai", short: "OSS 120B", ctx: 131072, out: 32768, levels: "effort3", known: true, ups: { openrouter: "openai/gpt-oss-120b", commandcode: "gpt-oss-120b" } },
+};
+const PROVIDERS = {
+  deepseek: { name: "DeepSeek 官方", ini: "DS", pricing: true },
+  "opencode-go": { name: "OpenCode Go", ini: "GO" },
+  openrouter: { name: "OpenRouter", ini: "OR" },
+  commandcode: { name: "Command Code", ini: "CC", unavailable: "OpenCode 里找不到它的 key，在 OpenCode 里重新登录 Command Code 后恢复。" },
+};
+// 模型品牌 logo：取自 lobe-icons（@lobehub/icons-static-svg 1.95.1，MIT），只在流水线模型卡上替换品牌名。
+const LOGOS = {
+  deepseek: `<svg class="logo" aria-hidden="true" focusable="false" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z" fill="#4D6BFE"></path></svg>`,
+  zhipu: `<svg class="logo" aria-hidden="true" focusable="false" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M11.991 23.503a.24.24 0 00-.244.248.24.24 0 00.244.249.24.24 0 00.245-.249.24.24 0 00-.22-.247l-.025-.001zM9.671 5.365a1.697 1.697 0 011.099 2.132l-.071.172-.016.04-.018.054c-.07.16-.104.32-.104.498-.035.71.47 1.279 1.186 1.314h.366c1.309.053 2.338 1.173 2.286 2.523-.052 1.332-1.152 2.38-2.478 2.327h-.174c-.715.018-1.274.64-1.239 1.368 0 .124.018.23.053.337.209.373.54.658.96.8.75.23 1.517-.125 1.9-.782l.018-.035c.402-.64 1.17-.96 1.92-.711.854.284 1.378 1.226 1.099 2.167a1.661 1.661 0 01-2.077 1.102 1.711 1.711 0 01-.907-.711l-.017-.035c-.2-.323-.463-.58-.851-.711l-.056-.018a1.646 1.646 0 00-1.954.746 1.66 1.66 0 01-1.065.764 1.677 1.677 0 01-1.989-1.279c-.209-.906.332-1.83 1.257-2.043a1.51 1.51 0 01.296-.035h.018c.68-.071 1.151-.622 1.116-1.333a1.307 1.307 0 00-.227-.693 2.515 2.515 0 01-.366-1.403 2.39 2.39 0 01.366-1.208c.14-.195.21-.444.227-.693.018-.71-.506-1.261-1.186-1.332l-.07-.018a1.43 1.43 0 01-.299-.07l-.05-.019a1.7 1.7 0 01-1.047-2.114 1.68 1.68 0 012.094-1.101zm-5.575 10.11c.26-.264.639-.367.994-.27.355.096.633.379.728.74.095.362-.007.748-.267 1.013-.402.41-1.053.41-1.455 0a1.062 1.062 0 010-1.482zm14.845-.294c.359-.09.738.024.992.297.254.274.344.665.237 1.025-.107.36-.396.634-.756.718-.551.128-1.1-.22-1.23-.781a1.05 1.05 0 01.757-1.26zm-.064-4.39c.314.32.49.753.49 1.206 0 .452-.176.886-.49 1.206-.315.32-.74.5-1.185.5-.444 0-.87-.18-1.184-.5a1.727 1.727 0 010-2.412 1.654 1.654 0 012.369 0zm-11.243.163c.364.484.447 1.128.218 1.691a1.665 1.665 0 01-2.188.923c-.855-.36-1.26-1.358-.907-2.228a1.68 1.68 0 011.33-1.038c.593-.08 1.183.169 1.547.652zm11.545-4.221c.368 0 .708.2.892.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.892.524c-.568 0-1.03-.47-1.03-1.048 0-.579.462-1.048 1.03-1.048zm-14.358 0c.368 0 .707.2.891.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.891.524c-.569 0-1.03-.47-1.03-1.048 0-.579.461-1.048 1.03-1.048zm10.031-1.475c.925 0 1.675.764 1.675 1.706s-.75 1.705-1.675 1.705-1.674-.763-1.674-1.705c0-.942.75-1.706 1.674-1.706zm-2.626-.684c.362-.082.653-.356.761-.718a1.062 1.062 0 00-.238-1.028 1.017 1.017 0 00-.996-.294c-.547.14-.881.7-.752 1.257.13.558.675.907 1.225.783zm0 16.876c.359-.087.644-.36.75-.72a1.062 1.062 0 00-.237-1.019 1.018 1.018 0 00-.985-.301 1.037 1.037 0 00-.762.717c-.108.361-.017.754.239 1.028.245.263.606.377.953.305l.043-.01zM17.19 3.5a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64a.631.631 0 00-.628.64c0 .355.28.64.628.64zm-10.38 0a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64a.631.631 0 00-.628.64c0 .355.279.64.628.64zm-5.182 7.852a.631.631 0 00-.628.64c0 .354.28.639.628.639a.63.63 0 00.627-.606l.001-.034a.62.62 0 00-.628-.64zm5.182 9.13a.631.631 0 00-.628.64c0 .355.279.64.628.64a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm10.38.018a.631.631 0 00-.628.64c0 .355.28.64.628.64a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64zm5.182-9.148a.631.631 0 00-.628.64c0 .354.279.639.628.639a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm-.384-4.992a.24.24 0 00.244-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249c0 .142.122.249.244.249zM11.991.497a.24.24 0 00.245-.248A.24.24 0 0011.99 0a.24.24 0 00-.244.249c0 .133.108.236.223.247l.021.001zM2.011 6.36a.24.24 0 00.245-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249.24.24 0 00.244.249zm0 11.263a.24.24 0 00-.243.248.24.24 0 00.244.249.24.24 0 00.244-.249.252.252 0 00-.244-.248zm19.995-.018a.24.24 0 00-.245.248.24.24 0 00.245.25.24.24 0 00.244-.25.252.252 0 00-.244-.248z" fill="#3859FF" fill-rule="nonzero"></path></svg>`,
+  kimi: `<svg class="logo" aria-hidden="true" focusable="false" fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z"></path><path d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"></path></svg>`,
+  qwen: `<svg class="logo" aria-hidden="true" focusable="false" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12.604 1.34c.393.69.784 1.382 1.174 2.075a.18.18 0 00.157.091h5.552c.174 0 .322.11.446.327l1.454 2.57c.19.337.24.478.024.837-.26.43-.513.864-.76 1.3l-.367.658c-.106.196-.223.28-.04.512l2.652 4.637c.172.301.111.494-.043.77-.437.785-.882 1.564-1.335 2.34-.159.272-.352.375-.68.37-.777-.016-1.552-.01-2.327.016a.099.099 0 00-.081.05 575.097 575.097 0 01-2.705 4.74c-.169.293-.38.363-.725.364-.997.003-2.002.004-3.017.002a.537.537 0 01-.465-.271l-1.335-2.323a.09.09 0 00-.083-.049H4.982c-.285.03-.553-.001-.805-.092l-1.603-2.77a.543.543 0 01-.002-.54l1.207-2.12a.198.198 0 000-.197 550.951 550.951 0 01-1.875-3.272l-.79-1.395c-.16-.31-.173-.496.095-.965.465-.813.927-1.625 1.387-2.436.132-.234.304-.334.584-.335a338.3 338.3 0 012.589-.001.124.124 0 00.107-.063l2.806-4.895a.488.488 0 01.422-.246c.524-.001 1.053 0 1.583-.006L11.704 1c.341-.003.724.032.9.34zm-3.432.403a.06.06 0 00-.052.03L6.254 6.788a.157.157 0 01-.135.078H3.253c-.056 0-.07.025-.041.074l5.81 10.156c.025.042.013.062-.034.063l-2.795.015a.218.218 0 00-.2.116l-1.32 2.31c-.044.078-.021.118.068.118l5.716.008c.046 0 .08.02.104.061l1.403 2.454c.046.081.092.082.139 0l5.006-8.76.783-1.382a.055.055 0 01.096 0l1.424 2.53a.122.122 0 00.107.062l2.763-.02a.04.04 0 00.035-.02.041.041 0 000-.04l-2.9-5.086a.108.108 0 010-.113l.293-.507 1.12-1.977c.024-.041.012-.062-.035-.062H9.2c-.059 0-.073-.026-.043-.077l1.434-2.505a.107.107 0 000-.114L9.225 1.774a.06.06 0 00-.053-.031zm6.29 8.02c.046 0 .058.02.034.06l-.832 1.465-2.613 4.585a.056.056 0 01-.05.029.058.058 0 01-.05-.029L8.498 9.841c-.02-.034-.01-.052.028-.054l.216-.012 6.722-.012z" fill="url(#lobe-icons-qwen-_R_0_)" fill-rule="nonzero"></path><defs><linearGradient id="lobe-icons-qwen-_R_0_" x1="0%" x2="100%" y1="0%" y2="0%"><stop offset="0%" stop-color="#6336E7" stop-opacity=".84"></stop><stop offset="100%" stop-color="#6F69F7" stop-opacity=".84"></stop></linearGradient></defs></svg>`,
+  minimax: `<svg class="logo" aria-hidden="true" focusable="false" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="lobe-icons-minimax-_R_0_" x1="0%" x2="100.182%" y1="50.057%" y2="50.057%"><stop offset="0%" stop-color="#E2167E"></stop><stop offset="100%" stop-color="#FE603C"></stop></linearGradient></defs><path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z" fill="url(#lobe-icons-minimax-_R_0_)" fill-rule="nonzero"></path></svg>`,
+  openai: `<svg class="logo" aria-hidden="true" focusable="false" fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"></path></svg>`,
+};
+// 低峰单价（美元 / 百万 tokens：输入、输出、缓存命中），高峰是两倍。示意数据。
+const PRICE = { "deepseek-v4.1-flash": [0.15, 0.6, 0.003], "deepseek-v4.1-pro": [0.3, 1.2, 0.006] };
+
+function seed() {
+  return {
+    routes: [
+      { id: "build", models: ["deepseek-v4.1-flash", "glm-4.6"], providers: ["deepseek", "opencode-go"], cur: { model: "deepseek-v4.1-flash", provider: "deepseek" }, think: {} },
+      { id: "implementer", models: ["deepseek-v4.1-pro", "deepseek-v4.1-flash"], providers: ["deepseek", "openrouter"], cur: { model: "deepseek-v4.1-pro", provider: "openrouter" }, think: { "deepseek-v4.1-pro": "max", "deepseek-v4.1-flash": "low" } },
+      { id: "review", models: ["kimi-k2.5", "qwen3-coder-plus"], providers: ["opencode-go", "openrouter"], cur: { model: "kimi-k2.5", provider: "opencode-go" }, think: {} },
+    ],
+    gthink: { "deepseek-v4.1-flash": "high" },
+    // 最近用过：每条路由各记各的，只存在 GUI 本地。implementer 故意没有记录。
+    recent: {
+      build: { models: ["deepseek-v4.1-flash", "glm-4.6", "deepseek-v4.1-pro", "gpt-oss-120b", "kimi-k2.5"], targets: { "deepseek-v4.1-flash": ["deepseek", "opencode-go"] } },
+      review: { models: ["kimi-k2.5", "qwen3-coder-plus", "minimax-m2"], targets: {} },
+    },
+    stash: { "review:switch": { model: "qwen3-coder-plus", provider: "openrouter", think: {}, gthink: {}, rmModels: [], rmProviders: [], at: Date.now() - 40 * 60000 } },
+    deleted: [],
+  };
+}
+let S = seed();
+let E = null;          // 正在编辑：{ route, region: switch|route|new, d: 草稿, list, panel, q, name, scope }
+let notice = null;     // 刚新建的路由，显示接入步骤
+let focusSel = null, scrollPending = false, toastTimer = 0;
+
+const M = id => MODELS[id].name;
+const P = id => PROVIDERS[id].name;
+const route = id => S.routes.find(r => r.id === id);
+const fmtK = n => n % 1048576 === 0 ? `${n / 1048576}M` : `${Math.round(n / 1024)}K`;
+const fmtN = n => n.toLocaleString("en-US");
+const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "刚才" : m < 60 ? `${m} 分钟前` : `${Math.round(m / 60)} 小时前`; };
+
+function declared(models) {
+  let ctx = null, out = null;
+  for (const id of models) {
+    const m = MODELS[id];
+    if (!ctx || m.ctx < ctx.v) ctx = { v: m.ctx, by: id };
+    if (!out || m.out < out.v) out = { v: m.out, by: id };
+  }
+  return { ctx, out };
+}
+// 草稿只记"想做什么"，生效时叠到当时的配置上，所以暂存很久再生效也不会冲掉别的修改。
+function blankDraft(r) { return { model: r ? r.cur.model : null, provider: r ? r.cur.provider : null, think: {}, gthink: {}, rmModels: [], rmProviders: [] }; }
+function project(r, d) {
+  const base = r ?? { models: [], providers: [], think: {} };
+  const models = base.models.filter(m => !d.rmModels.includes(m));
+  if (d.model && !models.includes(d.model)) models.push(d.model);
+  const providers = base.providers.filter(p => !d.rmProviders.includes(p));
+  if (d.provider && !providers.includes(d.provider)) providers.push(d.provider);
+  const think = { ...base.think };
+  for (const [m, v] of Object.entries(d.think)) v === "inherit" ? delete think[m] : (think[m] = v);
+  const gthink = { ...S.gthink };
+  for (const [m, v] of Object.entries(d.gthink)) v === "follow" ? delete gthink[m] : (gthink[m] = v);
+  return { models, providers, cur: { model: d.model, provider: d.provider }, think, gthink };
+}
+function effThink(think, gthink, m) {
+  if (m in think) return { lvl: think[m], src: "route" };
+  if (gthink[m]) return { lvl: gthink[m], src: "global" };
+  return { lvl: "follow", src: "none" };
+}
+
+function nameError(n) {
+  if (!n) return "先起个名字";
+  if (n.length > 32) return "最多 32 个字符";
+  if (!/^[a-z][a-z0-9_-]*$/.test(n)) return "只能用小写字母、数字、- 和 _，并且以小写字母开头";
+  if (RESERVED.includes(n)) return `${n} 是保留的名字，换一个`;
+  if (route(n)) return `已经有一条叫 ${n} 的路由`;
+  return null;
+}
+
+// 列出草稿相对当前配置的变化、提醒和不能生效的原因。
+function review(r, d) {
+  const out = { items: [], warns: [], notes: [], block: null, shrink: false };
+  if (!r) {
+    out.block = nameError(E.name) || (!d.model ? "再选一个模型" : !d.provider ? "再选一个目标" : null);
+    if (d.provider && PROVIDERS[d.provider].unavailable) out.warns.push(`${esc(P(d.provider))} 的凭据现在不可用。${esc(PROVIDERS[d.provider].unavailable)}`);
+    if (!out.block) out.notes.push("创建后，要把接入片段加进 OpenCode，再重启一次 OpenCode。");
+    return out;
+  }
+  const p = project(r, d);
+  if (d.model !== r.cur.model || d.provider !== r.cur.provider)
+    out.items.push(`改走 <b>${esc(M(d.model))}</b> @ <b>${d.provider ? esc(P(d.provider)) : "（还没选目标）"}</b>，原来是 ${esc(M(r.cur.model))} @ ${esc(P(r.cur.provider))}`);
+  for (const m of p.models) if (!r.models.includes(m)) out.items.push(`${esc(M(m))} 加入模型列表`);
+  for (const m of r.models) if (!p.models.includes(m)) out.items.push(`${esc(M(m))} 移出模型列表`);
+  for (const x of p.providers) if (!r.providers.includes(x)) out.items.push(`${esc(P(x))} 加入目标列表`);
+  for (const x of r.providers) if (!p.providers.includes(x)) out.items.push(`${esc(P(x))} 移出目标列表`);
+  for (const m of Object.keys(d.think)) {
+    const a = r.think[m] ?? "inherit", b = p.think[m] ?? "inherit";
+    if (a !== b) out.items.push(`${esc(M(m))} 的思考程度（本次）：${LEVEL_NAMES[a]} → ${LEVEL_NAMES[b]}`);
+  }
+  for (const m of Object.keys(d.gthink)) {
+    const a = S.gthink[m] ?? "follow", b = p.gthink[m] ?? "follow";
+    if (a === b) continue;
+    const others = S.routes.filter(x => x.id !== r.id && x.models.includes(m));
+    const hit = others.filter(x => !(m in x.think)).map(x => x.id), own = others.filter(x => m in x.think).map(x => x.id);
+    out.items.push(`${esc(M(m))} 的思考程度（全局）：${LEVEL_NAMES[a]} → ${LEVEL_NAMES[b]}${hit.length ? `，也会影响 ${hit.join("、")}` : ""}${own.length ? `（${own.join("、")} 有单独设置，不受影响）` : ""}`);
+  }
+  const a = declared(r.models), b = declared(p.models), shrink = [], grow = [];
+  if (b.ctx.v < a.ctx.v) shrink.push(`上下文 ${fmtK(a.ctx.v)} → ${fmtK(b.ctx.v)}`); else if (b.ctx.v > a.ctx.v) grow.push(`上下文 ${fmtK(a.ctx.v)} → ${fmtK(b.ctx.v)}`);
+  if (b.out.v < a.out.v) shrink.push(`输出 ${fmtK(a.out.v)} → ${fmtK(b.out.v)}`); else if (b.out.v > a.out.v) grow.push(`输出 ${fmtK(a.out.v)} → ${fmtK(b.out.v)}`);
+  if (shrink.length) {
+    out.shrink = true;
+    const by = b.ctx.v < a.ctx.v ? b.ctx.by : b.out.by;
+    out.warns.push(`宣告的上限会变小（${shrink.join("，")}，由 ${esc(M(by))} 决定）。要重新复制接入片段并重启 OpenCode 才生效；重启前 OpenCode 仍按原来的上限发送，已经很长的会话可能被上游拒绝。不想重启，可以把这个模型放进一条新路由。`);
+  }
+  if (grow.length) out.notes.push(`宣告的上限会变大（${grow.join("，")}）。重新复制接入片段并重启 OpenCode 后才用得上；不重启也能正常用。`);
+  if (d.provider && d.provider !== r.cur.provider && PROVIDERS[d.provider].unavailable)
+    out.warns.push(`${esc(P(d.provider))} 的凭据现在不可用，切过去后请求会失败。${esc(PROVIDERS[d.provider].unavailable)}`);
+  if (!d.provider) out.block = `${esc(M(d.model))} 还没有目标，选一个提供它的目标`;
+  else for (const m of p.models) {
+    if (!p.providers.some(x => MODELS[m].ups[x])) { out.block = `移除后 ${esc(M(m))} 没有目标可走。至少留一个提供它的目标，或者把它也移出模型列表。`; break; }
+  }
+  return out;
+}
+const dirty = () => !!E && (E.region === "new" || review(route(E.route), E.d).items.length > 0);
+
+function stashSummary(r, st) {
+  const parts = [];
+  if (st.model !== r.cur.model || st.provider !== r.cur.provider) parts.push(`改走 ${M(st.model)} @ ${st.provider ? P(st.provider) : "？"}`);
+  const n = st.rmModels.length + st.rmProviders.length;
+  if (n) parts.push(`移除 ${n} 项`);
+  const t = Object.keys(st.think).length + Object.keys(st.gthink).length;
+  if (t) parts.push(`思考程度 ${t} 处`);
+  return `${parts.join("，") || "没有修改"} · ${ago(st.at)}`;
+}
+
+/* ---------- 渲染 ---------- */
+const ARROW = `<div class="arr" aria-hidden="true"><svg viewBox="0 0 28 12"><path d="M1 6h24M20 1.5l5 4.5-5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`;
+const CLOSE = `<button class="x" type="button" data-act="panel-close" aria-label="收起详细配置">×</button>`;
+
+let demoShift = 0;
+const nowMs = () => Date.now() + demoShift;
+function peakNow(now = nowMs()) {
+  // DeepSeek 高峰：UTC 周一至周五 01:00–04:00、06:00–10:00（北京时间 09:00–12:00、14:00–18:00）。不含法定节假日。
+  const t = new Date(now), day0 = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()), spans = [];
+  for (let i = -1; i < 9; i++) {
+    const base = day0 + i * 86400000, wd = new Date(base).getUTCDay();
+    if (wd >= 1 && wd <= 5) spans.push([base + 3600e3, base + 4 * 3600e3], [base + 6 * 3600e3, base + 10 * 3600e3]);
+  }
+  const cur = spans.find(([a, b]) => now >= a && now < b);
+  return cur ? { peak: true, next: cur[1] } : { peak: false, next: spans.find(([a]) => a > now)[0] };
+}
+function fmtDur(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000)), d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  const p2 = v => String(v).padStart(2, "0");
+  return d ? `${d} 天 ${h} 小时 ${m} 分` : h ? `${h} 小时 ${p2(m)} 分 ${p2(x)} 秒` : `${m} 分 ${p2(x)} 秒`;
+}
+const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const hm = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+function tzLabel() {
+  const off = -new Date().getTimezoneOffset(), a = Math.abs(off);
+  let name = "";
+  try { name = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+  return `${name ? name + "，" : ""}UTC${off >= 0 ? "+" : "−"}${Math.floor(a / 60)}${a % 60 ? ":" + String(a % 60).padStart(2, "0") : ""}`;
+}
+// 把本周的两个 UTC 高峰时段换成本机时间；跨本机午夜写"次日"，星期也跟着时区移动。
+function peakScheduleLocal() {
+  const now = new Date(), day0 = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const mon = day0 - ((new Date(day0).getUTCDay() + 6) % 7) * 86400000, groups = new Map();
+  for (const [a, b] of [[1, 4], [6, 10]]) {
+    const st = new Date(mon + a * 3600e3), en = new Date(mon + b * 3600e3), cross = en.getDate() !== st.getDate();
+    if (!groups.has(st.getDay())) groups.set(st.getDay(), []);
+    groups.get(st.getDay()).push(`${hm(st)}–${cross ? "次日 " : ""}${hm(en)}`);
+  }
+  return [...groups].map(([d, ts]) => `${WD[d]}至${WD[(d + 4) % 7]} ${ts.join("、")}`).join("；");
+}
+function whenLocal(t) {
+  const d = new Date(t), same = (x, y) => x.toDateString() === y.toDateString();
+  return `${same(d, new Date(nowMs())) ? "今天" : same(d, new Date(nowMs() + 86400000)) ? "明天" : WD[d.getDay()]} ${hm(d)}`;
+}
+// 列表徽标：只放数值和图标，读屏靠列表项自己的 aria-label。
+const bdg = (cls, text) => `<span class="bdg${cls ? " " + cls : ""}" aria-hidden="true">${text}</span>`;
+// 高峰图标一直在 DOM 里，低峰时隐藏；每秒的计时器到点切换，不用整页重画。
+const PEAK_SVG = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 11.5l4-4 3 3 5-5.5M10 5h4v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const BULB = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 13.5h4M6.5 11.5h3M8 2a4 4 0 0 0-2.4 7.2c.5.4.9 1 .9 1.8h3c0-.8.4-1.4.9-1.8A4 4 0 0 0 8 2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const SRC = { route: "（本次）", global: "（全局）", none: "" };
+// 徽标里用英文简写（「跟随」保留中文），下拉、详情、提示里用全称。
+const LEVEL_SHORT = { follow: "跟随", off: "off", low: "low", medium: "mid", high: "high", max: "max", on: "on" };
+const thinkBadge = th => `<span class="thb${th.lvl === "follow" ? " follow" : ""}" title="思考程度：${LEVEL_NAMES[th.lvl]}${SRC[th.src]}">${BULB}${LEVEL_SHORT[th.lvl]}</span>`;
+const peakIcon = () => `<span class="pk" data-peak-icon title="高峰时段，价格是低峰的两倍"${peakNow().peak ? "" : " hidden"}>${PEAK_SVG}</span>`;
+const credTag = pid => PROVIDERS[pid].unavailable ? `<span class="tag bad" title="${esc(PROVIDERS[pid].unavailable)}">凭据不可用</span>` : "";
+const curTag = text => `<span class="tag cur">${text}</span>`;
+
+const CHEV = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+// 流水线卡片：只有标题的胶囊。open 是详细浮窗打开的方向；有 open 才有展开按钮，箭头朝这个方向。
+function pill({ act, kind, rid, title, label, mono = false, cls = "", open = null, expLabel = "", expanded = false, tip = "", disabled = false, after = "", lead = "", end = "" }) {
+  return `<div class="card${cls}"${open ? ` data-open="${open}"` : ""}${tip ? ` title="${esc(tip)}"` : ""}>
+    <button class="main" type="button" data-act="${act}" data-kind="${kind}" data-route="${rid}" aria-label="${esc(label)}"${disabled ? " disabled" : ""}>${lead}<span class="t${mono ? " mono" : ""}">${esc(title)}</span>${after}${end ? `<span class="end">${end}</span>` : ""}</button>${open
+    ? `<button class="exp" type="button" data-act="panel" data-kind="${kind}" data-route="${rid}" data-dir="${open}" aria-expanded="${expanded}" aria-label="${esc(expLabel)}">${CHEV}</button>` : ""}</div>`;
+}
+function rowHTML(r) {
+  const editing = !!E && E.route === r.id;
+  const sw = editing && E.region === "switch", rt = editing && E.region === "route";
+  const d = sw ? E.d : null, p = sw ? project(r, d) : null;
+  const curM = sw ? d.model : r.cur.model, curP = sw ? d.provider : r.cur.provider;
+  const th = sw ? effThink(p.think, p.gthink, curM) : effThink(r.think, S.gthink, curM);
+  const mChanged = sw && d.model !== r.cur.model, pChanged = sw && d.provider !== r.cur.provider;
+  const stS = S.stash[`${r.id}:switch`], stR = S.stash[`${r.id}:route`];
+  const legend = (st, region) => st && !(editing && E.region === region)
+    ? `<button class="legend" type="button" data-act="resume" data-route="${r.id}" data-region="${region}" title="点这里接着改">暂存 · 未生效：${esc(stashSummary(r, st))}</button>` : "";
+  const inert = (E && !editing) ? " inert" : "";
+  const mm = MODELS[curM], pv = curP ? PROVIDERS[curP] : null;
+
+  const routeCard = pill({ act: "panel", kind: "route", rid: r.id, title: r.id, mono: true, open: "right", label: `${r.id}：查看路由设置`,
+    expLabel: `展开 ${r.id} 的路由设置`, expanded: rt && E.panel === "route", tip: `OpenCode 里的模型：local-router/${r.id}` });
+  const modelCard = pill({ act: "list", kind: "model", rid: r.id, title: mm.short, lead: LOGOS[mm.brand], cls: mChanged ? " changed" : "", open: "right", end: thinkBadge(th),
+    label: `${r.id} 的模型：${mm.name}，思考程度 ${LEVEL_NAMES[th.lvl]}，点击切换`,
+    expLabel: `展开 ${mm.name} 的思考程度`, expanded: sw && E.panel === "model",
+    tip: `${mm.name} · 上下文 ${fmtK(mm.ctx)} · 输出 ${fmtK(mm.out)}${th.lvl !== "follow" ? ` · 思考 ${LEVEL_NAMES[th.lvl]}（${th.src === "route" ? "本次" : "全局"}）` : ""}${mChanged ? " · 待生效" : ""}` });
+  const targetCard = pv
+    ? pill({ act: "list", kind: "target", rid: r.id, title: pv.name, cls: (pChanged ? " changed" : "") + (pv.unavailable ? " bad" : ""), open: pv.pricing ? "left" : null, after: pv.pricing ? peakIcon() : "",
+        label: `${r.id} 的目标：${pv.name}，点击切换`, expLabel: `展开 ${pv.name} 的价格和时段`, expanded: sw && E.panel === "target",
+        tip: `上游模型名 ${mm.ups[curP]}${pv.unavailable ? ` · 凭据不可用：${pv.unavailable}` : ""}${pChanged ? " · 待生效" : ""}` })
+    : pill({ act: "list", kind: "target", rid: r.id, title: "选择目标", cls: " empty", label: `选一个提供 ${mm.name} 的目标` });
+
+  return `<div class="row" data-row="${r.id}"${inert}>
+    <div class="rcell${rt ? " framed" : ""}${stR && !rt ? " stashed" : ""}"${sw ? " inert" : ""}>${legend(stR, "route")}${rt ? barHTML() : ""}<div class="cell">${routeCard}${rt && E.panel === "route" ? panelHTML() : ""}</div></div>
+    ${ARROW}
+    <div class="region${sw ? " framed" : ""}${sw && E.list ? " listing" : ""}${stS && !sw ? " stashed" : ""}"${rt ? " inert" : ""}>${legend(stS, "switch")}${sw ? barHTML() : ""}
+      <div class="cell">${modelCard}${sw && E.list === "model" ? popHTML() : ""}${sw && E.panel === "model" ? panelHTML() : ""}</div>
+      ${ARROW}
+      <div class="cell">${targetCard}${sw && E.list === "target" ? popHTML() : ""}${sw && E.panel === "target" ? panelHTML() : ""}</div>
+    </div>
+  </div>`;
+}
+
+const addrPreview = n => `OpenCode 里的模型：local-router/<b>${esc(n || "名字")}</b>`;
+function nameMsg(n) {
+  if (!n) return "";
+  const err = nameError(n);
+  if (err) return esc(err);
+  return S.deleted.includes(n) ? `<span class="err info">这个名字删除过。重建后，绑着它的旧 OpenCode 会话会直接恢复。</span>` : "";
+}
+function newRowHTML() {
+  const d = E.d;
+  const nameCard = `<div class="card name-card"><input id="newName" type="text" value="${esc(E.name)}" placeholder="路由名字，比如 tester" maxlength="40" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="路由名字" aria-describedby="newAddr newErr"></div>
+    <p class="addr" id="newAddr">${addrPreview(E.name)}</p><p class="err" id="newErr" aria-live="polite">${nameMsg(E.name)}</p>`;
+  const modelCard = d.model
+    ? pill({ act: "list", kind: "model", rid: "__new", title: MODELS[d.model].short, lead: LOGOS[MODELS[d.model].brand], cls: " changed", label: `新路由的模型：${M(d.model)}，点击换一个`, tip: M(d.model), end: thinkBadge(effThink({}, S.gthink, d.model)) })
+    : pill({ act: "list", kind: "model", rid: "__new", title: "选择模型", cls: " empty", label: "选择模型" });
+  const targetCard = d.provider
+    ? pill({ act: "list", kind: "target", rid: "__new", title: P(d.provider), cls: " changed" + (PROVIDERS[d.provider].unavailable ? " bad" : ""), label: `新路由的目标：${P(d.provider)}，点击换一个`, after: PROVIDERS[d.provider].pricing ? peakIcon() : "" })
+    : pill({ act: "list", kind: "target", rid: "__new", title: d.model ? "选择目标" : "先选模型", cls: " empty" + (d.model ? "" : " off"), label: d.model ? "选择目标" : "先选模型", disabled: !d.model });
+  return `<div class="row framed${E.list ? " listing" : ""}" data-row="__new">${barHTML()}
+    <div class="rcell">${nameCard}</div>${ARROW}
+    <div class="region"><div class="cell">${modelCard}${E.list === "model" ? popHTML() : ""}</div>${ARROW}<div class="cell">${targetCard}${E.list === "target" ? popHTML() : ""}</div></div>
+  </div>`;
+}
+
+function barHTML() {
+  const isNew = E.region === "new", r = isNew ? null : route(E.route), rv = review(r, E.d);
+  const title = isNew ? "新建路由" : E.region === "route" ? `${r.id} · 路由设置` : `${r.id} · 模型和目标`;
+  const has = isNew || rv.items.length > 0;
+  const btns = isNew
+    ? `<button class="btn" type="button" data-act="discard">丢弃</button><button class="btn" type="button" data-act="stash">暂存</button><button class="btn primary" type="button" data-act="apply" ${rv.block ? "disabled" : ""}>创建</button>`
+    : !has ? `<button class="btn" type="button" data-act="close-edit">关闭</button>`
+    : `<button class="btn" type="button" data-act="discard">丢弃</button><button class="btn" type="button" data-act="stash">暂存</button><button class="btn primary${rv.warns.length ? " warn" : ""}" type="button" data-act="apply" ${rv.block ? "disabled" : ""}>生效</button>`;
+  return `<div class="bar" id="bar" role="group" aria-label="${esc(title)}">
+    <div class="bar-text"><b>${esc(title)}</b>${has ? (isNew ? "" : `<span class="muted"> · 待生效</span>`) : `<span class="muted"> · 没有修改</span>`}
+      ${rv.items.length ? `<ul class="chg">${rv.items.map(i => `<li>${i}</li>`).join("")}</ul>` : ""}
+      ${rv.warns.map(w => `<p class="w">${w}</p>`).join("")}
+      ${rv.notes.map(n => `<p class="n">${n}</p>`).join("")}
+      ${rv.block ? `<p class="blk">${rv.block}</p>` : ""}
+      <p class="bar-hint" hidden>${isNew ? "先点创建、暂存或丢弃。" : "先点生效、暂存或丢弃。"}</p>
+    </div>
+    <div class="bar-btns">${btns}</div>
+  </div>`;
+}
+
+function candidates() {
+  const r = E.region === "new" ? null : route(E.route), d = E.d, q = E.q.trim().toLowerCase();
+  if (E.list === "model") {
+    const all = Object.keys(MODELS);
+    if (q) return { list: all.filter(id => id.includes(q) || M(id).toLowerCase().includes(q)), foot: "", empty: `没有匹配「${esc(E.q)}」的模型。新模型在「模型」页添加。` };
+    const rec = r ? (S.recent[r.id]?.models ?? []) : uniq(Object.values(S.recent).flatMap(x => x.models));
+    const list = uniq([d.model, ...rec, ...(r ? r.models : all)].filter(Boolean)).slice(0, 5);
+    const more = all.length - list.length;
+    const head = !r ? "最近用过的模型。" : rec.length ? `最近在 ${r.id} 用过的模型。` : `${r.id} 还没有切换记录，先列出它的模型。`;
+    return { list, foot: more > 0 ? `${head}还有 ${more} 个，输入名字搜索。` : head };
+  }
+  const offering = Object.keys(PROVIDERS).filter(x => MODELS[d.model].ups[x]);
+  if (q) return { list: offering.filter(x => x.includes(q) || P(x).toLowerCase().includes(q)), foot: "", empty: `没有匹配「${esc(E.q)}」、又提供 ${esc(M(d.model))} 的目标。` };
+  const rec = r ? (S.recent[r.id]?.targets?.[d.model] ?? []) : [];
+  const list = uniq([d.provider, ...rec, ...(r ? r.providers : []), ...offering].filter(x => x && offering.includes(x))).slice(0, 5);
+  const more = offering.length - list.length;
+  return { list, foot: more > 0 ? `还有 ${more} 个，输入名字搜索。` : `共 ${offering.length} 个目标提供 ${esc(M(d.model))}。` };
+}
+// 列表项和流水线卡片同样是胶囊：标题在左，徽标在右。徽标只显示和已选模型不同的上下文、输出；
+// 会让宣告上限变小的一定显示并标红，下面提示要重启 OpenCode。其余信息在鼠标停住时显示在列表旁边。
+function modelItem(id, i) {
+  const r = E.region === "new" ? null : route(E.route), base = r ? declared(r.models) : null, m = MODELS[id];
+  const ref = E.d.model ? MODELS[E.d.model] : null, p = r ? project(r, E.d) : null;
+  const th = p ? effThink(p.think, p.gthink, id) : effThink({}, S.gthink, id);
+  const inRoute = !r || r.models.includes(id), sel = id === E.d.model, live = !!r && id === r.cur.model;
+  const redCtx = !!(r && !inRoute && m.ctx < base.ctx.v), redOut = !!(r && !inRoute && m.out < base.out.v);
+  let tags = sel ? bdg("cur", "✓") : live ? bdg("live", "●") : "";
+  if (redCtx || !ref || m.ctx !== ref.ctx) tags += bdg(redCtx ? "bad" : "", fmtK(m.ctx));
+  if (redOut || !ref || m.out !== ref.out) tags += bdg(redOut ? "bad" : "", `↑${fmtK(m.out)}`);
+  if (!inRoute) tags += bdg("add", "+");
+  const label = [m.name, sel ? "已选" : live ? "在用" : "", `思考程度 ${LEVEL_NAMES[th.lvl]}`, `上下文 ${fmtK(m.ctx)}`, `输出 ${fmtK(m.out)}`, inRoute ? "" : `选后加入 ${r.id}`, redCtx || redOut ? "要重启 OpenCode 才生效" : ""].filter(Boolean).join("，");
+  return `<div class="item-wrap" style="--i:${i}"><button class="card item${sel ? " sel" : ""}" type="button" data-act="pick" data-id="${id}" aria-pressed="${sel}" aria-label="${esc(label)}" aria-describedby="peek"><span class="t">${esc(m.name)}</span><span class="tags">${tags}</span>${thinkBadge(th)}</button>${redCtx || redOut ? `<p class="hint-red" aria-hidden="true">要重启 OpenCode 才生效</p>` : ""}</div>`;
+}
+function targetItem(pid, i) {
+  const r = E.region === "new" ? null : route(E.route), sel = pid === E.d.provider, pv = PROVIDERS[pid];
+  const pk = peakNow();
+  const live = !!r && pid === r.cur.provider && E.d.model === r.cur.model, add = !!r && !r.providers.includes(pid);
+  let tags = sel ? bdg("cur", "✓") : live ? bdg("live", "●") : "";
+  if (pv.unavailable) tags += bdg("bad", "!");
+  if (add) tags += bdg("add", "+");
+  const label = [pv.name, sel ? "已选" : live ? "在用" : "", pv.unavailable ? "凭据不可用" : "", pv.pricing && pk.peak ? "现在是高峰时段" : "", add ? `选后加入 ${r.id}` : ""].filter(Boolean).join("，");
+  return `<div class="item-wrap" style="--i:${i}"><button class="card item${sel ? " sel" : ""}" type="button" data-act="pick" data-id="${pid}" aria-pressed="${sel}" aria-label="${esc(label)}" aria-describedby="peek"><span class="t">${esc(pv.name)}</span>${pv.pricing ? peakIcon() : ""}<span class="tags">${tags}</span></button></div>`;
+}
+// 列表旁边的详细信息，内容竖排。
+function modelPeek(id) {
+  const r = E.region === "new" ? null : route(E.route), m = MODELS[id], ref = E.d.model && E.d.model !== id ? MODELS[E.d.model] : null;
+  const th = r ? (p => effThink(p.think, p.gthink, id))(project(r, E.d)) : effThink({}, S.gthink, id);
+  const status = !r ? "" : r.models.includes(id) ? `在 ${r.id} 的模型列表里` : `选后加入 ${r.id} 的模型列表`;
+  let limit = "";
+  if (r && !r.models.includes(id)) {
+    const now = declared(r.models), next = declared([...r.models, id]);
+    if (next.ctx.v < now.ctx.v || next.out.v < now.out.v)
+      limit = `<div class="f"><span class="fl">${r.id} 宣告的上限</span><span class="fv red">${fmtK(now.ctx.v)} / ${fmtK(now.out.v)} → ${fmtK(next.ctx.v)} / ${fmtK(next.out.v)}</span><p class="small">加入后变小，要重启 OpenCode 才生效。</p></div>`;
+  }
+  const ups = Object.keys(m.ups).map(pid => esc(P(pid)) + (PROVIDERS[pid].unavailable ? `<span class="red">（凭据不可用）</span>` : "")).join("、");
+  return `<h3>${esc(m.name)}</h3><span class="s mono">${id}</span>
+    <div class="f"><span class="fl">上下文 / 输出</span><span class="fv">${fmtK(m.ctx)} / ${fmtK(m.out)}</span>${ref ? `<p class="small">已选的 ${esc(ref.name)}：${fmtK(ref.ctx)} / ${fmtK(ref.out)}</p>` : ""}</div>${limit}
+    <div class="f"><span class="fl">思考程度${r ? `（${r.id}）` : ""}</span><span class="fv">${LEVEL_NAMES[th.lvl]}${th.src === "route" ? "（本次）" : th.src === "global" ? "（全局）" : ""}</span><p class="small">可选：${LEVEL_SETS[m.levels].map(l => LEVEL_NAMES[l]).join(" / ")}${m.known ? "" : "（未收录，先给默认 5 档）"}</p></div>
+    <div class="f"><span class="fl">提供它的目标</span><span class="fv">${ups}</span></div>${status ? `<div class="f"><p class="small">${status}</p></div>` : ""}`;
+}
+function targetPeek(pid) {
+  const r = E.region === "new" ? null : route(E.route), pv = PROVIDERS[pid], mid = E.d.model;
+  const status = !r ? "" : r.providers.includes(pid) ? `在 ${r.id} 的目标列表里` : `选后加入 ${r.id} 的目标列表`;
+  let price = "";
+  if (pv.pricing) {
+    const pk = peakNow(), k = pk.peak ? 2 : 1, pr = PRICE[mid] ?? PRICE["deepseek-v4.1-flash"], usd = v => (v < 0.01 ? v.toFixed(3) : v.toFixed(2));
+    price = `<div class="f"><span class="fl">现在是${pk.peak ? "高峰" : "低峰"} · 美元 / 百万 tokens</span><span class="fv">输入 ${usd(pr[0] * k)} · 输出 ${usd(pr[1] * k)}</span><p class="small">${whenLocal(pk.next)} 切到${pk.peak ? "低峰" : "高峰"}</p></div>`;
+  }
+  return `<h3>${esc(pv.name)}</h3>${status ? `<span class="s">${status}</span>` : ""}
+    <div class="f"><span class="fl">上游模型名</span><span class="fv mono">${esc(MODELS[mid].ups[pid])}</span></div>${price}
+    ${pv.unavailable ? `<div class="f"><span class="fl red">凭据不可用</span><p class="small">${esc(pv.unavailable)}</p></div>` : ""}`;
+}
+// 贴在列表旁边：模型列表默认右侧，目标列表默认左侧，放不下换另一侧，两侧都放不下就不显示；和那一项垂直居中。
+function showPeek(item) {
+  const pop = $("#pop"), el = $("#peek");
+  if (!pop?.classList.contains("open")) return;
+  el.innerHTML = E.list === "model" ? modelPeek(item.dataset.id) : targetPeek(item.dataset.id);
+  el.dataset.for = item.dataset.id;
+  el.hidden = false;
+  const pr = pop.getBoundingClientRect(), ir = item.getBoundingClientRect(), vw = document.documentElement.clientWidth;
+  const w = el.offsetWidth, h = el.offsetHeight, gap = 12, pad = 12;
+  const fitsR = vw - pr.right - gap >= w + pad, fitsL = pr.left - gap >= w + pad;
+  const side = E.list === "target" ? (fitsL ? "left" : fitsR ? "right" : null) : (fitsR ? "right" : fitsL ? "left" : null);
+  if (!side) return hidePeek();
+  el.dataset.place = side;
+  el.style.left = `${side === "right" ? pr.right + gap : pr.left - gap - w}px`;
+  const mid = ir.top + ir.height / 2, top = Math.max(pad, Math.min(mid - h / 2, innerHeight - pad - h));
+  el.style.top = `${top}px`;
+  el.style.setProperty("--caret", `${Math.min(Math.max(mid - top - 6, 14), h - 26)}px`);
+}
+function hidePeek() { const el = $("#peek"); if (el.hidden) return; el.hidden = true; el.innerHTML = ""; delete el.dataset.for; }
+function itemsHTML() {
+  const c = candidates();
+  const html = c.list.map((id, i) => E.list === "model" ? modelItem(id, i) : targetItem(id, i)).join("");
+  return (html || `<p class="none">${c.empty}</p>`) + (c.foot ? `<p class="pop-foot" style="--i:${c.list.length}">${c.foot}</p>` : "");
+}
+function popHTML() {
+  const ph = E.list === "model" ? `搜索全部 ${Object.keys(MODELS).length} 个模型` : `搜索提供 ${M(E.d.model)} 的目标`;
+  return `<div class="pop" id="pop" role="dialog" aria-label="${E.list === "model" ? "选择模型" : "选择目标"}">
+    <div class="pop-search"><input id="q" type="search" placeholder="${esc(ph)}" value="${esc(E.q)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="${esc(ph)}"></div>
+    <div class="items" id="items">${itemsHTML()}</div>
+  </div>`;
+}
+
+function wireText(set, lvl, pid) {
+  if (!pid) return "";
+  if (lvl === "follow") return "不改请求，按 OpenCode 的设置走。";
+  const name = esc(P(pid));
+  const field = set === "toggle"
+    ? (pid === "openrouter" ? `reasoning.enabled = ${lvl === "on"}` : `thinking.type = "${lvl === "on" ? "enabled" : "disabled"}"`)
+    : (pid === "openrouter" ? `reasoning.effort = "${lvl === "off" ? "none" : lvl}"` : `reasoning_effort = "${lvl === "off" ? "none" : lvl}"`);
+  return `请求里写成 <code>${field}</code>（${name} 的写法），会覆盖 OpenCode 里选的档位。`;
+}
+function modelPanel() {
+  const r = route(E.route), d = E.d, id = d.model, m = MODELS[id], p = project(r, d), dec = declared(p.models), old = declared(r.models);
+  const changed = dec.ctx.v !== old.ctx.v || dec.out.v !== old.out.v;
+  // 下拉第一项是「全局（当前全局档位）」= 本路由跟随全局；下面是普通档位，选中哪一档就是本路由单独设了哪一档。
+  const eff = effThink(p.think, p.gthink, id), g = p.gthink[id] ?? "follow";
+  const val = E.pick ?? p.think[id] ?? "inherit";
+  const ups = Object.entries(m.ups).map(([pid, up]) => `<li><span class="nm">${esc(P(pid))} <span class="up">${esc(up)}</span></span>${pid === d.provider ? curTag("当前") : p.providers.includes(pid) ? "" : `<span class="tag">未加入</span>`}${credTag(pid)}</li>`).join("");
+  const tip = `<div class="tip" id="tip" role="tooltip">
+      <div class="f"><span class="fl">模型 id</span><span class="fv mono">${id}</span></div>
+      <div class="f"><span class="fl">上下文 / 输出</span><span class="fv">${fmtK(m.ctx)} / ${fmtK(m.out)}</span></div>
+      <div class="f"><span class="fl">${r.id} 宣告的上限</span><span class="fv">${fmtK(dec.ctx.v)} / ${fmtK(dec.out.v)} · 由 ${esc(M(dec.ctx.by))} 决定${changed ? " " + curTag("生效后") : ""}</span></div>
+      <div class="f"><span class="fl">目标和上游模型名</span><ul class="mini">${ups}</ul></div>
+      <div class="f"><span class="fl">思考参数</span><p class="small">${wireText(m.levels, eff.lvl, d.provider)}</p>${m.known ? "" : `<p class="small">未收录这个模型的档位，先给默认 5 档。</p>`}</div>
+    </div>`;
+  return `<div class="dh"><div class="dh-t"><h2>${esc(m.name)}</h2><span class="info"><button class="info-btn" type="button" data-act="tip" aria-label="${esc(m.name)} 的详细信息" aria-describedby="tip">!</button>${tip}</span></div>${CLOSE}</div>
+    <label class="fl" for="levelSel">思考程度</label>
+    <div class="thk-row"><select id="levelSel"><option value="inherit"${val === "inherit" ? " selected" : ""}>全局（${LEVEL_NAMES[g]}）</option>${LEVEL_SETS[m.levels].map(l => `<option value="${l}"${l === val ? " selected" : ""}>${LEVEL_NAMES[l]}</option>`).join("")}</select>
+      ${E.pick ? `<div class="scope-btns"><button class="btn small" type="button" data-act="think-route" title="只改 ${r.id}">本次</button><button class="btn small danger" type="button" data-act="think-global" title="所有用 ${esc(m.name)} 的路由都改，${r.id} 也跟随全局">全局</button></div>` : ""}</div>`;
+}
+function targetPanel() {
+  const pid = E.d.provider, mid = E.d.model, pk = peakNow();
+  const pr = PRICE[mid] ?? PRICE["deepseek-v4.1-flash"], usd = v => (v < 0.01 ? v.toFixed(3) : v.toFixed(2));
+  const row = (name, k, on) => `<tr class="${on ? "on" : ""}"><td>${name}</td><td>${usd(pr[0] * k)}</td><td>${usd(pr[1] * k)}</td><td>${usd(pr[2] * k)}</td></tr>`;
+  return `<div class="dh"><div><h2>${esc(P(pid))}</h2><span class="s mono">${esc(MODELS[mid].ups[pid])}</span></div>${CLOSE}</div>
+    <div class="now ${pk.peak ? "peak" : "off"}"><span class="now-label">现在是${pk.peak ? "高峰" : "低峰"}</span><span class="now-sub">还有 <b data-countdown>${fmtDur(pk.next - nowMs())}</b> 切到${pk.peak ? "低峰" : "高峰"}（${whenLocal(pk.next)}）</span></div>
+    <div class="f"><span class="fl">单价 · 美元 / 百万 tokens（示意）</span>
+      <table class="price"><thead><tr><th></th><th>输入</th><th>输出</th><th>缓存命中</th></tr></thead><tbody>${row("低峰", 1, !pk.peak)}${row("高峰", 2, pk.peak)}</tbody></table></div>
+    <div class="f"><span class="fl">高峰时段 · 本机时间（${esc(tzLabel())}）</span><span class="fv">${peakScheduleLocal()}</span>
+      <p class="small">其余时间（含周末）是低峰，价格减半。</p><p class="small warnline">未计入法定节假日。</p></div>
+    <div class="f"><p class="small">价格以 DeepSeek 官网为准。这里只显示，不会自动切换。</p></div>`;
+}
+function routePanel() {
+  const r = route(E.route), d = E.d, p = project(r, d), dec = declared(p.models), old = declared(r.models);
+  const ocm = `local-router/${r.id}`;
+  const changed = dec.ctx.v !== old.ctx.v || dec.out.v !== old.out.v;
+  const item = (type, id, name, cur, gone, extra = "") => `<li class="${gone ? "gone" : ""}"><span class="nm">${esc(name)}</span>${extra}${cur ? curTag("当前") : gone
+    ? `<button class="btn small" type="button" data-act="unrm" data-type="${type}" data-id="${id}">撤销</button>`
+    : `<button class="rm" type="button" data-act="rm" data-type="${type}" data-id="${id}" aria-label="把 ${esc(name)} 移出列表" title="移出">×</button>`}</li>`;
+  const copyRow = t => `<span class="copyrow"><code>${t}</code><button class="btn small" type="button" data-act="copy" data-text="${t}">复制</button></span>`;
+  return `<div class="dh"><div><h2 class="mono">${r.id}</h2></div>${CLOSE}</div>
+    <div class="f"><span class="fl">OpenCode 里的模型</span>${copyRow(ocm)}</div>
+    <div class="f"><span class="fl">宣告的上限</span><span class="fv">${fmtK(dec.ctx.v)} / ${fmtK(dec.out.v)} · 由 ${esc(M(dec.ctx.by))} 决定${changed ? " " + curTag("生效后") : ""}</span></div>
+    <div class="f"><span class="fl">模型</span><ul class="mini">${r.models.map(id => item("model", id, M(id), id === r.cur.model, d.rmModels.includes(id))).join("")}</ul></div>
+    <div class="f"><span class="fl">目标</span><ul class="mini">${r.providers.map(pid => item("provider", pid, P(pid), pid === r.cur.provider, d.rmProviders.includes(pid), credTag(pid))).join("")}</ul>
+      <p class="small">要添加，点流水线上的模型卡或目标卡去选。</p></div>
+    <div class="f">${E.confirmDelete
+      ? `<p class="small">删除后，绑在 ${r.id} 上的 OpenCode 会话再发消息会报错；新建同名路由即可恢复。</p><div class="btnrow"><button class="btn small" type="button" data-act="delete-cancel">取消</button><button class="btn small danger" type="button" data-act="delete-confirm">删除 ${r.id}</button></div>`
+      : `<div><button class="btn small danger-outline" type="button" data-act="delete-ask">删除路由…</button></div><p class="small">删除马上生效，不经过框上的生效按钮。</p>`}</div>`;
+}
+function panelHTML() {
+  const kind = E.panel, side = kind === "target" ? "left" : "right";
+  const label = kind === "model" ? `${M(E.d.model)} 的详细配置` : kind === "target" ? `${P(E.d.provider)} 的价格和时段` : `${E.route} 的路由设置`;
+  const body = kind === "model" ? modelPanel() : kind === "target" ? targetPanel() : routePanel();
+  return `<div class="dpanel" id="panel" data-kind="${kind}" data-side="${side}" data-place="${side}" role="dialog" aria-label="${esc(label)}"><div class="dp-scroll">${body}</div></div>`;
+}
+// 先放在默认的一侧，那一侧放不下就换另一侧，两侧都放不下就放到卡片下面。
+// 放在左右两侧时，和卡片垂直居中对齐；下方不够就往上挪，上方不够就往下挪，箭头始终指着卡片中线。
+function placePanel(el) {
+  el.dataset.place = el.dataset.side;
+  el.style.top = "";
+  const cell = el.parentElement.getBoundingClientRect(), vw = document.documentElement.clientWidth, need = el.offsetWidth + 22;
+  const right = vw - cell.right >= need, left = cell.left >= need;
+  const place = el.dataset.side === "left" ? (left ? "left" : right ? "right" : "below") : (right ? "right" : left ? "left" : "below");
+  el.dataset.place = place;
+  if (place === "below") return;
+  const card = el.parentElement.querySelector(".card").getBoundingClientRect();
+  const h = el.offsetHeight, mid = card.top + card.height / 2, pad = 12;
+  const top = Math.max(pad, Math.min(mid - h / 2, innerHeight - pad - h));
+  el.style.top = `${top - cell.top}px`;
+  el.style.setProperty("--caret", `${Math.min(Math.max(mid - top - 6, 14), h - 26)}px`);
+}
+function renderNotice() {
+  const n = notice && route(notice) ? notice : null;
+  $("#notice").innerHTML = n ? `<div class="notice" role="status"><b>要在 OpenCode 里用 ${n}，还差三步：</b>
+    <ol><li>复制接入片段，合并进 opencode.json（local-router 下会多出 ${n} 这个模型）。</li><li>把要用它的 agent（一个或多个）绑到 <code>local-router/${n}</code>。</li><li>重启一次 OpenCode。</li></ol>
+    <p class="small">之后在这里切换模型和目标，都不用再动 OpenCode。</p>
+    <div class="btnrow"><button class="btn primary" type="button" data-act="snippet">OpenCode 接入片段</button><button class="btn" type="button" data-act="notice-close">知道了</button></div></div>` : "";
+}
+function render() {
+  hidePeek();
+  const nb = $('[data-act="new-route"]');
+  nb.classList.toggle("has-stash", !!S.stash.__new);
+  nb.title = S.stash.__new ? "有一份暂存的新路由，点这里接着填" : "";
+  $("#rows").innerHTML = S.routes.map(rowHTML).join("") + (E?.region === "new" ? newRowHTML() : "");
+  $("#mask").hidden = !E;
+  $$(".head, #notice, .demo").forEach(el => (el.inert = !!E));
+  renderNotice();
+  const pop = $("#pop");
+  if (pop) {
+    const card = pop.parentElement.querySelector(".card");
+    pop.style.setProperty("--h", card.offsetHeight + "px");
+    pop.style.setProperty("--w", card.offsetWidth + "px");
+    if (E.fresh && !reduceMotion.matches) requestAnimationFrame(() => requestAnimationFrame(() => pop.classList.add("open")));
+    else pop.classList.add("open");
+    E.fresh = false;
+  }
+  if (focusSel) { $(focusSel)?.focus({ preventScroll: true }); focusSel = null; }
+  if (scrollPending) { ($("#bar") ?? $(".framed"))?.scrollIntoView({ block: "nearest" }); scrollPending = false; }
+  const dp = $("#panel");
+  if (dp) {
+    placePanel(dp);
+    const eb = dp.parentElement.querySelector(".exp");
+    if (eb) eb.dataset.dir = dp.dataset.place;
+    if (E.panelFresh && !reduceMotion.matches) dp.classList.add("in");
+    E.panelFresh = false;
+  }
+}
+
+/* ---------- 交互 ---------- */
+function toast(html) {
+  $("#toast").innerHTML = `<div>${html}</div>`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("#toast").innerHTML = ""), 8000);
+}
+function pulse() {
+  const bar = $("#bar");
+  if (!bar) return;
+  bar.classList.remove("pulse"); void bar.offsetWidth; bar.classList.add("pulse");
+  const h = $(".bar-hint", bar);
+  if (h) h.hidden = false;
+}
+function startEdit(rid, region) {
+  const st = S.stash[`${rid}:${region}`];
+  E = { route: rid, region, d: st ? structuredClone(st) : blankDraft(route(rid)), list: null, panel: null, q: "", resumed: !!st };
+  delete E.d.at;
+  scrollPending = true;
+  if (st) toast(`接着改 ${rid} 暂存的修改（${ago(st.at)}暂存）。`);
+}
+function maybeExit() {
+  if (E && E.region !== "new" && !E.list && !E.panel && !dirty()) { E = null; render(); return true; }
+  return false;
+}
+function openList(rid, kind) {
+  if (rid === "__new") { if (E?.region !== "new") return; }
+  else if (!E) startEdit(rid, "switch");
+  else if (E.route !== rid || E.region !== "switch") return;
+  if (kind === "target" && !E.d.model) return;
+  if (E.list === kind) return closeList();
+  if (E.panel) { E.restorePanel = E.panel; E.panel = null; E.pick = null; }
+  E.list = kind; E.q = ""; E.fresh = true; focusSel = "#q";
+  render();
+}
+function closeList() {
+  const kind = E.list;
+  E.list = null; E.q = "";
+  if (E.restorePanel) {
+    const k = E.restorePanel; E.restorePanel = null;
+    if (k !== "target" || (E.d.provider && PROVIDERS[E.d.provider].pricing)) { E.panel = k; E.panelFresh = true; }
+  }
+  focusSel = `[data-row="${E.route}"] [data-act="list"][data-kind="${kind}"]`;
+  if (!maybeExit()) render();
+}
+function openPanel(rid, kind) {
+  const region = kind === "route" ? "route" : "switch";
+  if (!E) startEdit(rid, region);
+  else if (E.route !== rid || E.region !== region || E.list) return;
+  if (E.panel === kind) return closePanel();
+  E.panel = kind; E.panelFresh = true; E.pick = null; E.confirmDelete = false; focusSel = "#panel .x";
+  render();
+}
+function closePanel() {
+  const kind = E.panel;
+  E.panel = null; E.pick = null; E.confirmDelete = false;
+  focusSel = `[data-row="${E.route}"] [data-act="panel"][data-kind="${kind}"]`;
+  if (!maybeExit()) render();
+}
+function pick(id) {
+  if (E.list === "model") {
+    E.d.model = id;
+    if (!E.d.provider || !MODELS[id].ups[E.d.provider]) {
+      if (E.d.provider) toast(`${esc(P(E.d.provider))} 不提供 ${esc(M(id))}，再选一个目标。`);
+      E.d.provider = null; E.list = "target"; E.q = ""; E.fresh = true; focusSel = "#q";
+      return render();
+    }
+  } else E.d.provider = id;
+  closeList();
+}
+function setRouteThink(m, lvl) {
+  const r = route(E.route);
+  if (lvl === (r.think[m] ?? "inherit")) delete E.d.think[m]; else E.d.think[m] = lvl;
+}
+function setGlobalThink(m, lvl) {
+  if (lvl === (S.gthink[m] ?? "follow")) delete E.d.gthink[m]; else E.d.gthink[m] = lvl;
+  setRouteThink(m, "inherit");
+}
+// 选「全局（…）」直接改成跟随全局；选了和现在不同的档位，再点「本次」或「全局」决定改哪里。
+function pickLevel(lvl) {
+  const m = E.d.model, cur = project(route(E.route), E.d).think[m] ?? "inherit";
+  E.pick = null;
+  if (lvl === "inherit") { if (cur !== "inherit") setRouteThink(m, "inherit"); }
+  else if (lvl !== cur) E.pick = lvl;
+  focusSel = "#levelSel";
+  render();
+}
+function apply() {
+  if (E.region === "new") return create();
+  const r = route(E.route), rv = review(r, E.d);
+  if (rv.block || !rv.items.length) return pulse();
+  const p = project(r, E.d), moved = p.cur.model !== r.cur.model || p.cur.provider !== r.cur.provider;
+  Object.assign(r, { models: p.models, providers: p.providers, cur: p.cur, think: p.think });
+  S.gthink = p.gthink;
+  if (moved) {
+    const rec = (S.recent[r.id] ??= { models: [], targets: {} });
+    rec.models = uniq([p.cur.model, ...rec.models]).slice(0, 8);
+    rec.targets[p.cur.model] = uniq([p.cur.provider, ...(rec.targets[p.cur.model] ?? [])]);
+  }
+  delete S.stash[`${r.id}:${E.region}`];
+  E = null; render();
+  const restart = rv.shrink ? "宣告的上限变小了，记得重新复制接入片段并重启 OpenCode。" : "";
+  toast(moved
+    ? `${r.id} 已改走 ${esc(M(p.cur.model))} @ ${esc(P(p.cur.provider))}。新的一轮对话从现在起走它；还没结束的一轮留在原目标，缓存过期后改走当前目标。${restart}`
+    : `${r.id} 的修改已生效。${restart}`);
+}
+function create() {
+  const rv = review(null, E.d);
+  if (rv.block) return pulse();
+  const n = E.name, d = E.d;
+  S.routes.push({ id: n, models: [d.model], providers: [d.provider], cur: { model: d.model, provider: d.provider }, think: {} });
+  S.recent[n] = { models: [d.model], targets: { [d.model]: [d.provider] } };
+  S.deleted = S.deleted.filter(x => x !== n);
+  delete S.stash.__new;
+  notice = n; E = null; render();
+  toast(`已创建 ${n}。`);
+}
+function discard() {
+  const isNew = E.region === "new", key = isNew ? "__new" : `${E.route}:${E.region}`, had = !!S.stash[key];
+  const what = isNew ? "新建的路由" : ` ${E.route} 的修改`;
+  delete S.stash[key];
+  E = null; render();
+  toast(`已丢弃${what}${had ? "，暂存的那份也删了" : ""}。`);
+}
+function stash() {
+  if (E.region === "new") {
+    const keep = !!(E.name || E.d.model);
+    if (keep) S.stash.__new = { name: E.name, d: structuredClone(E.d), at: Date.now() };
+    E = null; render();
+    if (keep) toast("已暂存新建的路由，还没创建。点「新建路由」接着填。");
+    return;
+  }
+  const rid = E.route;
+  S.stash[`${rid}:${E.region}`] = { ...structuredClone(E.d), at: Date.now() };
+  E = null; render();
+  toast(`已暂存 ${rid} 的修改，还没生效。点虚线框上的标签可以接着改。`);
+}
+function deleteRoute() {
+  const id = E.route;
+  S.routes = S.routes.filter(r => r.id !== id);
+  delete S.stash[`${id}:switch`]; delete S.stash[`${id}:route`]; delete S.recent[id];
+  S.deleted.push(id);
+  if (notice === id) notice = null;
+  E = null; render();
+  toast(`已删除 ${id}。绑在它上的 OpenCode 会话再发消息会报错；新建同名路由即可恢复。`);
+}
+function startNew() {
+  if (E) return;
+  const st = S.stash.__new;
+  E = { route: "__new", region: "new", d: st ? structuredClone(st.d) : blankDraft(null), list: null, panel: null, q: "", name: st ? st.name : "" };
+  focusSel = "#newName"; scrollPending = true;
+  render();
+  if (st) toast(`接着填暂存的新路由（${ago(st.at)}暂存）。`);
+}
+function openSnippet() {
+  // 只有一个 provider：所有路由共用一个地址，每条路由是它下面的一个模型，Core 按请求里的 model 选路由。
+  const models = {};
+  for (const r of S.routes) {
+    const dec = declared(r.models);
+    models[r.id] = { name: r.id, limit: { context: dec.ctx.v, output: dec.out.v } };
+  }
+  const provider = { "local-router": { npm: "@ai-sdk/openai-compatible", name: "ModelRouter", options: { baseURL: `http://${ADDR}/v1` }, models } };
+  $("#modal").innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="mt">
+    <div class="ph"><div><h2 id="mt">OpenCode 接入片段</h2><p class="small">示意：真实内容由 <code>router integrate opencode --print</code> 生成，还会带上访问令牌。</p></div><button class="x" type="button" data-act="modal-close" aria-label="关闭">×</button></div>
+    <pre id="snip">${esc(JSON.stringify({ provider }, null, 2))}</pre>
+    <div class="btnrow"><button class="btn primary" type="button" data-act="copy" data-src="#snip">复制片段</button></div>
+    <p class="small">合并进 opencode.json 后，把 agent 绑到对应的 <code>local-router/&lt;路由名&gt;</code>，再重启一次 OpenCode。之后切换模型和目标都不用再动 OpenCode；新建或删除路由后要重新复制片段。</p></div>`;
+  $("#modal").hidden = false;
+  $("#modal .x").focus();
+}
+function closeModal() { $("#modal").hidden = true; $("#modal").innerHTML = ""; }
+function copy(b) {
+  const text = b.dataset.src ? $(b.dataset.src).textContent : b.dataset.text;
+  const label = b.dataset.label ?? (b.dataset.label = b.textContent);
+  const done = ok => { b.textContent = ok ? "已复制" : "复制不了，请手动选中"; setTimeout(() => (b.textContent = label), 1600); };
+  try { navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); } catch { done(false); }
+}
+function escapeLike() {
+  if (!$("#modal").hidden) return closeModal();
+  if (!E) return;
+  if (E.list) return closeList();
+  if (E.panel) return closePanel();
+  leaveEdit();
+}
+// 编辑时点灰色遮罩（或在最外层按 Esc）：有修改就暂存，没修改就直接退出。只有「生效」会真正改配置。
+function leaveEdit() {
+  if (!E) return;
+  if (E.region === "new" || dirty()) return stash();
+  E = null; render();
+}
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]");
+  if (!b || b.disabled) return;
+  const rid = b.dataset.route;
+  switch (b.dataset.act) {
+    case "list": return openList(rid, b.dataset.kind);
+    case "panel": return openPanel(rid, b.dataset.kind);
+    case "pick": return pick(b.dataset.id);
+    case "resume": if (!E) { startEdit(rid, b.dataset.region); if (b.dataset.region === "route") E.panel = "route"; render(); } return;
+    case "apply": return apply();
+    case "discard": return discard();
+    case "stash": return stash();
+    case "close-edit": E = null; return render();
+    case "panel-close": return closePanel();
+    case "rm": (b.dataset.type === "model" ? E.d.rmModels : E.d.rmProviders).push(b.dataset.id); return render();
+    case "unrm": { const a = b.dataset.type === "model" ? E.d.rmModels : E.d.rmProviders; a.splice(a.indexOf(b.dataset.id), 1); return render(); }
+    case "copy": return copy(b);
+    case "think-route": setRouteThink(E.d.model, E.pick); E.pick = null; focusSel = "#levelSel"; return render();
+    case "think-global": setGlobalThink(E.d.model, E.pick); E.pick = null; focusSel = "#levelSel"; return render();
+    case "tip": return b.parentElement.classList.toggle("open");
+    case "delete-ask": E.confirmDelete = true; return render();
+    case "delete-cancel": E.confirmDelete = false; return render();
+    case "delete-confirm": return deleteRoute();
+    case "new-route": return startNew();
+    case "snippet": return openSnippet();
+    case "modal-close": return closeModal();
+    case "notice-close": notice = null; return renderNotice();
+    case "reset": S = seed(); E = null; notice = null; render(); return toast("示意数据已重置。");
+    case "demo-peak": {
+      demoShift = demoShift ? 0 : peakNow().next - Date.now() + 60000;
+      lastPeak = peakNow().peak;
+      $$("[data-peak-icon]").forEach(el => (el.hidden = !lastPeak));
+      syncDemoPeak();
+      return toast(demoShift ? `示意时间挪到了${lastPeak ? "高峰" : "低峰"}时段。` : "示意时间回到现在。");
+    }
+  }
+});
+$("#mask").addEventListener("click", leaveEdit);
+$("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { e.preventDefault(); return escapeLike(); }
+  if (e.key === "Enter" && e.target.id === "q") { const first = $("#items [data-act=pick]"); if (first) { e.preventDefault(); first.click(); } }
+});
+document.addEventListener("mouseover", e => {
+  const it = e.target.closest?.("#pop .item");
+  if (it) { if ($("#peek").dataset.for !== it.dataset.id) showPeek(it); }
+  else if (!e.target.closest?.("#pop")) hidePeek();
+});
+document.addEventListener("focusin", e => { if (e.target.matches?.("#pop .item")) showPeek(e.target); else hidePeek(); });
+document.addEventListener("scroll", hidePeek, true);
+document.addEventListener("input", e => {
+  if (e.target.id === "q") { hidePeek(); E.q = e.target.value; $("#items").innerHTML = itemsHTML(); }
+  if (e.target.id === "newName") {
+    E.name = e.target.value;
+    $("#newAddr").innerHTML = addrPreview(E.name);
+    $("#newErr").innerHTML = nameMsg(E.name);
+    $("#bar").outerHTML = barHTML();
+  }
+});
+document.addEventListener("change", e => {
+  if (e.target.id === "levelSel") pickLevel(e.target.value);
+});
+addEventListener("resize", () => { const dp = $("#panel"); if (dp) { placePanel(dp); const eb = dp.parentElement.querySelector(".exp"); if (eb) eb.dataset.dir = dp.dataset.place; } });
+let lastPeak = peakNow().peak;
+function syncDemoPeak() { $("#demoPeak").textContent = demoShift ? "回到现在的时间" : peakNow().peak ? "模拟低峰时段" : "模拟高峰时段"; }
+syncDemoPeak();
+setInterval(() => {
+  const pk = peakNow();
+  $$("[data-countdown]").forEach(el => (el.textContent = fmtDur(pk.next - nowMs())));
+  if (pk.peak !== lastPeak) {
+    lastPeak = pk.peak;
+    $$("[data-peak-icon]").forEach(el => (el.hidden = !pk.peak));
+    if (E?.panel === "target") render();
+  }
+}, 1000);
+render();
+</script>
+</body>
+</html>

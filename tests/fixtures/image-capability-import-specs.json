@@ -1,0 +1,7 @@
+[
+  {"global":true,"declared":null,"spec":{"context_limit":1000,"output_limit":100,"tools":true,"input_limit":500}},
+  {"global":null,"declared":true,"spec":{"context_limit":1000,"output_limit":100,"tools":true,"input_limit":500}},
+  {"global":null,"declared":false,"spec":{"context_limit":1000,"output_limit":100,"tools":true,"input_limit":500}},
+  {"global":false,"declared":true,"spec":{"context_limit":1000,"output_limit":100,"tools":true,"input_limit":500}},
+  {"global":null,"declared":null,"spec":{"context_limit":1000,"output_limit":100,"tools":true,"input_limit":500}}
+]

@@ -1,0 +1,627 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"sluice/internal/config"
+	"sluice/internal/configured"
+	"sluice/internal/protocol"
+	"sluice/internal/requestbudget"
+	"sluice/internal/upstream"
+	"sort"
+	"strconv"
+	"unicode/utf8"
+)
+
+// InputAllowance is the fixed framing allowance in the decoded-content input
+// estimate. It covers roles, delimiters and tool envelopes that the decoded
+// content does not include. This is a conservative heuristic, not tokenizer
+// output or a proven token bound.
+const InputAllowance = 16
+
+// ImageInputTokenAllowance is the fixed input-token charge for every image in
+// the decoded-content estimate. The router never reads pixels or dimensions:
+// a wire image can be an HTTPS reference, and decoding untrusted image data
+// would be a new parser surface. 4096 tokens is deliberately above the
+// documented first-party charges for one high-detail image (about 765 for
+// OpenAI's 1024x1024 high detail, about 1600 for a provider's largest image,
+// and about 258 per Gemini tile), so the context estimate stays conservative
+// for mixed responses without pretending to price a vendor's actual image.
+const ImageInputTokenAllowance = 4096
+
+type RequestBudget struct{ Output int64 }
+type MismatchReason string
+
+const (
+	MismatchOutputBudget    MismatchReason = "output_budget_exceeds_instance_output"
+	MismatchContextEstimate MismatchReason = "request_estimate_exceeds_instance_context"
+)
+
+type FitCheck struct {
+	Input      int64          `json:"input"`
+	InputKnown bool           `json:"input_known"`
+	Budget     RequestBudget  `json:"budget"`
+	Mismatch   MismatchReason `json:"mismatch,omitempty"`
+}
+
+func (c FitCheck) Fits() bool { return c.Mismatch == "" }
+
+// HardMismatch is the part of the fit that refuses a target even when it is
+// the only candidate. A context estimate is advisory: it may steer a multi-
+// candidate selection away from a clearly small model, but it never refuses a
+// lone candidate.
+func (c FitCheck) HardMismatch() MismatchReason {
+	if c.Mismatch == MismatchOutputBudget {
+		return c.Mismatch
+	}
+	return ""
+}
+
+// OutputBudgetExceeded refuses a local output mismatch, not an upstream context overflow.
+func OutputBudgetExceeded() *Error {
+	return &Error{Code: CodeInvalidRequest, Detail: "the frozen output budget exceeds the model output limit", reason: reasonOutputLimit}
+}
+
+type CandidateEvaluation struct {
+	Body        json.RawMessage                  `json:"body"`
+	Fit         FitCheck                         `json:"fit"`
+	NeedsTools  bool                             `json:"needs_tools"`
+	NeedsImages bool                             `json:"needs_images"`
+	Thinking    upstream.ThinkingSendRequirement `json:"-"`
+}
+
+func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, error) {
+	id := req.Protocol
+	if id == "" {
+		id = protocol.OpenAIChat
+	}
+	if err := AuditInstanceBodyWithin(id, req.Body, req.bodyLimits().HardCapLimit()); err != nil {
+		return RequestBudget{}, err
+	}
+	if id == protocol.OpenAIChat {
+		top, err := decodeTopLevel(req.Body)
+		if err != nil {
+			return RequestBudget{}, err
+		}
+		found := false
+		for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+			if raw, ok := top[key]; ok {
+				if found {
+					return RequestBudget{}, errf(CodeConflictingTokens, "output token limits conflict")
+				}
+				found = true
+				if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
+					return RequestBudget{}, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
+				}
+			}
+		}
+	} else {
+		// Only the output limit is frozen here. Thinking controls are validated
+		// and replaced by the selected conversion, so an exact source spelling
+		// the codec does not yet know (Messages output_config) must not fail
+		// this preflight.
+		decoded, err := decodeBudgetRequest(id, req.Body, req.bodyLimits().HardCapLimit())
+		if err != nil {
+			return RequestBudget{}, selectedProtocolError(err)
+		}
+		if decoded.MaxTokens != nil {
+			published = *decoded.MaxTokens
+		}
+	}
+	if published < 1 {
+		return RequestBudget{}, errf(CodeInvalidRequest, "the route publishes no output limit")
+	}
+	return RequestBudget{published}, nil
+}
+
+// AuditInstanceBody is applied before conversion and again to the final privacy body.
+// An unsupported-media error is terminal, never a capacity mismatch.
+func AuditInstanceBody(id protocol.ID, body []byte) error {
+	return AuditInstanceBodyWithin(id, body, 0)
+}
+
+// AuditInstanceBodyWithin is AuditInstanceBody with the admitted decoded bound.
+// The media inspector keeps its fixed structural scan budgets. A zero limit
+// keeps the production hard cap.
+//
+// Only image input is in scope for an instance link. Audio, document and video
+// remain terminal unsupported-content refusals before any candidate is selected;
+// whether an image candidate is eligible is decided per frozen route by
+// EvaluateCandidate.
+func AuditInstanceBodyWithin(id protocol.ID, body []byte, limit int64) error {
+	_, err := auditInstanceMediaWithin(id, body, limit)
+	return err
+}
+
+func auditInstanceMediaWithin(id protocol.ID, body []byte, limit int64) (protocol.MediaSummary, error) {
+	if limit <= 0 {
+		limit = config.MaxRequestBodyBytes
+	}
+	d, ok := protocol.Lookup(id)
+	if !ok || d.Family != protocol.FamilyConversation {
+		return protocol.MediaSummary{}, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
+	}
+	m, err := selectedMedia(id, body, limit)
+	if err != nil {
+		return protocol.MediaSummary{}, err
+	}
+	if m.Documents+m.Audio+m.Video != 0 {
+		return protocol.MediaSummary{}, errf(CodeUnsupportedContent, "strict instance routing supports only image input, not audio, documents or video")
+	}
+	return m, nil
+}
+
+// ErrCandidateImages marks one frozen candidate that cannot take an image the
+// request actually carries. It is a local pre-send skip, not an upstream
+// failure: the caller may try another already-frozen candidate, and if none is
+// left it reports unsupported_content. Ordinary text-only requests never see it.
+var ErrCandidateImages = &Error{Code: CodeUnsupportedContent, Detail: "the selected instance does not support images", reason: reasonFrozenImageUnsupported}
+
+// NoImageCandidateError is the request-wide refusal when neither the link nor
+// one eligible candidate declares images. Its safe client text is deliberately
+// content-free and carries the stable safe reason; an optional already-sanitized
+// refusal detail may be appended.
+func NoImageCandidateError(detail ...string) *Error {
+	message := "this link has no instance that supports images"
+	if len(detail) > 0 && detail[0] != "" {
+		message += ": " + detail[0]
+	}
+	return &Error{Code: CodeUnsupportedContent, Detail: message, reason: reasonNoImageCandidate}
+}
+
+// FrozenImageUnsupportedError refuses an explicit fixed instance that never
+// declared image input.
+func FrozenImageUnsupportedError() *Error {
+	return &Error{Code: CodeUnsupportedContent, Detail: "the frozen instance does not support images", reason: reasonFrozenImageUnsupported}
+}
+
+// FrozenImageRefusedError refuses an explicit fixed instance already observed
+// refusing an image since Core started.
+func FrozenImageRefusedError() *Error {
+	return &Error{Code: CodeUnsupportedContent, Detail: "the frozen instance was recorded as unable to read images", reason: reasonFrozenImageRefused}
+}
+
+// RequestHasImages reports whether the admitted source body itself carries an
+// image. Instance overlays cannot introduce media, so this one bounded
+// inspection is enough to decide whether image capability filtering applies.
+func RequestHasImages(req ValidatedRequest) (bool, error) {
+	id := sourceProtocol(req)
+	media, err := protocol.InspectRequestMediaWithin(id, req.Body, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return false, gatewayMediaError(err)
+	}
+	return media.Images > 0, nil
+}
+
+func EvaluateCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget) (CandidateEvaluation, error) {
+	return evaluateCandidate(req, route, budget)
+}
+
+func evaluateCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget) (CandidateEvaluation, error) {
+	if err := checkCapacityInputs(route, budget); err != nil {
+		return CandidateEvaluation{}, err
+	}
+	selected, err := validateSelectedWithin(req, route, false, &budget.Output)
+	return evaluateSelectedCandidate(req, route, budget, selected, err)
+}
+
+func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
+	if err == errCandidateTools {
+		return CandidateEvaluation{NeedsTools: true}, nil
+	}
+	if err != nil {
+		return CandidateEvaluation{}, err
+	}
+	id, ok := configured.ProtocolForAPI(route.API)
+	if !ok {
+		return CandidateEvaluation{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
+	}
+	media, err := auditInstanceMediaWithin(id, selected.Body, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return CandidateEvaluation{}, err
+	}
+	if media.Images > 0 && route.Capabilities != nil && !route.Capabilities.Images {
+		return CandidateEvaluation{NeedsImages: true}, ErrCandidateImages
+	}
+	// Only this selected body may carry the router's own include; it is removed
+	// before the target codec sees it again.
+	needs, err := requestBodyNeedsToolsWithin(stripInternalCarryInclude(id, selected.Body), id, protocol.RequestOptions{Model: route.UpstreamModel}, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return CandidateEvaluation{}, err
+	}
+	fit, err := CheckCandidateBodyWithin(selected.Body, route, budget, req.bodyLimits().HardCapLimit())
+	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking}, err
+}
+
+// assembleCandidateSource reserves before constructing the overlaid source for
+// legacy preflight. The conversion path inspects its own assembled source.
+func assembleCandidateSource(req ValidatedRequest, route configured.Route) (json.RawMessage, error) {
+	limits := req.bodyLimits()
+	if err := reserveCandidateSource(req, route); err != nil {
+		return nil, err
+	}
+	body, err := upstream.AssembleNativeBodyWithin(route, req.Body, limits.HardCapLimit())
+	return stripCandidateSource(req, body, err)
+}
+
+func reserveCandidateSource(req ValidatedRequest, route configured.Route) error {
+	if err := req.bodyLimits().ReserveConservative(requestbudget.AssemblyBound(int64(len(req.Body)), RouteOverlayBytes(route))); err != nil {
+		return sizeRefusal(err)
+	}
+	return nil
+}
+
+func stripCandidateSource(req ValidatedRequest, body json.RawMessage, err error) (json.RawMessage, error) {
+	if err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return nil, refusal
+		}
+		return nil, errf(CodeInvalidRequest, "the selected request could not be assembled")
+	}
+	// Preflight inspects only tools and media. Remove the governed thinking
+	// controls so a source protocol the strict codec does not teach about those
+	// controls (Messages output_config today) can still be inspected; the
+	// selected conversion resolves and validates the intent itself.
+	body, err = upstream.StripSourceThinking(sourceProtocol(req), body)
+	if err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return nil, refusal
+		}
+		return nil, errf(CodeInvalidRequest, "the selected request could not be assembled")
+	}
+	return body, nil
+}
+
+func sourceProtocol(req ValidatedRequest) protocol.ID {
+	id := req.Protocol
+	if id == "" {
+		id = protocol.OpenAIChat
+	}
+	return id
+}
+
+// CandidateSourceCapabilities reports legacy requirements without rejecting
+// allowed media. Assembly and validation errors are not candidate skips.
+func CandidateSourceCapabilities(req ValidatedRequest, route configured.Route) (bool, bool, error) {
+	return candidateSourceCapabilities(req, route, false)
+}
+
+// PreflightLegacySource checks the original image target before tool-based
+// reselection, using the same assembled source for both checks.
+func PreflightLegacySource(req ValidatedRequest, route configured.Route) (bool, error) {
+	tools, _, err := candidateSourceCapabilities(req, route, true)
+	return tools, err
+}
+
+func candidateSourceCapabilities(req ValidatedRequest, route configured.Route, preflight bool) (bool, bool, error) {
+	id := sourceProtocol(req)
+	if d, ok := protocol.Lookup(id); ok && d.Family == protocol.FamilyDecision {
+		return false, false, nil
+	}
+	body, err := assembleCandidateSource(req, route)
+	if err != nil {
+		return false, false, err
+	}
+	media, err := protocol.InspectRequestMediaWithin(id, body, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return false, false, gatewayMediaError(err)
+	}
+	if preflight && media.Images > 0 {
+		if route.Capabilities != nil && !route.Capabilities.Images {
+			return false, false, errf(CodeUnsupportedContent, "the frozen target does not support images")
+		}
+		if err := validateMediaTarget(req, route, body); err != nil {
+			return false, false, err
+		}
+	}
+	tools, err := selectedSourceNeedsTools(req, route, id, body)
+	return tools, media.Images > 0, err
+}
+
+// CandidateSourceNeedsTools applies strict instance media accounting.
+func CandidateSourceNeedsTools(req ValidatedRequest, route configured.Route) (bool, error) {
+	body, err := assembleCandidateSource(req, route)
+	return checkCandidateSourceTools(req, route, body, err)
+}
+
+func checkCandidateSourceTools(req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	id := sourceProtocol(req)
+	if err := AuditInstanceBodyWithin(id, body, req.bodyLimits().HardCapLimit()); err != nil {
+		return false, err
+	}
+	return selectedSourceNeedsTools(req, route, id, body)
+}
+
+var errCandidateTools = errf(CodeUnsupportedFeature, "the selected instance does not support tools")
+
+func checkSelectedSource(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage, strict bool) error {
+	limit := req.bodyLimits().HardCapLimit()
+	if strict {
+		if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+			return err
+		}
+	} else if route.Capabilities != nil {
+		media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+		if err != nil {
+			return gatewayMediaError(err)
+		}
+		if media.Images > 0 && !route.Capabilities.Images {
+			return errf(CodeUnsupportedContent, "the selected instance does not support images")
+		}
+	}
+	if route.Capabilities != nil {
+		tools, err := selectedSourceNeedsTools(req, route, id, body)
+		if err != nil {
+			return err
+		}
+		if tools && !route.Capabilities.Tools {
+			return errCandidateTools
+		}
+	}
+	return nil
+}
+
+func selectedSourceNeedsTools(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage) (bool, error) {
+	if id == protocol.OpenAIChat {
+		top, err := decodeTopLevel(body)
+		if err != nil {
+			return false, configuredError(err)
+		}
+		if err := validateMessages(top["messages"]); err != nil {
+			return false, configuredError(err)
+		}
+		if err := validateTools(top); err != nil {
+			return false, configuredError(err)
+		}
+	}
+	return requestBodyNeedsToolsWithin(body, id, protocol.RequestOptions{Model: route.UpstreamModel, Stream: req.Stream}, req.bodyLimits().HardCapLimit())
+}
+
+// CheckRouteBodyCapabilitiesWithin gates the final outgoing body, including
+// changes made by conversion, preparation and privacy.
+func CheckRouteBodyCapabilitiesWithin(route configured.Route, body []byte, limit int64) error {
+	if route.Capabilities == nil {
+		return nil // Policy-only routes have no selected instance.
+	}
+	id, ok := configured.ProtocolForAPI(route.API)
+	if route.API == "" {
+		id, ok = protocol.OpenAIChat, true
+	}
+	if !ok {
+		return errf(CodeInvalidRequest, "selected protocol is unavailable")
+	}
+	d, _ := protocol.Lookup(id)
+	if int64(len(body)) > (requestbudget.Limits{HardCap: limit}).HardCapLimit() {
+		return errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
+	if d.Family == protocol.FamilyDecision {
+		return nil
+	}
+	media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+	if err != nil {
+		return gatewayMediaError(err)
+	}
+	if media.Images > 0 && !route.Capabilities.Images {
+		return errf(CodeUnsupportedContent, "the selected instance does not support images")
+	}
+	if !route.Capabilities.Tools {
+		// This is the router's own selected/outgoing body, so only here may its
+		// private carry include be removed before the target codec re-validates.
+		needs, err := requestBodyNeedsToolsWithin(stripInternalCarryInclude(id, body), id, protocol.RequestOptions{}, limit)
+		if err != nil {
+			return err
+		}
+		if needs {
+			return errCandidateTools
+		}
+	}
+	return nil
+}
+
+func CheckRouteBodyCapabilities(route configured.Route, body []byte) error {
+	return CheckRouteBodyCapabilitiesWithin(route, body, 0)
+}
+
+func requestBodyNeedsTools(body []byte, id protocol.ID, options protocol.RequestOptions) (bool, error) {
+	return requestBodyNeedsToolsWithin(body, id, options, 0)
+}
+
+func requestBodyNeedsToolsWithin(body []byte, id protocol.ID, options protocol.RequestOptions, limit int64) (bool, error) {
+	if id == protocol.OpenAIChat {
+		needs, err := protocol.ChatBodyNeedsTools(body)
+		if err != nil {
+			return false, errf(CodeInvalidRequest, "selected tool history is invalid")
+		}
+		return needs, nil
+	}
+	// This check only needs tools and tool history. The selected conversion
+	// already validated the effective thinking intent; a target control the
+	// codec does not model (Messages output_config) must not fail it here.
+	// The caller owns the body's provenance: an admitted client or overlay body
+	// must stay byte-for-byte strict here, because the router's own include is
+	// indistinguishable from a client's identical token. Only a body this router
+	// assembled removes it before calling this helper.
+	stripped, err := upstream.StripSourceThinking(id, body)
+	if err != nil {
+		return false, selectedProtocolError(err)
+	}
+	r, _, err := protocol.DecodeRequestWithin(id, stripped, options, limit)
+	if err != nil {
+		return false, selectedProtocolError(err)
+	}
+	if len(r.Tools) > 0 {
+		return true, nil
+	}
+	for _, m := range r.Messages {
+		for _, p := range m.Parts {
+			if p.Kind == protocol.PartToolCall || p.Kind == protocol.PartToolResult {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func checkCapacityInputs(route configured.Route, b RequestBudget) error {
+	if b.Output < 1 || route.Limit.Output < 1 || route.Limit.Context < 1 {
+		return errf(CodeInvalidRequest, "the selected target has no declared capacity")
+	}
+	return nil
+}
+
+func CheckCandidateBody(body []byte, route configured.Route, b RequestBudget) (FitCheck, error) {
+	return CheckCandidateBodyWithin(body, route, b, 0)
+}
+
+// CheckCandidateBodyWithin is CheckCandidateBody with the admitted decoded
+// bound. A zero limit keeps the production hard cap.
+func CheckCandidateBodyWithin(body []byte, route configured.Route, b RequestBudget, limit int64) (FitCheck, error) {
+	if err := checkCapacityInputs(route, b); err != nil {
+		return FitCheck{}, err
+	}
+	if !utf8.Valid(body) || !json.Valid(body) {
+		return FitCheck{}, errf(CodeInvalidJSON, "selected request body is not valid UTF-8 JSON")
+	}
+	id, ok := configured.ProtocolForAPI(route.API)
+	if !ok {
+		return FitCheck{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
+	}
+	if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+		return FitCheck{}, err
+	}
+	limits := requestbudget.Limits{HardCap: limit}.Normalized()
+	body = stripInternalCarryInclude(id, body)
+	actual, err := FreezeRequestBudget(ValidatedRequest{Protocol: id, Body: body, Limits: limits}, b.Output)
+	if err != nil {
+		return FitCheck{}, err
+	}
+	if actual.Output != b.Output {
+		return FitCheck{}, &Error{Code: CodeInvalidRequest, Detail: "the frozen output budget changed", reason: reasonOutputBudgetChanged}
+	}
+	input, known := estimateInputWithin(id, body, limit)
+	fit := FitCheck{Input: input, InputKnown: known, Budget: b}
+	if b.Output > route.Limit.Output {
+		fit.Mismatch = MismatchOutputBudget
+	} else if known && (b.Output > math.MaxInt64-input || input+b.Output > route.Limit.Context) {
+		fit.Mismatch = MismatchContextEstimate
+	}
+	return fit, nil
+}
+
+// estimateInputWithin is the decoded-content heuristic behind the context fit
+// check. It counts UTF-8 bytes of conversation content and tool definitions
+// rather than wire JSON, so escaping, punctuation and member names do not
+// consume the caller's window. Four bytes are treated as one token: the
+// estimate mostly counts low, which is why a candidate is passed over only
+// when even this count exceeds its declared window. The second result is false
+// when a body is legal for a raw tolerance-preserving path but the protocol
+// codec cannot decode it; an unknown estimate never becomes a context
+// mismatch.
+func estimateInputWithin(id protocol.ID, body []byte, limit int64) (int64, bool) {
+	// Thinking controls never carry conversation content, and a target spelling
+	// the codec does not model must only make the estimate unknown, not alter
+	// the admitted request.
+	req, err := decodeBudgetRequest(id, body, limit)
+	if err != nil {
+		return 0, false
+	}
+	return estimateDecodedInput(req), true
+}
+
+func decodeBudgetRequest(id protocol.ID, body []byte, limit int64) (*protocol.Request, error) {
+	stripped, err := upstream.StripSourceThinking(id, body)
+	if err != nil {
+		return nil, err
+	}
+	req, _, err := protocol.DecodeRequestWithin(id, stripped, protocol.RequestOptions{}, limit)
+	return req, err
+}
+
+func estimateDecodedInput(req *protocol.Request) int64 {
+	var n int64
+	var images int64
+	for _, p := range req.System {
+		b, i := estimatePartBytes(p)
+		n += b
+		images += i
+	}
+	for _, m := range req.Messages {
+		for _, p := range m.Parts {
+			b, i := estimatePartBytes(p)
+			n += b
+			images += i
+		}
+	}
+	for _, tool := range req.Tools {
+		n += int64(len(tool.Name) + len(tool.Description) + len(tool.Parameters))
+	}
+	// The image charge is fixed and independent of wire bytes; an inline
+	// base64 payload therefore never masquerades as millions of text tokens.
+	return n/4 + InputAllowance + images*ImageInputTokenAllowance
+}
+
+// estimatePartBytes counts one decoded content part. Media is outside strict
+// instance text accounting, so only text and tool content contribute bytes;
+// images contribute one fixed token charge through countImages. Chat keeps the
+// exact argument string while the shared IR also carries its decoded object
+// form; count the source text once, never both.
+func estimatePartBytes(p protocol.Part) (int64, int64) {
+	n := int64(len(p.Text) + len(p.Name) + len(p.Opaque))
+	if len(p.Args) > len(p.ArgsText) {
+		n += int64(len(p.Args))
+	} else {
+		n += int64(len(p.ArgsText))
+	}
+	var images int64
+	if p.Kind == protocol.PartImage {
+		images++
+	}
+	for _, content := range p.Content {
+		b, i := estimatePartBytes(content)
+		n += b
+		images += i
+	}
+	return n, images
+}
+
+// setChatOutputBudget writes the candidate's output budget under the target's
+// spelling. The official Chat wire only accepts max_completion_tokens, so an
+// injected budget must not resurrect the legacy key after normalization.
+func setChatOutputBudget(top map[string]json.RawMessage, output int64, official bool) error {
+	_, a := top["max_tokens"]
+	_, b := top["max_completion_tokens"]
+	if a && b {
+		return errf(CodeConflictingTokens, "output token limits conflict")
+	}
+	key := "max_tokens"
+	if official || b {
+		key = "max_completion_tokens"
+	}
+	top[key] = json.RawMessage(strconv.FormatInt(output, 10))
+	return nil
+}
+
+func encodeRawObject(top map[string]json.RawMessage) json.RawMessage {
+	keys := make([]string, 0, len(top))
+	for k := range top {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out bytes.Buffer
+	out.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		key, _ := json.Marshal(k)
+		out.Write(key)
+		out.WriteByte(':')
+		out.Write(top[k])
+	}
+	out.WriteByte('}')
+	return out.Bytes()
+}

@@ -1,0 +1,10 @@
+# qoder-cn — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED; same **UNAPPROVED Core COSY capability proposal** gate as [qoder](qoder.md), not permission to copy its account or goldens; live NOT_RUN.
+[Common rules/license](INDEX.md); inspected [C qoder index](https://github.com/magpie-community/plugins/blob/39de03001d399ed878bf074d67f4bcb581e56624/packages/qoder/index.mjs) CN site declaration 2422–2435 and deviceChat branches. Root MIT/additional CLIProxyAPI MIT read, copied code/fixtures/notices none; full provenance audit incomplete.
+
+- **China** web `https://qoder.cn`, openapi `https://openapi.qoder.com.cn`, inference `https://gateway.qoder.com.cn`; source client `e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb`, no redirect URI. Account/region independent. Source `deviceChat=true` falls back after failed job exchange — **not permitted here**; select documented authorized PAT/job/deviceChat mode before calling, no refusal fallback.
+- POST `/algo/api/v2/service/pro/sse/agent_chat_generation`, typed FetchKeys=llm_model_result, AgentId=agent_common, Encode=1; models GET `/algo/api/v2/model/list?Encode=1`. COSY/header/body codec needs separately approved Core signer; exact device-token credential material differs from intl job mode.
+- Enterprise VPC source `<instance>.vpc.qoder.com.cn`, `<instance>-openapi...`, `<instance>-gateway...` requires explicitly saved tenant/hosts, not arbitrary server host trust or a global wildcard grant.
+- Golden must bind CN gateway/client and deviceChat or job mode, real CN_MODELS model/effort, deterministic COSY bytes and task/tool identity. Actual model table/body/terminal/usage/refresh response and schema still missing, not borrowed from intl. Single-use token refresh only P5, no official-store writes.
+- P6.6 owner: CN permission/mode and new Core crypto proposal review; stop signing implementation meanwhile. No native checkin/device spoofing/queue resend. HTTP1/official-doc/issue checks, discovery/quota/pricing/limits NOT_RUN. Target retained, not external-source unavailable claim.

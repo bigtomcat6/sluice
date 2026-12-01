@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-usage-export-cancel"
+description = "Enables the usage_export_cancel command without any pre-configured scope."
+commands.allow = ["usage_export_cancel"]
+
+[[permission]]
+identifier = "deny-usage-export-cancel"
+description = "Denies the usage_export_cancel command without any pre-configured scope."
+commands.deny = ["usage_export_cancel"]

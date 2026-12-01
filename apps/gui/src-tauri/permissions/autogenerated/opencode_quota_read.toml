@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-quota-read"
+description = "Enables the opencode_quota_read command without any pre-configured scope."
+commands.allow = ["opencode_quota_read"]
+
+[[permission]]
+identifier = "deny-opencode-quota-read"
+description = "Denies the opencode_quota_read command without any pre-configured scope."
+commands.deny = ["opencode_quota_read"]

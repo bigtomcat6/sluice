@@ -1,0 +1,20 @@
+# Historical filename; this multi-endpoint example uses schema 3 only.
+# Every endpoint uses all accounts in creation order. Default limits: 1M/384K.
+schema_version = 3
+
+[server]
+data_addr = "127.0.0.1:8787"
+control_addr = "127.0.0.1:8788"
+
+[endpoints.plan]
+model = "deepseek-v4.1-flash"
+path_prefix = "/plan"
+
+[endpoints.code]
+model = "deepseek-v4.1-flash"
+path_prefix = "/code"
+body = { temperature = 0.2 }
+
+[endpoints.review]
+model = "deepseek-v4.1-flash"
+path_prefix = "/review"

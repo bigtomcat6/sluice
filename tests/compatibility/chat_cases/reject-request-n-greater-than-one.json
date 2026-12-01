@@ -1,0 +1,27 @@
+{
+  "id": "reject-request-n-greater-than-one",
+  "category": "rejected_before_commit",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic n greater than one fixture"}],
+    "stream": true,
+    "n": 2
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "application/json"
+  },
+  "chunks": [
+    "{}"
+  ],
+  "expect": {
+    "local_status": 400,
+    "upstream_calls": 0,
+    "terminal_state": null,
+    "commit_state": null,
+    "ordered_semantic_events": ["error"],
+    "preserved_fields": {},
+    "usage_state": null,
+    "error_code": "unsupported_parameter"
+  }
+}

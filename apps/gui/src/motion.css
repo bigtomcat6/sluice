@@ -1,0 +1,66 @@
+/* Motion tokens. motion.ts carries the same values for Web Animations;
+   tests/motion.test.ts keeps the two in step. Motion runs only when state
+   changes: nothing here loops while the app is idle. */
+:root {
+  --ease-out: cubic-bezier(.22,1,.36,1);
+  --ease-ios: cubic-bezier(.32,.72,0,1);
+  --spring: cubic-bezier(.2,.9,.25,1.02);
+  --dur-1: 140ms;
+  --dur-2: 240ms;
+  --dur-3: 320ms;
+  --dur-4: 440ms;
+}
+@supports (animation-timing-function: linear(0, 1)) {
+  :root { --spring: linear(0, 0.0203, 0.0723, 0.1448, 0.2292, 0.3188, 0.4086, 0.4951, 0.576, 0.6498, 0.7157, 0.7735, 0.8232, 0.8654, 0.9005, 0.9293, 0.9525, 0.9708, 0.9849, 0.9956, 1.0033, 1.0087, 1.0122, 1.0142, 1.015, 1.0151, 1.0146, 1.0136, 1.0124, 1.0111, 1.0097, 1.0084, 1.0071, 1.0059, 1.0049, 1.0039, 1.0031, 1.0024, 1.0018, 1.0013, 1); }
+}
+/* Settings › 外观 › 减少动态效果, the same as the system's Reduce Motion. */
+:root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after { transition: none !important; animation: none !important; }
+
+/* A page comes in from just below as it is shown; the one it replaces goes at once. */
+@keyframes view-in { from { opacity: 0; transform: translateY(5px); } }
+.workspace > main > :not(.status-banner):not(.operation-toast) { animation: view-in var(--dur-2) var(--ease-out); }
+
+/* The sidebar's selection glides between rows (useNavHighlight). It is a flat
+   fill, so settings and the service entry use the same selected surface. */
+.nav-groups { position: relative; }
+.nav-highlight { position: absolute; z-index: 0; top: 0; left: 0; border-radius: 8px; background: var(--nav-selected); pointer-events: none; opacity: 0; transition: transform var(--dur-3) var(--ease-ios), height var(--dur-3) var(--ease-ios), width var(--dur-3) var(--ease-ios), opacity var(--dur-2) var(--ease-out); }
+.nav-highlight.on { opacity: 1; }
+.nav-highlight.placing { transition: opacity var(--dur-2) var(--ease-out); }
+.nav-groups button { position: relative; z-index: 1; }
+.nav-groups.glide button[aria-current] { background: transparent; box-shadow: none; }
+
+/* The sidebar trades track width; labels fade after the letters have room, so
+   a collapsing label never shows its clipped edge. */
+.app-shell[data-sidebar-ready] { transition: grid-template-columns var(--dur-3) var(--ease-ios); }
+.app-shell[data-sidebar-ready] .nav-label,
+.app-shell[data-sidebar-ready] .nav-group-name,
+.app-shell[data-sidebar-ready] .service-text { transition: opacity var(--dur-1) var(--ease-out) 90ms; }
+.app-shell[data-sidebar-ready][data-sidebar="collapsed"] .nav-label,
+.app-shell[data-sidebar-ready][data-sidebar="collapsed"] .nav-group-name,
+.app-shell[data-sidebar-ready][data-sidebar="collapsed"] .service-text { transition-delay: 0ms; }
+.app-shell[data-sidebar-ready] .nav-group-label::after { transition: opacity var(--dur-1) var(--ease-out); }
+/* Collapsing also closes the group gaps; it moves with the track so the rows settle together. */
+.app-shell[data-sidebar-ready] .nav-groups { transition: gap var(--dur-3) var(--ease-ios); }
+.app-shell[data-sidebar-ready] .nav-group-label { transition: height var(--dur-3) var(--ease-ios); }
+.app-shell[data-sidebar-ready] .service-dot { transition: opacity var(--dur-1) var(--ease-out); }
+.app-shell[data-sidebar-ready] [data-services-entry] { transition: max-height var(--dur-3) var(--ease-ios); }
+
+/* An operation's result floats over the page's foot instead of pushing it. */
+.operation-toast { position: fixed; z-index: 30; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: min(560px, calc(100vw - 32px)); margin: 0; box-shadow: var(--shadow-pop); overflow-wrap: anywhere; }
+.operation-toast button { flex: none; padding: 3px 10px; font-size: 12px; }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+.toast-enter-active { animation: toast-in var(--dur-2) var(--ease-out); }
+.toast-leave-active { transition: opacity var(--dur-1) ease-out; }
+.toast-leave-to { opacity: 0; }
+
+/* A dialog leaving is a picture of itself: nothing in it takes a click. */
+.modal-backdrop.leaving { pointer-events: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace > main > :not(.status-banner):not(.operation-toast), .toast-enter-active { animation: none; }
+  .nav-highlight, .toast-leave-active, .app-shell[data-sidebar-ready],
+  .app-shell[data-sidebar-ready] .nav-label, .app-shell[data-sidebar-ready] .nav-group-name,
+  .app-shell[data-sidebar-ready] .nav-group-label::after, .app-shell[data-sidebar-ready] .service-text,
+  .app-shell[data-sidebar-ready] .service-dot, .app-shell[data-sidebar-ready] [data-services-entry],
+  .app-shell[data-sidebar-ready] .nav-groups, .app-shell[data-sidebar-ready] .nav-group-label { transition: none; }
+}

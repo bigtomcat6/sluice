@@ -1,0 +1,15 @@
+{
+  "model": "synthetic-wire-model",
+  "seed": 9007199254740993,
+  "messages": [
+    {"role": "user", "content": "Synthetic request with SYNTHETIC_FIXTURE_SECRET and 😀𝄞"},
+    {"role": "assistant", "tool_calls": [
+      {"id": "call_fixture", "type": "function", "function": {"name": "fixture_tool", "arguments": "{\"business_id\":\"SYNTHETIC_FIXTURE_ARG\",\"safe\":\"kept\"}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_fixture", "content": "SYNTHETIC_FIXTURE_RESULT"}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "fixture_tool", "description": "Synthetic description SYNTHETIC_FIXTURE_DESC", "parameters": {"type": "object", "properties": {"safe": {"type": "string", "enum": ["kept"]}}}}}
+  ],
+  "extensions": {"signature": "SYNTHETIC_FIXTURE_EXT", "array": [{"text": "SYNTHETIC_FIXTURE_ARRAY"}]}
+}

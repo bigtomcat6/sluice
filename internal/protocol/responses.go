@@ -1,0 +1,1525 @@
+package protocol
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+)
+
+// responsesCodec is OpenAI Responses. Conversion is stateless: a request that
+// refers to server-held state cannot be converted, and converted requests ask
+// the upstream not to store the exchange.
+type responsesCodec struct{}
+
+// responsesEfforts is the verified reasoning.effort vocabulary. A value outside
+// it has no exact Responses spelling and is refused instead of approximated.
+var responsesEfforts = map[string]bool{
+	"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
+}
+
+// responsesTransformationReasons is the finite input_transformations reason
+// vocabulary. Only these values may reach a diagnostic; any other reason is
+// reported as the fixed "unknown" token rather than upstream text.
+var responsesTransformationReasons = set(
+	"organization_mismatch", "end_user_mismatch", "model_mismatch",
+	"prefix_mismatch", "turn_boundary",
+)
+
+// responsesDocumentMediaTypes is the official Responses input_file MIME list.
+// A protocol-specific allowlist is required here: the shared document validator
+// checks modality and source shape but does not enumerate every target's types.
+var responsesDocumentMediaTypes = set(
+	"application/pdf",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"application/vnd.ms-excel",
+	"text/csv", "application/csv", "text/tsv", "text/x-iif", "application/x-iif",
+	"application/vnd.google-apps.spreadsheet",
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"application/msword", "application/rtf", "text/rtf",
+	"application/vnd.oasis.opendocument.text",
+	"application/vnd.apple.pages", "application/vnd.google-apps.document",
+	"application/vnd.apple.iwork",
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"application/vnd.ms-powerpoint", "application/vnd.apple.keynote",
+	"application/vnd.google-apps.presentation",
+	"application/javascript", "application/typescript", "text/xml",
+	"text/x-shellscript", "text/x-rst", "text/x-makefile", "text/x-lisp",
+	"text/x-asm", "text/vbscript", "text/css", "message/rfc822",
+	"application/x-sql", "application/x-scala", "application/x-rust",
+	"application/x-powershell", "text/x-diff", "text/x-patch",
+	"application/x-patch", "text/plain", "text/markdown", "text/x-java",
+	"text/x-script.python", "text/x-python", "text/x-c", "text/x-c++",
+	"text/x-golang", "text/html", "text/x-php", "application/x-php",
+	"application/x-httpd-php", "application/x-httpd-php-source",
+	"text/x-ruby", "text/x-sh", "text/x-bash", "application/x-bash",
+	"text/x-zsh", "text/x-tex", "text/x-csharp", "application/json",
+	"text/x-typescript", "text/javascript", "text/x-go", "text/x-rust",
+	"text/x-scala", "text/x-kotlin", "text/x-swift", "text/x-lua",
+	"text/x-r", "text/x-julia", "text/x-perl", "text/x-objectivec",
+	"text/x-objectivec++", "text/x-erlang", "text/x-elixir",
+	"text/x-haskell", "text/x-clojure", "text/x-groovy", "text/x-dart",
+	"text/x-awk", "application/x-awk", "text/jsx", "text/tsx",
+	"text/x-handlebars", "text/x-mustache", "text/x-ejs", "text/x-jinja2",
+	"text/x-liquid", "text/x-erb", "text/x-twig", "text/x-pug",
+	"text/x-jade", "text/x-tmpl", "text/x-cmake", "text/x-dockerfile",
+	"text/x-gradle", "text/x-ini", "text/x-properties",
+	"text/x-protobuf", "application/x-protobuf", "text/x-sql",
+	"text/x-sass", "text/x-scss", "text/x-less", "text/x-hcl",
+	"text/x-terraform", "application/x-terraform", "text/x-toml",
+	"application/x-toml", "application/graphql", "application/x-graphql",
+	"text/x-graphql", "application/x-ndjson", "application/json5",
+	"application/x-json5", "text/x-yaml", "application/toml",
+	"application/x-yaml", "application/yaml", "text/x-astro",
+	"text/srt", "application/x-subrip", "text/x-subrip", "text/vtt",
+	"text/x-vcard", "text/calendar",
+)
+
+// responsesDocumentExtensions is the filename extension allowlist from the
+// same Responses file guide. A filename without an extension cannot be checked
+// and is kept; any extension that is present must be listed.
+var responsesDocumentExtensions = set(
+	"pdf",
+	"xla", "xlb", "xlc", "xlm", "xls", "xlsx", "xlt", "xlw",
+	"csv", "tsv", "iif",
+	"doc", "docx", "dot", "odt", "rtf",
+	"pot", "ppa", "pps", "ppt", "pptx", "pwz", "wiz",
+	"asm", "bat", "c", "cc", "conf", "cpp", "css", "cxx", "def", "dic",
+	"eml", "h", "hh", "htm", "html", "ics", "ifb", "in", "js", "json",
+	"ksh", "list", "log", "markdown", "md", "mht", "mhtml", "mime", "mjs",
+	"nws", "pl", "py", "rst", "s", "sql", "srt", "text", "txt", "vcf",
+	"vtt", "xml",
+)
+
+func (responsesCodec) decodeRequest(body []byte, ctx *requestContext) (*Request, error) {
+	top, err := decodeObject(body, "request")
+	if err != nil {
+		return nil, err
+	}
+	l := ctx.losses
+	f := newFields(top)
+	req := &Request{}
+
+	for _, key := range []string{"previous_response_id", "conversation", "prompt"} {
+		if _, ok := f.takePresent(key); ok {
+			return nil, unsupportedf("stateful Responses requests cannot be converted")
+		}
+	}
+	if raw, ok := f.takePresent("item_reference"); ok {
+		_ = raw
+		return nil, unsupportedf("stateful Responses requests cannot be converted")
+	}
+	if raw, ok := f.takePresent("store"); ok {
+		store, err := decodeBool(raw, "store")
+		if err != nil || store {
+			return nil, unsupportedf("stateful Responses requests cannot be converted")
+		}
+	}
+	if raw, ok := f.takePresent("background"); ok {
+		background, err := decodeBool(raw, "background")
+		if err != nil || background {
+			return nil, unsupportedf("background Responses requests cannot be converted")
+		}
+	}
+	if raw, ok := f.takePresent("include"); ok {
+		include, err := decodeArray(raw, "include")
+		if err != nil || len(include) != 0 {
+			return nil, unsupportedf("include requests cannot be converted")
+		}
+	}
+	if raw, ok := f.takePresent("stream_options"); ok {
+		options, err := decodeObject(raw, "stream_options")
+		if err != nil || len(options) != 0 {
+			return nil, unsupportedf("stream_options requests cannot be converted")
+		}
+	}
+	if err := responsesMessageFields(top, f, req, l); err != nil {
+		return nil, err
+	}
+	if keys := f.rest(); len(keys) > 0 {
+		return nil, unsupportedf("request contains an unsupported field")
+	}
+	if err := assignToolCallIDs(req.Messages); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+func responsesMessageFields(top object, f *fields, req *Request, l *losses) error {
+	var err error
+	if raw, ok := f.take("model"); ok {
+		if req.Model, err = decodeString(raw, "model"); err != nil {
+			return err
+		}
+	}
+	if raw, ok := f.take("stream"); ok {
+		if req.Stream, err = decodeBool(raw, "stream"); err != nil {
+			return err
+		}
+	}
+	if raw, ok := f.take("instructions"); ok {
+		text, err := decodeString(raw, "instructions")
+		if err != nil {
+			return err
+		}
+		if text != "" {
+			req.System = append(req.System, Part{Kind: PartText, Text: text})
+		}
+	}
+	rawInput, ok := f.take("input")
+	if !ok {
+		return invalidf("input is required")
+	}
+	if firstByte(rawInput) == '"' {
+		text, err := decodeString(rawInput, "input")
+		if err != nil {
+			return err
+		}
+		req.Messages = append(req.Messages, Message{Role: RoleUser, Parts: []Part{{Kind: PartText, Text: text}}})
+	} else {
+		items, err := decodeArray(rawInput, "input")
+		if err != nil {
+			return err
+		}
+		for _, raw := range items {
+			if err := decodeResponsesItem(raw, req, l); err != nil {
+				return err
+			}
+		}
+	}
+	if len(req.Messages) == 0 {
+		return invalidf("input must contain a conversation turn")
+	}
+	if raw, ok := f.take("tools"); ok {
+		if req.Tools, err = decodeResponsesTools(raw); err != nil {
+			return err
+		}
+	}
+	if raw, ok := f.take("tool_choice"); ok {
+		if req.ToolChoice, err = decodeResponsesToolChoice(raw); err != nil {
+			return err
+		}
+	}
+	if raw, ok := f.takePresent("parallel_tool_calls"); ok {
+		value, err := decodeBool(raw, "parallel_tool_calls")
+		if err != nil {
+			return err
+		}
+		req.ParallelToolCalls = &value
+	}
+	if req.MaxTokens, err = top.optInt("max_output_tokens", "max_output_tokens"); err != nil {
+		return err
+	}
+	f.take("max_output_tokens")
+	if req.MaxTokens != nil && *req.MaxTokens < 0 {
+		return invalidf("max_output_tokens must not be negative")
+	}
+	if err := decodeSampling(f, req, samplingKeys{temperature: "temperature", topP: "top_p"}); err != nil {
+		return err
+	}
+	if raw, ok := f.take("reasoning"); ok {
+		if req.Reasoning, err = decodeResponsesReasoningRequest(raw); err != nil {
+			return err
+		}
+	}
+	if raw, ok := f.take("text"); ok {
+		if req.ResponseFormat, err = decodeResponsesTextRequest(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeResponsesReasoningRequest(raw json.RawMessage) (*Reasoning, error) {
+	reasoning, err := decodeObject(raw, "reasoning")
+	if err != nil {
+		return nil, err
+	}
+	if len(restOf(reasoning, "effort")) > 0 {
+		return nil, unsupportedf("reasoning options cannot be converted")
+	}
+	effort, err := reasoning.str("effort", "reasoning effort")
+	if err != nil {
+		return nil, err
+	}
+	if effort == "" {
+		return nil, nil
+	}
+	effort, err = normalizeEffort(effort)
+	if err != nil {
+		return nil, err
+	}
+	return &Reasoning{Effort: effort}, nil
+}
+
+func decodeResponsesTextRequest(raw json.RawMessage) (*ResponseFormat, error) {
+	text, err := decodeObject(raw, "text")
+	if err != nil {
+		return nil, err
+	}
+	if len(restOf(text, "format")) > 0 {
+		return nil, unsupportedf("text options cannot be converted")
+	}
+	rawFormat, ok := text.get("format")
+	if !ok {
+		return nil, nil
+	}
+	format, err := decodeObject(rawFormat, "text format")
+	if err != nil {
+		return nil, err
+	}
+	kind, err := format.requiredStr("type", "text format type")
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case FormatText, FormatJSONObject:
+		if len(restOf(format, "type")) > 0 {
+			return nil, unsupportedf("text format contains an unsupported field")
+		}
+		return &ResponseFormat{Type: kind}, nil
+	case FormatJSONSchema:
+		return decodeSchemaFormat(format)
+	}
+	return nil, invalidf("text format type is not recognized")
+}
+
+func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
+	item, err := decodeObject(raw, "input item")
+	if err != nil {
+		return err
+	}
+	kind, err := item.str("type", "input item type")
+	if err != nil {
+		return err
+	}
+	if kind == "" {
+		if _, hasRole := item.get("role"); hasRole {
+			kind = "message"
+		}
+	}
+	switch kind {
+	case "message":
+		return decodeResponsesMessage(item, req, l)
+	case "function_call":
+		return decodeResponsesCallItem(item, req)
+	case "function_call_output":
+		return decodeResponsesCallOutput(item, req)
+	case "reasoning":
+		part, err := decodeResponsesReasoningItem(item)
+		if err != nil {
+			return err
+		}
+		req.Messages = appendAssistantParts(req.Messages, part)
+	case "item_reference":
+		return unsupportedf("stateful Responses requests cannot be converted")
+	default:
+		return unsupportedf("input item type is not supported")
+	}
+	return nil
+}
+
+func decodeResponsesMessage(item object, req *Request, l *losses) error {
+	role, err := item.requiredStr("role", "message role")
+	if err != nil {
+		return err
+	}
+	// The 2.2.5 Responses builder replays assistant text as a completed input
+	// item with an optional server item id; both are stateless bookkeeping.
+	// Other roles and fields stay strict, and state references remain rejected.
+	var itemID, phase string
+	var hasPhase, phaseNull bool
+	if role == "assistant" {
+		if len(restOf(item, "type", "role", "content", "id", "status", "phase")) > 0 {
+			return unsupportedf("message contains an unsupported field")
+		}
+		if itemID, err = item.str("id", "message id"); err != nil {
+			return err
+		}
+		if rawStatus, ok := item.get("status"); ok {
+			status, err := decodeString(rawStatus, "message status")
+			if err != nil {
+				return err
+			}
+			if status != "completed" {
+				return unsupportedf("assistant message status cannot be converted")
+			}
+		}
+		if phase, hasPhase, phaseNull, err = decodeResponsesMessagePhase(item); err != nil {
+			return err
+		}
+	} else if len(restOf(item, "type", "role", "content")) > 0 {
+		return unsupportedf("message contains an unsupported field")
+	}
+	rawContent, ok := item.get("content")
+	if !ok {
+		return invalidf("message content is required")
+	}
+	// Images and files are user content only. Tool results and every other role
+	// keep the text-only contract.
+	parts, err := decodeResponsesContent(rawContent, role == "user")
+	if err != nil {
+		return err
+	}
+	if role == "assistant" {
+		for i := range parts {
+			parts[i].ID = itemID
+			parts[i].Phase, parts[i].HasPhase, parts[i].PhaseNull = phase, hasPhase, phaseNull
+		}
+	}
+	switch role {
+	case "system", "developer":
+		if len(req.Messages) > 0 {
+			if err := l.add(LossSystemPosition); err != nil {
+				return err
+			}
+		}
+		for _, p := range parts {
+			if p.Kind != PartText {
+				return invalidf("system content must be text")
+			}
+		}
+		req.System = append(req.System, parts...)
+	case "user":
+		req.Messages = append(req.Messages, Message{Role: RoleUser, Parts: parts})
+	case "assistant":
+		req.Messages = appendAssistantParts(req.Messages, parts...)
+	default:
+		return invalidf("message role is not recognized")
+	}
+	return nil
+}
+
+// decodeResponsesContent reads a string or an array of content parts. Images
+// and files are accepted only where allowMedia is set, which is reserved for a
+// user message; audio and unknown parts are outside this release.
+func decodeResponsesContent(raw json.RawMessage, allowMedia bool) ([]Part, error) {
+	if firstByte(raw) == '"' {
+		text, err := decodeString(raw, "content")
+		if err != nil {
+			return nil, err
+		}
+		return []Part{{Kind: PartText, Text: text}}, nil
+	}
+	items, err := decodeArray(raw, "content")
+	if err != nil {
+		return nil, err
+	}
+	var parts []Part
+	for _, rawItem := range items {
+		item, err := decodeObject(rawItem, "content part")
+		if err != nil {
+			return nil, err
+		}
+		kind, err := item.requiredStr("type", "content part type")
+		if err != nil {
+			return nil, err
+		}
+		switch kind {
+		case "input_text", "output_text":
+			if len(restOf(item, "type", "text", "annotations")) > 0 {
+				return nil, unsupportedf("content part contains an unsupported field")
+			}
+			if rawAnnotations, ok := item.get("annotations"); ok && !emptyArray(rawAnnotations) {
+				return nil, unsupportedf("content citations cannot be converted")
+			}
+			text, err := item.requiredStr("text", "text part")
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, Part{Kind: PartText, Text: text})
+		case "text":
+			if len(restOf(item, "type", "text")) > 0 {
+				return nil, unsupportedf("content part contains an unsupported field")
+			}
+			text, err := item.requiredStr("text", "text part")
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, Part{Kind: PartText, Text: text})
+		case "refusal":
+			if len(restOf(item, "type", "refusal")) > 0 {
+				return nil, unsupportedf("content part contains an unsupported field")
+			}
+			text, err := item.requiredStr("refusal", "refusal part")
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, Part{Kind: PartText, Text: text})
+		case "input_image":
+			if !allowMedia {
+				return nil, unsupportedf("multimodal content cannot be converted")
+			}
+			part, err := decodeResponsesImage(item)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, part)
+		case "input_file":
+			if !allowMedia {
+				return nil, unsupportedf("multimodal content cannot be converted")
+			}
+			part, err := decodeResponsesDocumentPart(item)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, part)
+		case "input_audio":
+			return nil, unsupportedf("multimodal content cannot be converted")
+		default:
+			return nil, unsupportedf("content part type is not supported")
+		}
+	}
+	return parts, nil
+}
+
+// decodeResponsesDocumentPart reads one user input_file. The shared inspector
+// owns the strict source exclusivity and null/unknown field rules; this pass
+// materializes the already-validated source, filename and PDF detail, then
+// applies Responses' own media-type and filename allowlists.
+func decodeResponsesDocumentPart(item object) (Part, error) {
+	if err := inspectResponsesDocumentPart(item); err != nil {
+		return Part{}, err
+	}
+	filename, err := documentWireString(item, "filename", "file filename", false)
+	if err != nil {
+		return Part{}, err
+	}
+	detail, err := documentWireDetail(item)
+	if err != nil {
+		return Part{}, err
+	}
+	var document DocumentInput
+	if _, hasData := item["file_data"]; hasData {
+		ref, err := documentWireString(item, "file_data", "file data", true)
+		if err != nil {
+			return Part{}, err
+		}
+		document, err = documentPartFromWireSource(ref, filename, detail, false)
+		if err != nil {
+			return Part{}, err
+		}
+	} else {
+		ref, err := documentWireString(item, "file_url", "file URL", true)
+		if err != nil {
+			return Part{}, err
+		}
+		document = DocumentInput{URL: ref, Filename: filename, Detail: detail}
+	}
+	if err := validateResponsesDocumentInput(document); err != nil {
+		return Part{}, err
+	}
+	if err := ValidateDocumentPart(Part{Kind: PartDocument, Document: &document}); err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: PartDocument, Document: &document}, nil
+}
+
+// validateResponsesDocumentInput applies the Responses file guide's MIME and
+// filename allowlists. An ordinary file_url carries no MIME, so only its
+// optional filename can be checked. Detail is preserved only when the source
+// is evidenceably a PDF: inline MIME or a .pdf filename.
+func validateResponsesDocumentInput(d DocumentInput) error {
+	if d.URL == "" && !responsesDocumentMediaTypes[d.MediaType] {
+		return unsupportedf("document media type is not supported")
+	}
+	if ext := documentFileExtension(d.Filename); ext != "" && !responsesDocumentExtensions[ext] {
+		return unsupportedf("document filename extension is not supported")
+	}
+	if d.Detail != "" && !responsesDocumentIsPDF(d) {
+		return unsupportedf("document detail applies only to PDF")
+	}
+	return nil
+}
+
+func responsesDocumentIsPDF(d DocumentInput) bool {
+	return d.MediaType == documentPDF || documentFileExtension(d.Filename) == "pdf"
+}
+
+func documentFileExtension(name string) string {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot == len(name)-1 {
+		return ""
+	}
+	if slash := strings.LastIndexAny(name, `/\`); slash > dot {
+		return ""
+	}
+	return strings.ToLower(name[dot+1:])
+}
+
+// decodeResponsesImage reads one user input_image. Responses carries the
+// source as a bare image_url string: a data URL becomes inline base64, while
+// an ordinary URL keeps its original string. A file_id source and the Chat
+// object form are not part of this release.
+func decodeResponsesImage(item object) (Part, error) {
+	if len(restOf(item, "type", "image_url", "detail")) > 0 {
+		return Part{}, unsupportedf("image part contains an unsupported field")
+	}
+	rawURL, ok := item.get("image_url")
+	if !ok {
+		return Part{}, invalidf("input_image image_url is required")
+	}
+	imageURL, err := decodeString(rawURL, "input_image image_url")
+	if err != nil {
+		return Part{}, err
+	}
+	part := Part{Kind: PartImage}
+	if strings.HasPrefix(imageURL, "data:") {
+		part.MediaType, part.Data, err = parseResponsesImageDataURL(imageURL)
+		if err != nil {
+			return Part{}, err
+		}
+	} else {
+		part.URL = imageURL
+	}
+	if item.has("detail") {
+		rawDetail, ok := item.get("detail")
+		if !ok {
+			return Part{}, invalidf("input_image detail must be a string")
+		}
+		detail, err := decodeString(rawDetail, "input_image detail")
+		if err != nil {
+			return Part{}, err
+		}
+		switch detail {
+		case "auto", "low", "high":
+			part.Detail = detail
+		default:
+			return Part{}, invalidf("input_image detail is not recognized")
+		}
+	}
+	if err := ValidateImagePart(part); err != nil {
+		return Part{}, err
+	}
+	return part, nil
+}
+
+// parseResponsesImageDataURL splits the only inline form Responses accepts:
+// data:image/...;base64,<payload>. The shared validator checks the media type
+// whitelist, base64 syntax and signature bytes.
+func parseResponsesImageDataURL(value string) (string, string, error) {
+	rest, ok := strings.CutPrefix(value, "data:")
+	if !ok {
+		return "", "", invalidf("image data URL is not recognized")
+	}
+	meta, data, ok := strings.Cut(rest, ",")
+	if !ok {
+		return "", "", invalidf("image data URL is not base64")
+	}
+	mediaType, isBase64 := strings.CutSuffix(meta, ";base64")
+	if !isBase64 || !strings.HasPrefix(mediaType, "image/") || mediaType == "image/" || data == "" {
+		return "", "", invalidf("image data URL is not base64")
+	}
+	return mediaType, data, nil
+}
+
+func decodeResponsesCallItem(item object, req *Request) error {
+	if err := responsesCheckCallRequestFields(item); err != nil {
+		return err
+	}
+	callID, err := item.requiredStr("call_id", "function_call call_id")
+	if err != nil {
+		return err
+	}
+	name, err := item.requiredStr("name", "function_call name")
+	if err != nil {
+		return err
+	}
+	argText, err := item.str("arguments", "function_call arguments")
+	if err != nil {
+		return err
+	}
+	req.Messages = appendAssistantParts(req.Messages, responsesCallPart(callID, name, argText))
+	return nil
+}
+
+// decodeResponsesMessagePhase reads the assistant message phase. has reports an
+// explicit null as well as a string, so absence and null stay distinct on the
+// replay path.
+func decodeResponsesMessagePhase(item object) (phase string, has, null bool, err error) {
+	raw, ok := item["phase"]
+	if !ok {
+		return "", false, false, nil
+	}
+	if isNull(raw) {
+		return "", true, true, nil
+	}
+	phase, err = decodeString(raw, "message phase")
+	if err != nil {
+		return "", false, false, err
+	}
+	return phase, true, false, nil
+}
+
+func setMessagePhase(item *ordered, phase string, null bool) {
+	if null {
+		item.set("phase", nil)
+	} else {
+		item.set("phase", phase)
+	}
+}
+
+// responsesCheckCallMetadata accepts the official function_call bookkeeping
+// members without retaining them: synchronous calls and a direct caller are
+// the only supported forms.
+func responsesCheckCallMetadata(item object) error {
+	if raw, ok := item.get("async"); ok {
+		async, err := decodeBool(raw, "function_call async")
+		if err != nil {
+			return err
+		}
+		if async {
+			return unsupportedf("asynchronous function calls cannot be converted")
+		}
+	}
+	if raw, ok := item.get("caller"); ok {
+		caller, err := decodeObject(raw, "function_call caller")
+		if err != nil {
+			return err
+		}
+		if len(restOf(caller, "type")) > 0 {
+			return unsupportedf("function call caller contains an unsupported field")
+		}
+		kind, err := caller.requiredStr("type", "function_call caller type")
+		if err != nil {
+			return err
+		}
+		if kind != "direct" {
+			return unsupportedf("only a direct function call caller can be converted")
+		}
+	}
+	return nil
+}
+
+// responsesCheckCallRequestFields is the strict request-history allowlist.
+// async and caller are response bookkeeping; the request side does not relax
+// for them even when a client replays a delivered output item.
+func responsesCheckCallRequestFields(item object) error {
+	if len(restOf(item, "type", "id", "call_id", "name", "arguments", "status")) > 0 {
+		return unsupportedf("function call contains an unsupported field")
+	}
+	return nil
+}
+
+// responsesCheckCallItemFields accepts exactly the known response function_call
+// members and the only supported async/caller bookkeeping values.
+func responsesCheckCallItemFields(item object) error {
+	if len(restOf(item, "type", "id", "call_id", "name", "arguments", "status", "async", "caller")) > 0 {
+		return unsupportedf("function call contains an unsupported field")
+	}
+	return responsesCheckCallMetadata(item)
+}
+
+// responsesCheckMessageItemFields rejects unknown output-message members while
+// allowing the optional phase in every direction.
+func responsesCheckMessageItemFields(item object) error {
+	if len(restOf(item, "type", "id", "status", "role", "content", "phase")) > 0 {
+		return unsupportedf("output message contains an unsupported field")
+	}
+	return nil
+}
+
+func responsesCallPart(callID, name, argText string) Part {
+	part := Part{Kind: PartToolCall, ID: callID, Name: name, ArgsText: argText}
+	if validJSONObject([]byte(argText)) {
+		part.Args = json.RawMessage(argText)
+	} else if argText == "" {
+		part.Args = json.RawMessage(`{}`)
+	}
+	return part
+}
+
+func decodeResponsesCallOutput(item object, req *Request) error {
+	if len(restOf(item, "type", "id", "call_id", "output", "status")) > 0 {
+		return unsupportedf("function call output contains an unsupported field")
+	}
+	callID, err := item.requiredStr("call_id", "function_call_output call_id")
+	if err != nil {
+		return err
+	}
+	rawOutput, ok := item.get("output")
+	if !ok {
+		return invalidf("function_call_output output is required")
+	}
+	content, err := decodeResponsesContent(rawOutput, false)
+	if err != nil {
+		return err
+	}
+	part := Part{Kind: PartToolResult, CallID: callID, Content: content}
+	if n := len(req.Messages); n > 0 && endsWithToolResult(req.Messages[n-1]) {
+		req.Messages[n-1].Parts = append(req.Messages[n-1].Parts, part)
+	} else {
+		req.Messages = append(req.Messages, Message{Role: RoleUser, Parts: []Part{part}})
+	}
+	return nil
+}
+
+func decodeResponsesReasoningItem(item object) (Part, error) {
+	if len(restOf(item, "type", "id", "summary", "content", "encrypted_content", "status")) > 0 {
+		return Part{}, unsupportedf("reasoning item contains an unsupported field")
+	}
+	part := Part{Kind: PartThinking, Origin: OpenAIResponses}
+	var err error
+	if part.ID, err = item.str("id", "reasoning id"); err != nil {
+		return Part{}, err
+	}
+	if part.Opaque, err = item.str("encrypted_content", "reasoning encrypted_content"); err != nil {
+		return Part{}, err
+	}
+	summary, hasSummary, err := decodeResponsesReasoningText(item, "summary")
+	if err != nil {
+		return Part{}, err
+	}
+	content, hasContent, err := decodeResponsesReasoningText(item, "content")
+	if err != nil {
+		return Part{}, err
+	}
+	if hasSummary && hasContent && summary != content {
+		return Part{}, unsupportedf("reasoning summary and content conflict")
+	}
+	if hasSummary {
+		part.Text = summary
+	} else if hasContent {
+		part.Text = content
+	}
+	return part, nil
+}
+
+func decodeResponsesReasoningText(item object, key string) (string, bool, error) {
+	raw, ok := item.get(key)
+	if !ok {
+		return "", false, nil
+	}
+	entries, err := decodeArray(raw, "reasoning "+key)
+	if err != nil {
+		return "", false, err
+	}
+	var text []Part
+	for _, rawEntry := range entries {
+		entry, err := decodeObject(rawEntry, "reasoning entry")
+		if err != nil {
+			return "", false, err
+		}
+		if len(restOf(entry, "type", "text")) > 0 {
+			return "", false, unsupportedf("reasoning entry contains an unsupported field")
+		}
+		kind, err := entry.requiredStr("type", "reasoning part type")
+		if err != nil {
+			return "", false, err
+		}
+		if (key == "summary" && kind != "summary_text") || (key == "content" && kind != "reasoning_text") {
+			return "", false, unsupportedf("reasoning part type is not supported")
+		}
+		value, err := entry.requiredStr("text", "reasoning text")
+		if err != nil {
+			return "", false, err
+		}
+		text = append(text, Part{Kind: PartText, Text: value})
+	}
+	return textOf(text, "\n\n"), true, nil
+}
+
+func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
+	items, err := decodeArray(raw, "tools")
+	if err != nil {
+		return nil, err
+	}
+	var tools []Tool
+	for _, rawTool := range items {
+		item, err := decodeObject(rawTool, "tool")
+		if err != nil {
+			return nil, err
+		}
+		kind, err := item.requiredStr("type", "tool type")
+		if err != nil {
+			return nil, err
+		}
+		if kind != "function" {
+			return nil, unsupportedf("only client function tools can be converted")
+		}
+		tool, err := decodeToolDefinitionSchema(item, "parameters", "tool function", "type")
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
+func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {
+	if firstByte(raw) == '"' {
+		mode, err := decodeString(raw, "tool_choice")
+		if err != nil {
+			return nil, err
+		}
+		switch mode {
+		case ToolChoiceAuto, ToolChoiceNone, ToolChoiceRequired:
+			return &ToolChoice{Mode: mode}, nil
+		}
+		return nil, invalidf("tool_choice is not recognized")
+	}
+	choice, err := decodeObject(raw, "tool_choice")
+	if err != nil {
+		return nil, err
+	}
+	if len(restOf(choice, "type", "name")) > 0 {
+		return nil, unsupportedf("tool_choice contains an unsupported field")
+	}
+	kind, err := choice.requiredStr("type", "tool_choice type")
+	if err != nil {
+		return nil, err
+	}
+	if kind != "function" {
+		return nil, unsupportedf("only a named function tool_choice can be converted")
+	}
+	name, err := choice.requiredStr("name", "tool_choice name")
+	if err != nil {
+		return nil, err
+	}
+	return &ToolChoice{Mode: ToolChoiceTool, Name: name}, nil
+}
+
+func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	if err := ensureRequestSignatures(OpenAIResponses, req); err != nil {
+		return nil, err
+	}
+	l := ctx.losses
+	var input []any
+	for _, m := range req.Messages {
+		var err error
+		if m.Role == RoleUser {
+			input, err = responsesUserItems(input, m.Parts)
+		} else {
+			input, err = responsesAssistantItems(input, m.Parts, l)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := obj().set("model", req.Model)
+	if len(req.System) > 0 {
+		for _, p := range req.System {
+			if p.Kind != PartText {
+				return nil, unsupportedf("system content cannot be represented")
+			}
+		}
+		out.set("instructions", textOf(req.System, "\n\n"))
+	}
+	out.set("input", input)
+	if len(req.Tools) > 0 {
+		out.set("tools", openAITools(req.Tools, false))
+	}
+	if req.ToolChoice != nil {
+		out.set("tool_choice", openAIToolChoice(*req.ToolChoice, false))
+	}
+	if req.ParallelToolCalls != nil {
+		out.set("parallel_tool_calls", *req.ParallelToolCalls)
+	}
+	if req.MaxTokens != nil {
+		out.set("max_output_tokens", *req.MaxTokens)
+	}
+	setNumber(out, "temperature", req.Temperature)
+	setNumber(out, "top_p", req.TopP)
+	if len(req.Stop) > 0 {
+		if err := l.add(LossStop); err != nil {
+			return nil, err
+		}
+	}
+	if req.TopK != nil || req.Seed != nil || req.PresencePenalty != "" || req.FrequencyPenalty != "" {
+		if err := l.add(LossSampling); err != nil {
+			return nil, err
+		}
+	}
+	if r := req.Reasoning; r != nil {
+		switch {
+		case r.Disabled || r.Effort == "none":
+			out.set("reasoning", obj().set("effort", "none"))
+		case r.BudgetTokens != nil:
+			return nil, unsupportedf("reasoning budget has no exact Responses spelling")
+		case r.Effort != "":
+			if !responsesEfforts[r.Effort] && !(ctx.opts.AllowMaxEffort && r.Effort == "max") {
+				return nil, unsupportedf("reasoning effort has no exact Responses spelling")
+			}
+			out.set("reasoning", obj().set("effort", r.Effort))
+		default:
+			return nil, unsupportedf("Responses cannot express thinking without a level")
+		}
+	}
+	if req.ResponseFormat != nil {
+		out.set("text", obj().set("format", responsesFormat(*req.ResponseFormat)))
+	}
+	out.set("stream", req.Stream)
+	out.set("store", false)
+	return marshal(out)
+}
+
+func responsesUserItems(input []any, parts []Part) ([]any, error) {
+	var content []any
+	flush := func() {
+		if len(content) > 0 {
+			input = append(input, obj().set("type", "message").set("role", "user").set("content", content))
+			content = nil
+		}
+	}
+	for _, p := range parts {
+		switch p.Kind {
+		case PartText:
+			content = append(content, obj().set("type", "input_text").set("text", p.Text))
+		case PartImage:
+			item, err := responsesImageItem(p)
+			if err != nil {
+				return nil, err
+			}
+			content = append(content, item)
+		case PartDocument:
+			item, err := responsesDocumentItem(p)
+			if err != nil {
+				return nil, err
+			}
+			content = append(content, item)
+		case PartToolResult:
+			for _, c := range p.Content {
+				if c.Kind != PartText {
+					return nil, unsupportedf("tool result content cannot be represented")
+				}
+			}
+			flush()
+			input = append(input, obj().set("type", "function_call_output").
+				set("call_id", toolCallID(p.CallID)).set("output", textOf(p.Content, "\n")))
+		default:
+			return nil, unsupportedf("user content cannot be represented")
+		}
+	}
+	flush()
+	return input, nil
+}
+
+// responsesDocumentItem writes one user input_file. Inline bytes are wrapped
+// back into a data URL; text/plain raw text is re-encoded because the wire form
+// is always base64. An ordinary URL keeps its original string. Fields that
+// Responses cannot express are refused by validateResponsesDocumentPart.
+func responsesDocumentItem(p Part) (*ordered, error) {
+	if err := validateResponsesDocumentPart(p); err != nil {
+		return nil, err
+	}
+	d := p.Document
+	item := obj().set("type", "input_file")
+	if d.URL != "" {
+		item.set("file_url", d.URL)
+	} else if d.MediaType == documentText {
+		item.set("file_data", "data:"+d.MediaType+";base64,"+base64.StdEncoding.EncodeToString([]byte(d.Data)))
+	} else {
+		item.set("file_data", "data:"+d.MediaType+";base64,"+d.Data)
+	}
+	if d.Filename != "" {
+		item.set("filename", d.Filename)
+	}
+	if d.Detail != "" {
+		item.set("detail", d.Detail)
+	}
+	return item, nil
+}
+
+// validateResponsesDocumentPart keeps the Responses field vocabulary and the
+// shared source/allowlist rules together before a document leaves this codec.
+func validateResponsesDocumentPart(p Part) error {
+	if err := ValidateDocumentPart(p); err != nil {
+		return err
+	}
+	d := p.Document
+	if d.Title != "" || d.Context != "" || d.CitationsEnabled != nil {
+		return unsupportedf("document metadata cannot be represented")
+	}
+	return validateResponsesDocumentInput(*d)
+}
+
+// responsesImageItem writes one user input_image. Inline data is wrapped back
+// into a data URL byte for byte; an ordinary URL keeps its original string.
+func responsesImageItem(p Part) (*ordered, error) {
+	if err := ValidateImagePart(p); err != nil {
+		return nil, err
+	}
+	var imageURL string
+	switch {
+	case p.URL != "":
+		imageURL = p.URL
+	case p.Data != "":
+		imageURL = "data:" + p.MediaType + ";base64," + p.Data
+	default:
+		return nil, invalidf("image part has no source")
+	}
+	item := obj().set("type", "input_image").set("image_url", imageURL)
+	switch p.Detail {
+	case "":
+	case "auto", "low", "high":
+		item.set("detail", p.Detail)
+	default:
+		return nil, invalidf("image detail is not recognized")
+	}
+	return item, nil
+}
+
+func responsesAssistantItems(input []any, parts []Part, l *losses) ([]any, error) {
+	var content []any
+	var itemID, phase string
+	var hasPhase, phaseNull bool
+	flush := func() {
+		if len(content) > 0 {
+			item := obj().set("type", "message").set("role", "assistant")
+			if itemID != "" {
+				item.set("id", itemID)
+			}
+			if hasPhase {
+				setMessagePhase(item, phase, phaseNull)
+			}
+			input = append(input, item.set("content", content))
+			content = nil
+		}
+	}
+	for _, p := range parts {
+		switch p.Kind {
+		case PartText:
+			if len(content) > 0 && (itemID != p.ID || hasPhase != p.HasPhase || phase != p.Phase || phaseNull != p.PhaseNull) {
+				flush()
+			}
+			itemID, phase, hasPhase, phaseNull = p.ID, p.Phase, p.HasPhase, p.PhaseNull
+			content = append(content, obj().set("type", "output_text").set("text", p.Text))
+		case PartThinking:
+			if p.Origin == OpenAIResponses && p.Opaque != "" {
+				if p.Signature != "" {
+					return nil, unsupportedf("signed thinking cannot be converted")
+				}
+				flush()
+				item := obj().set("type", "reasoning")
+				if p.ID != "" {
+					item.set("id", p.ID)
+				}
+				summary := []any{}
+				if p.Text != "" {
+					summary = append(summary, obj().set("type", "summary_text").set("text", p.Text))
+				}
+				item.set("summary", summary).set("encrypted_content", p.Opaque)
+				input = append(input, item)
+				continue
+			}
+			if p.Signature != "" || p.Opaque != "" {
+				return nil, unsupportedf("signed thinking cannot be converted")
+			}
+			if p.Text != "" {
+				if err := l.add(LossThinking); err != nil {
+					return nil, err
+				}
+			}
+		case PartToolCall:
+			flush()
+			input = append(input, obj().set("type", "function_call").
+				set("call_id", toolCallID(p.ID)).set("name", p.Name).
+				set("arguments", responsesArgumentText(p)))
+		default:
+			return nil, unsupportedf("assistant content cannot be represented")
+		}
+	}
+	flush()
+	return input, nil
+}
+
+func responsesArgumentText(p Part) string {
+	if p.ArgsText != "" || p.Args == nil {
+		return p.ArgsText
+	}
+	return string(p.Args)
+}
+
+func responsesFormat(f ResponseFormat) *ordered {
+	out := obj().set("type", f.Type)
+	if f.Type == FormatJSONSchema {
+		out.set("name", schemaName(f))
+		if f.Description != "" {
+			out.set("description", f.Description)
+		}
+		if f.Schema != nil {
+			out.set("schema", f.Schema)
+		}
+		if f.Strict != nil {
+			out.set("strict", *f.Strict)
+		}
+	}
+	return out
+}
+
+func (responsesCodec) decodeResponse(body []byte, l *losses) (*Response, error) {
+	top, err := decodeObject(body, "response")
+	if err != nil {
+		return nil, err
+	}
+	if _, failed := top.get("error"); failed {
+		return nil, errorf(CodeUpstreamFailed, "upstream reported an error")
+	}
+	// Unknown response-envelope members are ignored: the official API adds
+	// response members compatibly. status, error, output and usage stay strict.
+	resp := &Response{}
+	if resp.InputTransformations, err = responsesInputTransformations(top); err != nil {
+		return nil, err
+	}
+	if object, err := top.str("object", "response object"); err != nil {
+		return nil, err
+	} else if object != "" && object != "response" {
+		return nil, invalidf("response object is not recognized")
+	}
+	if resp.ID, err = top.str("id", "response id"); err != nil {
+		return nil, err
+	}
+	if resp.Model, err = top.str("model", "response model"); err != nil {
+		return nil, err
+	}
+	status, err := top.requiredStr("status", "response status")
+	if err != nil {
+		return nil, err
+	}
+	refusal := false
+	if raw, ok := top.get("output"); ok {
+		items, err := decodeArray(raw, "output")
+		if err != nil {
+			return nil, err
+		}
+		for _, rawItem := range items {
+			parts, refused, err := decodeResponsesOutputItem(rawItem)
+			if err != nil {
+				return nil, err
+			}
+			refusal = refusal || refused
+			resp.Parts = append(resp.Parts, parts...)
+		}
+	}
+	if resp.Finish, err = responsesFinish(status, top, hasKind(resp.Parts, PartToolCall), refusal); err != nil {
+		return nil, err
+	}
+	observation := ReadUsage(OpenAIResponses, body)
+	if observation.Invalid {
+		l.note(LossInvalidUsage)
+	}
+	resp.Usage = observation.Usage
+	return resp, nil
+}
+
+func decodeResponsesOutputItem(raw json.RawMessage) ([]Part, bool, error) {
+	item, err := decodeObject(raw, "output item")
+	if err != nil {
+		return nil, false, err
+	}
+	kind, err := item.requiredStr("type", "output item type")
+	if err != nil {
+		return nil, false, err
+	}
+	switch kind {
+	case "message":
+		if err := responsesCheckMessageItemFields(item); err != nil {
+			return nil, false, err
+		}
+		phase, hasPhase, phaseNull, err := decodeResponsesMessagePhase(item)
+		if err != nil {
+			return nil, false, err
+		}
+		rawContent, ok := item.get("content")
+		if !ok {
+			return nil, false, nil
+		}
+		entries, err := decodeArray(rawContent, "message content")
+		if err != nil {
+			return nil, false, err
+		}
+		var parts []Part
+		refused := false
+		for _, rawEntry := range entries {
+			entry, err := decodeObject(rawEntry, "message content part")
+			if err != nil {
+				return nil, false, err
+			}
+			entryKind, err := entry.requiredStr("type", "content part type")
+			if err != nil {
+				return nil, false, err
+			}
+			switch entryKind {
+			case "output_text", "text":
+				if len(restOf(entry, "type", "text", "annotations", "logprobs")) > 0 {
+					return nil, false, unsupportedf("content part contains an unsupported field")
+				}
+				if rawAnnotations, ok := entry.get("annotations"); ok && !emptyArray(rawAnnotations) {
+					return nil, false, unsupportedf("content citations cannot be converted")
+				}
+				if rawLogprobs, ok := entry["logprobs"]; ok && !emptyOrNullArray(rawLogprobs) {
+					return nil, false, unsupportedf("content logprobs cannot be converted")
+				}
+				text, err := entry.requiredStr("text", "output_text text")
+				if err != nil {
+					return nil, false, err
+				}
+				parts = append(parts, Part{Kind: PartText, Text: text, Phase: phase, HasPhase: hasPhase, PhaseNull: phaseNull})
+			case "refusal":
+				if len(restOf(entry, "type", "refusal")) > 0 {
+					return nil, false, unsupportedf("content part contains an unsupported field")
+				}
+				text, err := entry.requiredStr("refusal", "refusal text")
+				if err != nil {
+					return nil, false, err
+				}
+				refused = true
+				parts = append(parts, Part{Kind: PartText, Text: text, Phase: phase, HasPhase: hasPhase, PhaseNull: phaseNull})
+			default:
+				return nil, false, unsupportedf("output content cannot be converted")
+			}
+		}
+		return parts, refused, nil
+	case "function_call":
+		if err := responsesCheckCallItemFields(item); err != nil {
+			return nil, false, err
+		}
+		callID, err := item.requiredStr("call_id", "function_call call_id")
+		if err != nil {
+			return nil, false, err
+		}
+		name, err := item.requiredStr("name", "function_call name")
+		if err != nil {
+			return nil, false, err
+		}
+		argText, err := item.str("arguments", "function_call arguments")
+		if err != nil {
+			return nil, false, err
+		}
+		part := responsesCallPart(callID, name, argText)
+		return []Part{part}, false, nil
+	case "reasoning":
+		part, err := decodeResponsesReasoningItem(item)
+		if err != nil {
+			return nil, false, err
+		}
+		return []Part{part}, false, nil
+	}
+	return nil, false, unsupportedf("output item type is not supported")
+}
+
+func emptyArray(raw json.RawMessage) bool {
+	items, err := decodeArray(raw, "array")
+	return err == nil && len(items) == 0
+}
+
+func emptyOrNullArray(raw json.RawMessage) bool {
+	return isNull(raw) || emptyArray(raw)
+}
+
+// responsesInputTransformations reports why an upstream dropped replayed
+// reasoning. Only the finite reason vocabulary reaches the result; the rest of
+// each transformation is server bookkeeping and is not retained.
+func responsesInputTransformations(top object) ([]string, error) {
+	raw, ok := top.get("input_transformations")
+	if !ok {
+		return nil, nil
+	}
+	entries, err := decodeArray(raw, "input_transformations")
+	if err != nil {
+		return nil, err
+	}
+	var reasons []string
+	for _, rawEntry := range entries {
+		entry, err := decodeObject(rawEntry, "input transformation")
+		if err != nil {
+			return nil, err
+		}
+		reason, err := entry.str("reason", "input transformation reason")
+		if err != nil {
+			return nil, err
+		}
+		if reason == "" {
+			continue
+		}
+		if !responsesTransformationReasons[reason] {
+			reason = "unknown"
+		}
+		reasons = append(reasons, reason)
+	}
+	return reasons, nil
+}
+
+func responsesFinish(status string, top object, toolCalls, refusal bool) (Finish, error) {
+	switch status {
+	case "completed":
+		switch {
+		case toolCalls:
+			return FinishToolCalls, nil
+		case refusal:
+			return FinishRefusal, nil
+		}
+		return FinishStop, nil
+	case "incomplete":
+		reason := ""
+		if raw, ok := top.get("incomplete_details"); ok {
+			details, err := decodeObject(raw, "incomplete_details")
+			if err != nil {
+				return "", err
+			}
+			if len(restOf(details, "reason")) > 0 {
+				return "", unsupportedf("incomplete details contain an unsupported field")
+			}
+			if reason, err = details.str("reason", "incomplete reason"); err != nil {
+				return "", err
+			}
+		}
+		switch reason {
+		case "max_output_tokens":
+			return FinishLength, nil
+		case "content_filter":
+			return FinishContentFilter, nil
+		}
+		return "", errorf(CodeUnmappedFinish, "incomplete reason is not recognized")
+	case "failed":
+		return "", errorf(CodeUpstreamFailed, "upstream response failed")
+	}
+	return "", errorf(CodeUpstreamFailed, "upstream response is not complete")
+}
+
+func (responsesCodec) encodeResponse(resp *Response, l *losses) ([]byte, error) {
+	if err := ensureResponseSignatures(OpenAIResponses, resp); err != nil {
+		return nil, err
+	}
+	var output []any
+	var text []Part
+	flush := func() {
+		if len(text) == 0 {
+			return
+		}
+		var content []any
+		for _, p := range text {
+			if resp.Finish == FinishRefusal {
+				content = append(content, obj().set("type", "refusal").set("refusal", p.Text))
+			} else {
+				content = append(content, obj().set("type", "output_text").set("text", p.Text).set("annotations", []any{}))
+			}
+		}
+		item := obj().set("type", "message").set("id", newID("msg_")).
+			set("status", "completed").set("role", "assistant")
+		if text[0].HasPhase {
+			setMessagePhase(item, text[0].Phase, text[0].PhaseNull)
+		}
+		output = append(output, item.set("content", content))
+		text = nil
+	}
+	for _, p := range resp.Parts {
+		switch p.Kind {
+		case PartText:
+			if len(text) > 0 && (text[0].HasPhase != p.HasPhase || text[0].Phase != p.Phase || text[0].PhaseNull != p.PhaseNull) {
+				flush()
+			}
+			text = append(text, p)
+		case PartThinking:
+			flush()
+			item, err := responsesReasoningOutput(p, l)
+			if err != nil {
+				return nil, err
+			}
+			if item != nil {
+				output = append(output, item)
+			}
+		case PartToolCall:
+			flush()
+			output = append(output, responsesCallItem(newID("fc_"), toolCallID(p.ID), p.Name, responsesArgumentText(p), "completed"))
+		default:
+			return nil, unsupportedf("response content cannot be represented")
+		}
+	}
+	flush()
+	if output == nil {
+		output = []any{}
+	}
+	out := responsesEnvelope(newID("resp_"), resp.Model, now().Unix(), resp.Finish, output, resp.Usage)
+	return marshal(out)
+}
+
+// responsesReasoningOutput presents thinking as a reasoning item. Sealed
+// reasoning is replayed only to Responses itself; a foreign signature or
+// sealed block is an error, never stripped into a plain answer.
+func responsesReasoningOutput(p Part, l *losses) (*ordered, error) {
+	if p.Signature != "" {
+		return nil, unsupportedf("thinking signatures cannot be represented in Responses")
+	}
+	if p.Opaque != "" {
+		if p.Origin != OpenAIResponses {
+			return nil, unsupportedf("sealed reasoning cannot be converted")
+		}
+	} else if p.Origin != OpenAIResponses {
+		if p.Text != "" {
+			if err := l.add(LossThinking); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	if p.Text == "" && p.Opaque == "" {
+		return nil, nil
+	}
+	id := p.ID
+	if id == "" {
+		id = newID("rs_")
+	}
+	summary := []any{}
+	if p.Text != "" {
+		summary = append(summary, obj().set("type", "summary_text").set("text", p.Text))
+	}
+	item := obj().set("type", "reasoning").set("id", id).set("summary", summary)
+	if p.Opaque != "" {
+		item.set("encrypted_content", p.Opaque)
+	}
+	return item, nil
+}
+
+func responsesCallItem(itemID, callID, name, args, status string) *ordered {
+	return obj().set("type", "function_call").set("id", itemID).set("call_id", callID).
+		set("name", name).set("arguments", args).set("status", status)
+}
+
+func responsesStatus(f Finish) (string, string) {
+	switch f {
+	case FinishLength:
+		return "incomplete", "max_output_tokens"
+	case FinishContentFilter:
+		return "incomplete", "content_filter"
+	}
+	return "completed", ""
+}
+
+func responsesEnvelope(id, model string, created int64, finish Finish, output []any, u Usage) *ordered {
+	status, reason := responsesStatus(finish)
+	out := obj().set("id", id).set("object", "response").set("created_at", created).
+		set("status", status).set("model", model).set("output", output)
+	if u.Known() {
+		out.set("usage", responsesUsage(u))
+	}
+	if reason != "" {
+		out.set("incomplete_details", obj().set("reason", reason))
+	} else {
+		out.set("incomplete_details", nil)
+	}
+	return out.set("error", nil)
+}
+
+func responsesUsage(u Usage) *ordered {
+	out := obj()
+	if u.InputTokens != nil {
+		out.set("input_tokens", *u.InputTokens)
+	}
+	if u.CachedTokens != nil {
+		out.set("input_tokens_details", obj().set("cached_tokens", *u.CachedTokens))
+	}
+	if u.OutputTokens != nil {
+		out.set("output_tokens", *u.OutputTokens)
+	}
+	if u.ReasoningTokens != nil {
+		out.set("output_tokens_details", obj().set("reasoning_tokens", *u.ReasoningTokens))
+	}
+	if u.InputTokens != nil && u.OutputTokens != nil {
+		if total, ok := addMax(*u.InputTokens, *u.OutputTokens); ok {
+			out.set("total_tokens", total)
+		}
+	}
+	return out
+}
+
+func (responsesCodec) encodeError(_ int, info ErrorInfo) []byte { return openAIError(info) }

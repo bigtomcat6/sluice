@@ -1,0 +1,10 @@
+# workbuddy — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common rules/license](INDEX.md).
+Inspected [C packages/workbuddy/index.mjs](https://github.com/magpie-community/plugins/blob/39de03001d399ed878bf074d67f4bcb581e56624/packages/workbuddy/index.mjs) SITES 63–109, enterprise 430–463, auth/native routing symbols. Root MIT/manifest inspected, copied code/fixtures/notices none; full license audit incomplete.
+
+- **CN** technical origin `https://copilot.tencent.com`, not www.workbuddy.ai. Key-page source www.workbuddy.cn does not replace inference host. Auth browser poll `/v2/plugin/auth/token?state=<bound-state>`, refresh `/v2/plugin/auth/token/refresh`, or independent API-key mode; exact begin/header/expiry/tenant fields still need audit. Public authID `workbuddy-desktop` is not our approved client identity.
+- Data Chat base is `/v2` (`api(site)`, line130), with OpenAI-compatible SDK `/chat/completions` suffix; candidate POST `/v2/chat/completions`, not `/v1/chat/completions`. Source model URLs select Chat or **CN native `/v1/messages` for selected Claude models**. Bearer token source; X-Domain/enterpriseId/uid scope matters. No tenant auto-pick after refusal. Final config overrides still need fixture trace.
+- Golden CN static model **`kimi-k3-1`** (CN_MODELS lines26–42), efforts low/high/xhigh, tool id t1→result; intl literal is different. CN static GLM-5.3 efforts low/high/max. Native Claude needs distinct A1 signature/tool fixture: source notes adaptive thinking/output_config.effort, while Chat reasoning_effort may not change actual thinking. Need config→model→wire trace, SSE/gzip terminal/usage fields. P5 token secrets, bounded session/conversation/signature portable state not yet designed.
+- No desktop 5.6+ decryption/shared refresh; no `FILTER_SAYS`/channel-refusal rewriting/identity spoofing. Source CLI/runtime headers are evidence only. P6.6 owner must complete exact auth/data contract/HTTP1 and legal client permission.
+- Official/issue checks NOT_RUN; free windows/checkin/quota/price claims unverified separately, never automatic checkin. No retries, CN→intl fallback or enterprise switching.

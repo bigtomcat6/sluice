@@ -1,0 +1,26 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "content-type": "application/json",
+    "accept": "application/json",
+    "user-agent": "<client-user-agent>",
+    "authorization": "<redacted-secret>",
+    "x-opencode-session": "<session-hmac>"
+  },
+  "body": {
+    "model": "deepseek-v4.1-flash",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful coding assistant."
+      },
+      {
+        "role": "user",
+        "content": "Reply with the single word: hello."
+      }
+    ],
+    "stream": false,
+    "max_tokens": 64
+  }
+}

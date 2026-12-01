@@ -1,0 +1,341 @@
+{
+  "cases": [
+    {
+      "name": "record_null",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000004",
+          "record": null
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_accepted",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_completed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registration_abandoned",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_cancelled",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registration_cancelled",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_stage_error",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "source_changed",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_accepted",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_claimed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "claimed",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_completed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "manager_handoff_completed",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_failed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "manager_handoff_spawn_failed",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "hello_coordination_capabilities",
+      "raw": {
+        "v": 1,
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "result": {
+          "kind": "hello",
+          "manager_build": {
+            "version": "0.1.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "manager_ipc": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": [
+            "activate",
+            "force_stop",
+            "idle_stop",
+            "manager_future_v9",
+            "manager_handoff_claim_v1",
+            "manager_operation_result_v1",
+            "manager_owned_custom_v1"
+          ]
+        },
+        "error": null
+      }
+    }
+  ]
+}

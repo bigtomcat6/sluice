@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "privacy-native-probe"
+description = "Debug-only isolated privacy trial command; granted at runtime only after the separate trial guard."
+commands.allow = ["privacy_probe"]

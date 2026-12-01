@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-g0-probe-report"
+description = "Enables the g0_probe_report command without any pre-configured scope."
+commands.allow = ["g0_probe_report"]
+
+[[permission]]
+identifier = "deny-g0-probe-report"
+description = "Denies the g0_probe_report command without any pre-configured scope."
+commands.deny = ["g0_probe_report"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-scope-revoke"
+description = "Enables the managed_scope_revoke command without any pre-configured scope."
+commands.allow = ["managed_scope_revoke"]
+
+[[permission]]
+identifier = "deny-managed-scope-revoke"
+description = "Denies the managed_scope_revoke command without any pre-configured scope."
+commands.deny = ["managed_scope_revoke"]

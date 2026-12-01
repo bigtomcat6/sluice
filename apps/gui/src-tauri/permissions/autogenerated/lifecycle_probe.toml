@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-lifecycle-probe"
+description = "Enables the lifecycle_probe command without any pre-configured scope."
+commands.allow = ["lifecycle_probe"]
+
+[[permission]]
+identifier = "deny-lifecycle-probe"
+description = "Denies the lifecycle_probe command without any pre-configured scope."
+commands.deny = ["lifecycle_probe"]

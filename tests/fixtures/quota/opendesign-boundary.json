@@ -1,0 +1,93 @@
+{
+  "binding": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+  "comment": "Cross-layer OpenDesign quota boundary fixture. 'report' is produced by internal/opendesign.ReadQuota (see TestBoundaryFixtureMatchesProducer) and must decode unchanged in the GUI (apps/gui/tests/quota.test.ts). 2^53-1 keeps a numeric projection; 2^53 and 2^53+1 are null and exact-only; the 101-digit count and the 94-character signed tiny decimal are accepted because the only limit is the 64 KiB public response bound.",
+  "config": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+  "exact": {
+    "above_max": "9007199254740992",
+    "above_max_plus_one": "9007199254740993",
+    "long_digits": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "long_digits_limit": "100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "max_safe": "9007199254740991",
+    "tiny_decimal": "-0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+  },
+  "provider": "od",
+  "report": {
+    "provider": "od",
+    "vendor": "opendesign",
+    "config_revision": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    "status": "ready",
+    "checked_at": "2026-10-27T10:05:00Z",
+    "updated_at": "2026-10-27T10:05:00Z",
+    "binding_revision": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+    "plan": {
+      "id": "go",
+      "resets_at": "2026-11-27T00:00:00Z"
+    },
+    "windows": [
+      {
+        "id": "rolling",
+        "unit": "credits",
+        "used": 9007199254740991,
+        "limit": null,
+        "remaining": 1,
+        "used_percent": 99.99999999999999,
+        "limited": null,
+        "resets_at": null,
+        "duration_seconds": 18000,
+        "reset_mode": "anchored_recurring",
+        "used_exact": "9007199254740991",
+        "limit_exact": "9007199254740992",
+        "remaining_exact": "1",
+        "updated_at": "2026-10-27T10:04:00Z"
+      },
+      {
+        "id": "policy-480c55954b9c4d32",
+        "unit": "credits",
+        "used": null,
+        "limit": null,
+        "remaining": 1,
+        "used_percent": 99.99999999999999,
+        "limited": null,
+        "resets_at": null,
+        "duration_seconds": 18001,
+        "reset_mode": "anchored_recurring",
+        "used_exact": "9007199254740992",
+        "limit_exact": "9007199254740993",
+        "remaining_exact": "1",
+        "updated_at": "2026-10-27T10:04:00Z"
+      },
+      {
+        "id": "policy-de2a76341456e43b",
+        "unit": "credits",
+        "used": null,
+        "limit": null,
+        "remaining": 0,
+        "used_percent": 10,
+        "limited": null,
+        "resets_at": null,
+        "duration_seconds": 18002,
+        "reset_mode": "anchored_recurring",
+        "used_exact": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "limit_exact": "100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "remaining_exact": "0",
+        "updated_at": "2026-10-27T10:04:00Z"
+      }
+    ],
+    "balances": [
+      {
+        "id": "wallet",
+        "unit": "USD",
+        "remaining": null,
+        "exact_decimal": "-0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+        "updated_at": "2026-10-27T10:03:00Z"
+      }
+    ],
+    "exhaustion": null
+  },
+  "upstream": {
+    "preflight": "{\n\t\t\"schemaVersion\": 1,\n\t\t\"workspaceId\": \"ws-1\",\n\t\t\"workspaceMemberId\": \"member-1\",\n\t\t\"modelId\": null,\n\t\t\"generatedAt\": \"2026-10-27T10:00:00Z\",\n\t\t\"balanceUsd\": \"12.340000\",\n\t\t\"funding\": \"coding_plan\",\n\t\t\"fundingCheck\": \"available\",\n\t\t\"modelCovered\": null,\n\t\t\"codingPlan\": {\n\t\t\t\"workspaceId\": \"ws-1\",\n\t\t\t\"generatedAt\": \"2026-10-27T09:59:59Z\",\n\t\t\t\"eligible\": true,\n\t\t\t\"tier\": \"go\",\n\t\t\t\"windows\": [{\"policyId\":\"max-safe\",\"durationSeconds\":18000,\"resetMode\":\"anchored_recurring\",\"usedCredits\":\"9007199254740991\",\"limitCredits\":\"9007199254740992\",\"remainingCredits\":\"1\",\"windowStart\":null,\"resetsAt\":null},{\"policyId\":\"above-max\",\"durationSeconds\":18001,\"resetMode\":\"anchored_recurring\",\"usedCredits\":\"9007199254740992\",\"limitCredits\":\"9007199254740993\",\"remainingCredits\":\"1\",\"windowStart\":null,\"resetsAt\":null},{\"policyId\":\"long-digits\",\"durationSeconds\":18002,\"resetMode\":\"anchored_recurring\",\"usedCredits\":\"10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"limitCredits\":\"100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"remainingCredits\":\"0\",\"windowStart\":null,\"resetsAt\":null}]\n\t\t}\n\t}",
+    "summary": "{\"workspaceId\":null,\"membershipTier\":\"go\",\"totalAvailableCredits\":\"123\",\"subscriptionCredits\":100,\"rechargeCredits\":\"23\",\"balanceUsd\":\"1.25\",\"creditsPerUsd\":10000,\"subscriptionStatus\":\"active\",\"subscriptionCurrentPeriodEnd\":\"2026-11-27T00:00:00Z\",\"subscriptionCancelAtPeriodEnd\":false,\"availableActions\":[\"billing_portal\"]}",
+    "wallet": "{\"workspaceId\":\"ws-1\",\"workspaceMemberId\":\"member-1\",\"balanceUsd\":\"-0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\",\"billingScopeVersion\":2,\"expiresAt\":null,\"updatedAt\":\"2026-10-27T10:00:01Z\"}"
+  },
+  "workspace": "ws-1"
+}

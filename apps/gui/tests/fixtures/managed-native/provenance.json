@@ -1,0 +1,19 @@
+{
+  "full_build": {
+    "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "0.1.0"
+  },
+  "lifecycle_sha256": "9ce298363845a3dbd00df5bb7a3ff0202cb2822bc41cb8de85e56fc4c9370a90",
+  "producer": "actual native proof_snapshot full verifier",
+  "snapshot_sha256": "c7c3359124a8204006aa7292b152872f7c8560146a3743e2b0f501d850eab47d",
+  "synthetic": true,
+  "target": {
+    "candidate_id": "candidate-1",
+    "config_path": "/private/tmp/nf1.a0atrttd/t/.tmpFWLUrH/Library/Application Support/LocalLLMRouter/config.toml",
+    "source": "bundled",
+    "state_dir": "/private/tmp/nf1.a0atrttd/t/.tmpFWLUrH/Library/Application Support/LocalLLMRouter/state"
+  }
+}

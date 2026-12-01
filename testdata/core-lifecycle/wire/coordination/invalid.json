@@ -1,0 +1,1255 @@
+{
+  "requests": [
+    {
+      "name": "register_expected_core",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "expected_core": {
+          "pid": 123,
+          "started_at": 1700000000000
+        },
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_snapshot_ref_mismatch",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000009",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_missing_settings_revision",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      }
+    },
+    {
+      "name": "register_null_snapshot_sha256",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": null,
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_short_snapshot_sha256",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_null_expected_revision",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": null,
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_numeric_expected_revision",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": 9007199254740993,
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_unknown_field",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992",
+          "extra": true
+        }
+      }
+    },
+    {
+      "name": "register_null_snapshot_ref",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": null,
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "handoff_expected_core",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000002",
+        "method": "handoff_manager_v2",
+        "expected_revision": "9007199254740993",
+        "expected_core": {
+          "pid": 123,
+          "started_at": 1700000000000
+        },
+        "payload": {
+          "candidate_id": "candidate-1",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        }
+      }
+    },
+    {
+      "name": "handoff_invalid_build_commit",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000002",
+        "method": "handoff_manager_v2",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "candidate_id": "candidate-1",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "not-a-commit",
+            "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        }
+      }
+    },
+    {
+      "name": "handoff_missing_successor_build",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000002",
+        "method": "handoff_manager_v2",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "candidate_id": "candidate-1"
+        }
+      }
+    },
+    {
+      "name": "handoff_unknown_payload_field",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000002",
+        "method": "handoff_manager_v2",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "candidate_id": "candidate-1",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+        }
+      }
+    },
+    {
+      "name": "query_with_expected_revision",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "operation_id": "10000000000000000000000000000001"
+        }
+      }
+    },
+    {
+      "name": "query_with_expected_core",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "expected_core": {
+          "pid": 123,
+          "started_at": 1700000000000
+        },
+        "payload": {
+          "operation_id": "10000000000000000000000000000001"
+        }
+      }
+    },
+    {
+      "name": "query_missing_operation_id",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "payload": {}
+      }
+    },
+    {
+      "name": "query_invalid_operation_id",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "payload": {
+          "operation_id": "1000000000000000000000000000000G"
+        }
+      }
+    },
+    {
+      "name": "query_null_payload",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "payload": null
+      }
+    },
+    {
+      "name": "query_unknown_payload_field",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "payload": {
+          "operation_id": "10000000000000000000000000000001",
+          "expected_revision": "9007199254740993"
+        }
+      }
+    },
+    {
+      "name": "register_duplicate_key",
+      "raw_text": "{\"v\":1,\"id\":\"10000000000000000000000000000001\",\"id\":\"10000000000000000000000000000001\",\"method\":\"register_custom\",\"expected_revision\":\"9007199254740993\",\"payload\":{\"snapshot_ref\":\"10000000000000000000000000000001\",\"snapshot_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"settings_revision\":\"9007199254740992\"}}"
+    }
+  ],
+  "results": [
+    {
+      "name": "result_missing_record_key",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001"
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "result_missing_operation_id",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "record": null
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "record_missing_completed_revision",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "record_missing_candidate",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "record_binding_null",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": null,
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "record_result_code_null",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": null,
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "nonterminal_completed_revision_nonnull",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": "9007199254740995",
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "terminal_completed_revision_null",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": null,
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "nonterminal_result_code_nonempty",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_completed_wrong_code",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "manager_handoff_completed",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_empty_code",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_handoff_code",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "manager_handoff_completed",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_invented_code",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "invented_failure",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_failed_core_force_sent",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "core_force_sent",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_failed_custom_code",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "failed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_binding_handoff",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "binding_unknown_kind",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "future",
+              "snapshot_ref": "10000000000000000000000000000001"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "binding_extra_field",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992",
+              "extra": true
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_completed_candidate_null",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "accepted_candidate_present",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "handoff_candidate_present",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000002",
+          "record": {
+            "method": "handoff_manager_v2",
+            "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "manager_handoff_completed",
+            "binding": {
+              "kind": "handoff",
+              "candidate_id": "candidate-1",
+              "successor_build": {
+                "version": "2.0.0",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              },
+              "manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "candidate_auto_eligible_true",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": true
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "candidate_bad_formats",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": "9007199254740995",
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "TOML-V1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "invalid_request_digest",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "not-a-digest",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "invalid_method",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "restart_now",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "register_claimed_state",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "claimed",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "completed_revision_number",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "completed",
+            "completed_revision": 9007199254740995,
+            "result_code": "custom_registered",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": {
+              "candidate_id": "candidate-custom-1",
+              "build": {
+                "version": "1.0.0",
+                "commit": "",
+                "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "binary_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "build_id": "custom-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              },
+              "formats": {
+                "config_toml": "toml-v1",
+                "router_json": "json-v1",
+                "credentials": "credentials-v1",
+                "session_binding": "session-v1",
+                "migration_ledger_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+              },
+              "auto_eligible": false
+            }
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "record_unknown_field",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "result": {
+          "kind": "operation_result",
+          "operation_id": "10000000000000000000000000000001",
+          "record": {
+            "method": "register_custom",
+            "request_digest": "5868e4db806103995d6c0042fe4623e8f495e0c7d0eec34a3945d403c6eb3857",
+            "expected_revision": "9007199254740993",
+            "accepted_revision": "9007199254740994",
+            "state": "accepted",
+            "completed_revision": null,
+            "result_code": "",
+            "binding": {
+              "kind": "custom",
+              "snapshot_ref": "10000000000000000000000000000001",
+              "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "settings_revision": "9007199254740992"
+            },
+            "candidate": null,
+            "snapshot_ref": "10000000000000000000000000000001"
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "result_duplicate_key",
+      "raw_text": "{\"v\":1,\"id\":\"10000000000000000000000000000003\",\"result\":{\"kind\":\"operation_result\",\"kind\":\"operation_result\",\"operation_id\":\"10000000000000000000000000000001\",\"record\":null},\"error\":null}"
+    },
+    {
+      "name": "old_receipt_with_completed_revision",
+      "raw": {
+        "v": 1,
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "result": {
+          "kind": "status",
+          "status": {
+            "revision": "9007199254740997",
+            "manager_build": {
+              "version": "0.1.0",
+              "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "core": {
+              "state": "absent",
+              "identity": null,
+              "build": null
+            },
+            "launch_target": null,
+            "candidate": null,
+            "job": null,
+            "recent_commands": [
+              {
+                "id": "11111111111111111111111111111111",
+                "request_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "accepted_revision": "9007199254740996",
+                "state": "completed",
+                "result_code": "core_force_sent",
+                "completed_revision": "9007199254740997"
+              }
+            ],
+            "auto_policy": {
+              "enabled": false
+            },
+            "skipped_candidates": [],
+            "manual_stop": null
+          }
+        },
+        "error": null
+      }
+    },
+    {
+      "name": "old_status_claimed_receipt",
+      "raw": {
+        "v": 1,
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "result": {
+          "kind": "status",
+          "status": {
+            "revision": "9007199254740997",
+            "manager_build": {
+              "version": "0.1.0",
+              "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "core": {
+              "state": "absent",
+              "identity": null,
+              "build": null
+            },
+            "launch_target": null,
+            "candidate": null,
+            "job": null,
+            "recent_commands": [
+              {
+                "id": "11111111111111111111111111111111",
+                "request_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "accepted_revision": "9007199254740996",
+                "state": "claimed",
+                "result_code": ""
+              }
+            ],
+            "auto_policy": {
+              "enabled": false
+            },
+            "skipped_candidates": [],
+            "manual_stop": null
+          }
+        },
+        "error": null
+      }
+    }
+  ]
+}

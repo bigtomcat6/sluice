@@ -1,0 +1,38 @@
+{
+  "activated_operation_id": null,
+  "active_mutations": 0,
+  "active_requests": 0,
+  "build": {
+    "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "0.1.0"
+  },
+  "capabilities": [
+    "idle_stop",
+    "activate"
+  ],
+  "control_contract": {
+    "configuration": "configuration-v3-v1",
+    "snapshot": "snapshot-v3-configured-v1"
+  },
+  "formats": {
+    "config_toml": "config-toml-v4",
+    "credentials": "credentials-v1",
+    "migration_ledger_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "router_json": "router-json-v1",
+    "session_binding": "session-binding-v1"
+  },
+  "identity": {
+    "pid": 123,
+    "started_at": 1700000000000
+  },
+  "idle_ms": 0,
+  "launch_fingerprint": "ordinary-launch",
+  "operation_id": null,
+  "pending_completions": 0,
+  "phase": "running",
+  "protocol": 1,
+  "ready": true
+}

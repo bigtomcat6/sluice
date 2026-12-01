@@ -1,0 +1,79 @@
+{
+  "id": "resp_function_synthetic",
+  "object": "response",
+  "created_at": 1756316000,
+  "status": "completed",
+  "model": "gpt-5.5",
+  "completed_at": 1756316001.5,
+  "access_programs": {
+    "cyber": "standard"
+  },
+  "input_transformations": [
+    {
+      "id": "rs_prior_function",
+      "action": "removed",
+      "reason": "model_mismatch",
+      "type": "reasoning"
+    }
+  ],
+  "output": [
+    {
+      "id": "rs_function_synthetic",
+      "type": "reasoning",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "The user asked for the weather, so call get_weather."
+        }
+      ],
+      "encrypted_content": "SYNTHETIC_ENCRYPTED_REASONING_FUNCTION",
+      "status": "completed"
+    },
+    {
+      "id": "msg_function_synthetic",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "phase": "commentary",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "I will check both cities.",
+          "annotations": [],
+          "logprobs": []
+        }
+      ]
+    },
+    {
+      "id": "fc_12345xyz",
+      "call_id": "call_12345xyz",
+      "type": "function_call",
+      "status": "completed",
+      "name": "get_weather",
+      "arguments": "{\"location\":\"Paris, France\"}",
+      "async": false,
+      "caller": {
+        "type": "direct"
+      }
+    },
+    {
+      "id": "fc_67890abc",
+      "call_id": "call_67890abc",
+      "type": "function_call",
+      "status": "completed",
+      "name": "get_weather",
+      "arguments": "{\"location\":\"Bogotá, Colombia\"}",
+      "async": false,
+      "caller": {
+        "type": "direct"
+      }
+    }
+  ],
+  "usage": {
+    "input_tokens": 24,
+    "output_tokens": 16,
+    "total_tokens": 40
+  },
+  "error": null,
+  "incomplete_details": null
+}

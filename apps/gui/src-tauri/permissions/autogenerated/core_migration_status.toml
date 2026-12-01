@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-core-migration-status"
+description = "Enables the core_migration_status command without any pre-configured scope."
+commands.allow = ["core_migration_status"]
+
+[[permission]]
+identifier = "deny-core-migration-status"
+description = "Denies the core_migration_status command without any pre-configured scope."
+commands.deny = ["core_migration_status"]

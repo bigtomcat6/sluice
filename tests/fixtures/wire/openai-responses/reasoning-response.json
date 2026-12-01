@@ -1,0 +1,55 @@
+{
+  "id": "resp_reasoning_synthetic",
+  "object": "response",
+  "created_at": 1756316100,
+  "status": "completed",
+  "model": "gpt-6.1-sol",
+  "completed_at": 1756316102.75,
+  "access_programs": {
+    "cyber": "standard"
+  },
+  "input_transformations": [
+    {
+      "id": "rs_prior_synthetic",
+      "action": "removed",
+      "reason": "turn_boundary",
+      "type": "reasoning"
+    }
+  ],
+  "output": [
+    {
+      "id": "rs_reasoning_synthetic",
+      "type": "reasoning",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "Inspect the repository before changing it."
+        }
+      ],
+      "encrypted_content": "SYNTHETIC_ENCRYPTED_REASONING",
+      "status": "completed"
+    },
+    {
+      "id": "msg_reasoning_synthetic",
+      "type": "message",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "annotations": [],
+          "logprobs": [],
+          "text": "I found the likely bug in the parser."
+        }
+      ],
+      "role": "assistant",
+      "phase": "commentary"
+    }
+  ],
+  "usage": {
+    "input_tokens": 7,
+    "output_tokens": 9,
+    "total_tokens": 16
+  },
+  "error": null,
+  "incomplete_details": null
+}

@@ -1,0 +1,128 @@
+# M0 / T01 command log (sanitized) — updated in the M0 live closure wave
+# Host: macOS 26.3.1 arm64. Sections above "Authorized live upstream wire" are
+# offline/synthetic (no paid upstream, no real credentials); that final section
+# records the authorized OpenCode Go live calls, still with no key value logged.
+# <tmp> = isolated temporary directory; <bun1.3.14> = local pinned Bun download.
+# Raw session IDs, prompts, completions and tool arguments never enter this log.
+
+## Environment observed
+go version                    -> go1.24.5 darwin/arm64
+/opt/homebrew/bin/bun --version -> 1.2.20   (host Bun; cannot build OpenTUI 0.5.11)
+opencode --version            -> 1.18.31
+node --version                -> v25.9.0  (host only, not used by the artifact)
+
+## Offline Go evidence tests (final, final-review fix wave)
+go test ./tests/probe -run TestRejectIncompleteProbeManifest -count=1 -v
+  PASS (kept RED negative sample; the historical RED was "validateManifest undefined")
+go test ./tests/probe -count=1 -v
+  PASS: 16 tests (typed evidence schema, string-field audit, path traversal rejection,
+  reasoning_details continuation binding, evidence schema-version consistency)
+go test ./... -count=1
+  PASS: local-llm-router/tests/probe
+go vet ./...                  -> PASS
+go build ./...                -> PASS
+
+## Locked dependency install (executed)
+<bun1.3.14> install --frozen-lockfile
+  PASS: "Checked 107 installs across 115 packages (no changes)"
+
+## Real local OpenCode -> synthetic local upstream (no paid upstream)
+# Isolated XDG dirs, synthetic API key, local 127.0.0.1 probe.
+env XDG_CONFIG_HOME=<tmp>/config XDG_DATA_HOME=<tmp>/data \
+    XDG_STATE_HOME=<tmp>/state XDG_CACHE_HOME=<tmp>/cache \
+    opencode debug paths
+python3 <tmp>/probe_server.py 18999            # local synthetic upstream; logs request+response outcomes
+env XDG_CONFIG_HOME=<tmp>/config XDG_DATA_HOME=<tmp>/data \
+    XDG_STATE_HOME=<tmp>/state XDG_CACHE_HOME=<tmp>/cache \
+    opencode run -m opencode-go/deepseek-v4.1-flash --format json \
+    --dir <tmp>/scratch "<prompt-redacted>"
+env XDG_CONFIG_HOME=<tmp>/config XDG_DATA_HOME=<tmp>/data \
+    XDG_STATE_HOME=<tmp>/state XDG_CACHE_HOME=<tmp>/cache \
+    opencode run -m local-router/deepseek-auto --format json \
+    --dir <tmp>/scratch "<prompt-redacted>"
+env XDG_CONFIG_HOME=<tmp>/config XDG_DATA_HOME=<tmp>/data \
+    XDG_STATE_HOME=<tmp>/state XDG_CACHE_HOME=<tmp>/cache \
+    opencode run -m opencode-go/deepseek-v4.1-flash --thinking --format json \
+    --dir <tmp>/scratch "<prompt-redacted>"
+# Note: prompt text is intentionally not recorded in this log.
+# Result (all three runs exit 0):
+#   built-in provider -> x-opencode-session (single)
+#   custom provider   -> x-session-affinity + x-session-id, session_headers_equal=true
+#   every exchange    -> HTTP 200, text/event-stream, 3 SSE events, [DONE]
+#   --thinking client -> reasoning part and text part separate; reasoning_merged_into_content=false
+# Sanitized into evidence/m0/opencode-local-probe.json (schema_version=3).
+
+## OpenTUI native packaging (macOS arm64)
+bun run scripts/build-probe.ts                # host Bun 1.2.20
+  FAIL: @opentui/solid/bun-plugin -> TypeError: _debug is not a function
+        (@babel/traverse); non-host native packages unresolved.
+curl -sSL -o <tmp>/bun.zip \
+  https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-darwin-aarch64.zip
+unzip <tmp>/bun.zip && <tmp>/bun-darwin-aarch64/bun --version   # 1.3.14
+<bun1.3.14> run scripts/build-probe.ts
+  PASS: dist/probe-tui (Mach-O 64-bit arm64, standalone; libopentui embedded)
+# Run from a directory without bunfig.toml so the dev preload is not required:
+(cd dist && env -i PATH=/usr/bin:/bin \
+  PROBE_TUI_SELFTEST=1 PROBE_TUI_EXIT_MS=700 ./probe-tui)
+  PASS: PATH had no bun/node; native_library_loaded=true; screen rendered.
+
+## Aggregate re-validation (M0 live closure wave — HISTORICAL, 21-test run)
+# Superseded by the final validation at the end of this log; fix round 2 added
+# TestLiveEvidenceRejectsNotObservedWithSingleProbe and the final-review fix
+# wave added the trailing-JSON and impossible-accounting negative tests.
+go test ./tests/probe -count=1        -> PASS: 21 top-level tests
+go test ./... -count=1                -> PASS
+gofmt -l . / go vet ./... / go build ./...  -> clean / PASS / PASS
+bun install --frozen-lockfile         -> PASS: "Checked 107 installs across 115 packages (no changes)"
+(cd dist && env -i PATH=/usr/bin:/bin PROBE_TUI_SELFTEST=1 PROBE_TUI_EXIT_MS=800 ./probe-tui)
+  -> PASS: native_library_loaded=true, screen rendered (darwin/arm64)
+python3 -c "json.load(...)" on manifest + all three evidence files -> valid JSON
+python3 -c "yaml.safe_load(.github/workflows/probe.yml)"      -> valid YAML
+git diff --check                      -> clean (scoped SSE blank-at-eof rule in .gitattributes)
+
+## Platforms not executed (M4/M5 release gates, not M0 core blockers)
+linux/amd64   -> NOT_VERIFIED (no native Linux runner in this session)
+windows/amd64 -> NOT_VERIFIED (no native Windows runner in this session)
+
+## Authorized live upstream wire (2026-09-21) — closes the OpenCode Go gate
+# Runtime-only credential: the installed OpenCode 1.18.31 client read the auth
+# store through a symlink placed in an isolated XDG data dir; the relay and the
+# raw probe never read, printed or persisted any key value. Temporary dir removed.
+# <tmp> = isolated temp dir; <relay> = temporary localhost relay -> real upstream.
+python3 <tmp>/relay.py 19101                  # UPSTREAM_BASE=https://opencode.ai/zen/go/v1
+env XDG_CONFIG_HOME=<tmp>/config XDG_DATA_HOME=<tmp>/data \
+    XDG_STATE_HOME=<tmp>/state XDG_CACHE_HOME=<tmp>/cache \
+    opencode run -m opencode-go/deepseek-v4.1-flash --thinking --format json \
+    --dir <tmp>/scratch "<prompt-redacted>"
+python3 <tmp>/raw_probe.py cancel             # client -> relay -> real upstream; cancel after first event
+python3 <tmp>/raw_probe.py stream
+python3 <tmp>/raw_probe.py tool               # add(a,b): 2+3 -> 5
+python3 <tmp>/raw_probe.py error              # minimal error-envelope observation
+# Result (structurally sanitized):
+#   endpoint            POST /zen/go/v1/chat/completions
+#   request             Content-Type application/json, stream=true
+#   response            HTTP 200 text/event-stream, [DONE] sent
+#   session header      x-opencode-session (name only)
+#   usage location      final content chunk (with finish_reason); provider cost field present
+#   finish reason       stop
+#   reasoning alias     reasoning_content, separate from content
+#   error envelope      未知模型 -> HTTP 401 text/plain;charset=UTF-8
+#   tool roundtrip      first finish_reason=tool_calls; add; 13 argument fragments reassembled
+#                       a=2 b=3; continuation referenced the same call id and result; final
+#                       finish_reason=stop containing 5
+#   cancel              downstream cancelled, request context cancelled, upstream body closed,
+#                       retry_count=0, dispatch_count=1, no hang, subsequent request succeeded
+#   requests            attempted 11, inference 8 (<= 10 cap), rejected 3; OpenRouter 0
+# Sanitized into evidence/m0/live-upstream-probe.json (schema_version=3).
+
+## OpenRouter — blocked, not run
+# opencode auth list -> OpenCode Go (api) + OpenAI (oauth); OPENROUTER_API_KEY unset.
+# No safe runtime OpenRouter credential was discoverable, so no call was made and
+# no credential was guessed, copied or exposed. Not-run, not a PASS.
+openrouter/upstream_wire -> NOT_RUN (no safe runtime credential)
+
+## Final validation (final-review fix wave) — supersedes the historical 21-test run
+go test ./tests/probe -count=1        -> PASS: 24 top-level tests
+go test ./... -count=1                -> PASS
+gofmt -l . / go vet ./... / go build ./...  -> clean / PASS / PASS
+git diff --check                      -> clean

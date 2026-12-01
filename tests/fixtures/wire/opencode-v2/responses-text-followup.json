@@ -1,0 +1,41 @@
+{
+  "model": "plan",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "First synthetic question."
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_builder_text",
+      "role": "assistant",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "First synthetic answer."
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Second synthetic question."
+        }
+      ]
+    }
+  ],
+  "instructions": "You are an AI agent running in OpenCode. Synthetic fixture only.",
+  "stream": true,
+  "max_output_tokens": 32000,
+  "store": false
+}

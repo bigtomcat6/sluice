@@ -1,0 +1,1 @@
+{"model":"plan","tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"exact_integer":9007199254740993}}}],"messages":[{"role":"user","content":"Review the synthetic file."}]}

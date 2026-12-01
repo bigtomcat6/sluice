@@ -1,0 +1,634 @@
+name: nightly
+
+# Nightly Linux race entry on GitHub-hosted ubuntu-24.04. Resolve, race and
+# report all run there; the runners are ephemeral, so no disk preflight,
+# private TMPDIR or cache cleanup is needed. The race is manual-only: there is
+# no schedule because a full race is expensive and is only needed when a
+# release asks for ci/linux-race.
+#
+# Contract:
+# - Only refs/heads/main may run. github.sha is the main tip captured when the
+#   run was dispatched. (The report job still accepts schedule events from
+#   earlier runs of this workflow.)
+# - A short resolve job checks out main history with fetch-depth 0 and validates
+#   the target before any long-running work starts. A manual dispatch may pass
+#   the exact 40-hex SHA of a commit already in main history; the requested
+#   object must be a commit and an ancestor of this run's main event SHA.
+#   Branch names, tags, expressions and non-main history are rejected, and the
+#   request is passed to the shell as data via env only. Resolve runs no
+#   repository code.
+# - The race job first checks out this run's main event SHA, then detaches to
+#   the SHA published by resolve and verifies HEAD before running. The selected
+#   SHA therefore survives a race runner that loses communication: GitHub
+#   already has it from the completed resolve job.
+# - The race job downloads the go1.25.14 linux-amd64 archive from go.dev,
+#   checks its pinned SHA-256 before unpacking, and runs it with
+#   GOTOOLCHAIN=local: no setup-go, no GitHub Actions cache, no other toolchain
+#   download. The only action in this job is the repository's allowlisted,
+#   commit-pinned actions/checkout, which never persists credentials.
+# - The single default entry `go run ./scripts/verify race` runs under an inner
+#   timeout; failures, timeouts and missing results are never converted to
+#   success. The verify step publishes a fixed result token before forwarding
+#   that exit status, so the report job can tell a real verify failure or
+#   timeout (result present) from a race that never finished (no result at
+#   all); the exact exit code stays in this job's log and is never passed to
+#   the status job.
+#   A separate status job, with only contents:read, statuses:write and
+#   actions:write, publishes the final ci/linux-race commit status for the exact
+#   selected SHA and links this run. It runs after resolve succeeds, reads the
+#   SHA from resolve rather than from the race job's outputs, reports a failed,
+#   timed-out or runner-lost race as failure, and never publishes success for a
+#   skipped race. It only publishes the status.
+# - Retry contract: a race that failed without publishing a verify result
+#   (runner loss or a job-level timeout) is retried at most once per resolved
+#   SHA. Only the report job may request it, and only when this is the run's
+#   first attempt, the attempt input is empty for a schedule or "0" for a
+#   manual initial run, no race setup step reported an explicit failure, and no
+#   earlier status already holds the reservation. The reservation is a failure
+#   ci/linux-race status with a fixed bot-authored description and this run as
+#   target_url; it is published and its echo confirmed before the dispatch
+#   POST, and no further status is posted afterwards. The retry run carries
+#   attempt=1 and never requests another retry, so repeated qualifying runs for
+#   the same SHA cannot dispatch twice. If the reservation or dispatch cannot be confirmed,
+#   the failure status is left in place: nothing is reclaimed and no dispatch
+#   POST is retried. The report job is serialized by SHA with `queue: max`.
+# - The race job runs `go run ./scripts/verify race` under an inner 105m
+#   deadline. The 150m job timeout leaves room for toolchain setup and the 2m
+#   kill grace without changing any test budget.
+
+on:
+  # No schedule: a full race is expensive, so it runs only when a release build
+  # needs ci/linux-race for its SHA (manual dispatch).
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Exact 40-hex commit SHA in main history (empty: this run's main event SHA)"
+        required: false
+        default: ""
+        type: string
+      attempt:
+        description: "Retry attempt: 0 initial run, 1 the single automatic retry"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: resolve main-history SHA
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Check out the main event commit with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, the only allowlisted action
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and verify the commit to run
+        id: resolve
+        shell: bash
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+
+          event_sha=${EVENT_SHA:-}
+          requested=${REQUESTED_SHA:-}
+
+          [[ "$event_sha" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "main event SHA is not a canonical 40-hex commit id: '$event_sha'"
+          [ "$(git cat-file -t "$event_sha" 2>/dev/null || true)" = commit ] \
+            || fail "main event object is not a commit in this repository: $event_sha"
+
+          if [ -z "$requested" ]; then
+            selected=$event_sha
+            source=event
+          else
+            [[ "$requested" =~ ^[0-9a-fA-F]{40}$ ]] \
+              || fail "requested SHA must be exactly 40 hexadecimal characters: '$requested'"
+            selected=$(printf '%s' "$requested" | tr 'A-F' 'a-f')
+            source=dispatch
+          fi
+
+          [ "$(git cat-file -t "$selected" 2>/dev/null || true)" = commit ] \
+            || fail "requested object is not a commit in this repository: $selected"
+          git merge-base --is-ancestor "$selected" "$event_sha" \
+            || fail "requested commit $selected is not an ancestor of the main event commit $event_sha"
+
+          # Selection is final here: any later failure must be reported as a
+          # failure for this SHA and can never become success.
+          printf 'sha=%s\n' "$selected" >> "$GITHUB_OUTPUT"
+          printf 'Selected %s (%s)\n' "$selected" "$source"
+
+  race:
+    name: race entry (linux)
+    needs: resolve
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      # Present only when the verify step completes and writes it. A lost
+      # runner or a job-level timeout leaves it empty; the report job treats
+      # that as having no verify result rather than as a confirmed test
+      # failure.
+      verify_result: ${{ steps.verify.outputs.result }}
+      # Setup step outcomes are present only when this job reached its end. An
+      # explicit "failure" suppresses a retry that would hit the same setup
+      # error; empty values mean the runner was lost and stay retry-eligible.
+      setup_checkout: ${{ steps.checkout.outcome }}
+      setup_detach: ${{ steps.detach.outcome }}
+      setup_go: ${{ steps.go_toolchain.outcome }}
+    env:
+      # GOTOOLCHAIN=local keeps Go from downloading another toolchain.
+      GOTOOLCHAIN: local
+      GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
+      GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
+      GO_VERSION: go1.25.14
+    steps:
+      - name: Check out the main event commit
+        id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, the only allowlisted action
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detach to the selected commit
+        id: detach
+        shell: bash
+        env:
+          SELECTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          [ -n "$SELECTED_SHA" ] || fail "the selected commit was not published by the resolve step"
+          git -c advice.detachedHead=false checkout --detach "$SELECTED_SHA"
+          [ "$(git rev-parse HEAD)" = "$SELECTED_SHA" ] || fail "HEAD is not the selected commit"
+          [ -z "$(git status --porcelain)" ] || fail "working tree is not clean after checkout"
+
+      - name: Install the pinned Go toolchain
+        id: go_toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          archive="$RUNNER_TEMP/$GO_ARCHIVE"
+          curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE" \
+            || fail "cannot download $GO_ARCHIVE"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | sha256sum -c - \
+            || fail "$GO_ARCHIVE does not match the pinned SHA-256"
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f -- "$archive"
+          go_bin="$RUNNER_TEMP/go/bin/go"
+          [ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \
+            || fail "unpacked Go is not $GO_VERSION"
+          [ "$("$go_bin" env GOTOOLCHAIN)" = local ] \
+            || fail "GOTOOLCHAIN is not local"
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          "$go_bin" version
+
+      - name: Race entry
+        id: verify
+        shell: bash
+        env:
+          SELECTED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Persist the phase before forwarding the exit status: the report job
+          # must distinguish a definite verify failure/timeout from a step that
+          # never finished (empty outputs on runner loss or job timeout).
+          finish() {
+            local result=$1 code=$2
+            # The exit code stays in this job's log; the report job uses only
+            # the validated result token, so no exit value reaches the
+            # privileged status JSON.
+            printf 'verify result: %s (exit %s)\n' "$result" "$code"
+            printf 'result=%s\n' "$result" >> "$GITHUB_OUTPUT" \
+              || { printf '::error::cannot persist the verify result\n' >&2; exit 2; }
+            exit "$code"
+          }
+          [ "$(git rev-parse HEAD)" = "$SELECTED_SHA" ] \
+            || { printf '::error::HEAD is not the selected commit\n'; finish precondition 1; }
+          command -v timeout >/dev/null 2>&1 \
+            || { printf '::error::timeout(1) is required for the bounded entry\n'; finish precondition 1; }
+          [ "$(command -v go || true)" = "$RUNNER_TEMP/go/bin/go" ] \
+            || { printf '::error::go does not resolve to the pinned toolchain\n'; finish precondition 1; }
+          # Each test binary keeps its own -timeout (capacity 10m, internal
+          # 90m, integration allowlist 20m). The last unthrottled 4-vCPU run
+          # (2026-11-29) took 44m for the whole race entry. The 105m inner
+          # deadline is over twice that; with the 2m kill grace and toolchain
+          # setup it stays inside the 150m job timeout without changing any
+          # test budget.
+          # Keep the usual 022 explicitly instead of relying on the runner
+          # image default. The permission tests create deliberately permissive
+          # files and directories (0644/0755) and expect them to be rejected;
+          # under 0077 they come out private and pass, so internal/app,
+          # failurediag and platform fail.
+          umask 022
+          rc=0
+          timeout --signal=TERM --kill-after=2m 105m go run ./scripts/verify race || rc=$?
+          # 124 is timeout(1)'s own deadline exit. 137 is SIGKILL, which may
+          # come from --kill-after or from an external kill (e.g. the OOM
+          # killer), so it is reported without claiming a definite timeout.
+          # 125-127 mean timeout(1) or the go binary itself was unusable.
+          case "$rc" in
+            0) finish success 0 ;;
+            124) finish timeout 124 ;;
+            137) finish killed 137 ;;
+            125|126|127) finish precondition "$rc" ;;
+            *) finish failure "$rc" ;;
+          esac
+
+      - name: Disk usage after the race
+        # Diagnostics only; runs even when the race timed out or failed.
+        if: ${{ always() }}
+        shell: bash
+        run: df -h -- "${TMPDIR:-/tmp}"
+
+  report:
+    name: publish ci/linux-race status
+    needs: [resolve, race]
+    if: "always() && !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.resolve.outputs.sha != ''"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Serialize report jobs for the same resolved SHA. Without queue, GitHub
+    # would replace a pending same-group run, so two qualifying lost-race
+    # reports could both pass the reservation scan and dispatch. queue is a
+    # GitHub-supported job-level key; actionlint 1.7.12 has not learned it, so
+    # local validation filters only that one syntax diagnostic.
+    concurrency:
+      group: nightly-linux-race-report-${{ needs.resolve.outputs.sha }}
+      queue: max
+    permissions:
+      contents: read
+      statuses: write
+      actions: write
+    steps:
+      - name: Publish the ci/linux-race status and reserve at most one retry
+        # No checkout here: the report job only publishes. The condition still
+        # skips a cancelled run, which is never accepted.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTED_SHA: ${{ needs.resolve.outputs.sha }}
+          RACE_RESULT: ${{ needs.race.result }}
+          VERIFY_RESULT: ${{ needs.race.outputs.verify_result }}
+          RACE_CHECKOUT_RESULT: ${{ needs.race.outputs.setup_checkout }}
+          RACE_DETACH_RESULT: ${{ needs.race.outputs.setup_detach }}
+          RACE_GO_RESULT: ${{ needs.race.outputs.setup_go }}
+          INPUT_ATTEMPT: ${{ inputs.attempt }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          warn() { printf '::warning::%s\n' "$*" >&2; }
+
+          sha=${SELECTED_SHA:-}
+          result=${RACE_RESULT:-}
+          verify_result=${VERIFY_RESULT:-}
+          race_checkout=${RACE_CHECKOUT_RESULT:-}
+          race_detach=${RACE_DETACH_RESULT:-}
+          race_go=${RACE_GO_RESULT:-}
+          attempt=${INPUT_ATTEMPT:-}
+          event=${EVENT_NAME:-}
+          run_attempt=${RUN_ATTEMPT:-}
+          run_url=${RUN_URL:-}
+          # Fixed marker. Every reservation is a failure status carrying this
+          # exact description, so history scanning cannot mistake a real
+          # success or an ordinary failure for a reservation.
+          marker='nightly race retry reserved for this SHA'
+          # A lost race is retried at most once for the SHA. The retry run has
+          # attempt=1 and is therefore never eligible itself; a manual GitHub
+          # rerun has run_attempt>1 and is not eligible either.
+          retry_eligible=no
+
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "no validated 40-hex SHA was selected; refusing to publish a status"
+          [[ "${REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+            || fail "invalid repository name: '${REPOSITORY:-}'"
+          [[ "${API_URL:-}" =~ ^https://[A-Za-z0-9.-]+/?$ ]] \
+            || fail "unexpected API URL: '${API_URL:-}'"
+          api_url=${API_URL%/}
+          [[ "$run_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[1-9][0-9]*$ ]] \
+            || fail "unexpected run URL: '$run_url'"
+          [[ "$run_attempt" =~ ^[1-9][0-9]*$ ]] \
+            || fail "unexpected run attempt: '$run_attempt'"
+
+          case "$event" in
+            schedule)
+              [ -z "$attempt" ] \
+                || fail "a scheduled run must not carry an attempt input: '$attempt'"
+              ;;
+            workflow_dispatch)
+              case "$attempt" in
+                0|1) ;;
+                *) fail "the attempt input must be 0 (initial) or 1 (retry): '$attempt'" ;;
+              esac
+              ;;
+            *)
+              fail "refusing to publish for unexpected event '$event'"
+              ;;
+          esac
+
+          if [ "$run_attempt" = 1 ] \
+            && { [ "$event" = schedule ] || [ "$attempt" = 0 ]; }; then
+            retry_eligible=yes
+          fi
+
+          # A setup step outcome is visible only when the race job finished.
+          # An explicit failure would repeat on retry; empty values are a lost
+          # runner or a job-level timeout and must stay retry-eligible.
+          race_setup_failed=no
+          for setup_result in "$race_checkout" "$race_detach" "$race_go"; do
+            [ "$setup_result" != failure ] || race_setup_failed=yes
+          done
+
+          # Use the system curl by absolute path and ignore its default config so
+          # an inherited config cannot change the request. --disable must be
+          # curl's first parameter to suppress those config reads.
+          [ -x /usr/bin/curl ] \
+            || fail "the system curl /usr/bin/curl is required to publish the commit status"
+
+          body_file=$(mktemp "${TMPDIR:-/tmp}/ci-linux-race-status.XXXXXX")
+          # The JSON history parser is created only for a lost race. Its
+          # directory is empty until then and is removed with the body file.
+          parser_dir=
+          trap 'rm -f "$body_file"; [ -z "$parser_dir" ] || rm -rf "$parser_dir"' EXIT
+
+          post_status() { # state description
+            local state=$1 description=$2 payload http_code compact compact_description
+            payload=$(printf '{"state":"%s","context":"ci/linux-race","description":"%s","target_url":"%s"}' \
+              "$state" "$description" "$run_url")
+            http_code=$(/usr/bin/curl --disable \
+              --silent --show-error \
+              --connect-timeout 10 --max-time 30 \
+              --retry 3 --retry-delay 2 \
+              -o "$body_file" -w '%{http_code}' \
+              -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              --data "$payload" \
+              "$api_url/repos/$REPOSITORY/statuses/$sha") \
+              || fail "commit status API request failed"
+
+            case "$http_code" in
+              200|201) ;;
+              *)
+                printf '::error::commit status API returned HTTP %s\n' "$http_code" >&2
+                cat "$body_file" >&2 || true
+                exit 1
+                ;;
+            esac
+
+            # Only report success after the API echoed the created status. The
+            # echo is compacted, so compare against a compacted description too.
+            compact=$(tr -d '[:space:]' < "$body_file")
+            compact_description=$(printf '%s' "$description" | tr -d '[:space:]')
+            [[ "$compact" == *'"context":"ci/linux-race"'* ]] \
+              || fail "API response did not confirm the ci/linux-race context"
+            [[ "$compact" == *'"state":"'"$state"'"'* ]] \
+              || fail "API response did not confirm state '$state'"
+            [[ "$compact" == *'"description":"'"$compact_description"'"'* ]] \
+              || fail "API response did not confirm the status description"
+            [[ "$compact" == *'"target_url":"'"$run_url"'"'* ]] \
+              || fail "API response did not confirm this run as target_url"
+
+            printf 'ci/linux-race=%s posted for %s (HTTP %s)\n' "$state" "$sha" "$http_code"
+          }
+
+          read_statuses_page() { # page
+            local page=$1 http_code
+            STATUS_CODE=000
+            http_code=$(/usr/bin/curl --disable \
+              --silent --show-error \
+              --connect-timeout 10 --max-time 30 \
+              --retry 3 --retry-delay 2 \
+              -o "$body_file" -w '%{http_code}' \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$api_url/repos/$REPOSITORY/commits/$sha/statuses?per_page=100&page=$page") \
+              || return 1
+            STATUS_CODE=$http_code
+            [ "$http_code" = 200 ]
+          }
+
+          # A lost race may be retried only from a first attempt of an initial
+          # run, after every race setup step is known to have succeeded, and
+          # when no reservation exists. Empty setup outcomes mean the race job
+          # never finished (runner loss or job timeout), so they stay eligible.
+          # A failed history read is not treated as "no reservation": the
+          # failure is posted and no dispatch is attempted.
+          reservation=unknown
+          if { [ "$result" = failure ] || [ "$result" = cancelled ]; } \
+            && [ -z "$verify_result" ] \
+            && [ "$retry_eligible" = yes ] \
+            && [ "$race_setup_failed" = no ]; then
+            # Parse the status history as real JSON and match one reservation
+            # record by all of its fields. Python is part of the hosted image;
+            # a missing parser or a malformed page fails closed before dispatch.
+            parser_ready=no
+            if parser_dir=$(mktemp -d "${TMPDIR:-/tmp}/nightly-race-json.XXXXXX"); then
+              if cat > "$parser_dir/scan.py" <<'PY'
+          import json
+          import sys
+
+          def fail(message):
+              print(message, file=sys.stderr)
+              raise SystemExit(2)
+
+          def reject_constant(value):
+              # NaN and infinities are not JSON; the old Go decoder rejected
+              # them, so keep this parser fail-closed instead of accepting a
+              # malformed status page.
+              raise ValueError("non-standard JSON constant: " + value)
+
+          if len(sys.argv) != 3:
+              fail("usage: status-scan <history.json> <marker>")
+          try:
+              with open(sys.argv[1], "rb") as history:
+                  data = history.read()
+          except OSError as exc:
+              fail(str(exc))
+          trimmed = data.strip()
+          if not trimmed.startswith(b"["):
+              fail("status history is not a JSON array")
+          try:
+              raw = json.loads(trimmed, parse_constant=reject_constant)
+          except (UnicodeDecodeError, ValueError) as exc:
+              fail("malformed status history: " + str(exc))
+          if not isinstance(raw, list):
+              fail("status history is not a JSON array")
+          for item in raw:
+              if not isinstance(item, dict):
+                  fail("status history contains a non-object record")
+              context = item.get("context")
+              state = item.get("state")
+              if not isinstance(context, str) or not isinstance(state, str):
+                  fail("status history contains an incomplete record")
+              description = item.get("description", "")
+              if description is None:
+                  description = ""
+              elif not isinstance(description, str):
+                  fail("malformed status record")
+              creator = item.get("creator")
+              login = None
+              if creator is not None:
+                  if not isinstance(creator, dict):
+                      fail("malformed status record")
+                  login = creator.get("login")
+                  if login is not None and not isinstance(login, str):
+                      fail("malformed status record")
+              if (context == "ci/linux-race" and state == "failure"
+                      and description == sys.argv[2]
+                      and login == "github-actions[bot]"):
+                  print("present %d" % len(raw))
+                  raise SystemExit(0)
+          print("absent %d" % len(raw))
+          PY
+              then
+                parser_ready=yes
+              fi
+            fi
+            if [ "$parser_ready" != yes ]; then
+              printf '::error::could not prepare the ci/linux-race status history parser\n' >&2
+            else
+              page=1
+              while [ "$page" -le 50 ]; do
+                if ! read_statuses_page "$page"; then
+                  printf '::error::could not read ci/linux-race status history for %s (HTTP %s)\n' \
+                    "$sha" "${STATUS_CODE:-000}" >&2
+                  break
+                fi
+                if ! scan=$(python3 "$parser_dir/scan.py" "$body_file" "$marker" 2>&1); then
+                  printf '::error::could not parse ci/linux-race status history for %s: %s\n' \
+                    "$sha" "$scan" >&2
+                  break
+                fi
+                verdict=${scan%% *}
+                count=${scan##* }
+                case "$verdict" in
+                  present)
+                    reservation=present
+                    break
+                    ;;
+                  absent)
+                    if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+                      printf '::error::unexpected ci/linux-race status count: %s\n' "$count" >&2
+                      break
+                    fi
+                    if [ "$count" -lt 100 ]; then
+                      reservation=absent
+                      break
+                    fi
+                    page=$((page + 1))
+                    ;;
+                  *)
+                    printf '::error::unexpected ci/linux-race status scan result: %s\n' "$scan" >&2
+                    break
+                    ;;
+                esac
+              done
+            fi
+            if [ "$reservation" = unknown ]; then
+              printf '::error::could not confirm the retry reservation history; not dispatching\n' >&2
+            fi
+          fi
+
+          if [ "$result" = success ]; then
+            post_status success "linux race entry succeeded"
+          elif [ "$result" = failure ] || [ "$result" = cancelled ]; then
+            # A job-level timeout is reported by GitHub as a cancelled job even
+            # though the workflow run itself is not cancelled. With no verify
+            # result that is a lost race, exactly like a runner loss; a
+            # cancelled job that did publish a verify result is a definite
+            # non-success and is never retried.
+            if [ -n "$verify_result" ]; then
+              # The verify step finished, so this is a definite result, not a
+              # lost runner. Never auto-retry a real failure or timeout.
+              case "$verify_result" in
+                timeout)
+                  post_status failure "Linux race timed out"
+                  ;;
+                killed)
+                  post_status failure "Linux race was killed before finishing"
+                  ;;
+                precondition)
+                  post_status failure "Linux race prerequisites failed"
+                  ;;
+                success)
+                  post_status failure "Linux race job failed after verify success"
+                  ;;
+                failure)
+                  post_status failure "Linux race verify failed"
+                  ;;
+                *)
+                  post_status failure "Linux race produced an unrecognized verify result"
+                  ;;
+              esac
+            elif [ "$race_setup_failed" = yes ]; then
+              warn "race ended without a verify result; a race setup step failed, so no retry is requested"
+              post_status failure "Linux race setup failed before verify"
+            elif [ "$retry_eligible" != yes ]; then
+              warn "race ended without a verify result; this run cannot request a retry (run attempt $run_attempt, event $event, attempt input '${attempt:-empty}')"
+              post_status failure "Linux race lost before a verify result (runner loss or job timeout)"
+            elif [ "$reservation" = present ]; then
+              warn "race ended without a verify result; a retry is already reserved for $sha"
+              post_status failure "Linux race lost before a verify result (runner loss or job timeout)"
+            elif [ "$reservation" != absent ]; then
+              post_status failure "Linux race lost before a verify result (runner loss or job timeout)"
+              exit 1
+            else
+              # Reserve first: this failure marker is the durable at-most-one
+              # reservation and also this run's status. Dispatch only after
+              # its echo is confirmed, and post no further status here.
+              warn "race ended without a verify result; reserving the single retry for $sha"
+              post_status failure "$marker"
+
+              dispatch_payload=$(printf '{"ref":"main","inputs":{"sha":"%s","attempt":"1"}}' "$sha")
+              dispatch_code=$(/usr/bin/curl --disable \
+                --silent --show-error \
+                --connect-timeout 10 --max-time 30 \
+                -o "$body_file" -w '%{http_code}' \
+                -X POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                --data "$dispatch_payload" \
+                "$api_url/repos/$REPOSITORY/actions/workflows/nightly.yml/dispatches") \
+                || fail "retry dispatch request failed; the failure reservation is left in place and the POST is not retried"
+              case "$dispatch_code" in
+                204) ;;
+                *)
+                  printf '::error::retry dispatch returned HTTP %s; the failure reservation is left in place\n' "$dispatch_code" >&2
+                  cat "$body_file" >&2 || true
+                  exit 1
+                  ;;
+              esac
+              printf 'nightly retry dispatched for %s with attempt=1\n' "$sha"
+            fi
+          else
+            fail "refusing to publish a status for unresolved race result '$result'"
+          fi

@@ -1,0 +1,63 @@
+{
+  "method": "POST",
+  "path": "/api/v1/chat/completions",
+  "headers": {
+    "content-type": "application/json",
+    "accept": "text/event-stream",
+    "user-agent": "<client-user-agent>",
+    "authorization": "<redacted-secret>"
+  },
+  "body": {
+    "model": "deepseek/deepseek-v4.1-flash",
+    "provider": {
+      "only": [
+        "deepinfra"
+      ],
+      "allow_fallbacks": false,
+      "require_parameters": true,
+      "data_collection": "deny",
+      "zdr": true,
+      "max_price": {
+        "prompt": 0.25,
+        "completion": 0.75
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "Use the add tool to compute 2 + 3."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "add",
+          "description": "Pure function: return a + b.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "number"
+              },
+              "b": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "a",
+              "b"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "max_tokens": 128
+  }
+}

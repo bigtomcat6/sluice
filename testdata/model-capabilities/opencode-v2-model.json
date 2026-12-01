@@ -1,0 +1,19 @@
+{
+  "name": "build",
+  "limit": {
+    "context": 500,
+    "output": 100
+  },
+  "capabilities": {
+    "tools": true,
+    "input": [
+      "text"
+    ],
+    "output": [
+      "text"
+    ],
+    "reasoning": {
+      "supported": false
+    }
+  }
+}

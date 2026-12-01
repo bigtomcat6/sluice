@@ -1,0 +1,41 @@
+{
+  "id": "role-empty-usage-done",
+  "category": "supported_preserved",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic role-only fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"合成\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "completed",
+    "commit_state": "yes",
+    "ordered_semantic_events": [
+      "role:assistant",
+      "delta_empty",
+      "content:合成",
+      "finish:stop",
+      "usage",
+      "done"
+    ],
+    "preserved_fields": {
+      "downstream_event_1.choices[0].delta": "{}",
+      "downstream_event_4.usage": "{\"prompt_tokens\":11,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}"
+    },
+    "usage_state": "complete",
+    "error_code": ""
+  }
+}

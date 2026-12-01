@@ -1,0 +1,29 @@
+{
+  "id": "conflicting-id-first-frame",
+  "category": "rejected_before_commit",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic conflicting identity fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"\"}},{\"index\":0,\"id\":\"call-b\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"\"}}]}}]}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 502,
+    "upstream_calls": 1,
+    "terminal_state": "failed",
+    "commit_state": "yes",
+    "ordered_semantic_events": ["error"],
+    "preserved_fields": {
+      "downstream.error.code": "\"upstream_protocol_mismatch\""
+    },
+    "usage_state": "missing",
+    "error_code": "upstream_protocol_mismatch"
+  }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-scope-pair"
+description = "Enables the managed_scope_pair command without any pre-configured scope."
+commands.allow = ["managed_scope_pair"]
+
+[[permission]]
+identifier = "deny-managed-scope-pair"
+description = "Denies the managed_scope_pair command without any pre-configured scope."
+commands.deny = ["managed_scope_pair"]

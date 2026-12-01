@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实时路由示意</title>
+<!-- 规格 2026-10-19-config-management-design.md §5.1 的示意页：假数据，只示意版式和动画，不是实现。 -->
+<style>
+:root {
+  --bg: #f5f5f7; --card: #ffffff; --fg: #1d1d1f; --muted: #86868b; --line: #e2e2e6;
+  --soft: #f0f0f3; --ok: #1f9d55; --bad: #d9534f; --toast: #1d1d1f; --toast-fg: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #151517; --card: #1f1f22; --fg: #f2f2f4; --muted: #9a9aa1; --line: #34343a;
+    --soft: #2a2a2f; --ok: #3ccf7a; --bad: #ff7b72; --toast: #f2f2f4; --toast-fg: #1d1d1f;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #151517; --card: #1f1f22; --fg: #f2f2f4; --muted: #9a9aa1; --line: #34343a;
+  --soft: #2a2a2f; --ok: #3ccf7a; --bad: #ff7b72; --toast: #f2f2f4; --toast-fg: #1d1d1f;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
+.wrap { max-width: 1160px; margin: 0 auto; padding: 20px 16px 48px; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.eyebrow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; color: var(--muted); }
+.eyebrow strong { color: var(--fg); letter-spacing: .12em; }
+.live { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); animation: live 2s infinite; }
+@keyframes live { 0% { box-shadow: 0 0 0 0 rgba(31,157,85,.45); } 70% { box-shadow: 0 0 0 8px rgba(31,157,85,0); } 100% { box-shadow: 0 0 0 0 rgba(31,157,85,0); } }
+.controls { display: flex; gap: 8px; align-items: center; }
+select, button.ctl { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
+button.ctl { cursor: pointer; }
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
+.note { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+.toast { min-height: 40px; margin-bottom: 8px; }
+.toast div { display: inline-block; background: var(--toast); color: var(--toast-fg); border-radius: 10px; padding: 8px 12px; font-size: 13px; }
+.stage { position: relative; display: grid; grid-template-columns: minmax(180px, 230px) minmax(110px, 1fr) minmax(0, 1.7fr); gap: 0; align-items: center; min-height: 320px; }
+svg.wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.col { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 14px; }
+.link { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 11px 14px; transition: opacity .3s; }
+.link .name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.sw { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.sub { color: var(--muted); font-size: 12px; }
+.sub.old { color: var(--fg); }
+.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+.route { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 56px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; transition: border-color .3s, box-shadow .4s, opacity .3s; }
+.route.current { border: 2px solid var(--fg); padding: 9px 13px; }
+.route.stale { border-style: dashed; }
+.route.flash { box-shadow: 0 0 0 5px color-mix(in srgb, var(--fg) 14%, transparent); }
+.dim { opacity: .28; }
+.dots { display: flex; flex-wrap: wrap; gap: 5px; width: 96px; min-height: 14px; }
+.dw { display: inline-flex; }
+.dot { width: 13px; height: 13px; padding: 0; border-radius: 50%; border: 2px solid var(--c); background: var(--c); cursor: pointer; }
+.dot.warm { opacity: .5; }
+.dot.cold { background: transparent; }
+.dot.busy { animation: breathe 1.2s ease-in-out infinite; }
+@keyframes breathe { 50% { transform: scale(1.35); } }
+.pname { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
+.ini { width: 22px; height: 22px; border-radius: 50%; background: var(--soft); display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.chip { background: var(--soft); border-radius: 6px; padding: 1px 6px; }
+.status { margin-left: auto; font-size: 13px; color: var(--muted); text-align: right; }
+.status.busy { color: var(--fg); }
+.status.bad { color: var(--bad); }
+.from, .to { display: none; width: 100%; font-size: 12px; color: var(--muted); }
+.wire { fill: none; stroke-linecap: round; pointer-events: stroke; transition: stroke-width .4s, opacity .4s; }
+.metrics { font-size: 12px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.route .metrics { width: 100%; padding-left: 106px; color: var(--muted); }
+.route .metrics b, .link .metrics b { font-weight: 600; color: var(--fg); }
+.wire.old { stroke-dasharray: 6 6; opacity: .55; }
+.wire.idle { opacity: .22; }
+.cnt { font-size: 11px; font-weight: 700; fill: var(--fg); stroke: var(--card); stroke-width: 4px; paint-order: stroke; text-anchor: middle; dominant-baseline: central; }
+.stats { display: flex; flex-wrap: wrap; gap: 28px; border-top: 1px solid var(--line); margin-top: 22px; padding-top: 16px; }
+.stat b { display: block; font-size: 24px; font-weight: 600; }
+.stat span { color: var(--muted); font-size: 12px; }
+.last { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
+.last h3, .list h3 { font-size: 14px; margin: 0 0 8px; }
+.last ul { list-style: none; margin: 0; padding: 0; }
+.last li { position: relative; padding-left: 18px; margin: 4px 0; }
+.last li::before { content: ""; position: absolute; left: 2px; top: .6em; width: 7px; height: 7px; border-radius: 50%; background: var(--b, var(--muted)); }
+.list { margin-top: 20px; }
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+.drawer { position: fixed; right: 16px; bottom: 16px; width: min(360px, calc(100vw - 32px)); background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.15); z-index: 5; }
+.drawer[hidden] { display: none; }
+.drawer h4 { margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+.drawer dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0 0 10px; font-size: 13px; }
+.drawer dt { color: var(--muted); }
+.drawer dd { margin: 0; }
+.drawer ol { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+@media (max-width: 760px) {
+  .stage { grid-template-columns: 1fr; gap: 14px; }
+  .gap, svg.wires { display: none; }
+  .from, .to { display: block; }
+  .route .metrics { padding-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live, .dot.busy { animation: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="eyebrow"><strong>实时路由</strong><span class="live"></span>每秒更新 · Core <span class="mono">127.0.0.1:8787</span> 就绪</div>
+    <div class="controls">
+      <select id="filter" aria-label="按链接筛选"><option value="all">全部链接</option></select>
+      <button class="ctl" id="pause" type="button">暂停</button>
+    </div>
+  </div>
+  <section class="panel">
+    <p class="note">示意页：假数据。每 24 秒切换一次 build 的提供商（Command Code 2 ⇄ OpenCode Go）：切换后 build 同时连着新旧两条路由，旧线是虚线；implementer 一直走 OpenCode Go，所以这条路由有两条链接接入。为了看得到"缓存过期"，缓存保留时间设成 12 秒（默认 300 秒）。缓存命中率和 tok/s 在实现里统计最近 15 分钟，这里用示意数据。</p>
+    <div class="toast" id="toast" aria-live="polite"></div>
+    <div class="stage" id="stage">
+      <svg class="wires" id="wires" aria-hidden="true"><g id="edges"></g><g id="labels"></g><g id="packets"></g><g id="travel"></g></svg>
+      <div class="col" id="links"></div>
+      <div class="gap"></div>
+      <div class="col" id="routes"></div>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div class="last" aria-live="polite"><h3>最近一次请求是怎么路由的</h3><ul id="last"></ul></div>
+  </section>
+  <section class="list">
+    <h3>会话列表（和上面的动画是同一份数据）</h3>
+    <div class="tablewrap"><table><thead><tr><th>链接</th><th>会话</th><th>路由</th><th>状态</th><th>最近活动</th><th>缓存剩余</th><th>缓存命中</th><th>tok/s</th></tr></thead><tbody id="rows"></tbody></table></div>
+  </section>
+</div>
+<aside class="drawer" id="drawer" hidden></aside>
+<script>
+const $ = s => document.querySelector(s);
+const SVG = "http://www.w3.org/2000/svg";
+const fmt = n => n.toLocaleString("en-US");
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+const LINKS = [
+  { id: "build", color: "#4f6bed", eff: ["go", "cc2"] },
+  { id: "implementer", color: "#16a394", eff: ["go", "cc2"] },
+  { id: "tester", color: "#e0782f", eff: ["lm"] },
+];
+const ROUTES = [
+  { id: "go", name: "OpenCode Go", ini: "OG", model: "deepseek-v4.1-flash", ttl: 12, speed: 56 },
+  { id: "cc2", name: "Command Code 2", ini: "C2", model: "deepseek/deepseek-v4.1-flash", ttl: 12, speed: 38 },
+  { id: "lm", name: "本地 LM Studio", ini: "LM", model: "qwen3-coder", ttl: 12, speed: 22 },
+];
+const L = id => LINKS.find(l => l.id === id);
+const R = id => ROUTES.find(r => r.id === id);
+const linkIdx = id => LINKS.findIndex(l => l.id === id);
+const routeIdx = id => ROUTES.findIndex(r => r.id === id);
+const current = { build: "cc2", implementer: "go", tester: "lm" };
+let t = 0, filter = "all", paused = false, drawerSid = null, toast = null;
+
+const sessions = [
+  ["3f9a2c", "build", "cc2", -5, 182000], ["8b1d07", "build", "cc2", -8, 96000],
+  ["c44e19", "build", "cc2", -10, 64000], ["5a7710", "build", "cc2", -400, 120000],
+  ["a1b2c3", "implementer", "go", -4, 50000], ["d4e5f6", "implementer", "go", -30, 41000],
+  ["e02b6f", "tester", "lm", -3, 30000], ["91cd3a", "tester", "lm", -9, 22000],
+].map(([id, link, route, last, ctx]) => ({ id, link, route, last, ctx, busy: 0 }));
+const S = id => sessions.find(s => s.id === id);
+const log = [], pending = [], routeErr = {}, flashes = {}, dotEls = {}, edgeEls = new Map();
+const REROUTE = new Set(["follow_selection", "cache_expired", "forced_switch", "follow_after_failure"]);
+const TEXT = {
+  new_session: l => `新会话，走 ${l} 当前的路由`,
+  same_provider: () => "新消息，路由没变",
+  follow_selection: () => "新消息，跟随当前选择",
+  turn_continuation: () => "这一轮还没结束，留在原路由",
+  cache_expired: () => "这一轮还没结束，但缓存已过期，改走当前路由",
+  forced_switch: () => "原路由已不可用，改走当前路由",
+  follow_after_failure: () => "原路由刚才出错，改走当前路由",
+};
+const explain = e => (TEXT[e.decision] ? TEXT[e.decision](e.link) : e.decision);
+const warm = s => t - s.last <= R(s.route).ttl;
+// §5.1：先把 token 和时间分别加总，再相除；测速只算生成时间不少于 200 毫秒、输出大于 0 的成功请求。
+function agg(list) {
+  const done = list.filter(e => e.status === "ok");
+  const prompt = done.reduce((n, e) => n + e.prompt, 0), cached = done.reduce((n, e) => n + e.cached, 0);
+  const sp = done.filter(e => e.out > 0 && e.genMs >= 200);
+  const out = sp.reduce((n, e) => n + e.out, 0), ms = sp.reduce((n, e) => n + e.genMs, 0);
+  return { hit: prompt ? cached / prompt : null, tps: ms ? out / ms * 1000 : null };
+}
+const pct = v => (v === null ? "—" : `${Math.round(v * 100)}%`);
+const tps = v => (v === null ? "—" : `${Math.round(v)} tok/s`);
+const metricsText = a => `缓存 <b>${pct(a.hit)}</b> · <b>${tps(a.tps)}</b>`;
+const visibleLink = id => filter === "all" || filter === id;
+
+// 按 C-D1a / C-D11 的规则做决定：新消息跟随当前路由；续请求在缓存保留时间内留在原路由。
+function send(sid, kind, dur, fail = false) {
+  const s = S(sid), cur = current[s.link], from = s.route;
+  let decision, route;
+  if (kind === "new") { route = cur; decision = from === cur ? "same_provider" : "follow_selection"; }
+  else if (t - s.last > R(from).ttl) { route = cur; decision = "cache_expired"; }
+  else { route = from; decision = "turn_continuation"; }
+  const moved = route !== from, wasWarm = warm(s);
+  s.ctx += 2500 + Math.floor(Math.random() * 2000);
+  const cached = !moved && wasWarm && !fail ? Math.floor(s.ctx * (0.9 + Math.random() * 0.08)) : 0;
+  const out = kind === "cont" && Math.random() < 0.3 ? 40 : 200 + Math.floor(Math.random() * 1300);
+  const ttftMs = 700 + Math.floor(Math.random() * 900) + (cached ? 0 : 1500);
+  const genMs = Math.round(out / (R(route).speed * (0.85 + Math.random() * 0.3)) * 1000);
+  const e = { sid, link: s.link, kind, decision, route, from, status: "inflight", dur, prompt: s.ctx,
+    cached, out, ttftMs, genMs, durMs: ttftMs + genMs, at: t, fail };
+  s.route = route; s.last = t; s.busy++;
+  log.unshift(e); if (log.length > 50) log.pop();
+  pending.push({ end: t + dur, e, s });
+}
+function settle() {
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const p = pending[i];
+    if (t < p.end) continue;
+    p.s.busy--; p.e.status = p.e.fail ? "err" : "ok";
+    if (p.e.fail) routeErr[p.e.route] = t;
+    pending.splice(i, 1);
+  }
+}
+function script(lt, cycle) {
+  const to = cycle % 2 === 0 ? "go" : "cc2";
+  switch (lt) {
+    case 1: send("e02b6f", "new", 2); break;
+    case 2: send("3f9a2c", "new", 2); break;
+    case 3: send("8b1d07", "new", 3); break;
+    case 4: send("a1b2c3", "new", 2); break;
+    case 5: {
+      const from = R(current.build).name;
+      current.build = to;
+      toast = { text: `已切换 build：${from} → ${R(to).name}。新消息立即跟随；这一轮没结束的续请求先留在原路由，缓存过期后再迁。`, until: t + 5 };
+      break;
+    }
+    case 6: send("3f9a2c", "new", 2); break;
+    case 7: send("8b1d07", "cont", 2); break;
+    case 8: send("d4e5f6", "new", 3); break;
+    case 9: send("c44e19", "new", 3); break;
+    case 11: send("91cd3a", "new", 2); break;
+    case 12: send("a1b2c3", "cont", 2); break;
+    case 14: send("e02b6f", "new", 1, true); break;
+    case 16: send("3f9a2c", "cont", 2); break;
+    case 20: send("8b1d07", "cont", 2); break;
+  }
+}
+
+const dotKey = s => `${linkIdx(s.link)}-${s.id}`;
+function insertSorted(box, el) {
+  const next = [...box.children].find(c => c.dataset.key > el.dataset.key);
+  box.insertBefore(el, next || null);
+}
+const dotsOf = rid => document.querySelector(`[data-route="${rid}"] .dots`);
+
+function build() {
+  $("#links").innerHTML = LINKS.map(l => `<div class="link" data-link="${l.id}"><div class="name"><span class="sw" style="background:${l.color}"></span>${l.id}</div><div class="sub cur"></div><div class="sub count"></div><div class="metrics"></div><div class="to"></div></div>`).join("");
+  $("#routes").innerHTML = ROUTES.map(r => `<div class="route" data-route="${r.id}"><div class="dots"></div><div class="pname"><span class="ini">${r.ini}</span>${r.name}</div><span class="mono chip">${r.model}</span><div class="status"></div><div class="metrics"></div><div class="from"></div></div>`).join("");
+  for (const s of sessions) {
+    const w = document.createElement("span");
+    w.className = "dw"; w.dataset.key = dotKey(s); w.dataset.route = s.route;
+    w.innerHTML = `<button class="dot" type="button" style="--c:${L(s.link).color}" aria-label="会话 ${s.id}，链接 ${s.link}" title="会话 ${s.id} · ${s.link}"></button>`;
+    w.firstChild.addEventListener("click", () => { drawerSid = s.id; render(); });
+    dotEls[s.id] = w; insertSorted(dotsOf(s.route), w);
+  }
+  for (const l of LINKS) $("#filter").insertAdjacentHTML("beforeend", `<option value="${l.id}">${l.id}</option>`);
+}
+
+// 布局：每个有会话的（链接，路由）一条线；当前路由没会话时也画一条淡线。端点按顺序错开。
+function wantedEdges() {
+  const out = [];
+  for (const l of LINKS) {
+    if (!visibleLink(l.id)) continue;
+    for (const r of ROUTES) {
+      const on = sessions.filter(s => s.link === l.id && s.route === r.id);
+      const isCur = current[l.id] === r.id;
+      if (!on.length && !isCur) continue;
+      out.push({ key: `${l.id}|${r.id}`, link: l.id, route: r.id, count: on.length,
+        busy: on.reduce((n, s) => n + s.busy, 0), kind: !on.length ? "idle" : isCur ? "cur" : "old" });
+    }
+  }
+  return out;
+}
+const spread = (i, n) => (i - (n - 1) / 2) * 11;
+
+function drawEdges() {
+  const svg = $("#wires");
+  if (getComputedStyle(svg).display === "none") return;
+  const st = $("#stage").getBoundingClientRect();
+  const want = wantedEdges();
+  for (const e of want) {
+    const outs = want.filter(x => x.link === e.link).sort((a, b) => routeIdx(a.route) - routeIdx(b.route));
+    const ins = want.filter(x => x.route === e.route).sort((a, b) => linkIdx(a.link) - linkIdx(b.link));
+    const le = document.querySelector(`[data-link="${e.link}"]`).getBoundingClientRect();
+    const re = document.querySelector(`[data-route="${e.route}"]`).getBoundingClientRect();
+    const x1 = le.right - st.left, y1 = le.top + le.height / 2 - st.top + spread(outs.indexOf(e), outs.length);
+    const x2 = re.left - st.left, y2 = re.top + re.height / 2 - st.top + spread(ins.indexOf(e), ins.length);
+    const mx = (x1 + x2) / 2;
+    let el = edgeEls.get(e.key);
+    if (!el) {
+      const path = document.createElementNS(SVG, "path");
+      path.id = "e-" + e.key.replace("|", "-");
+      path.setAttribute("stroke", L(e.link).color);
+      path.appendChild(document.createElementNS(SVG, "title"));
+      const label = document.createElementNS(SVG, "text");
+      label.setAttribute("class", "cnt");
+      $("#edges").appendChild(path); $("#labels").appendChild(label);
+      el = { path, label, packets: [] };
+      edgeEls.set(e.key, el);
+    }
+    el.path.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+    el.path.setAttribute("class", "wire " + e.kind);
+    el.path.firstChild.textContent = `${e.link} → ${R(e.route).name}：${e.count} 个会话 · 缓存 ${pct(agg(log.filter(x => x.link === e.link && x.route === e.route)).hit)} · ${tps(agg(log.filter(x => x.link === e.link && x.route === e.route)).tps)}`;
+    el.path.setAttribute("stroke-width", e.count ? 1.4 + Math.min(e.count, 4) * 0.8 : 1.2);
+    if (e.count) {
+      const p = el.path.getPointAtLength(el.path.getTotalLength() * 0.3);
+      el.label.setAttribute("x", p.x); el.label.setAttribute("y", p.y); el.label.textContent = e.count;
+    } else el.label.textContent = "";
+    syncPackets(el, reduceMotion.matches ? 0 : e.busy, e.link);
+  }
+  for (const [key, el] of edgeEls) {
+    if (want.some(e => e.key === key)) continue;
+    el.path.remove(); el.label.remove(); el.packets.forEach(c => c.remove());
+    edgeEls.delete(key);
+  }
+}
+
+// 在途请求：每个请求一个沿线流动的亮点。元素持久保留，只增减个数，不会每秒被打回起点。
+function syncPackets(el, n, linkId) {
+  while (el.packets.length > n) el.packets.pop().remove();
+  while (el.packets.length < n) {
+    const c = document.createElementNS(SVG, "circle");
+    c.setAttribute("r", "3.6"); c.setAttribute("fill", L(linkId).color);
+    const m = document.createElementNS(SVG, "animateMotion");
+    m.setAttribute("dur", "1.4s"); m.setAttribute("repeatCount", "indefinite");
+    m.setAttribute("begin", `${el.packets.length * 0.47}s`);
+    const mp = document.createElementNS(SVG, "mpath");
+    mp.setAttribute("href", "#" + el.path.id);
+    mp.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#" + el.path.id);
+    m.appendChild(mp); c.appendChild(m);
+    $("#packets").appendChild(c); el.packets.push(c);
+  }
+}
+
+function samplePath(key, reverse) {
+  const el = edgeEls.get(key);
+  if (!el) return [];
+  const len = el.path.getTotalLength(), pts = [];
+  for (let i = 0; i <= 30; i++) { const p = el.path.getPointAtLength(len * i / 30); pts.push([p.x, p.y]); }
+  return reverse ? pts.reverse() : pts;
+}
+// 迁移：沿旧线退回链接，再沿新线走到新路由。
+function travel(points, color, done) {
+  const c = document.createElementNS(SVG, "circle");
+  c.setAttribute("r", "6"); c.setAttribute("fill", color);
+  $("#travel").appendChild(c);
+  const t0 = performance.now(), dur = 900;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / dur), e = k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    const f = e * (points.length - 1), i = Math.floor(f), r = f - i;
+    const a = points[i], b = points[Math.min(i + 1, points.length - 1)];
+    c.setAttribute("cx", a[0] + (b[0] - a[0]) * r); c.setAttribute("cy", a[1] + (b[1] - a[1]) * r);
+    if (k < 1) requestAnimationFrame(step); else { c.remove(); done(); }
+  };
+  requestAnimationFrame(step);
+}
+
+function routeStatus(r) {
+  const on = sessions.filter(s => s.route === r.id);
+  const inEff = LINKS.some(l => l.eff.includes(r.id));
+  if (on.some(s => s.busy > 0)) return ["正在回答…", "busy"];
+  if (!inEff && on.length) return [`已移除，${on.length} 个会话还没迁走`, "bad"];
+  if (routeErr[r.id] !== undefined && t - routeErr[r.id] <= 8) return [`最近一次被限流 · ${t - routeErr[r.id]} 秒前`, "bad"];
+  if (on.length) {
+    const old = on.filter(s => current[s.link] !== r.id).length;
+    return [`${on.length} 个会话${old ? `（${old} 个等迁走）` : ""} · ${on.filter(warm).length} 个缓存热`, ""];
+  }
+  return ["空闲", ""];
+}
+
+function render() {
+  // 先记下换了路由的会话，并在连线更新前取样旧线。
+  const moves = [];
+  for (const s of sessions) {
+    const w = dotEls[s.id];
+    if (w.dataset.route !== s.route) moves.push({ s, from: w.dataset.route, back: samplePath(`${s.link}|${w.dataset.route}`, true) });
+  }
+  for (const m of moves) {
+    const w = dotEls[m.s.id];
+    w.dataset.route = m.s.route; insertSorted(dotsOf(m.s.route), w);
+    const animate = !reduceMotion.matches && m.back.length && getComputedStyle($("#wires")).display !== "none";
+    if (animate) w.style.visibility = "hidden"; else flashes[m.s.route] = t;
+    m.animate = animate;
+  }
+  for (const l of LINKS) {
+    const el = document.querySelector(`[data-link="${l.id}"]`);
+    const mine = sessions.filter(s => s.link === l.id), old = mine.filter(s => s.route !== current[l.id]).length;
+    const cr = R(current[l.id]);
+    el.querySelector(".cur").textContent = `当前 ${cr.name} · ${cr.model}`;
+    const cnt = el.querySelector(".count");
+    cnt.textContent = `${mine.length} 个会话${old ? `，${old} 个还在旧路由` : ""}`;
+    cnt.className = "sub count" + (old ? " old" : "");
+    el.querySelector(".to").textContent = "→ " + ROUTES.filter(r => mine.some(s => s.route === r.id))
+      .map(r => `${r.name} ${mine.filter(s => s.route === r.id).length}${current[l.id] === r.id ? "" : "（旧）"}`).join(" · ");
+    el.querySelector(".metrics").innerHTML = metricsText(agg(log.filter(e => e.link === l.id)));
+    el.classList.toggle("dim", !visibleLink(l.id));
+  }
+  for (const r of ROUTES) {
+    const el = document.querySelector(`[data-route="${r.id}"]`);
+    const [text, cls] = routeStatus(r);
+    const st = el.querySelector(".status");
+    st.textContent = text; st.className = "status " + cls;
+    el.querySelector(".metrics").innerHTML = metricsText(agg(log.filter(e => e.route === r.id)));
+    el.querySelector(".from").textContent = "来自 " + (LINKS.filter(l => sessions.some(s => s.link === l.id && s.route === r.id))
+      .map(l => `${l.id} ${sessions.filter(s => s.link === l.id && s.route === r.id).length}`).join(" · ") || "（无）");
+    const relevant = filter === "all" || L(filter).eff.includes(r.id) || sessions.some(s => s.link === filter && s.route === r.id);
+    el.classList.toggle("current", LINKS.some(l => visibleLink(l.id) && current[l.id] === r.id));
+    el.classList.toggle("stale", !LINKS.some(l => l.eff.includes(r.id)));
+    el.classList.toggle("dim", !relevant);
+    el.classList.toggle("flash", flashes[r.id] !== undefined && t - flashes[r.id] < 1);
+  }
+  for (const s of sessions) {
+    dotEls[s.id].firstChild.className = "dot " + (s.busy > 0 ? "busy" : warm(s) ? "warm" : "cold");
+    dotEls[s.id].classList.toggle("dim", !visibleLink(s.link));
+  }
+  drawEdges();
+  for (const m of moves) {
+    if (!m.animate) continue;
+    const w = dotEls[m.s.id];
+    travel(m.back.concat(samplePath(`${m.s.link}|${m.s.route}`, false)), L(m.s.link).color, () => {
+      w.style.visibility = "";
+      const card = document.querySelector(`[data-route="${m.s.route}"]`);
+      card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 700);
+    });
+  }
+  const busy = sessions.reduce((n, s) => n + s.busy, 0);
+  $("#stats").innerHTML = [
+    [sessions.length, "活跃会话"], [busy, "正在请求"],
+    [pct(agg(log).hit), "缓存命中率（近 15 分钟）"], [tps(agg(log).tps), "输出速度（近 15 分钟）"],
+    [log.filter(e => REROUTE.has(e.decision)).length, "最近 50 个请求里改道（次）"],
+    [log.filter(e => e.status === "err").length, "最近 50 个请求里出错（次）"],
+  ].map(([n, k]) => `<div class="stat"><b>${n}</b><span>${k}</span></div>`).join("");
+  renderLast(); renderRows(); renderDrawer();
+  $("#toast").innerHTML = toast && t < toast.until ? `<div>${toast.text}</div>` : "";
+}
+
+function renderLast() {
+  const e = log[0];
+  if (!e) { $("#last").innerHTML = "<li>还没有请求。</li>"; return; }
+  const r = R(e.route), moved = e.from !== e.route;
+  const where = moved ? `${R(e.from).name} → ${r.name} · ${r.model}` : `${r.name} · ${r.model}`;
+  let result, color = "var(--ok)";
+  if (e.status === "inflight") { result = "正在回答…"; color = "var(--fg)"; }
+  else if (e.status === "err") { result = "上游限流（429），OpenCode 会看到这个错误"; color = "var(--bad)"; }
+  else {
+    const head = `${(e.durMs / 1000).toFixed(1)} 秒答完（首字 ${(e.ttftMs / 1000).toFixed(1)} 秒，${e.genMs >= 200 ? Math.round(e.out / e.genMs * 1000) + " tok/s" : "输出太短，不测速"}）`;
+    result = e.cached ? `${head}，缓存命中 ${fmt(e.cached)} / ${fmt(e.prompt)} token（${pct(e.cached / e.prompt)}）`
+      : `${head}，缓存未命中：${fmt(e.prompt)} token 按全价读（${moved ? "刚换了路由" : "缓存已过期"}）`;
+  }
+  $("#last").innerHTML =
+    `<li>${e.link} 的会话 ${e.sid} 发来${e.kind === "new" ? "新消息" : "续请求（工具调用之后）"}</li>` +
+    `<li style="--b:var(--fg)">${explain(e)}：${where}</li>` +
+    `<li style="--b:${color}">${result}</li>`;
+}
+
+function cacheLeft(s) {
+  const left = R(s.route).ttl - (t - s.last);
+  return left > 0 ? `${left} 秒` : "已过期";
+}
+function renderRows() {
+  const rows = sessions.filter(s => visibleLink(s.link))
+    .sort((a, b) => linkIdx(a.link) - linkIdx(b.link) || a.id.localeCompare(b.id));
+  $("#rows").innerHTML = rows.map(s => {
+    const r = R(s.route), state = s.busy > 0 ? "正在请求" : warm(s) ? "缓存热" : "缓存已过期";
+    const old = current[s.link] !== s.route ? "（旧路由）" : "";
+    return `<tr><td><span class="sw" style="background:${L(s.link).color}"></span> ${s.link}</td><td class="mono">${s.id}</td><td>${r.name} · <span class="mono">${r.model}</span>${old}</td><td>${state}</td><td>${t - s.last} 秒前</td><td>${cacheLeft(s)}</td><td>${pct(agg(log.filter(e => e.sid === s.id)).hit)}</td><td>${tps(agg(log.filter(e => e.sid === s.id)).tps)}</td></tr>`;
+  }).join("");
+}
+function renderDrawer() {
+  const d = $("#drawer");
+  if (!drawerSid) { d.hidden = true; return; }
+  const s = S(drawerSid), r = R(s.route);
+  const cache = cacheLeft(s) === "已过期" ? "已过期，下一个请求会走链接当前的路由" : `还热，剩 ${cacheLeft(s)}`;
+  const mine = log.filter(e => e.sid === s.id).slice(0, 5);
+  d.hidden = false;
+  d.innerHTML = `<h4><span>会话 <span class="mono">${s.id}</span></span><button class="ctl" type="button" id="close">关闭</button></h4>
+    <dl><dt>链接</dt><dd>${s.link}</dd><dt>路由</dt><dd>${r.name} · <span class="mono">${r.model}</span>${current[s.link] !== s.route ? "（旧路由）" : ""}</dd>
+    <dt>最近活动</dt><dd>${t - s.last} 秒前</dd><dt>缓存</dt><dd>${cache}</dd>
+    <dt>最近请求合计</dt><dd>${metricsText(agg(mine))}</dd></dl>
+    <ol>${mine.map(e => `<li>${t - e.at} 秒前 · ${e.kind === "new" ? "新消息" : "续请求"} · ${explain(e)} · ${e.status === "inflight" ? "进行中" : e.status === "err" ? "出错" : `首字 ${(e.ttftMs / 1000).toFixed(1)} 秒 · ${e.genMs >= 200 ? Math.round(e.out / e.genMs * 1000) + " tok/s" : "不测速"} · 缓存 ${pct(e.cached / e.prompt)}`}</li>`).join("") || "<li>快照里没有这个会话的请求</li>"}</ol>`;
+  $("#close").addEventListener("click", () => { drawerSid = null; render(); });
+}
+
+function tick() {
+  if (paused) return;
+  t++;
+  settle();
+  script(((t - 1) % 24) + 1, Math.floor((t - 1) / 24));
+  render();
+}
+
+// 预置一些已完成的请求，让页面一打开就有缓存命中率和 tok/s。
+for (const [sid, kind] of [["a1b2c3", "new"], ["e02b6f", "new"], ["3f9a2c", "new"], ["91cd3a", "cont"], ["8b1d07", "new"], ["d4e5f6", "new"]]) {
+  send(sid, kind, 0); log[0].status = "ok"; log[0].at = t - 2; S(sid).busy--; pending.pop();
+}
+build();
+render();
+setInterval(tick, 1000);
+addEventListener("resize", () => drawEdges());
+$("#filter").addEventListener("change", e => { filter = e.target.value; render(); });
+$("#pause").addEventListener("click", e => { paused = !paused; e.target.textContent = paused ? "继续" : "暂停"; });
+</script>
+</body>
+</html>

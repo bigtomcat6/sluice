@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-target"
+description = "Enables the opencode_target command without any pre-configured scope."
+commands.allow = ["opencode_target"]
+
+[[permission]]
+identifier = "deny-opencode-target"
+description = "Denies the opencode_target command without any pre-configured scope."
+commands.deny = ["opencode_target"]

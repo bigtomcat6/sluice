@@ -1,0 +1,42 @@
+{
+  "bun_root": {
+    "version": "1.3.14",
+    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-darwin-aarch64.zip",
+    "sha256": "d8b96221828ad6f97ac7ac0ab7e95872341af763001e8803e8267652c2652620"
+  },
+  "bun_gui": {
+    "version": "1.4.2",
+    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-darwin-aarch64.zip",
+    "sha256": "90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f"
+  },
+  "node": {
+    "version": "24.6.0",
+    "url": "https://nodejs.org/dist/v24.6.0/node-v24.6.0-darwin-arm64.tar.gz",
+    "sha256": "768f14952403e3025fed8e2887500dfa63eeb55628a9b203e4b8ebb0fb09c7eb"
+  },
+  "go": {
+    "version": "1.27.1",
+    "url": "https://go.dev/dl/go1.27.1.darwin-arm64.tar.gz",
+    "sha256": "ee215d57e0ec269c60cc9ceca68e6bda321ba9ee5afe24f4b0988703c2d87d12"
+  },
+  "rust": {
+    "version": "1.94.0",
+    "components": [
+      {
+        "name": "rustc",
+        "url": "https://static.rust-lang.org/dist/2026-03-05/rustc-1.94.0-aarch64-apple-darwin.tar.xz",
+        "sha256": "6ba00a4f486af11826335cd7fe405592d959f50afb9489176fc1463cbe75dbf2"
+      },
+      {
+        "name": "cargo",
+        "url": "https://static.rust-lang.org/dist/2026-03-05/cargo-1.94.0-aarch64-apple-darwin.tar.xz",
+        "sha256": "7497ab873993cf38b806548c85bf818ffd71d1c3cf77b5bb4c3d3f1769588a08"
+      },
+      {
+        "name": "rust-std",
+        "url": "https://static.rust-lang.org/dist/2026-03-05/rust-std-1.94.0-aarch64-apple-darwin.tar.xz",
+        "sha256": "d3293668128b0a7838ef2544ae341eadd4437460ca22098af723349885a10ba2"
+      }
+    ]
+  }
+}

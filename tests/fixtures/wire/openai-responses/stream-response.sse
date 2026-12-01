@@ -1,0 +1,63 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"obfuscation":"SYNTHETIC","response":{"id":"resp_stream_synthetic","object":"response","created_at":1756316200,"status":"in_progress","model":"gpt-5.5","output":[],"access_programs":{"cyber":"standard"},"completed_at":1756316201.5}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"reasoning","id":"rs_stream_synthetic","summary":[]}}
+
+event: response.reasoning_summary_part.added
+data: {"type":"response.reasoning_summary_part.added","sequence_number":2,"item_id":"rs_stream_synthetic","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":3,"item_id":"rs_stream_synthetic","output_index":0,"summary_index":0,"delta":"The user wants"}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_stream_synthetic","output_index":0,"summary_index":0,"delta":" the weather."}
+
+event: response.reasoning_summary_text.done
+data: {"type":"response.reasoning_summary_text.done","sequence_number":5,"item_id":"rs_stream_synthetic","output_index":0,"summary_index":0,"text":"The user wants the weather."}
+
+event: response.reasoning_summary_part.done
+data: {"type":"response.reasoning_summary_part.done","sequence_number":6,"item_id":"rs_stream_synthetic","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"The user wants the weather."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"reasoning","id":"rs_stream_synthetic","summary":[{"type":"summary_text","text":"The user wants the weather."}],"encrypted_content":"SYNTHETIC_ENCRYPTED_REASONING_STREAM","status":"completed"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":8,"output_index":1,"item":{"type":"message","id":"msg_stream_synthetic","status":"in_progress","role":"assistant","phase":"commentary","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":9,"item_id":"msg_stream_synthetic","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":10,"item_id":"msg_stream_synthetic","output_index":1,"content_index":0,"delta":"Checking ","logprobs":[],"obfuscation":"SYNTHETIC"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":11,"item_id":"msg_stream_synthetic","output_index":1,"content_index":0,"delta":"the weather.","logprobs":[],"obfuscation":"SYNTHETIC"}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":12,"item_id":"msg_stream_synthetic","output_index":1,"content_index":0,"text":"Checking the weather.","logprobs":null}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":13,"item_id":"msg_stream_synthetic","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Checking the weather.","annotations":[],"logprobs":null}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":14,"output_index":1,"item":{"type":"message","id":"msg_stream_synthetic","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the weather.","annotations":[],"logprobs":[]}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":15,"output_index":2,"item":{"type":"function_call","id":"fc_stream_synthetic","call_id":"call_stream_synthetic","name":"get_weather","arguments":"","status":"in_progress","async":false,"caller":{"type":"direct"}}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":16,"item_id":"fc_stream_synthetic","output_index":2,"delta":"{\"location\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":17,"item_id":"fc_stream_synthetic","output_index":2,"delta":"\"Paris, France\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":18,"item_id":"fc_stream_synthetic","output_index":2,"arguments":"{\"location\":\"Paris, France\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":19,"output_index":2,"item":{"type":"function_call","id":"fc_stream_synthetic","call_id":"call_stream_synthetic","name":"get_weather","arguments":"{\"location\":\"Paris, France\"}","status":"completed","async":false,"caller":{"type":"direct"}}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":20,"obfuscation":"SYNTHETIC","response":{"id":"resp_stream_synthetic","object":"response","created_at":1756316200,"status":"completed","model":"gpt-5.5","completed_at":1756316201.5,"access_programs":{"cyber":"standard"},"input_transformations":[{"id":"rs_prior_stream","action":"removed","reason":"organization_mismatch","type":"reasoning"}],"output":[{"type":"reasoning","id":"rs_stream_synthetic","summary":[{"type":"summary_text","text":"The user wants the weather."}],"encrypted_content":"SYNTHETIC_ENCRYPTED_REASONING_STREAM","status":"completed"},{"type":"message","id":"msg_stream_synthetic","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the weather.","annotations":[],"logprobs":[]}]},{"type":"function_call","id":"fc_stream_synthetic","call_id":"call_stream_synthetic","name":"get_weather","arguments":"{\"location\":\"Paris, France\"}","status":"completed","async":false,"caller":{"type":"direct"}}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}
+

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-g1-probe"
+description = "Enables the g1_probe command without any pre-configured scope."
+commands.allow = ["g1_probe"]
+
+[[permission]]
+identifier = "deny-g1-probe"
+description = "Denies the g1_probe command without any pre-configured scope."
+commands.deny = ["g1_probe"]

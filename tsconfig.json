@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "preserve",
+    "jsxImportSource": "@opentui/solid",
+    "types": ["bun"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": [
+    "scripts/**/*.tsx",
+    "scripts/**/*.ts",
+    "apps/tui/src/**/*.ts",
+    "apps/tui/src/**/*.tsx",
+    "apps/tui/tests/**/*.ts",
+    "apps/tui/tests/**/*.tsx"
+  ]
+}

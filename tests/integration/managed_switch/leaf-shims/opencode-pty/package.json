@@ -1,0 +1,7 @@
+{
+  "name": "@opencode/pty",
+  "version": "0.4.0-managed-acceptance-leaf-shim",
+  "type": "module",
+  "main": "index.js",
+  "exports": { ".": "./index.js" }
+}

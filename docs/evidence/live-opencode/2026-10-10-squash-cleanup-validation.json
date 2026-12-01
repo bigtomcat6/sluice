@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-10-10T01:17:51.624779+00:00",
+  "status": "PASS",
+  "scope": "Final macOS offline qualification before local squash integration",
+  "workflow_sha256": "a241ba43b37c809f3a94a1c671cd9083f717cc428742560992a9a7ced9a16acd",
+  "changes": [
+    "Bounded reap and process-group recheck for Darwin exiting-child probe PermissionError",
+    "Recheck after SIGTERM/SIGKILL PermissionError; absent group may complete cleanup, live group or persistent denial still fails"
+  ],
+  "python_unit_tests": {
+    "count": 66,
+    "status": "PASS"
+  },
+  "output_limit_regression": {
+    "repetitions": 100,
+    "status": "PASS"
+  },
+  "process_regression_tests": {
+    "count": 8,
+    "status": "PASS",
+    "independent_review": "PASS, no important blockers"
+  },
+  "native_cli_offline": {
+    "opencode_version": "1.18.35",
+    "core_commit": "3fa18f82740ad1da3410a93b282d4f2f6d30b457",
+    "normal_scenarios": 17,
+    "expected_failure_diagnostic_checks": 1,
+    "status": "PASS",
+    "log_sha256": "fe95bd5bd4176dd5c377005f8c789f21c25dca818266bf72f819e2d3d7407ab5",
+    "checks": [
+      {
+        "provider": "commandcode",
+        "case": "smoke",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "stream",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "continuation",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "tools",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "deepseek",
+        "case": "smoke",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "deepseek",
+        "case": "stream",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "deepseek",
+        "case": "continuation",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "deepseek",
+        "case": "tools",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-context",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-context",
+        "cache_mode": 25,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-context",
+        "cache_mode": null,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-stream",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-stream",
+        "cache_mode": 25,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-stream",
+        "cache_mode": null,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-tools",
+        "cache_mode": 0,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-tools",
+        "cache_mode": 25,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": "commandcode",
+        "case": "switch-tools",
+        "cache_mode": null,
+        "status": "PASS",
+        "cleanup": true
+      },
+      {
+        "provider": null,
+        "case": "diagnostic-failure-capture",
+        "cache_mode": null,
+        "status": "PASS",
+        "cleanup": true
+      }
+    ]
+  },
+  "real_provider_requests_this_integration": 0,
+  "historical_live_evidence": "2026-10-10-full-rerun-validation.json records 15 passing live scenarios and 26 requests for its earlier workflow digest; that evidence was not rewritten or reused as a fresh prerequisite for this digest.",
+  "preservation": "Feature checkout retains private plans and reports; main contains only sanitized evidence. Original main documents and main revision were backed up."
+}

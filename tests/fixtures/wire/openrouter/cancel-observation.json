@@ -1,0 +1,13 @@
+{
+  "scenario": "client_cancel",
+  "target_id": "openrouter",
+  "request_fixture": "tests/fixtures/wire/openrouter/cancel-request.json",
+  "observed": {
+    "request_context_cancelled": true,
+    "upstream_body_closed": true,
+    "router_retry_count": 0,
+    "downstream_commit_state": "yes",
+    "recorded_status": "cancelled"
+  },
+  "note": "Synthetic contract only: a downstream disconnect cancels the upstream context and closes the body, and the Router never replays the request. Live OpenRouter cancellation was not exercised in M0."
+}

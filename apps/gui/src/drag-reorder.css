@@ -1,0 +1,18 @@
+/* Reusable pointer sort from useDragReorder. Only the composable applies these
+   classes, while a gesture is live; rows keep their own styles at rest. */
+.drag-reorder-lifted {
+  position: relative;
+  z-index: 3;
+  background: var(--panel);
+  box-shadow: var(--shadow-raised);
+  cursor: grabbing;
+  touch-action: none;
+  will-change: transform;
+}
+.drag-reorder-shifting {
+  transition: transform 150ms var(--ease-out);
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .drag-reorder-shifting { transition: none; }
+}

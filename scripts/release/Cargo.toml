@@ -1,0 +1,32 @@
+# Offline verifier for the exact updater archive and signature.
+#
+# This manifest exists only so the release host can compile the App's
+# checked-in `verify_updater` example without the Tauri GUI dependency graph.
+# The example is named explicitly and reuses the App's own `#[path]` sources:
+# the streaming minisign verifier, the trusted-comment binding and the single
+# checked-in public key accessor. It is not a second implementation and adds
+# no dependency the App does not already lock.
+#
+# Dependency versions are exact and Cargo.lock reuses the App lock's exact
+# version and checksum for every shared crate, so this compiles the same crypto
+# code as `apps/gui/src-tauri/Cargo.lock`. Build it only with a pinned rust
+# toolchain, `--locked` and `--offline`; a host without those fails closed.
+[package]
+name = "sluice-release-verifier"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+
+# Its own workspace: never join the App's Tauri crate or inherit GUI features.
+[workspace]
+
+[[example]]
+name = "verify_updater"
+path = "../../apps/gui/src-tauri/examples/verify_updater.rs"
+
+[dependencies]
+base64 = "=0.22.1"
+libc = "=0.2.191"
+minisign-verify = "=0.2.5"
+serde = { version = "=1.0.229", features = ["derive"] }

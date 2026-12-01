@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-config-preview"
+description = "Enables the opencode_config_preview command without any pre-configured scope."
+commands.allow = ["opencode_config_preview"]
+
+[[permission]]
+identifier = "deny-opencode-config-preview"
+description = "Denies the opencode_config_preview command without any pre-configured scope."
+commands.deny = ["opencode_config_preview"]

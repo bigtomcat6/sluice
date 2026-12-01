@@ -1,0 +1,22 @@
+{
+  "model": "plan",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Review the synthetic file."
+        }
+      ]
+    }
+  ],
+  "instructions": "You are an AI agent running in OpenCode. Synthetic fixture only.",
+  "stream": true,
+  "max_output_tokens": 32000,
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ]
+}

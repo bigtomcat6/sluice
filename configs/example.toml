@@ -1,0 +1,12 @@
+# Provider accounts are separate from this declaration-only configuration.
+# No accounts are needed for Core readiness; model requests return no_account.
+schema_version = 3
+
+[server]
+data_addr = "127.0.0.1:8787"
+control_addr = "127.0.0.1:8788"
+
+[endpoints.main]
+model = "deepseek-v4.1-flash"
+# path_prefix defaults to "/main".
+# body = { reasoning_effort = "low" }

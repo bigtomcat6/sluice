@@ -1,0 +1,7 @@
+{
+  "config_toml": "toml-v5",
+  "router_json": "router-json-v7+system-one-v1+key-enc-v1+routing-ext-v1",
+  "credentials": "accounts-v1+router-auth-v1",
+  "session_binding": "configured-session-bindings-v1",
+  "migration_ledger_sha256": "d734c3be9b30cb7d17300bd9a374910b98cf729ee3f589cdc35c3b4c435584cd"
+}

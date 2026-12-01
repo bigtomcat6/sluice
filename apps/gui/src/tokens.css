@@ -1,0 +1,92 @@
+/* The GUI's one palette. Every colour, shadow and colour ramp is defined here and
+   only referenced elsewhere; tests/design-tokens.test.ts fails on a colour
+   literal in any other style, or on a token renamed into a local alias.
+   Each pair is light-dark(light, dark); the test also checks text contrast. */
+:root {
+  /* grounds */
+  --surface: light-dark(#fafafa, #191919);
+  --panel: light-dark(#fff, #242424);
+  --subtle: light-dark(#f4f4f4, #303030);
+  /* the sidebar's quiet hover and flat selected row */
+  --nav-hover: light-dark(#f2f2f2, #232323);
+  --nav-selected: light-dark(#ececec, #2e2e2e);
+  /* text */
+  --ink: light-dark(#292929, #ededed);
+  --muted-text: light-dark(#707070, #b2b2b2);
+  /* lines */
+  --border: light-dark(#e3e3e3, #3d3d3d);
+  --border-strong: light-dark(#bdbdbd, #777777);
+  /* accent: primary actions, links, focus, small markers. Indigo is the base;
+     :root[data-accent=…] below switches the four roles to a preset. */
+  --accent-ink: light-dark(#4f46e5, #aba6f3);
+  --accent-surface: light-dark(#efeefd, #2e2c52);
+  --accent-line: light-dark(#b5b1f4, #3d3896);
+  --accent-on: light-dark(#ffffff, #141418);
+  /* selectable presets, each readable in both themes. The indigo swatch needs
+     a fixed token because --accent-ink follows the active preset. */
+  --accent-indigo-ink: light-dark(#4f46e5, #aba6f3);
+  --accent-blue-ink: light-dark(#1d5fcf, #8db4ff);
+  --accent-blue-surface: light-dark(#e8f0fd, #1d2b45);
+  --accent-blue-line: light-dark(#a9c4f5, #2f4f8f);
+  --accent-blue-on: light-dark(#ffffff, #0f1520);
+  --accent-teal-ink: light-dark(#08756a, #5fc8b6);
+  --accent-teal-surface: light-dark(#e4f3f0, #1a3631);
+  --accent-teal-line: light-dark(#9bd5ca, #2a6b60);
+  --accent-teal-on: light-dark(#ffffff, #0b1715);
+  --accent-orange-ink: light-dark(#ad4c0e, #f3a868);
+  --accent-orange-surface: light-dark(#fcefe5, #42301e);
+  --accent-orange-line: light-dark(#f0c29d, #8a5426);
+  --accent-orange-on: light-dark(#ffffff, #1a110a);
+  --accent-rose-ink: light-dark(#b0345a, #f593af);
+  --accent-rose-surface: light-dark(#fcebf0, #45252f);
+  --accent-rose-line: light-dark(#efb3c5, #8c3a52);
+  --accent-rose-on: light-dark(#ffffff, #1c0f13);
+  --accent-graphite-ink: light-dark(#3f3f46, #d4d4d8);
+  --accent-graphite-surface: light-dark(#efeff1, #323237);
+  --accent-graphite-line: light-dark(#c3c3c9, #5c5c64);
+  --accent-graphite-on: light-dark(#ffffff, #18181b);
+  /* states, each with its quiet ground */
+  --danger: light-dark(#9f2f2d, #efa49f);
+  --danger-surface: light-dark(#fdebeb, #482d2b);
+  --danger-on: light-dark(#ffffff, #2a0f0d);
+  --success: light-dark(#346538, #a7cfaa);
+  --success-surface: light-dark(#edf3ec, #2f3e2e);
+  --warning: light-dark(#956400, #e4bf70);
+  --warning-surface: light-dark(#fbf3db, #413920);
+  --overlay: light-dark(rgb(18 18 18 / .22), rgb(0 0 0 / .5));
+  /* a choice among options: the track, the thumb on the chosen one, the
+     thumb's edge, and the other options' text */
+  --seg-track: light-dark(#ebebeb, #2f2f2f);
+  --seg-thumb: light-dark(#ffffff, #454545);
+  --seg-edge: 0 1px 2px light-dark(rgb(0 0 0 / .14), rgb(0 0 0 / .3)), 0 0 0 .5px light-dark(rgb(0 0 0 / .08), rgb(255 255 255 / .08));
+  --control-text: light-dark(#5f5f5f, #a8a8a8);
+  /* the one mark for a selected, current, pinned or active item */
+  --selected-ring: inset 0 0 0 1px var(--control-text);
+  /* a slider's or a switch's knob, white in both themes */
+  --knob: #ffffff;
+  /* elevation: a lifted control, a popover or menu, a dialog, a knob */
+  --shadow-raised: 0 1px 2px light-dark(rgb(20 24 32 / .06), rgb(0 0 0 / .3));
+  --shadow-pop: 0 10px 28px light-dark(rgb(20 24 32 / .14), rgb(0 0 0 / .45));
+  --shadow-dialog: 0 18px 56px light-dark(rgb(20 24 32 / .18), rgb(0 0 0 / .55));
+  --shadow-knob: 0 0 0 .5px rgb(20 24 32 / .12), 0 2px 6px rgb(20 24 32 / .24);
+  /* chart series, told apart in hue and lightness in both themes */
+  --series-0: light-dark(#405cc5, #8ba5ff);
+  --series-1: light-dark(#087f70, #62c9b8);
+  --series-2: light-dark(#b25214, #f5a665);
+  --series-3: light-dark(#8d439f, #d49de6);
+  --series-4: light-dark(#b33e56, #f38fa6);
+  --series-5: light-dark(#63751c, #c0d577);
+  --series-6: light-dark(#0d759c, #7cd1f0);
+  --series-7: light-dark(#865531, #dfb28d);
+  /* the thinking-effort ramp and the dots laid over it */
+  --thinking-ramp: linear-gradient(90deg, #63c084 0%, #14b89c 34%, #0ea5c9 62%, #1f8ef8 86%, #4b6ef5 100%);
+  --thinking-dot: rgb(255 255 255 / .85);
+}
+
+/* Accent switch: each preset only aliases its four tokens onto the shared
+   accent roles. Components never name a preset directly. */
+:root[data-accent="blue"] { --accent-ink: var(--accent-blue-ink); --accent-surface: var(--accent-blue-surface); --accent-line: var(--accent-blue-line); --accent-on: var(--accent-blue-on); }
+:root[data-accent="teal"] { --accent-ink: var(--accent-teal-ink); --accent-surface: var(--accent-teal-surface); --accent-line: var(--accent-teal-line); --accent-on: var(--accent-teal-on); }
+:root[data-accent="orange"] { --accent-ink: var(--accent-orange-ink); --accent-surface: var(--accent-orange-surface); --accent-line: var(--accent-orange-line); --accent-on: var(--accent-orange-on); }
+:root[data-accent="rose"] { --accent-ink: var(--accent-rose-ink); --accent-surface: var(--accent-rose-surface); --accent-line: var(--accent-rose-line); --accent-on: var(--accent-rose-on); }
+:root[data-accent="graphite"] { --accent-ink: var(--accent-graphite-ink); --accent-surface: var(--accent-graphite-surface); --accent-line: var(--accent-graphite-line); --accent-on: var(--accent-graphite-on); }

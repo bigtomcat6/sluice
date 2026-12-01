@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "opencode_version": "1.18.31",
+  "observed_on": "2026-09-21",
+  "fixture_origin": "authorized_live",
+  "user_authorized_live": true,
+  "live_evidence": "evidence/m0/live-upstream-probe.json",
+  "tool_versions": {
+    "go": "go1.24.5",
+    "bun": "1.3.14",
+    "opentui": "0.5.11",
+    "solid-js": "1.9.15",
+    "opencode": "1.18.31"
+  },
+  "profiles": [
+    {
+      "id": "go-deepseek-v1",
+      "target_id": "opencode-go",
+      "model_id": "deepseek-v4.1-flash",
+      "endpoint": "https://opencode.ai/zen/go/v1/chat/completions",
+      "upstream_session_header": "x-opencode-session",
+      "request_header_allowlist": [
+        "accept",
+        "authorization",
+        "content-type",
+        "user-agent",
+        "x-opencode-session"
+      ],
+      "response_header_allowlist": [
+        "content-type"
+      ],
+      "reasoning_rule": "reasoning_content is a plain text alias; keep it separate from content and pass it through unchanged; this profile requires no signed reasoning_details.",
+      "cases": [
+        {
+          "name": "stream",
+          "status": "PASS",
+          "evidence_level": "live",
+          "live_upstream_status": "PASS",
+          "fixtures": [
+            "tests/fixtures/wire/go/stream-request.json",
+            "tests/fixtures/wire/go/stream-response.sse"
+          ],
+          "result": "Synthetic SSE contract holds and a live OpenCode Go wire run confirmed POST /zen/go/v1/chat/completions with stream=true, request application/json, response text/event-stream, x-opencode-session present, usage in the final content chunk and finish_reason stop. Bound fixtures remain synthetic; live evidence is evidence/m0/live-upstream-probe.json."
+        },
+        {
+          "name": "nonstream",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/go/nonstream-request.json",
+            "tests/fixtures/wire/go/nonstream-response.json"
+          ],
+          "result": "Synthetic non-stream contract holds: single JSON choice plus usage with cached token details. A live non-stream OpenCode Go request was not made."
+        },
+        {
+          "name": "reasoning",
+          "status": "PASS",
+          "evidence_level": "live",
+          "live_upstream_status": "PASS",
+          "fixtures": [
+            "tests/fixtures/wire/go/reasoning-request.json",
+            "tests/fixtures/wire/go/reasoning-response.sse"
+          ],
+          "result": "Synthetic fixture keeps reasoning_content out of content and a live OpenCode Go wire run returned reasoning_content deltas separate from content; no signed reasoning_details are required for this profile."
+        },
+        {
+          "name": "tool_roundtrip",
+          "status": "PASS",
+          "evidence_level": "live",
+          "live_upstream_status": "PASS",
+          "fixtures": [
+            "tests/fixtures/wire/go/tool-roundtrip-request-1.json",
+            "tests/fixtures/wire/go/tool-roundtrip-response-1.sse",
+            "tests/fixtures/wire/go/tool-roundtrip-request-2.json",
+            "tests/fixtures/wire/go/tool-roundtrip-response-2.sse"
+          ],
+          "result": "Synthetic add(a,b) roundtrip plus a live OpenCode Go wire run: the first response finished tool_calls with fragmented arguments that reassembled to a=2 b=3, the continuation referenced the same call id, and the final answer finished stop containing 5."
+        },
+        {
+          "name": "cancel",
+          "status": "PASS",
+          "evidence_level": "live",
+          "live_upstream_status": "PASS",
+          "fixtures": [
+            "tests/fixtures/wire/go/cancel-request.json",
+            "tests/fixtures/wire/go/cancel-observation.json"
+          ],
+          "result": "Synthetic cancel contract plus a live client -> local relay -> OpenCode Go path cancelled after the first streaming event: request context cancelled, upstream body closed, retry_count 0, dispatch_count 1, and a subsequent request succeeded. Relaying cancel fixtures into the T06 gateway remains T06 work."
+        }
+      ]
+    },
+    {
+      "id": "openrouter-deepseek-v1",
+      "target_id": "openrouter",
+      "model_id": "deepseek/deepseek-v4.1-flash",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "upstream_session_header": null,
+      "request_header_allowlist": [
+        "accept",
+        "authorization",
+        "content-type",
+        "user-agent"
+      ],
+      "response_header_allowlist": [
+        "content-type"
+      ],
+      "reasoning_rule": "Map the response reasoning text alias to the local reasoning_content field; preserve reasoning_details verbatim when the client returns it in history; never merge reasoning into content.",
+      "cases": [
+        {
+          "name": "stream",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/openrouter/stream-request.json",
+            "tests/fixtures/wire/openrouter/stream-response.sse"
+          ],
+          "result": "Synthetic OpenRouter SSE fixture uses the fixed provider block (single slug, allow_fallbacks=false, data_collection=deny, zdr=true, max_price). No live upstream request was made: no safe runtime OpenRouter credential is available."
+        },
+        {
+          "name": "nonstream",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/openrouter/nonstream-request.json",
+            "tests/fixtures/wire/openrouter/nonstream-response.json"
+          ],
+          "result": "Synthetic non-stream OpenRouter response with usage and cached token details. No live upstream request was made."
+        },
+        {
+          "name": "reasoning",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/openrouter/reasoning-request.json",
+            "tests/fixtures/wire/openrouter/reasoning-response.sse",
+            "tests/fixtures/wire/openrouter/reasoning-continue-request.json"
+          ],
+          "result": "Synthetic mapping is defined: reasoning -> reasoning_content and reasoning_details preserved on history; the offline continuation invariant passes. Lossless signed-detail roundtrip stays NOT_RUN because OpenRouter has no safe runtime credential in this environment."
+        },
+        {
+          "name": "tool_roundtrip",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/openrouter/tool-roundtrip-request-1.json",
+            "tests/fixtures/wire/openrouter/tool-roundtrip-response-1.sse",
+            "tests/fixtures/wire/openrouter/tool-roundtrip-request-2.json",
+            "tests/fixtures/wire/openrouter/tool-roundtrip-response-2.sse"
+          ],
+          "result": "Synthetic add(a,b) roundtrip preserves tool_call id and argument shards across two rounds. No live upstream request was made."
+        },
+        {
+          "name": "cancel",
+          "status": "PASS",
+          "evidence_level": "synthetic",
+          "live_upstream_status": "NOT_RUN",
+          "fixtures": [
+            "tests/fixtures/wire/openrouter/cancel-request.json",
+            "tests/fixtures/wire/openrouter/cancel-observation.json"
+          ],
+          "result": "Synthetic cancel contract: context cancellation closes the upstream body and never replays. No live OpenRouter request was made."
+        }
+      ]
+    }
+  ],
+  "platforms": [
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "status": "PASS",
+      "toolchain": "bun-1.3.14 + @opentui/solid 0.5.11 (bun-darwin-arm64 target)",
+      "runner": "local macOS 26.3.1 arm64",
+      "evidence": "evidence/m0/opentui-packaging.json",
+      "result": "Compiled standalone artifact started with PATH stripped of bun and node; libopentui loaded and the Solid/OpenTUI probe screen rendered."
+    },
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "status": "NOT_RUN",
+      "toolchain": "bun-linux-x64 target",
+      "evidence": "evidence/m0/opentui-packaging.json",
+      "result": "No native Linux runner was executed in this session; .github/workflows/probe.yml runs the same probe on ubuntu-latest. Compilation alone is not a startup PASS."
+    },
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "status": "NOT_RUN",
+      "toolchain": "bun-windows-x64 target",
+      "evidence": "evidence/m0/opentui-packaging.json",
+      "result": "No native Windows runner was executed in this session; .github/workflows/probe.yml runs the same probe on windows-latest. Compilation alone is not a startup PASS."
+    }
+  ],
+  "opencode_probe": {
+    "status": "PASS",
+    "evidence_level": "local_real_opencode",
+    "opencode_version": "1.18.31",
+    "observed_on": "2026-09-21",
+    "host": {
+      "os": "darwin",
+      "arch": "arm64"
+    },
+    "isolation": "isolated XDG config/data/state/cache directories, a synthetic local upstream, and a synthetic API key; no real credentials were read and no paid upstream was called",
+    "evidence": "evidence/m0/opencode-local-probe.json",
+    "providers": [
+      {
+        "provider": "opencode-go",
+        "transport": "built-in",
+        "session_headers": [
+          "x-opencode-session"
+        ],
+        "other_headers": [
+          "x-opencode-client",
+          "x-opencode-project",
+          "x-opencode-request"
+        ],
+        "stream_default": true,
+        "tools_present": true,
+        "auxiliary_request": {
+          "purpose": "session title",
+          "reasoning_effort": "low",
+          "temperature": 0.5,
+          "max_tokens": 32000,
+          "tools_present": false
+        }
+      },
+      {
+        "provider": "local-router",
+        "transport": "custom OpenAI-compatible",
+        "session_headers": [
+          "x-session-affinity",
+          "x-session-id"
+        ],
+        "other_headers": [],
+        "stream_default": true,
+        "tools_present": true
+      }
+    ]
+  },
+  "live_gates": [
+    {
+      "id": "go_upstream_wire",
+      "status": "PASS",
+      "reason": "Authorized live OpenCode Go runs confirmed stream wire, usage, finish_reason, reasoning_content alias, tool roundtrip and cancellation within the 10-request cap."
+    },
+    {
+      "id": "openrouter_upstream_wire",
+      "status": "NOT_RUN",
+      "reason": "No safe runtime OpenRouter credential exists in this environment (auth list shows only OpenCode Go and an unrelated OpenAI oauth; no OPENROUTER_API_KEY env var). No call was made rather than guess or expose one."
+    },
+    {
+      "id": "reasoning_details_roundtrip",
+      "status": "NOT_RUN",
+      "reason": "The signed reasoning_details roundtrip is OpenRouter-specific and OpenRouter is blocked; the OpenCode Go alias needs no details, and the offline preservation invariant remains PASS."
+    },
+    {
+      "id": "linux_native_start",
+      "status": "NOT_RUN",
+      "reason": "No native Linux runner was executed in this session."
+    },
+    {
+      "id": "windows_native_start",
+      "status": "NOT_RUN",
+      "reason": "No native Windows runner was executed in this session."
+    },
+    {
+      "id": "authorized_live_calls",
+      "status": "PASS",
+      "reason": "The user authorized OpenCode Go and OpenRouter live calls on 2026-09-21 within explicit caps; 8 OpenCode Go inference requests were made (cap 10) and no unbounded/cost-unbounded OpenRouter call was attempted."
+    }
+  ]
+}

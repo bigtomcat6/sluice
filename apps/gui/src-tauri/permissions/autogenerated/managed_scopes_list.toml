@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-scopes-list"
+description = "Enables the managed_scopes_list command without any pre-configured scope."
+commands.allow = ["managed_scopes_list"]
+
+[[permission]]
+identifier = "deny-managed-scopes-list"
+description = "Denies the managed_scopes_list command without any pre-configured scope."
+commands.deny = ["managed_scopes_list"]

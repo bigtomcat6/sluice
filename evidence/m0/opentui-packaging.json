@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "probe": "opentui_native_packaging",
+  "observed_on": "2026-09-21",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64"
+  },
+  "installed_versions": {
+    "go": "go1.24.5",
+    "bun_host": "1.2.20",
+    "opencode": "1.18.31"
+  },
+  "locked_versions": {
+    "bun": "1.3.14",
+    "opentui_core": "0.5.11",
+    "opentui_solid": "0.5.11",
+    "solid_js": "1.9.15",
+    "native_package": "0.5.11"
+  },
+  "bun_download": {
+    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-darwin-aarch64.zip",
+    "sha256": "d8b96221828ad6f97ac7ac0ab7e95872341af763001e8803e8267652c2652620",
+    "reason_id": "host_bun_incompatible"
+  },
+  "build": {
+    "command_id": "build_probe_script",
+    "target": "bun-darwin-arm64",
+    "artifact": "dist/probe-tui",
+    "artifact_sha256": "026eb4dc602015788f69c8b0b55668b9f13e24713e1456f00b260ac25794c892",
+    "native_library": "node_modules/@opentui/core-darwin-arm64/libopentui.dylib",
+    "native_library_sha256": "6855c9c93747ea620e95fa486ee792f5919c6f96f08faacdcc041f03cdc5cd4d",
+    "standalone": true
+  },
+  "host_bun_build": {
+    "bun": "1.2.20",
+    "status": "FAIL",
+    "error_id": "babel_debug_not_a_function"
+  },
+  "platforms": [
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "status": "PASS",
+      "command_id": "compiled_start_stripped_path",
+      "path_has_bun_or_node": false,
+      "native_library_loaded": true,
+      "screen_rendered": true,
+      "phases": [
+        {
+          "phase": "native_resolved",
+          "bun": "1.3.14",
+          "native_library_loaded": true
+        },
+        {
+          "phase": "rendered",
+          "bun": "1.3.14",
+          "native_library_loaded": true
+        }
+      ],
+      "result_id": "native_start_pass"
+    },
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "status": "NOT_RUN",
+      "result_id": "not_run_no_native_runner"
+    },
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "status": "NOT_RUN",
+      "result_id": "not_run_no_native_runner"
+    }
+  ]
+}

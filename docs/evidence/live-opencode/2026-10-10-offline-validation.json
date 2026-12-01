@@ -1,0 +1,541 @@
+{
+  "date": "2026-10-10",
+  "timezone": "Australia/Sydney",
+  "evidence_origin": "synthetic",
+  "real_provider_calls": 0,
+  "workflow_sha256": "d829afad532e26f2f99d63bcf9de515a4bdcd5a8f8138eedeef157e6dde72367",
+  "unit_tests": {
+    "count": 49,
+    "failed": 0
+  },
+  "native_cases": [
+    {
+      "provider": "commandcode",
+      "case": "smoke",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true
+      },
+      "calls": [
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "stream",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "stream_deltas": true,
+        "usage_observed": true
+      },
+      "calls": [
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "continuation",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true
+      },
+      "calls": [
+        2
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "tools",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "read_tool_observed": true,
+        "tool_followup_observed": true
+      },
+      "calls": [
+        2
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "deepseek",
+      "case": "smoke",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true
+      },
+      "calls": [
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "deepseek",
+      "case": "stream",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "stream_deltas": true,
+        "usage_observed": true
+      },
+      "calls": [
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "deepseek",
+      "case": "continuation",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true
+      },
+      "calls": [
+        2
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "deepseek",
+      "case": "tools",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "read_tool_observed": true,
+        "tool_followup_observed": true
+      },
+      "calls": [
+        2
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-context",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-context",
+      "cache_mode": 25,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-context",
+      "cache_mode": null,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-stream",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        1,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-stream",
+      "cache_mode": 25,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        1,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-stream",
+      "cache_mode": null,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "selection_confirmed": true
+      },
+      "calls": [
+        1,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-tools",
+      "cache_mode": 0,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "read_tool_observed": true,
+        "tool_followup_observed": true,
+        "selection_confirmed": true,
+        "old_turn_retained": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-tools",
+      "cache_mode": 25,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "read_tool_observed": true,
+        "tool_followup_observed": true,
+        "selection_confirmed": true,
+        "old_turn_retained": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "provider": "commandcode",
+      "case": "switch-tools",
+      "cache_mode": null,
+      "status": "PASS",
+      "assertions": {
+        "cli_success": true,
+        "all_stages_passed": true,
+        "marker_observed": true,
+        "cli_no_errors": true,
+        "budget_respected": true,
+        "gateway_success": true,
+        "core_complete": true,
+        "route_correct": true,
+        "session_stable": true,
+        "cleanup_success": true,
+        "no_execution_failure": true,
+        "history_carried": true,
+        "read_tool_observed": true,
+        "tool_followup_observed": true,
+        "selection_confirmed": true,
+        "old_turn_retained": true
+      },
+      "calls": [
+        2,
+        1
+      ],
+      "wire_ok": true,
+      "failure_code": null,
+      "cli_exit_codes": [
+        0,
+        0
+      ]
+    }
+  ],
+  "native_log_sha256": "df9520a420ab2931a979dfa03924fa0e496c2369f8a21554c0ecb5421c348239",
+  "review": {
+    "reviewed_commit": "374104a6d5739f7c40a65eaaa3f1c65e1807f2d2",
+    "critical": 0,
+    "important": 4,
+    "fixed": 4,
+    "additional_deadline_regression": "RED 502 at 5s; GREEN 200 within approved deadline",
+    "real_provider_acceptance": "NOT_RUN"
+  }
+}

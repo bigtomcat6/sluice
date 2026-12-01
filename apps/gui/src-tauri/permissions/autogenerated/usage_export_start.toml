@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-usage-export-start"
+description = "Enables the usage_export_start command without any pre-configured scope."
+commands.allow = ["usage_export_start"]
+
+[[permission]]
+identifier = "deny-usage-export-start"
+description = "Denies the usage_export_start command without any pre-configured scope."
+commands.deny = ["usage_export_start"]

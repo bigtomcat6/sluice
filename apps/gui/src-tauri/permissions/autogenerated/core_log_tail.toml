@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-core-log-tail"
+description = "Enables the core_log_tail command without any pre-configured scope."
+commands.allow = ["core_log_tail"]
+
+[[permission]]
+identifier = "deny-core-log-tail"
+description = "Denies the core_log_tail command without any pre-configured scope."
+commands.deny = ["core_log_tail"]

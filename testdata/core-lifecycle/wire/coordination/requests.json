@@ -1,0 +1,62 @@
+{
+  "cases": [
+    {
+      "name": "register_custom",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "register_custom_same_id_changed",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000001",
+        "method": "register_custom",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "snapshot_ref": "10000000000000000000000000000001",
+          "snapshot_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "settings_revision": "9007199254740992"
+        }
+      }
+    },
+    {
+      "name": "handoff_manager_v2",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000002",
+        "method": "handoff_manager_v2",
+        "expected_revision": "9007199254740993",
+        "payload": {
+          "candidate_id": "candidate-1",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        }
+      }
+    },
+    {
+      "name": "operation_result",
+      "raw": {
+        "v": 1,
+        "id": "10000000000000000000000000000003",
+        "method": "operation_result",
+        "payload": {
+          "operation_id": "10000000000000000000000000000001"
+        }
+      }
+    }
+  ]
+}

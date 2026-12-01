@@ -1,0 +1,1193 @@
+{
+  "schema_version": 1,
+  "kind": "manager_recovery_selection",
+  "owner": "internal/supervisor",
+  "description": "Shared strict CLI recovery-selection frames. The Go owner is internal/supervisor.ManagerRecoverySelection; a native mirror must accept exactly these accepted frames and reject every invalid frame for the stated reason. A frame is the exact bytes of 'raw' (as emitted in this file), of 'raw_text' (a JSON document text), or of 'raw_hex' (lowercase hex of the exact bytes, used only when the frame itself cannot be valid UTF-8 JSON text).",
+  "accepted": [
+    {
+      "name": "ordinary_no_handoff",
+      "reason": "ordinary recovery selects one verified manager with a null binding",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "ordinary_with_settings_revision",
+      "reason": "the optional existing candidate field stays optional and non-null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true,
+          "settings_revision": "9007199254740992"
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "handoff_accepted",
+      "reason": "a durable accepted handoff returns the frozen successor and binding; the durable phase is not part of this DTO",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "handoff_claimed_same_shape",
+      "reason": "a claimed record yields the same DTO shape with the original accepted revision; selection neither encodes nor interprets the phase",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740995",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "handoff_max_revision",
+      "reason": "revisions travel as canonical decimal strings and keep the full u64 range",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "18446744073709551615",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "ordinary_unicode_path",
+      "reason": "valid non-ASCII UTF-8, an escaped surrogate pair and a literal U+FFFD stay accepted; only malformed sequences are rejected",
+      "raw_text": "{\"schema_version\": 1, \"kind\": \"manager_recovery_selection\", \"candidate\": {\"candidate_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"path\": \"/Users/example/应用-�-\\ud83d\\ude00/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router\", \"manifest_path\": \"/Users/example/应用-�-\\ud83d\\ude00/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json\", \"build\": {\"version\": \"2.0.0\", \"commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"code_sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", \"binary_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"build_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"formats\": {\"config_toml\": \"toml-v4\", \"router_json\": \"router-json-v1\", \"credentials\": \"accounts-v1+router-auth-v1\", \"session_binding\": \"configured-session-bindings-v1\", \"migration_ledger_sha256\": \"d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4\"}, \"auto_eligible\": true}, \"handoff\": null}"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing_handoff",
+      "reason": "the envelope always carries an explicit handoff, null or object",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        }
+      }
+    },
+    {
+      "name": "unknown_envelope_field",
+      "reason": "additive envelope fields are not part of this contract",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null,
+        "phase": "accepted"
+      }
+    },
+    {
+      "name": "duplicate_envelope_field",
+      "reason": "duplicate keys are rejected at every level",
+      "raw_text": "{\"schema_version\":1,\"schema_version\":1,\"kind\":\"manager_recovery_selection\",\"candidate\":{\"candidate_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"path\":\"/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router\",\"manifest_path\":\"/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json\",\"build\":{\"version\":\"2.0.0\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"code_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"binary_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"build_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"formats\":{\"config_toml\":\"toml-v4\",\"router_json\":\"router-json-v1\",\"credentials\":\"accounts-v1+router-auth-v1\",\"session_binding\":\"configured-session-bindings-v1\",\"migration_ledger_sha256\":\"d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4\"},\"auto_eligible\":true},\"handoff\":null}"
+    },
+    {
+      "name": "quoted_schema_version",
+      "reason": "schema_version is a JSON number, never a string",
+      "raw": {
+        "schema_version": "1",
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "unknown_kind",
+      "reason": "the kind token is exact",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "null_candidate",
+      "reason": "candidate is required and non-null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": null,
+        "handoff": null
+      }
+    },
+    {
+      "name": "candidate_alias_field",
+      "reason": "encoding/json would case-fold an alias into the real field; the strict reader requires the exact snake_case key set",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true,
+          "Candidate_ID": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "candidate_unknown_field",
+      "reason": "candidate is exactly the existing coreruntime.Candidate field set",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true,
+          "source_build_id": "x"
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "candidate_null_settings_revision",
+      "reason": "an optional field may be absent but never null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true,
+          "settings_revision": null
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "candidate_auto_eligible_string",
+      "reason": "auto_eligible is a JSON boolean",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": "true"
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "build_uppercase_alias",
+      "reason": "Build keys are exact lower snake_case",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "VERSION": "2.0.0"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "build_null_commit",
+      "reason": "every Build field is present and non-null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": null,
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "build_missing_build_id",
+      "reason": "a partial build identity is invalid",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "build_bad_commit_shape",
+      "reason": "the existing Build validator decides the value contract",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "formats_incomplete",
+      "reason": "the whole five-field format identity is required",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "formats_unknown_field",
+      "reason": "the format set has an exact field set",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4",
+            "extra": "x"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "formats_null_ledger",
+      "reason": "every format field is non-null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": null
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "candidate_id_mismatch",
+      "reason": "the candidate id must equal the build id",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "11111111111111111111111111111111",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "path_not_the_private_router",
+      "reason": "path must be an absolute <versions>/<build-id>/router",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "manifest_path_not_sibling",
+      "reason": "the manifest path must be the candidate directory's runtime manifest",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "binding_unknown_field",
+      "reason": "the binding is exactly the five spec fields",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "claim_id": "10000000000000000000000000000003"
+        }
+      }
+    },
+    {
+      "name": "binding_dashed_operation_id",
+      "reason": "operation ids are the existing 32 lowercase hex form, not a UUID",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000-0000-0000-0000-000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_uppercase_digest",
+      "reason": "digests are lowercase hex",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3FFF6BA07659CE3B28185F172A22FD3BE103512792DED34C074CA26106309E52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_number_revision",
+      "reason": "accepted_revision is a canonical decimal string, never a JSON number",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": 9007199254740994,
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_leading_zero_revision",
+      "reason": "the shared Revision parser rejects a non-canonical decimal",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "09007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_null_manifest_sha256",
+      "reason": "the frozen digest is required and non-null",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": null
+        }
+      }
+    },
+    {
+      "name": "binding_missing_accepted_revision",
+      "reason": "a partial binding is not a binding",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "successor_build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_successor_not_candidate",
+      "reason": "the frozen successor must be the selected candidate build",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": {
+          "operation_id": "10000000000000000000000000000002",
+          "request_digest": "3fff6ba07659ce3b28185f172a22fd3be103512792ded34c074ca26106309e52",
+          "accepted_revision": "9007199254740994",
+          "successor_build": {
+            "version": "3.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    },
+    {
+      "name": "binding_not_an_object",
+      "reason": "handoff is null or an object, not a string",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": "accepted"
+      }
+    },
+    {
+      "name": "path_malformed_utf8",
+      "reason": "raw bytes must be valid UTF-8; encoding/json would replace them with U+FFFD",
+      "raw_hex": "7b22736368656d615f76657273696f6e223a20312c20226b696e64223a20226d616e616765725f7265636f766572795f73656c656374696f6e222c202263616e646964617465223a207b2263616e6469646174655f6964223a2022616161616161616161616161616161616161616161616161616161616161616161616161616161612d62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c202270617468223a20222f55736572732f6578616d706c652f4c6962726172792f4170706c69636174696f6e20537570706f72742f4d6f64656c526f75746572ff2f72756e74696d652f76657273696f6e732f616161616161616161616161616161616161616161616161616161616161616161616161616161612d626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262622f726f75746572222c20226d616e69666573745f70617468223a20222f55736572732f6578616d706c652f4c6962726172792f4170706c69636174696f6e20537570706f72742f4d6f64656c526f75746572ff2f72756e74696d652f76657273696f6e732f616161616161616161616161616161616161616161616161616161616161616161616161616161612d626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262622f72756e74696d652d6d616e69666573742e6a736f6e222c20226275696c64223a207b2276657273696f6e223a2022322e302e30222c2022636f6d6d6974223a202261616161616161616161616161616161616161616161616161616161616161616161616161616161222c2022636f64655f736861323536223a202263636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363222c202262696e6172795f736861323536223a202262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c20226275696c645f6964223a2022616161616161616161616161616161616161616161616161616161616161616161616161616161612d62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262227d2c2022666f726d617473223a207b22636f6e6669675f746f6d6c223a2022746f6d6c2d7634222c2022726f757465725f6a736f6e223a2022726f757465722d6a736f6e2d7631222c202263726564656e7469616c73223a20226163636f756e74732d76312b726f757465722d617574682d7631222c202273657373696f6e5f62696e64696e67223a2022636f6e666967757265642d73657373696f6e2d62696e64696e67732d7631222c20226d6967726174696f6e5f6c65646765725f736861323536223a202264323039306333636337393763356430356634343366643361313165333063306262666265623237373261316463356262646331363134383265396536626134227d2c20226175746f5f656c696769626c65223a20747275657d2c202268616e646f6666223a206e756c6c7d"
+    },
+    {
+      "name": "path_unpaired_high_surrogate",
+      "reason": "an unpaired UTF-16 high surrogate must not be replaced by encoding/json",
+      "raw_text": "{\"schema_version\": 1, \"kind\": \"manager_recovery_selection\", \"candidate\": {\"candidate_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"path\": \"/Users/example/Library/Application Support/Sluice\\ud83d/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router\", \"manifest_path\": \"/Users/example/Library/Application Support/Sluice\\ud83d/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json\", \"build\": {\"version\": \"2.0.0\", \"commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"code_sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", \"binary_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"build_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"formats\": {\"config_toml\": \"toml-v4\", \"router_json\": \"router-json-v1\", \"credentials\": \"accounts-v1+router-auth-v1\", \"session_binding\": \"configured-session-bindings-v1\", \"migration_ledger_sha256\": \"d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4\"}, \"auto_eligible\": true}, \"handoff\": null}"
+    },
+    {
+      "name": "path_unpaired_low_surrogate",
+      "reason": "an unpaired UTF-16 low surrogate must not be replaced by encoding/json",
+      "raw_text": "{\"schema_version\": 1, \"kind\": \"manager_recovery_selection\", \"candidate\": {\"candidate_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"path\": \"/Users/example/Library/Application Support/Sluice\\udc00/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router\", \"manifest_path\": \"/Users/example/Library/Application Support/Sluice\\udc00/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json\", \"build\": {\"version\": \"2.0.0\", \"commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"code_sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", \"binary_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"build_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"formats\": {\"config_toml\": \"toml-v4\", \"router_json\": \"router-json-v1\", \"credentials\": \"accounts-v1+router-auth-v1\", \"session_binding\": \"configured-session-bindings-v1\", \"migration_ledger_sha256\": \"d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4\"}, \"auto_eligible\": true}, \"handoff\": null}"
+    },
+    {
+      "name": "path_outside_versions",
+      "reason": "the candidate path must be <versions>/<build-id>/router",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/arbitrary/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/arbitrary/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "path_noncanonical",
+      "reason": "the candidate path must already be canonical, not merely clean to the fixed layout",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/./aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/./aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    },
+    {
+      "name": "manifest_path_noncanonical",
+      "reason": "the sibling manifest path must also be canonical",
+      "raw": {
+        "schema_version": 1,
+        "kind": "manager_recovery_selection",
+        "candidate": {
+          "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/router",
+          "manifest_path": "/Users/example/Library/Application Support/Sluice/runtime/versions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/./runtime-manifest.json",
+          "build": {
+            "version": "2.0.0",
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "code_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "binary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "formats": {
+            "config_toml": "toml-v4",
+            "router_json": "router-json-v1",
+            "credentials": "accounts-v1+router-auth-v1",
+            "session_binding": "configured-session-bindings-v1",
+            "migration_ledger_sha256": "d2090c3cc797c5d05f443fd3a11e30c0bbfbeb2772a1dc5bbdc161482e9e6ba4"
+          },
+          "auto_eligible": true
+        },
+        "handoff": null
+      }
+    }
+  ]
+}

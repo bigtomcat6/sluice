@@ -1,0 +1,231 @@
+{
+  "python_sha": "818b01d01cd65ecb6dd4a530961bceba400d634e",
+  "source_files": [
+    {
+      "path": "tools/hard-audit-v2/haiv2/__init__.py",
+      "sha256": "65f705a936d447e5ab26599167219e354e1b7e92f1aa1e64fa77ed99e60eecff",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/cj2.py",
+      "sha256": "df397c98adb22a497d7d197ad04ca14b0b6c3eb25e8deb4ae0975df203c48320",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/crypto.py",
+      "sha256": "206c79fe49cff97cb97db54cf153a72f026901327681f29ad7a6a62e965390ee",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/errors.py",
+      "sha256": "9e3998f71fdf17b7efa5cd6b78d0754e8ee703128499ca98f22b841b0b4837dd",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/instrument.py",
+      "sha256": "8fa5627a1687c91f9ca4352cdd00aaf50621ca59cafbba41d81aa7a2da575b99",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/launcher.py",
+      "sha256": "429ea969c0bcdb3ccd29f5b48757e3b81f23bb8de0054ab0290905838ed06420",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/provider.py",
+      "sha256": "4ae9836dc4c19e8f0e7a427a4f9c1c9c752d1939c82bf496169998e34080bea3",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/runtime.py",
+      "sha256": "2ec7256181f6b7f60d08f0ea2d95f76f35478e5f720396408e2781e98795bf18",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/schema.py",
+      "sha256": "1f63b4a9572157af5ff42d77467a2c0b9d983e2afe7613d515732b24dc5001f5",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/schemas_v2.py",
+      "sha256": "089679f5e265a92bd71e983f6cbe84c13686c201b526c603f7ee2d0f6c07bc3e",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/seal.py",
+      "sha256": "6679569f4ec246fb03093f2ffee48d3ab6ecc9e4da59e08cf12e36ff80307753",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/synthetic_child.py",
+      "sha256": "d81cb2cbb3ef77bd52b410afcf57b4b0460c12f42d574b751d589231cb6e6bf3",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/timeutil.py",
+      "sha256": "de7db98c6598bbd438a946eff16420f886628c2c920e65d3fdc8bead58fd3785",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/verifier.py",
+      "sha256": "fecca09bce91732625d3452b0fc3e38cbf16315cb89046c83e62d662d88167d4",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tools/hard-audit-v2/haiv2/wire.py",
+      "sha256": "2c6074830c0572870d0de60130410a552f81c94450588918bf57cf6cc3e4832c",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/conftest.py",
+      "sha256": "aaa004a2f7a2e238c8b1c13384c0db8976ccf4a4b12f1a8512623fce0d7e3967",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/_fixtures.py",
+      "sha256": "7ddc2f4f5e44111e7ed7d94bdc99420fafb62699f3b7766093b3d1c462c22e0b",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_cj2.py",
+      "sha256": "e5ada7faa51e20301a84d43b8536a2974d23f7926c155f8262a67eb421d2bb66",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_wire.py",
+      "sha256": "d293ca21d5530459089cd55b64a87a7205146452a68c7f232bbb2b9bb966a01f",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_schema.py",
+      "sha256": "5ef7b4bd89d55d06d2ad7ec7479a220c332415a9ae932285f6ba0099d490dcaf",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_crypto.py",
+      "sha256": "40d966318aaca3b4897ef78c4a140036550f78e0a935a8d9622e3ecd5accb97c",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_verifier.py",
+      "sha256": "9d801aef9c9e7e676b93babcc75bf21df2a3b0b3b460fca10037eae3335d5d22",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_seal.py",
+      "sha256": "cf503fdae0262f11bd7d4f0758804ed9ed967d3a06b2c1888cd02d95717ef4f8",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_negative.py",
+      "sha256": "ff40b06cb23214918522fd1f198ed5bb184a198636f8d87f037296b519891711",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_isolation.py",
+      "sha256": "613784e82e420241e57df54d108079eb166ccedb671318c146a40b045a64bed1",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_property.py",
+      "sha256": "f9a6bb85fd8ae37b39eb3cc0185841ec04a3887f93f10cc582b33903f559eef5",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_provider.py",
+      "sha256": "26cacf6c9255ea864f3b896f22038536996a2c8083b21b9d85d74ccb5f13f9d9",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    },
+    {
+      "path": "tests/hard-audit-v2/test_final_residuals.py",
+      "sha256": "99f864cf88f2bcf214c221c79ac2d6c12cd483a89967435ff958c5dd7f24f016",
+      "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+    }
+  ],
+  "oracle_scope": "TEST_ONLY_NEVER_OPERATIONAL_TRUST",
+  "normalization": "CLOSED_EXTERNAL_FIXTURE_PROJECTION",
+  "public_vector": "RFC8032 section 7.1 TEST 3",
+  "snapshot_destination": "snapshot/<exact source_files.path>; fresh ignored Task1 snapshot, never historical runtime",
+  "fixture_derivation": {
+    "source_path": "tests/hard-audit-v2/_fixtures.py",
+    "source_sha256": "7ddc2f4f5e44111e7ed7d94bdc99420fafb62699f3b7766093b3d1c462c22e0b",
+    "adapter_path": "tools/hard-audit-v3-go/reference/differential.py",
+    "destination_outputs": [
+      {"path":"tools/hard-audit-v3-go/testdata/corpus.cj2","sha256":"2dcf86a1c7a17a0f0bb450cfef738bf2c5e7df7b39f7ff3e752520f95d74ad4d","purpose":"EXACT_PUBLIC_SYNTHETIC_BYTE_CASES_AND_INDEPENDENT_REFERENCE_PROJECTIONS"},
+      {"path":"tools/hard-audit-v3-go/internal/testfixture/fixtures_data.go","sha256":"bc41a4fba5e1ea81a6981bbf0f37621a9176fef5b2a1ea6613f987b6b44e788a","purpose":"LITERAL_OWNED_GO_TEST_FIXTURES_NO_PRODUCTION_DECODER"}
+    ]
+  },
+  "contract_derivation": {
+    "adapter_path": "tools/hard-audit-v3-go/reference/contract.py",
+    "authority": "FIXED_CJ2_AND_WIRE_PLUS_CLOSED_MANIFEST_AND_BINDINGS",
+    "scope": "PUBLIC_SYNTHETIC_TEST_ONLY_NEVER_OPERATIONAL",
+    "output": {"path":"tools/hard-audit-v3-go/testdata/contract-vectors.cj2","sha256":"6fa3c5eb9aa16fcdd49508cacae2234f5f01f6be8eb78449fd6eba1fbe39d625","bytes":182882},
+    "rows": 85,
+    "counts": {"cj2":46,"body":15,"wire":24}
+  },
+  "oracle": {
+    "version": "cpython-3.14.3",
+    "executable_sha256": "cbf84109626aa1013bbe408fbb9590bd0f1c1548f038b2221c6b8b87de26ca43",
+    "platform": "darwin-arm64",
+    "artifact_source": "https://pypi.org/simple/",
+    "wheels": [
+      {"name":"pynacl-1.6.2-cp38-abi3-macosx_10_10_universal2.whl","version":"1.6.2","sha256":"c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465"},
+      {"name":"cffi-2.0.0-cp314-cp314-macosx_11_0_arm64.whl","version":"2.0.0","sha256":"c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13"},
+      {"name":"pycparser-2.23-py3-none-any.whl","version":"2.23","sha256":"e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934"},
+      {"name":"pytest-8.3.5-py3-none-any.whl","version":"8.3.5","sha256":"c69214aa47deac29fad6c2a4f590b9c4a9fdb16a403176fe154b79c0b4d4d820"},
+      {"name":"pluggy-1.6.0-py3-none-any.whl","version":"1.6.0","sha256":"e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746"},
+      {"name":"iniconfig-2.1.0-py3-none-any.whl","version":"2.1.0","sha256":"9deba5723312380e77435581c6bf4935c94cbfab9b1ed33ef8d238ea168eb760"},
+      {"name":"packaging-25.0-py3-none-any.whl","version":"25.0","sha256":"29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"}
+    ]
+  },
+  "schema_derivation": {
+    "python_sha": "818b01d01cd65ecb6dd4a530961bceba400d634e",
+    "authority_files": [
+      {
+        "path": "tools/hard-audit-v2/haiv2/schema.py",
+        "sha256": "1f63b4a9572157af5ff42d77467a2c0b9d983e2afe7613d515732b24dc5001f5",
+        "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+      },
+      {
+        "path": "tools/hard-audit-v2/haiv2/schemas_v2.py",
+        "sha256": "089679f5e265a92bd71e983f6cbe84c13686c201b526c603f7ee2d0f6c07bc3e",
+        "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+      },
+      {
+        "path": "tests/hard-audit-v2/test_schema.py",
+        "sha256": "5ef7b4bd89d55d06d2ad7ec7479a220c332415a9ae932285f6ba0099d490dcaf",
+        "purpose": "SYNTHETIC_REFERENCE_COLLECTION_AND_FIXTURES"
+      }
+    ],
+    "destination_outputs": [
+      {
+        "path": "tools/hard-audit-v3-go/internal/contract/schema.go",
+        "sha256": "05cacaedce5d63f7c4db1e793445d57af01fb68f74a426cebf10d7fedfa8f9be",
+        "purpose": "CLOSED_SCHEMA_AND_OWNED_TYPED_EXTERNAL_AUTHORITY"
+      },
+      {
+        "path": "tools/hard-audit-v3-go/internal/contract/schema_test.go",
+        "sha256": "cd77aabed84d6d073fab331d8b6e0bba51954e08d72136b9dd32cfc219bc2677",
+        "purpose": "CLOSED_SCHEMA_AND_OWNED_TYPED_EXTERNAL_AUTHORITY"
+      },
+      {
+        "path": "tools/hard-audit-v3-go/internal/verify/types.go",
+        "sha256": "75ab7eed053df8e4a74533715de8970f2f087f75b2d9f6d0da5ec1f9ea7be779",
+        "purpose": "CLOSED_SCHEMA_AND_OWNED_TYPED_EXTERNAL_AUTHORITY"
+      },
+      {
+        "path": "tools/hard-audit-v3-go/internal/verify/registry.go",
+        "sha256": "5a655002006274b20d2a7c455f960b7d6df4713c13a7cb803565b39d54744ee8",
+        "purpose": "CLOSED_SCHEMA_AND_OWNED_TYPED_EXTERNAL_AUTHORITY"
+      },
+      {
+        "path": "tools/hard-audit-v3-go/internal/verify/registry_test.go",
+        "sha256": "a308f05d8e4439efb51b2cd84069b30c8d8acc54fc0cc2e2149919cacf07f9f8",
+        "purpose": "CLOSED_SCHEMA_AND_OWNED_TYPED_EXTERNAL_AUTHORITY"
+      }
+    ],
+    "v2_schema_count": 19,
+    "normalization": "NONE_REQUIRED_ALL_FIVE_EXISTING_PROFILE_FIXTURES_SCHEMA_VALID",
+    "semantic_scope": "TASK_4_PROFILE_COMPARISONS_PENDING"
+  }
+}

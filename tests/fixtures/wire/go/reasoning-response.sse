@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-synth-go-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Two plus two is four."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-go-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"4"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-go-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

@@ -1,0 +1,85 @@
+{
+  "kind": "local_different_source_core_api_data_acceptance",
+  "date": "2026-10-31",
+  "host": {
+    "os": "macOS",
+    "version": "26.7.1",
+    "build": "25G241",
+    "arch": "arm64"
+  },
+  "success": true,
+  "source_commit": "14fc552b57b9e454cecc1a4ed8d90c431629fc60",
+  "builds": {
+    "A": {
+      "version": "0.1.3-native.a.1",
+      "source_dirty": false,
+      "go_source_manifest_sha256": "ae1ea7ed73bde08081af719700f85948e5db4158dde25f64ff31ff189ee915ae",
+      "binary_sha256": "c4ad17f00dd309e91b57d4883741d965c1c4fd1f589cd22d10f57c0b00e2bca2"
+    },
+    "B": {
+      "version": "0.1.3-native.b.1",
+      "source_dirty": true,
+      "go_source_manifest_sha256": "fc0953a5d64fd7fda8562bfef80bad80c6c133f1723f9f1b200f90c2763c8467",
+      "binary_sha256": "c37bf76cc30dd763a4df7e583fb51b7ef47c2e727590a2e090702b0293a39c30"
+    }
+  },
+  "runtime_identity_kind": "unstaged_local_custom",
+  "A_to_B_to_A": true,
+  "long_stream_seconds": 35.013,
+  "busy_stop_http_status": 409,
+  "continued_admission_while_busy": true,
+  "natural_idle_threshold_seconds": 30,
+  "maintenance_receipt": {
+    "operation_id": "c7115d377ee944a598290a2a502d494b",
+    "mode": "maintenance",
+    "clean": true,
+    "version": "0.1.3-native.a.1",
+    "receipt_sha256": "194d8599350accfbd38fce0fa341d1440af6e4380baadf2d1177907883bac60f"
+  },
+  "preactivation_data_http_status": 503,
+  "activation_http_status": 202,
+  "expected_upstream_dispatches": 4,
+  "observed_upstream_dispatches": 4,
+  "config_and_synthetic_api_credential_preserved": true,
+  "sqlite_schema_migrations_and_prior_history_preserved": true,
+  "session_bindings_preserved": 2,
+  "private_modes_observed": {
+    "trial_and_state": "0700",
+    "config_credentials_tokens": "0600",
+    "sqlite_database": "0o644"
+  },
+  "direct_children_joined": 6,
+  "direct_children_exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "seconds": 66.14,
+  "app_replacement": "BLOCKED: no Developer ID signed A/B Apps supplied",
+  "manager_end_to_end_switch": "NOT_RUN; canonical product-launch entry remains unsupported",
+  "formal_release_pairing": "NOT_PROVEN",
+  "automatic_pairing_enabled": false,
+  "necessary_trimpath_regression": {
+    "python": "3.9",
+    "tests_run": 1,
+    "failures": 0,
+    "errors": 0,
+    "success": true,
+    "blocked_operation_attempts": [],
+    "seconds": 0.004,
+    "source_sha256": {
+      "scripts/release/runtime_manifest.py": "e615245b0fcd090793509cbf298eaa566c4f54b899b3ff5fb3ded90ce96d5c3d",
+      "scripts/release/tests/test_runtime_manifest.py": "a1bd3aae8d52746cb02150226f0a2ad6bab2db93484cede513f96bf2d874b80e"
+    }
+  },
+  "scope_notes": [
+    "A is a clean historical source export; B is the actual dirty worktree rooted at the same honest Git commit. Go source manifests and binaries differ. These are local builds, not published release Apps.",
+    "The controller used real Core lifecycle HTTP APIs and retained original direct child handles; it did not drive GUI/manager staging or weaken production signature trust.",
+    "The two preceding failures remain preserved: actual trimpath parser defect (fixed) and an incorrect harness assumption about bare-Core formal identity (corrected); the earlier created Core exited 0.",
+    "No real provider, user Core, user state, keychain, install or release was used. No global or descendant process-absence claim is made.",
+    "SQLite database mode0644 was observed inside the verified0700 private state directory; this receipt makes no blanket0600 database-mode acceptance claim."
+  ]
+}

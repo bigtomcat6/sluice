@@ -1,0 +1,14 @@
+[
+  {"v":1,"id":"70000000000000000000000000000001","result":null,"error":{"code":"invalid_request"}},
+  {"v":1,"id":"70000000000000000000000000000002","result":null,"error":{"code":"request_id_conflict"}},
+  {"v":1,"id":"70000000000000000000000000000003","result":null,"error":{"code":"core_identity_unverified"}},
+  {"v":1,"id":"70000000000000000000000000000004","result":null,"error":{"code":"core_identity_mismatch"}},
+  {"v":1,"id":"70000000000000000000000000000005","result":null,"error":{"code":"transaction_busy"}},
+  {"v":1,"id":"70000000000000000000000000000006","result":null,"error":{"code":"core_stop_not_current"}},
+  {"v":1,"id":"70000000000000000000000000000007","result":null,"error":{"code":"core_not_owned"}},
+  {"v":1,"id":"70000000000000000000000000000008","result":null,"error":{"code":"core_stop_unverified"}},
+  {"v":1,"id":"70000000000000000000000000000009","result":null,"error":{"code":"core_force_early"}},
+  {"v":1,"id":"70000000000000000000000000000010","result":null,"error":{"code":"core_force_already_requested"}},
+  {"v":1,"id":"70000000000000000000000000000011","result":null,"error":{"code":"io"}},
+  {"v":1,"id":"70000000000000000000000000000012","result":null,"error":{"code":"unsupported"}}
+]

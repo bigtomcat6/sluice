@@ -1,0 +1,243 @@
+[extend]
+useDefault = true
+
+# reference/task4.py is pinned byte-for-byte by testdata/task-4-coverage.json.
+# The generic-api-key rule mistakes one exact Go test identifier in that pinned
+# file for a credential. Keep the allowlist to that rule, that single file and
+# that complete identifier only; no other generic finding is allowed.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Pinned task4.py Go test identifier false positive"
+condition = "AND"
+paths = ['''tools/hard-audit-v3-go/reference/task4\.py$''']
+regexTarget = "secret"
+regexes = ['''\ATestEd25519Compatibility\z''']
+
+# Test fixtures and public non-credential markers below. Each entry is limited
+# to generic-api-key, one exact repository path and the complete literal values
+# that path already contains. A new or different value in the same file is not
+# allowed. The only production finding is the public WebView localStorage key;
+# all other entries are test sentinels, documentation prose or timezone text.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Public WebView localStorage key (not a credential) in apps/gui/src/composables/useAppearance.ts"
+condition = "AND"
+paths = ['''apps/gui/src/composables/useAppearance\.ts$''']
+regexTarget = "secret"
+regexes = ['''\Asluice\.appearance\.v1\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Public WebView localStorage key (not a credential) referenced by apps/gui/tests/appearance-app.test.ts"
+condition = "AND"
+paths = ['''apps/gui/tests/appearance\-app\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''\Asluice\.appearance\.v1\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Public WebView localStorage key (not a credential) referenced by apps/gui/tests/appearance-preferences.test.ts"
+condition = "AND"
+paths = ['''apps/gui/tests/appearance\-preferences\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''\Asluice\.appearance\.v1\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "C4 redaction sentinel (not a credential) in apps/gui/tests/control/c4-credential.test.ts"
+condition = "AND"
+paths = ['''apps/gui/tests/control/c4\-credential\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''\AC4_PRIVATE_KEY\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Public WebView localStorage key (not a credential) referenced by apps/gui/tests/sidebar-shell.test.ts"
+condition = "AND"
+paths = ['''apps/gui/tests/sidebar\-shell\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''\Asluice\.appearance\.v1\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Timezone fixture literal (not a credential) in apps/gui/tests/usage-heatmap.test.ts"
+condition = "AND"
+paths = ['''apps/gui/tests/usage\-heatmap\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''\AAustralia/Sydney\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Planning prose literal (not a credential) in docs/superpowers/plans/2026-10-27-opendesign-quota-integration.md"
+condition = "AND"
+paths = ['''docs/superpowers/plans/2026\-10\-27\-opendesign\-quota\-integration\.md$''']
+regexTarget = "secret"
+regexes = ['''\Aunsafe/corrupt\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/app/cli_test.go"
+condition = "AND"
+paths = ['''internal/app/cli_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\AMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\z''', '''\AYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUY\z''', '''\AZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/app/failure_message_test.go"
+condition = "AND"
+paths = ['''internal/app/failure_message_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\Ask\+live/123456\z''', '''\Ask\-raw\-abcdef123456\z''', '''\Ask/live123456\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/app/image_capability_projection_test.go"
+condition = "AND"
+paths = ['''internal/app/image_capability_projection_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\Ask\-synthetic\-echo\-0123456789\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/app/privacy_root_identity_test.go"
+condition = "AND"
+paths = ['''internal/app/privacy_root_identity_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTHETIC_ROOT_SECRET_68ea\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/credentials/resolve_test.go"
+condition = "AND"
+paths = ['''internal/credentials/resolve_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTH\-ENV\-API\-KEY\-0005\z''', '''\ASYNTH\-ENV\-API\-KEY\-0007\z''', '''\ASYNTH\-REPLACEMENT\-KEY\-0009\z''', '''\ASYNTH\-ROTATED\-KEY\-0008\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/gateway/failure_observation_test.go"
+condition = "AND"
+paths = ['''internal/gateway/failure_observation_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTHETIC_402_KEY_7c31\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/imagecapability/refresher_test.go"
+condition = "AND"
+paths = ['''internal/imagecapability/refresher_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\Ask\-synthetic\-echo\-0123456789\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/privacy/actions_test.go"
+condition = "AND"
+paths = ['''internal/privacy/actions_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\Ask\-proj\-Bl0cKq8Wm3Rt6YxN2vLp\z''', '''\Ask\-proj\-Wn4rT7yQ2mLx9VbK3cZp\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/privacy/json_paths_test.go"
+condition = "AND"
+paths = ['''internal/privacy/json_paths_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTHETIC_SEGMENT_42\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/privacy/restore_stream_test.go"
+condition = "AND"
+paths = ['''internal/privacy/restore_stream_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTHETIC_CLOSE_RACE_3f84\z''', '''\ASYNTHETIC_VALIDATION_7e2b\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in internal/privacy/restore_test.go"
+condition = "AND"
+paths = ['''internal/privacy/restore_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ASYNTHETIC_CLOSE_TAIL_2b7c\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in scripts/release/tests/test_github.py"
+condition = "AND"
+paths = ['''scripts/release/tests/test_github\.py$''']
+regexTarget = "secret"
+regexes = ['''\Abigtomcat6/sluice\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/compatibility/harness_test.go"
+condition = "AND"
+paths = ['''tests/compatibility/harness_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\AMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\z''', '''\AYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUY\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/integration/c2_api_test.go"
+condition = "AND"
+paths = ['''tests/integration/c2_api_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\AC2_PRIVATE_KEY\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/integration/protocol_privacy_test.go"
+condition = "AND"
+paths = ['''tests/integration/protocol_privacy_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\Ask\-proj\-Ab12_Cd34Ef56Gh78Ij90Kl12Mn34\z''', '''\Ask\-proj\-Qw12_Er34Ty56Ui78Op90As12Df34\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/integration/router_test.go"
+condition = "AND"
+paths = ['''tests/integration/router_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\AMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\z''', '''\AYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUY\z''', '''\At16\-synthetic\-go\-key\z''', '''\At16\-synthetic\-or\-key\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/integration/security_test.go"
+condition = "AND"
+paths = ['''tests/integration/security_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\ATEST_T16_GO_KEY_SENTINEL_8f3a1c9e7b2d4051\z''', '''\Ask\-or\-v1\-TEST_T16_OR_KEY_SENTINEL_51d0a8f4c2b9\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Known non-credential test/public literal in tests/integration/status_json_metadata_test.go"
+condition = "AND"
+paths = ['''tests/integration/status_json_metadata_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\AZq4T7xWm2Rb9LpKd\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Base64-decoded value of the same known test token in internal/app/cli_test.go"
+condition = "AND"
+paths = ['''internal/app/cli_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\A0123456789abcdef0123456789abcdef\z''', '''\Afedcba9876543210fedcba9876543210\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Base64-decoded value of the same known test token in tests/compatibility/harness_test.go"
+condition = "AND"
+paths = ['''tests/compatibility/harness_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\A0123456789abcdef0123456789abcdef\z''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Base64-decoded value of the same known test token in tests/integration/router_test.go"
+condition = "AND"
+paths = ['''tests/integration/router_test\.go$''']
+regexTarget = "secret"
+regexes = ['''\A0123456789abcdef0123456789abcdef\z''']

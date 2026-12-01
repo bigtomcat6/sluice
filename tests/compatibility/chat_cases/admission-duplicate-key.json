@@ -1,0 +1,28 @@
+{
+  "id": "admission-duplicate-key",
+  "category": "rejected_before_commit",
+  "request": {
+    "model": "chat",
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic duplicate-key fixture"}]
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "application/json"
+  },
+  "chunks": [
+    "{}"
+  ],
+  "expect": {
+    "local_status": 400,
+    "upstream_calls": 0,
+    "terminal_state": null,
+    "commit_state": null,
+    "ordered_semantic_events": [
+      "error"
+    ],
+    "preserved_fields": {},
+    "usage_state": null,
+    "error_code": "duplicate_field"
+  }
+}

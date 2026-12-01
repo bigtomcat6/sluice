@@ -1,0 +1,1423 @@
+{
+  "schema_version": 1,
+  "scope": "approved full test matrix: 12 basic cases plus CommandCode/DeepSeek 3 switching cases",
+  "batch_id": "batch-484b3b23-100e-41d9-af20-d297c7050adf",
+  "started_at": "2026-10-10T01:02:12.009562+00:00",
+  "completed_at": "2026-10-10T01:03:50.904804+00:00",
+  "workflow_sha256": "1ce00129c395a7b18a2727d50853e39bcfffdedfe064eecc56ddbab7232a0a93",
+  "workflow_base_commit": "5be0142; current uncommitted diagnostic enhancement",
+  "package_version": "0.1.0-hot-switch-dev-3fa18f82740a",
+  "package_commit": "3fa18f82740ad1da3410a93b282d4f2f6d30b457",
+  "opencode_version": "1.18.35",
+  "effort": "low",
+  "offline": {
+    "python_tests_passed": 61,
+    "native_synthetic_normal_passed": 17,
+    "native_synthetic_failure_capture_passed": 1,
+    "log_sha256": "fe95bd5bd4176dd5c377005f8c789f21c25dca818266bf72f819e2d3d7407ab5"
+  },
+  "live": {
+    "status": "PASS",
+    "passed_cases": 15,
+    "failed_cases": 0,
+    "not_run": 0,
+    "actual_requests": 26,
+    "maximum_requests": 29,
+    "known_tokens": {
+      "prompt_tokens": 12214,
+      "cached_tokens": 3328,
+      "output_tokens": 1408
+    },
+    "usage_unknown_counts": {
+      "prompt_tokens": 0,
+      "cached_tokens": 0,
+      "output_tokens": 0
+    },
+    "results": [
+      {
+        "run_id": "2689044d-c527-4621-83ab-f1e592c50032",
+        "provider_ids": [
+          "commandcode"
+        ],
+        "case": "smoke",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 27,
+            "prompt_tokens": 187
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 2272,
+            "provider": "commandcode",
+            "ttft_ms": 2178
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "f22dcdfb63033d1fa6016c64fd61e3982437f922c96e22cee5b8077b109567ab"
+      },
+      {
+        "run_id": "1c06b1cc-15bc-456a-ad01-7f067fab44cf",
+        "provider_ids": [
+          "commandcode"
+        ],
+        "case": "stream",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 168,
+            "prompt_tokens": 188
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1933,
+            "provider": "commandcode",
+            "ttft_ms": 1060
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true,
+          "stream_deltas": true,
+          "usage_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "5d119a246dac1f1f95dfc987a41d53ed5c0ecc1c82c0d0c708efc4f0dbb27c32"
+      },
+      {
+        "run_id": "2c1a1c80-e560-4f4e-b2f3-b4bb7280ea91",
+        "provider_ids": [
+          "commandcode"
+        ],
+        "case": "continuation",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 37,
+            "prompt_tokens": 194
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 75,
+            "prompt_tokens": 241
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1155,
+            "provider": "commandcode",
+            "ttft_ms": 1071
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1437,
+            "provider": "commandcode",
+            "ttft_ms": 1104
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          }
+        ],
+        "report_sha256": "3c74c47e93e34dc12879ef1ee240a37b9f70f11f86da20c8c7bcb20621d8c7e0"
+      },
+      {
+        "run_id": "c505048c-3378-46bb-b0a6-1624bf1da9f4",
+        "provider_ids": [
+          "commandcode"
+        ],
+        "case": "tools",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 85,
+            "prompt_tokens": 850
+          },
+          {
+            "cached_tokens": 768,
+            "output_tokens": 19,
+            "prompt_tokens": 1036
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1615,
+            "provider": "commandcode",
+            "ttft_ms": 1288
+          },
+          {
+            "cache": "observed_hit",
+            "cached_tokens": 768,
+            "duration_ms": 1170,
+            "provider": "commandcode",
+            "ttft_ms": 1068
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "read_tool_observed": true,
+          "route_correct": true,
+          "session_stable": true,
+          "tool_followup_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1,
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "293dea4c97cbaba775441fa66ff8a128a9679bc22cf37445389d9ffa59595d1b"
+      },
+      {
+        "run_id": "1aeadeb5-b9cc-4666-95eb-0191279aaee0",
+        "provider_ids": [
+          "deepseek"
+        ],
+        "case": "smoke",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 34,
+            "prompt_tokens": 191
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1471,
+            "provider": "deepseek",
+            "ttft_ms": 1273
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "a6988d980ea696fda22dbc000cf15733422dd894d79c95f2e936e43912d06225"
+      },
+      {
+        "run_id": "60ceee0e-ac1f-4b65-ac30-b175a3a72770",
+        "provider_ids": [
+          "deepseek"
+        ],
+        "case": "stream",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 30,
+            "prompt_tokens": 194
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1069,
+            "provider": "deepseek",
+            "ttft_ms": 863
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true,
+          "stream_deltas": true,
+          "usage_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "c5c6cef5e82efc88c157f2a7ad8bfcac4d1830fc2f61c343c70ff5921dbf3406"
+      },
+      {
+        "run_id": "99935c05-5c4e-45a6-b921-6f05b7085b36",
+        "provider_ids": [
+          "deepseek"
+        ],
+        "case": "continuation",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 53,
+            "prompt_tokens": 192
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 68,
+            "prompt_tokens": 236
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1116,
+            "provider": "deepseek",
+            "ttft_ms": 782
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1248,
+            "provider": "deepseek",
+            "ttft_ms": 946
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          }
+        ],
+        "report_sha256": "fe882fd1f38fc4e29c1cd634e09eb0144ef311b900e9d764ac7065a4b17d30ec"
+      },
+      {
+        "run_id": "6944dd4f-bb51-4bc0-9b00-24dcaf40d973",
+        "provider_ids": [
+          "deepseek"
+        ],
+        "case": "tools",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 85,
+            "prompt_tokens": 851
+          },
+          {
+            "cached_tokens": 896,
+            "output_tokens": 20,
+            "prompt_tokens": 1038
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 967,
+            "provider": "deepseek",
+            "ttft_ms": 748
+          },
+          {
+            "cache": "observed_hit",
+            "cached_tokens": 896,
+            "duration_ms": 988,
+            "provider": "deepseek",
+            "ttft_ms": 979
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "read_tool_observed": true,
+          "route_correct": true,
+          "session_stable": true,
+          "tool_followup_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1,
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "762a562ec61f479d2c572b27de19489098e4f1fb1a2d8da3147c563f20d8c5d1"
+      },
+      {
+        "run_id": "09a8009f-e73e-4b32-962d-ae07398eaefc",
+        "provider_ids": [
+          "opencode-go"
+        ],
+        "case": "smoke",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 30,
+            "prompt_tokens": 191
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 2374,
+            "provider": "opencode-go",
+            "ttft_ms": 2369
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "4bc1b50b52c3d91acd476908495346e815a310e63979d4ff704162a3d6b3a276"
+      },
+      {
+        "run_id": "26f6a9f5-94b6-44a3-beb0-7b50bd1bc98a",
+        "provider_ids": [
+          "opencode-go"
+        ],
+        "case": "stream",
+        "status": "PASS",
+        "request_count": 1,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 36,
+            "prompt_tokens": 194
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1685,
+            "provider": "opencode-go",
+            "ttft_ms": 1493
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true,
+          "stream_deltas": true,
+          "usage_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "1a577b02afa1b7e309bc2116d13fc3aeccbe99654eec26c7f8763dee8b003eb9"
+      },
+      {
+        "run_id": "47ec74f4-3597-44db-8dd1-8b058e391b9f",
+        "provider_ids": [
+          "opencode-go"
+        ],
+        "case": "continuation",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 33,
+            "prompt_tokens": 191
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 73,
+            "prompt_tokens": 233
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1737,
+            "provider": "opencode-go",
+            "ttft_ms": 1551
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1983,
+            "provider": "opencode-go",
+            "ttft_ms": 1343
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          }
+        ],
+        "report_sha256": "0e0eaf4732b040a31b77b674d5503dabe7e026d30861b0fb93d76bb85318873e"
+      },
+      {
+        "run_id": "a946b54f-7e01-444a-aede-ff607721bf6e",
+        "provider_ids": [
+          "opencode-go"
+        ],
+        "case": "tools",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 80,
+            "prompt_tokens": 852
+          },
+          {
+            "cached_tokens": 896,
+            "output_tokens": 42,
+            "prompt_tokens": 1034
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1806,
+            "provider": "opencode-go",
+            "ttft_ms": null
+          },
+          {
+            "cache": "observed_hit",
+            "cached_tokens": 896,
+            "duration_ms": 1346,
+            "provider": "opencode-go",
+            "ttft_ms": 1162
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "read_tool_observed": true,
+          "route_correct": true,
+          "session_stable": true,
+          "tool_followup_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0
+        ],
+        "stage_results": [
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1,
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          }
+        ],
+        "report_sha256": "d45aec8ca18d121a3d6f9e7200fa0893c8f067df51f21090c6cdd8230cff8b21"
+      },
+      {
+        "run_id": "6926e428-0b42-4b17-bd43-174c0c4bf54a",
+        "provider_ids": [
+          "commandcode",
+          "deepseek"
+        ],
+        "case": "switch-context",
+        "status": "PASS",
+        "request_count": 3,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 36,
+            "prompt_tokens": 192
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 67,
+            "prompt_tokens": 235
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 62,
+            "prompt_tokens": 278
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1845,
+            "provider": "commandcode",
+            "ttft_ms": 1690
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1239,
+            "provider": "deepseek",
+            "ttft_ms": 962
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1429,
+            "provider": "commandcode",
+            "ttft_ms": 1084
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "selection_confirmed": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              3
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 2
+          }
+        ],
+        "report_sha256": "088375b0c6db43ba7f67c9edd05b49b88d5ff5695d927c5040e6c3c4ab4bb790"
+      },
+      {
+        "run_id": "e8f4f71b-ebf7-4f96-987c-3c0204903d58",
+        "provider_ids": [
+          "commandcode",
+          "deepseek"
+        ],
+        "case": "switch-stream",
+        "status": "PASS",
+        "request_count": 2,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 37,
+            "prompt_tokens": 193
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 76,
+            "prompt_tokens": 237
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1245,
+            "provider": "commandcode",
+            "ttft_ms": 1097
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1334,
+            "provider": "deepseek",
+            "ttft_ms": 1126
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "route_correct": true,
+          "selection_confirmed": true,
+          "session_stable": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          }
+        ],
+        "report_sha256": "6c3f3ae0b8d11893a0854b58762e55ba0ed6cb8b9ec68032305e9f1963533ca5"
+      },
+      {
+        "run_id": "e3d98179-47ac-4898-b860-48e7f09738c3",
+        "provider_ids": [
+          "commandcode",
+          "deepseek"
+        ],
+        "case": "switch-tools",
+        "status": "PASS",
+        "request_count": 3,
+        "usage": [
+          {
+            "cached_tokens": 0,
+            "output_tokens": 93,
+            "prompt_tokens": 850
+          },
+          {
+            "cached_tokens": 768,
+            "output_tokens": 21,
+            "prompt_tokens": 1046
+          },
+          {
+            "cached_tokens": 0,
+            "output_tokens": 21,
+            "prompt_tokens": 1090
+          }
+        ],
+        "cache_observations": [
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 1735,
+            "provider": "commandcode",
+            "ttft_ms": 1406
+          },
+          {
+            "cache": "observed_hit",
+            "cached_tokens": 768,
+            "duration_ms": 1449,
+            "provider": "commandcode",
+            "ttft_ms": 1398
+          },
+          {
+            "cache": "observed_miss",
+            "cached_tokens": 0,
+            "duration_ms": 902,
+            "provider": "deepseek",
+            "ttft_ms": 849
+          }
+        ],
+        "assertions": {
+          "all_stages_passed": true,
+          "budget_respected": true,
+          "cleanup_success": true,
+          "cli_no_errors": true,
+          "cli_success": true,
+          "core_complete": true,
+          "gateway_success": true,
+          "history_carried": true,
+          "marker_observed": true,
+          "no_execution_failure": true,
+          "old_turn_retained": true,
+          "read_tool_observed": true,
+          "route_correct": true,
+          "selection_confirmed": true,
+          "session_stable": true,
+          "tool_followup_observed": true
+        },
+        "cleanup": {
+          "failure_codes": [],
+          "ok": true,
+          "owned_processes_reaped": true,
+          "private_fixture_removed": true
+        },
+        "cli_exit_codes": [
+          0,
+          0
+        ],
+        "stage_results": [
+          true,
+          true
+        ],
+        "stage_observations": [
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              1,
+              2
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 0
+          },
+          {
+            "capture_truncated": false,
+            "cli_assembled_marker": true,
+            "cli_chars": 35,
+            "cli_individual_marker": true,
+            "cli_messages": 1,
+            "cli_text_parts": 1,
+            "exit_code": 0,
+            "length_difference": 0,
+            "mismatch_positions": [],
+            "request_indices": [
+              3
+            ],
+            "router_chars": 35,
+            "router_cli_equal": true,
+            "router_marker": true,
+            "stage": 1
+          }
+        ],
+        "report_sha256": "85e9cda54add2e47d7167efc7e0517354e87e106c6fff5160aec8090f2a07ac1"
+      }
+    ]
+  },
+  "diagnostic_retention_cleanup": {
+    "preview": false,
+    "selected_count": 0,
+    "removed_count": 0,
+    "selected_bytes": 0,
+    "remaining_bytes": 0,
+    "skipped_count": 0,
+    "run_ids": []
+  },
+  "batch_record_sha256": "a0aca6f77142e9577bf336305e119e14e1c696dec89d3aa4c458df348133e5c7",
+  "limitations": [
+    "covers the approved CommandCode/DeepSeek switching pair; Go switching pairs not run",
+    "does not establish the cause of the earlier Go continuation failure",
+    "Windows native testing deferred",
+    "all previous reports preserved; no retry or fallback"
+  ]
+}

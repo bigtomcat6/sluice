@@ -1,0 +1,33 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+  A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000010; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A00000000000000000000002; productRefGroup = A00000000000000000000003; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000004); attributes = {BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 2710;}; };
+  A00000000000000000000002 = {isa = PBXGroup; children = (A00000000000000000000005, A00000000000000000000003); sourceTree = "<group>";};
+  A00000000000000000000003 = {isa = PBXGroup; children = (A00000000000000000000006); name = Products; sourceTree = "<group>";};
+  A00000000000000000000004 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000011; buildPhases = (A00000000000000000000007); buildRules = (); dependencies = (); name = Sluice; productName = Sluice; productReference = A00000000000000000000006; productType = "com.apple.product-type.application";};
+  A00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>";};
+  A00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Sluice.app; sourceTree = BUILT_PRODUCTS_DIR;};
+  A00000000000000000000007 = {
+   isa = PBXShellScriptBuildPhase;
+   buildActionMask = 2147483647;
+   files = ();
+   inputPaths = ("$(SRCROOT)/../../../scripts/release/build_macos.py", "$(SRCROOT)/../../../scripts/release/toolchains.json", "$(SRCROOT)/../src-tauri/tauri.conf.json", "$(SRCROOT)/../src-tauri/Cargo.lock", "$(SRCROOT)/../bun.lock", "$(SRCROOT)/../../../go.sum");
+   outputPaths = ("$(DERIVED_FILE_DIR)/release/App-Info.plist", "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)", "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/sluice", "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/release-build.json");
+   alwaysOutOfDate = 1;
+   name = "Build real Tauri GUI and bundled Core";
+   runOnlyForDeploymentPostprocessing = 0;
+   shellPath = /bin/bash;
+   shellScript = "set -euo pipefail\ncd \"$SRCROOT/../../..\"\ncommit=\"${RELEASE_COMMIT:-${CI_COMMIT:-}}\"\nif [ -z \"$commit\" ]; then commit=$(git rev-parse HEAD); fi\nversion=\"$(python3 -m scripts.release.contract \"$commit\")\"\nnumber=\"${RELEASE_BUILD_NUMBER:-${CI_BUILD_NUMBER:-1}}\"\npython3 -m scripts.release.build_macos --repo \"$PWD\" --version \"$version\" --commit \"$commit\" --output \"$DERIVED_FILE_DIR/release\" --build-number \"$number\"\nfor directory in MacOS Resources Frameworks; do\n if [ -d \"$DERIVED_FILE_DIR/release/Sluice.app/Contents/$directory\" ]; then\n  /usr/bin/ditto \"$DERIVED_FILE_DIR/release/Sluice.app/Contents/$directory\" \"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/$directory\"\n fi\ndone\n";
+  };
+  A00000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012, A00000000000000000000013); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+  A00000000000000000000011 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000014, A00000000000000000000015); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+  A00000000000000000000012 = {isa = XCBuildConfiguration; buildSettings = {}; name = Debug;};
+  A00000000000000000000013 = {isa = XCBuildConfiguration; buildSettings = {}; name = Release;};
+  A00000000000000000000014 = {isa = XCBuildConfiguration; baseConfigurationReference = A00000000000000000000005; buildSettings = {}; name = Debug;};
+  A00000000000000000000015 = {isa = XCBuildConfiguration; baseConfigurationReference = A00000000000000000000005; buildSettings = {}; name = Release;};
+ };
+ rootObject = A00000000000000000000001;
+}

@@ -1,0 +1,7 @@
+# vercel-jev — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common constraints](INDEX.md); P595–598, M decide.go/decide_wire.go (links in [typesafe](typesafe.md)); MIT, copied notices none.
+- Exact current candidate POST `https://ai-gateway.vercel.sh/typesafe/v1/systemone`, JSON model/state/questions unchanged (ViaVercel). Legacy ViaVercelEval uses `/evaluation-model`, removes model from body, converts noul to boolean, and maps usage inputTokens/outputTokens; **these are not one interchangeable codec**. Header naming for legacy model/auth requires remaining source trace.
+- Golden proposed System One choice as typesafe with source `Provider.Jev()` literal **`typesafe-ai/jev`** (decide.go 275–286), not `jev-latest`. Choice result only maps to admitted candidate, effort only its saved allowed set. Follow-up gateway/decide.go postDecide trace shows p.Sign(Chat), hence H Bearer key for this key-mode source; legacy headers are ai-gateway-protocol-version=0.0.1, ai-gateway-auth-method=api-key, ai-model-id=<model>, ai-evaluation-model-specification-version=4. No query in current mode.
+- Missing P6.5: current/legacy mode selection, concrete model/auth header/effort score mapping/response error fixture/HTTP1. One call, no retry, same 32/8/32KiB/64KiB/8KiB/5s limits/consent; no streaming/tools or portable conversation state in planned decision operation.
+- Official pointer `https://vercel.com/ai-gateway/models/jev` and public issue checks NOT_RUN. Discovery/usage/quota/pricing unverified; legacy adapter not implicitly approved.

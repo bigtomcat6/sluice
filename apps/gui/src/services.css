@@ -1,0 +1,107 @@
+/* Providers and target groups share one list and inspector vocabulary. */
+.ai-services { min-width: 0; }
+.service-page-heading { margin-bottom: 18px; }
+/* The three views are one choice, shown as a segmented control rather than
+   underlined tabs. The counts stay readable beside the chosen label. */
+.service-tabs { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; max-width: 100%; margin-bottom: 18px; padding: 3px; border: 0; border-radius: 8px; background: var(--seg-track); }
+.service-tabs > button { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--control-text); font-size: 12px; font-weight: 500; line-height: 1.5; }
+.service-tabs > button:hover:not(:disabled):not([aria-selected=true]) { background: transparent; color: var(--ink); }
+.service-tabs > button[aria-selected=true] { background-color: var(--seg-thumb); color: var(--ink); box-shadow: var(--seg-edge); }
+.service-tabs > button > span { color: var(--muted-text); font-size: 11px; font-variant-numeric: tabular-nums; }
+.service-tabs > button:focus-visible { outline-offset: 1px; }
+.service-tabs > button:disabled { opacity: .55; cursor: default; }
+.service-search { display: block; margin: 0; min-width: 0; }
+.service-search input { width: 100%; min-height: 30px; padding: 4px 10px; border-radius: 6px; background: var(--panel); font-size: 13px; }
+.service-list-empty { padding: 12px; margin: 0; font-size: 12px; color: var(--muted-text); }
+/* Still the frame of the pre-connect provider detail fallback. */
+.service-inspector { padding: 24px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); overflow-wrap: anywhere; }
+/* Dialog sections: a rule above each block, and a heading that can share its row. */
+.service-section { padding: 20px 0; border-top: 1px solid var(--border); }
+.service-section-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px 16px; margin-bottom: 13px; }
+.service-section-heading h3 { margin: 0; font-size: 13px; font-weight: 500; }
+.service-object-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.service-facts { display: grid; grid-template-columns: minmax(86px, auto) minmax(0, 1fr); gap: 11px 18px; margin: 0; font-size: 12px; }
+.service-facts dt { color: var(--muted-text); }
+.service-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.service-endpoint { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
+.service-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media(max-width:960px) { .service-inspector { padding: 20px; } }
+@media(max-width:480px) { .service-facts { grid-template-columns: minmax(0, 1fr); gap: 4px; } .service-facts dd { margin-bottom: 8px; } }
+@media(pointer:coarse) { .service-search input { font-size: 16px; } .service-tabs > button { min-height: 44px; } }
+
+/* Provider directory: a quiet single list; details use the native modal layer. */
+/* One toolbar row: search, arrangement, then the two creation actions. */
+.service-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 14px; }
+.provider-search { flex: 0 1 240px; width: 240px; max-width: 100%; margin: 0; }
+.provider-arrange { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.provider-group-toggle { flex: none; padding: 4px 10px; font-size: 12px; line-height: 1.5; }
+.provider-group-toggle[aria-pressed=true] { border-color: var(--control-text); background-color: var(--subtle); color: var(--ink); }
+.service-toolbar-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.provider-list-refresh { display: inline-flex; align-items: center; gap: 5px; }
+.provider-group { min-width: 0; }
+.provider-simple-list { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow: hidden; }
+/* Rows are teleported into slots that follow the visual order, so separators
+   mark the first row of the list and the first row under a group heading. */
+.provider-simple-entry { border-top: 1px solid var(--border); }
+.provider-group > .provider-row-slot:first-child > .provider-simple-entry,
+.provider-group-heading + .provider-row-slot > .provider-simple-entry,
+.provider-flat-rows > .provider-row-slot:first-child > .provider-simple-entry,
+.provider-simple-list > .provider-group:first-child > .provider-group-heading { border-top: 0; }
+.provider-group-heading { display: flex; align-items: center; min-height: 28px; padding: 6px 18px; border-top: 1px solid var(--border); background: var(--surface); color: var(--muted-text); font-size: 11px; font-weight: 500; letter-spacing: .01em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.provider-group-heading[data-drag-id][tabindex] { cursor: grab; }
+.provider-group-heading[data-drag-id][tabindex]:active { cursor: grabbing; }
+.provider-group-heading:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -3px; }
+.provider-simple-row { display: grid; grid-template-columns: 24px minmax(160px, 1fr) 280px 12px; align-items: center; gap: 16px; width: 100%; padding: 14px 18px; border: 0; border-radius: 0; background: transparent; text-align: left; }
+.provider-simple-row:hover { background: var(--subtle); }
+.provider-simple-row:focus-visible { outline-offset: -3px; }
+.provider-simple-row .brand-logo, .provider-simple-logo { width: 24px; height: 24px; }
+.provider-simple-logo { display: grid; place-items: center; flex: none; color: var(--muted-text); }
+.provider-simple-row:hover .provider-simple-logo { color: var(--ink); }
+.provider-simple-copy { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; overflow-wrap: anywhere; }
+.provider-simple-copy b, .provider-simple-name { min-width: 0; font-size: 14px; font-weight: 500; }
+.provider-simple-copy small, .provider-simple-subtitle { flex: 1 0 100%; font-size: 12px; color: var(--muted-text); }
+.provider-simple-subtitle { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.provider-simple-copy .foundation-status-tag { flex: none; }
+.provider-open-mark, .provider-simple-arrow { font-size: 14px; color: var(--border-strong); text-align: right; }
+.provider-simple-row:hover .provider-open-mark, .provider-simple-row:hover .provider-simple-arrow { color: var(--muted-text); }
+/* Group and schedule rows reuse the provider list row with one quiet usage
+   figure where the provider quota summary sits, and no drag or selection fill:
+   opening the detail dialog is the only action. */
+.provider-simple-row.policy-library-row { grid-template-columns: 24px minmax(0, 1fr) auto 12px; }
+.provider-simple-list > .provider-simple-row + .provider-simple-row { border-top: 1px solid var(--border); }
+.policy-library-usage { color: var(--ink); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.policy-library-usage[data-unused] { color: var(--muted-text); }
+.policy-library-notice { margin: 0 0 14px; color: var(--muted-text); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.policy-library-empty { display: grid; justify-items: start; gap: 8px; padding: 24px 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.policy-library-empty h2 { margin: 0; color: var(--ink); font-size: 16px; font-weight: 500; }
+.policy-library-empty p { margin: 0; color: var(--muted-text); font-size: 12px; line-height: 1.6; }
+.policy-library-empty .primary-action { margin-top: 4px; }
+/* The detail dialog's fixed footer holds the muted note and the draft panel on
+   one row; each tab's own scoped rules decide how its PolicyActions sits there. */
+.policy-dialog-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; width: 100%; }
+/* Validation messages can outgrow a short window's dialog. Cap and scroll only
+   the list, so the editor above and the apply controls beside it stay reachable;
+   the list is focusable so its overflow is reachable from the keyboard. */
+.policy-dialog-actions .policy-issues { max-height: min(180px, 30dvh); overflow-y: auto; overscroll-behavior: contain; }
+.policy-dialog-actions .policy-issues:focus-visible { outline-offset: 1px; }
+/* Each window is a name/value line above a thin remaining bar. The DOM order
+   stays label, meter, value; grid areas put the bar on its own line. */
+.provider-quota-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px 12px; align-items: start; min-width: 0; }
+.provider-quota-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label left" "meter meter"; align-items: baseline; gap: 3px 8px; min-width: 0; }
+.provider-quota-label { grid-area: label; min-width: 0; font-size: 11px; color: var(--muted-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.provider-quota-left { grid-area: left; white-space: nowrap; color: var(--ink); font-size: 12px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+.provider-quota-bar meter { grid-area: meter; display: block; appearance: none; width: 100%; min-width: 0; height: 4px; border: 0; border-radius: 2px; background: var(--seg-track); accent-color: var(--accent-ink); }
+.provider-quota-bar meter::-webkit-meter-bar { border: 0; border-radius: 2px; background: var(--seg-track); box-shadow: none; height: 4px; }
+.provider-quota-bar meter::-webkit-meter-optimum-value { border-radius: 2px; background: var(--accent-ink); }
+.provider-quota-unknown { grid-area: meter; display: block; width: 100%; min-width: 0; height: 4px; border-radius: 2px; background: var(--seg-track); }
+.provider-quota-bar.provider-quota-empty .provider-quota-left { color: var(--danger); }
+/* A used-up window keeps only a light red track; no fill is drawn on it. */
+.provider-quota-bar.provider-quota-empty meter, .provider-quota-bar.provider-quota-empty .provider-quota-unknown { background: var(--danger-surface); accent-color: var(--danger-surface); }
+.provider-quota-bar.provider-quota-empty meter::-webkit-meter-bar { background: var(--danger-surface); }
+.provider-quota-bar.provider-quota-empty meter::-webkit-meter-optimum-value { background: transparent; }
+.provider-quota-bar.provider-quota-empty meter::-moz-meter-bar { background: transparent; }
+.provider-quota-balance, .provider-quota-summary-note { grid-column: 1 / -1; color: var(--muted-text); font-size: 11px; text-align: left; overflow-wrap: anywhere; }
+:root[data-density=compact] .provider-simple-row { padding-top: 10px; padding-bottom: 10px; }
+@media(max-width:760px) { .provider-simple-row { grid-template-columns: 24px minmax(0, 1fr) 12px; gap: 12px; padding: 14px 16px; } .provider-simple-row .provider-quota-summary { grid-column: 2; grid-row: 2; } .provider-simple-row .provider-open-mark, .provider-simple-row .provider-simple-arrow { grid-column: 3; grid-row: 1; } .provider-no-quota { display: none; } .provider-simple-row.policy-library-row .policy-library-usage { grid-column: 2; grid-row: 2; justify-self: start; } .provider-group-heading { padding-left: 16px; padding-right: 16px; } .service-toolbar .provider-search { flex-basis: 100%; width: 100%; } }
+@media(max-width:480px) { .provider-simple-row { gap: 8px; padding: 12px; } .provider-group-heading { padding-left: 12px; padding-right: 12px; } .service-toolbar-actions { width: 100%; } .policy-library-empty { padding: 18px 14px; } }
+@media(pointer:coarse) { .service-search input, .service-toolbar-actions button, .provider-group-toggle, .provider-arrange .foundation-segment, .provider-group-heading, .provider-simple-row.policy-library-row { min-height: 44px; } }

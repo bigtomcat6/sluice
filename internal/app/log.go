@@ -1,0 +1,136 @@
+package app
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"sluice/internal/gateway"
+	"sluice/internal/session"
+	"sluice/internal/store"
+)
+
+func newRequestLogger(stderr io.Writer) *slog.Logger {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			a.Key = "ts"
+		}
+		return a
+	}}))
+}
+
+type requestLogKey struct{}
+type requestFacts struct {
+	reasoningCarry                                                                    string
+	requestID, endpoint, session, turn, provider, model, decision, generation, status string
+	queueWait                                                                         int64
+	capacityWait                                                                      int64
+	chatShape                                                                         *gateway.ChatShapeDiagnostic
+	chatToolFrameOrder                                                                *gateway.ChatToolFrameOrderDiagnostic
+	inputTransformations                                                              []string
+	thinkingVerification                                                              string
+	elapsedDurationFallback                                                           bool
+	upstreamStatus, errorCode, duration, ttft, prompt, cached, output                 any
+}
+
+func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) (context.Context, *requestFacts, func()) {
+	if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
+		if facts.endpoint == "" {
+			facts.endpoint = endpoint
+		}
+		return ctx, facts, func() {}
+	}
+	facts := &requestFacts{endpoint: endpoint, status: "failed"}
+	started := time.Now()
+	return context.WithValue(ctx, requestLogKey{}, facts), facts, func() {
+		if logger == nil {
+			return
+		}
+		if facts.duration == nil && (facts.requestID == "" || facts.elapsedDurationFallback) {
+			facts.duration = time.Since(started).Milliseconds()
+		}
+		args := []any{"request_id", facts.requestID, "endpoint", facts.endpoint, "session", facts.session, "turn", facts.turn, "provider", facts.provider, "upstream_model", facts.model, "decision", facts.decision, "selection_generation", facts.generation, "status", facts.status, "upstream_status", facts.upstreamStatus, "error_code", facts.errorCode, "duration_ms", facts.duration, "queue_wait_ms", facts.queueWait, "capacity_wait_ms", facts.capacityWait, "ttft_ms", facts.ttft, "prompt_tokens", facts.prompt, "cached_tokens", facts.cached, "output_tokens", facts.output}
+		if shape := facts.chatShape; shape != nil {
+			// Only finite structural facts are logged. Reason/field/stage are
+			// fixed enum values; indices and booleans are safe numbers/state.
+			args = append(args, "chat_shape_reason", shape.Reason, "chat_shape_stage", shape.Stage, "chat_shape_committed", shape.Committed, "chat_shape_choice_index", shape.ChoiceIndex, "chat_shape_tool_index", shape.ToolIndex, "chat_shape_field", shape.Field, "chat_shape_field_present", shape.FieldPresent, "chat_shape_field_null", shape.FieldNull)
+		}
+		if order := facts.chatToolFrameOrder; order != nil {
+			args = appendChatToolFrameOrder(args, "chat_tool_frame_order_ingress_", order.Ingress)
+			args = appendChatToolFrameOrder(args, "chat_tool_frame_order_egress_", order.Egress)
+		}
+		if len(facts.inputTransformations) > 0 {
+			// Only the finite reason vocabulary is logged; transformation ids
+			// and any other upstream members are never retained or emitted.
+			args = append(args, "input_transformations", facts.inputTransformations)
+		}
+		if facts.thinkingVerification != "" {
+			args = append(args, "thinking_verification", facts.thinkingVerification)
+		}
+		if facts.reasoningCarry != "" {
+			args = append(args, "reasoning_carry", facts.reasoningCarry)
+		}
+		logger.Info("request", args...)
+	}
+}
+
+func appendChatToolFrameOrder(args []any, prefix string, side gateway.ChatToolFrameOrderSide) []any {
+	return append(args, prefix+"anomaly", side.Anomaly, prefix+"complete", side.Complete,
+		prefix+"choice_index", side.ChoiceIndex, prefix+"finish_frame", side.FinishFrame, prefix+"late_frame", side.LateFrame,
+		prefix+"field", side.Field, prefix+"finish_reason", side.FinishReason)
+}
+
+func (f *requestFacts) selectRequest(s *session.RequestSelection) {
+	f.requestID = s.RequestID
+	f.endpoint = s.Route.EndpointID
+	f.session = shortSession(s.SessionHMAC)
+	f.turn = s.TurnKind
+	f.provider = s.Route.ProviderID
+	f.model = s.Route.UpstreamModel
+	f.decision = s.Decision
+	f.generation = strconv.FormatInt(s.Current.Generation, 10)
+}
+func shortSession(hash string) string {
+	if len(hash) != 64 {
+		return ""
+	}
+	return hash[:12]
+}
+func nullableLogInt(v *int64) any {
+	if v == nil || *v > jsMaxSafeInteger || *v < 0 {
+		return nil
+	}
+	return *v
+}
+func (f *requestFacts) complete(c store.Completion) {
+	f.status = c.Status
+	f.upstreamStatus = nullableLogInt(c.UpstreamStatus)
+	f.duration = nullableLogInt(c.DurationMS)
+	f.ttft = nullableLogInt(c.TTFTMS)
+	f.prompt = nullableLogInt(c.Usage.PromptTokens)
+	f.cached = nullableLogInt(c.Usage.CachedTokens)
+	f.output = nullableLogInt(c.Usage.OutputTokens)
+	if c.ErrorCode != nil {
+		f.errorCode = *c.ErrorCode
+	}
+}
+
+// Unwrap preserves ResponseController flushing/deadline support for the relay.
+type requestLogWriter struct {
+	http.ResponseWriter
+	facts *requestFacts
+}
+
+func (w *requestLogWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *requestLogWriter) WriteHeader(status int) {
+	if status >= 400 && w.facts.errorCode == nil {
+		w.facts.errorCode = "inbound_rejected"
+	}
+	w.ResponseWriter.WriteHeader(status)
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "kind": "opencode-ai-provider-companion",
+  "host": {
+    "opencode": "2.4.2",
+    "external": [
+      "effect",
+      "effect/*"
+    ],
+    "effect": "4.1.0",
+    "exposed_module_surface": [
+      "effect",
+      "effect/*",
+      "@opencode/plugin"
+    ]
+  },
+  "exports": [
+    "Auth",
+    "Endpoint",
+    "LanguageModel",
+    "OpenAIResponses",
+    "Route"
+  ],
+  "sources": {
+    "@opencode/ai": {
+      "version": "2.4.2",
+      "tarball": "https://registry.npmjs.org/@opencode/ai/-/ai-2.4.2.tgz",
+      "integrity": "sha512-p3tOtq8jewfxMesBDo2ZSsc77ZqoB5qbTZcuUrNcner4KHoex4iwhsNTw0CWkUhxkBwWH7xJjkv3+eXXzxf4+w==",
+      "sha256": "08969bad251569ce55c81dcfecfbb3375510a0520b1704c38ca2589f63a2b5de",
+      "license": "MIT"
+    },
+    "@opencode/schema": {
+      "version": "2.4.2",
+      "tarball": "https://registry.npmjs.org/@opencode/schema/-/schema-2.4.2.tgz",
+      "integrity": "sha512-/qAbNPjIO4uOvaBB9UcxUZUGXtdp8OeR65gUi8HrVrxSJMxocMg7Yky7U2iiZzGiE9mE4NsQQK9F8cN/2vjkoA==",
+      "sha256": "3a9146fdd465d0469601a3a7668387d01d94b9c3a75527de263a5628bd5278bf",
+      "license": "MIT"
+    }
+  },
+  "companion": {
+    "file": "managed-provider-ai.mjs",
+    "sha256": "b2371efe34e1af83b2aff93beaa5adee2a267e4703c6d64708faa2ed5cebcc60",
+    "bytes": 254128
+  },
+  "license_file": {
+    "file": "managed-provider-ai.LICENSE.txt",
+    "sha256": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b"
+  },
+  "generator": {
+    "bun": "1.4.2",
+    "command": "bun scripts/build-managed-provider-ai.mjs"
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "scope": "diagnostic-and-retention-enhancement",
+  "base_commit": "5be0142",
+  "worktree_branch": "feature/manual-opencode-tests",
+  "worktree_changes_committed": false,
+  "workflow_sha256": "1ce00129c395a7b18a2727d50853e39bcfffdedfe064eecc56ddbab7232a0a93",
+  "real_provider_calls": 0,
+  "python_unit_tests": {
+    "passed": 61,
+    "command": "python3 -m unittest discover -s scripts/live_opencode/tests -p 'test_*.py'"
+  },
+  "native_synthetic": {
+    "command": "python3 -m scripts.live_opencode.tests.synthetic_cli --package ../dist/current --opencode /opt/homebrew/bin/opencode",
+    "normal_scenarios_passed": 17,
+    "expected_failure_capture_passed": 1,
+    "opencode_version": "1.18.35",
+    "core_package_version": "0.1.0-hot-switch-dev-3fa18f82740a",
+    "upstreams": "loopback-synthetic-only",
+    "cleanup_success": true,
+    "structured_log_sha256": "fe95bd5bd4176dd5c377005f8c789f21c25dca818266bf72f819e2d3d7407ab5"
+  },
+  "retention": {
+    "days": 7,
+    "diagnostic_total_bytes": 52428800,
+    "failure_artifact_max_bytes": 65536,
+    "stale_temporary_file_hours": 24,
+    "preview_default": true,
+    "preserved": [
+      "plan.json",
+      "consumed",
+      "authorization receipts",
+      "report.json",
+      "report.md",
+      "index.json"
+    ]
+  },
+  "review": {
+    "scope": "uncommitted enhancement only",
+    "important_findings": 2,
+    "fixed": [
+      "exclude incomplete text snapshots",
+      "preserve known exit codes after collection errors"
+    ],
+    "regression_tests_passed": true
+  },
+  "checks": [
+    "compileall",
+    "git diff --check",
+    "cleanup preview leaves original results untouched"
+  ],
+  "limitations": [
+    "offline synthetic qualification is not real-provider acceptance",
+    "original Go continuation root cause remains unknown",
+    "old workflow prerequisite PASS does not qualify the changed workflow",
+    "structured reports are retained without automatic age pruning"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@ff-labs/fff-bun",
+  "version": "0.10.5-managed-acceptance-leaf-shim",
+  "type": "module",
+  "main": "index.js",
+  "exports": "./index.js"
+}

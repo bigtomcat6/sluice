@@ -1,0 +1,5 @@
+{
+  "opencode-go":{"id":"opencode-go","key_env":"OPENCODE","base_url":"https://opencode.ai/zen/go/v1","model":"deepseek-v4.1-flash","context_limit":1000000,"output_limit":384000,"effort":"low","session_header":"x-opencode-session","sources":["https://docs.opencode.ai/docs/go/"]},
+  "commandcode":{"id":"commandcode","key_env":"COMMANDCODE","base_url":"https://api.commandcode.ai/provider/v1","model":"deepseek/deepseek-v4.1-flash","context_limit":1000000,"output_limit":393216,"effort":"low","session_header":null,"sources":["https://commandcode.ai/docs/reference/cli/models"]},
+  "deepseek":{"id":"deepseek","key_env":"DEEPSEEK","base_url":"https://api.deepseek.com","model":"deepseek-flash","context_limit":1048576,"output_limit":393216,"effort":"low","session_header":null,"sources":["https://api-docs.deepseek.com/api/list-models/"]}
+}

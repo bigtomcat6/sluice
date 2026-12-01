@@ -1,0 +1,21 @@
+{
+  "name": "sluice",
+  "private": true,
+  "version": "0.0.0-m0",
+  "description": "M0 packaging probe for the Sluice TUI (not a product build)",
+  "type": "module",
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "probe:build": "bun build --compile scripts/probe-tui.tsx --outfile dist/probe-tui",
+    "probe:run": "bun run scripts/probe-tui.tsx"
+  },
+  "dependencies": {
+    "@opentui/core": "0.5.11",
+    "@opentui/solid": "0.5.11",
+    "solid-js": "1.9.15"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14",
+    "typescript": "5.9.2"
+  }
+}

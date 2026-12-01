@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-core-integrate"
+description = "Enables the core_integrate command without any pre-configured scope."
+commands.allow = ["core_integrate"]
+
+[[permission]]
+identifier = "deny-core-integrate"
+description = "Denies the core_integrate command without any pre-configured scope."
+commands.deny = ["core_integrate"]

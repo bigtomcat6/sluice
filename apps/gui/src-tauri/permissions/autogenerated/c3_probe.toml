@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-c3-probe"
+description = "Enables the c3_probe command without any pre-configured scope."
+commands.allow = ["c3_probe"]
+
+[[permission]]
+identifier = "deny-c3-probe"
+description = "Denies the c3_probe command without any pre-configured scope."
+commands.deny = ["c3_probe"]

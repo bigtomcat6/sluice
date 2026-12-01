@@ -1,0 +1,10 @@
+# devin — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common constraints/license](INDEX.md).
+Inspected [C packages/devin/index.mjs](https://github.com/magpie-community/plugins/blob/39de03001d399ed878bf074d67f4bcb581e56624/packages/devin/index.mjs) 1–47,1453–1490,1727–1755 and protocol symbols. Root MIT/manifest inspected, copied code/fixtures/notices none; full file provenance audit not complete.
+
+- Auth PKCE browser `https://app.devin.ai/auth/cli/continue`, loopback 127.0.0.1; exchange on `https://server.codeium.com/exa.seat_management_pb.SeatManagementService/ExchangeDevinCLIPKCECode`. Exact protobuf exchange fields/callback state/expiry/refresh and independent third-party permission need research. No CLI execution.
+- Data POST same origin `/exa.api_server_pb.ApiServerService/GetChatMessage`; `Content-Type: application/connect+proto`, `Connect-Protocol-Version:1`, **Authorization: Basic <session-key>** as literal source, not standard user:password assumption; framed protobuf, gzip flagged by envelope with Connect-Content-Encoding=gzip. Source compression threshold around 8KiB needs exact fixture.
+- Static model family `swe-2` maps effort high/medium/max to `swe-2-high`, `swe-2-medium`, `swe-2-max`. Golden family swe-2/medium→uid swe-2-medium; field numbers/UID nesting still require complete build/frames audit. Do not call `/devin/v1/chat/completions`: that SDK base is intercepted, never upstream.
+- Tools source maps call IDs into protobuf; response first EOF/error frame fails. Need full finish/tool/usage fields, metadata-only-empty failure and gzip truncation golden; source advertised limits 262000/128000 for SWE-2 are dated, not account proof. Full-history conversion state candidate, portable tool correlation not settled.
+- P6.6 missing exchange/build/frames complete schema, auth rights, HTTP1 evidence, no-retry boundary tests. Official/issue checks NOT_RUN; discovery/quota/pricing unverified. No CLI model-list fallback, token retry or arbitrary server origin.

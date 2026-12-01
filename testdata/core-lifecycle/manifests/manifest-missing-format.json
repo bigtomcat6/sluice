@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "build": {
+    "version": "0.1.0",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "os": "darwin",
+  "arch": "arm64",
+  "min_system": "26.0",
+  "manager_ipc": {"major": 1, "minor": 0},
+  "capabilities": ["activate", "idle_stop"],
+  "control_contract": {"snapshot": "snapshot-v3-configured-v1", "configuration": "configuration-v3-v1"},
+  "formats": {
+    "config_toml": "toml-v4",
+    "router_json": "router-json-v1",
+    "credentials": "accounts-v1+router-auth-v1",
+    "session_binding": "configured-session-bindings-v1"
+  },
+  "auto_eligible": true,
+  "pairing": {"source_build_id": "", "evidence": ""}
+}

@@ -1,0 +1,42 @@
+name: verify-pr
+
+# The pull_request entry for Sluice verification. Every pull request runs
+# the two checks in verify.yml from this same commit: opened, new commits,
+# reopened, and leaving draft all trigger it, and drafts are not filtered out.
+# There is no base-branch or same-repository filter. The checks therefore appear
+# on the pull request itself, where `gh pr checks` can watch them.
+#
+# GitHub runs a pull_request workflow from the pull request's test merge commit,
+# which combines the base and the head, not merely from the base branch, so the
+# checks cover the merged result. Fork pull requests also run from that merge
+# commit but receive the read-only token below and no repository secret; keep
+# GitHub workflow approval enabled for all external contributors. Review the
+# current head (including workflow changes) before adding the `queue` label to
+# an external pull request, because queueing may merge it into main.
+#
+# Mergify normally checks a queued pull request in place by merging current main
+# into its branch, which triggers `synchronize` and this workflow again. A newer
+# run for the same pull request cancels the older one.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request supersedes the older run, whether it is
+# a contributor's push or Mergify updating the branch in place. Cancel the stale
+# run so it does not hold a hosted runner.
+concurrency:
+  group: verify-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify
+    uses: ./.github/workflows/verify.yml

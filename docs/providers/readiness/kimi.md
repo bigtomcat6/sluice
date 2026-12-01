@@ -1,0 +1,6 @@
+# kimi — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED/O; live NOT_RUN. [Rules/license](INDEX.md); read [M site/partners.js](https://github.com/yetone/magpie/blob/fbeed7e7f73d580f650a42c372ba3607e6544a16/site/partners.js). MIT, copied notices none.
+- Snapshot explicitly declares technical bases: China `https://api.kimi.com/coding/v1` C1 and `/coding` A1; global `https://api.kimi.ai/coding/v1` and `/coding`; paygo CN `https://api.moonshot.cn/v1` and `/anthropic`; global `https://api.moonshot.ai/v1` and `/anthropic`. These are **source claims, not independently authorized origins**. Referral `aff=magpie` links never enter credential profiles.
+- Proposed technical golden only after consent: saved CN C1 POST `/coding/v1/chat/completions`, model `saved-id`, JSON/no query, auth mode still to verify independently. Snapshot catalog `kimi-code-plan-cn` not actual model list. No account sharing with any other Kimi ID.
+- P6.5 must obtain independent vendor API/auth/model/effort docs and explicit saved origin permission; then C1/A1 tools/usage/terminal/HTTP1 fixtures. Until then no credential dispatch. Full-history state only candidate; quota/promotion/price claims not eligibility, limits unknown. Official/issue checks NOT_RUN. No retry or sponsor-link redirect resolution.

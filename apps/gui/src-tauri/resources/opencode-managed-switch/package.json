@@ -1,0 +1,23 @@
+{
+  "name": "modelrouter-opencode-managed-switch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ModelRouter managed OpenCode provider, bridge and private provenance modules",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./managed-provider": "./managed-provider.mjs",
+    "./profiles": "./profiles.mjs",
+    "./portable": "./portable.mjs",
+    "./provenance": "./provenance.mjs",
+    "./plugin": "./plugin-core.mjs",
+    "./bridge": "./bridge.mjs",
+    "./observer": "./observer.mjs",
+    "./native-rpc": "./native-rpc.mjs"
+  },
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "test:bun": "bun test"
+  }
+}

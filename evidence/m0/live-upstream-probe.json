@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "probe": "live_upstream_wire",
+  "observed_on": "2026-09-21",
+  "evidence_level": "live",
+  "user_authorized_live": true,
+  "opencode_version": "1.18.31",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64"
+  },
+  "caps": {
+    "opencode_go_max_inference_requests": 10,
+    "openrouter_max_inference_requests": 10,
+    "openrouter_max_spend_usd": 0.5
+  },
+  "opencode_go": {
+    "status": "PASS",
+    "requests_attempted": 11,
+    "inference_requests": 8,
+    "rejected_requests": 3,
+    "endpoint_path": "/zen/go/v1/chat/completions",
+    "method": "POST",
+    "request_content_type": "application/json",
+    "stream_content_type": "text/event-stream",
+    "stream": true,
+    "session_header_names": [
+      "x-opencode-session"
+    ],
+    "usage_location": "final_content_chunk",
+    "finish_reason": "stop",
+    "reasoning_alias": "reasoning_content",
+    "provider_cost_field_present": true,
+    "error_envelope_id": "unknown_model_unauthorized",
+    "error_envelope_status": 401,
+    "error_envelope_content_type": "text/plain;charset=UTF-8",
+    "tool_roundtrip": {
+      "status": "PASS",
+      "call_name": "add",
+      "call_id_present": true,
+      "argument_fragment_count": 13,
+      "arguments_reassembled": true,
+      "first_finish_reason": "tool_calls",
+      "second_finish_reason": "stop",
+      "history_references_call_id": true,
+      "final_answer_contains_result": true,
+      "requests": 2
+    },
+    "cancellation": {
+      "status": "PASS",
+      "downstream_cancel_observed": true,
+      "request_context_cancelled": true,
+      "upstream_body_closed": true,
+      "retry_count": 0,
+      "dispatch_count": 1,
+      "first_event_received": true,
+      "subsequent_request_succeeded": true,
+      "requests": 1
+    }
+  },
+  "openrouter": {
+    "status": "NOT_RUN",
+    "reason_id": "no_safe_runtime_credential",
+    "credential_source_id": "none_discovered",
+    "requests_attempted": 0,
+    "spend_usd": 0
+  },
+  "reasoning_details": {
+    "status": "NOT_RUN",
+    "provider": "openrouter",
+    "reason_id": "openrouter_blocked_no_safe_credential",
+    "probes": 0,
+    "preservation_invariant": "PASS"
+  },
+  "sanitization": {
+    "version": 1,
+    "rules": [
+      "header_names_only",
+      "structural_body_counts",
+      "no_input_text",
+      "no_session_values",
+      "no_credentials",
+      "no_tool_arguments"
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+# Do not inherit the repository's OpenTUI/Solid preload.
+preload = []
+
+[test]
+preload = []

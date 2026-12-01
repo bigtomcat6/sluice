@@ -1,0 +1,50 @@
+{
+  "model": "plan",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Review the synthetic file."
+        }
+      ]
+    }
+  ],
+  "instructions": "You are an AI agent running in OpenCode. Synthetic fixture only.",
+  "stream": true,
+  "max_output_tokens": 32000,
+  "store": false,
+  "tools": [
+    {
+      "type": "function",
+      "name": "read_file",
+      "description": "Read a file",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "list_dir",
+      "description": "List a directory",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  ],
+  "tool_choice": "auto"
+}

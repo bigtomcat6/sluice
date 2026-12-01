@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-accounts-identify"
+description = "Enables the managed_accounts_identify command without any pre-configured scope."
+commands.allow = ["managed_accounts_identify"]
+
+[[permission]]
+identifier = "deny-managed-accounts-identify"
+description = "Denies the managed_accounts_identify command without any pre-configured scope."
+commands.deny = ["managed_accounts_identify"]

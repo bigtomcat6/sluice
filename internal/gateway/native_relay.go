@@ -1,0 +1,310 @@
+package gateway
+
+import (
+	"encoding/json"
+	"io"
+	"strings"
+
+	"sluice/internal/protocol"
+	"sluice/internal/upstream"
+)
+
+// nativeNonStream relays one complete native response through the audited
+// codecs: native shape validation, raw model/usage observation, event-based
+// restoration, client encoding, then the ordinary single commit/write. It never
+// passes the upstream bytes through by protocol identity.
+// The answer classification is read from the decoded upstream events before
+// conversion. Native relays always set Usage; a non-stream response is
+// delivered whole and never produces a first-text instant or window.
+func (r *relayRun) nativeNonStream() (RelayResult, error) {
+	body := io.Reader(&reportingReader{r: r.resp.Body, onRead: r.onUpstreamBytes})
+	data, err := io.ReadAll(io.LimitReader(body, MaxNonStreamResponseBytes+1))
+	if err != nil || r.ctx.Err() != nil || r.idleFired.Load() || r.totalFired.Load() {
+		return r.readFailure(err)
+	}
+	if int64(len(data)) > MaxNonStreamResponseBytes {
+		return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
+	}
+
+	decoded, _, decodeErr := protocol.DecodeResponse(r.upstreamID, data, protocol.ResponseOptions{Strict: true})
+	if decodeErr != nil {
+		// A native error envelope is finite health evidence, but the actual
+		// HTTP status remains the one the upstream returned. Only a validated
+		// finite envelope sets the continuation fact; malformed, truncated,
+		// unknown or over-bound bodies keep a zero Failure.
+		r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
+		if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
+			r.reportUpstreamFailure(message)
+		}
+		if r.res.Failure.Class != upstream.FailureNone {
+			r.res.declaredUpstreamFailure = true
+		}
+		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported native representation")
+	}
+	// Observation happens on the shape-validated native bytes, before any
+	// conversion or local identifier generation. Missing/invalid usage never
+	// fails an otherwise valid body.
+	r.observeResponseModel(data)
+	r.observeNativeUsage(data)
+	r.observeNativeFinish(decoded.Finish)
+	r.res.InputTransformations = decoded.InputTransformations
+	if r.replayedCarry && len(decoded.InputTransformations) != 0 {
+		return r.failResponseLocally(CodeCarryRejected, carryRejectDetail)
+	}
+	semantic := nativeResponseSemantic(decoded)
+	if r.carry != nil {
+		r.observeNativeThinking(decoded)
+		decoded, err = r.carry.parts(decoded)
+		if err != nil {
+			return r.failResponseLocally(CodeCarryUnavailable, carryWriteDetail)
+		}
+	}
+
+	restored, restoredCounts, restoreErr := r.restoreNativeResponse(decoded)
+	if restoreErr != nil {
+		return r.failPrivacy()
+	}
+	out, _, encodeErr := protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
+	if encodeErr != nil {
+		return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+	}
+	if int64(len(out)) > MaxNonStreamResponseBytes {
+		return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
+	}
+	if r.carry == nil {
+		r.observeNativeThinking(decoded)
+	}
+	r.thinking.answerOrTool = semantic
+	if r.rejectThinkingTerminal() {
+		return r.failThinkingNotObserved()
+	}
+
+	// Eligibility is read from the validated native response, but TTFT and
+	// business success are recorded only after the complete downstream write.
+	if semantic {
+		r.recordRecovery(data)
+	}
+	if err := r.write(out); err != nil {
+		return r.writeFailure()
+	}
+	r.res.BytesForwarded += int64(len(out))
+	if semantic {
+		r.markSemantic()
+	}
+	r.addPrivacyRestored(restoredCounts)
+	return r.complete()
+}
+
+func (r *relayRun) observeNativeThinking(decoded *protocol.Response) {
+	for _, part := range decoded.Parts {
+		if part.Kind == protocol.PartThinking && (part.Text != "" || part.Opaque != "") {
+			r.observeThinking(true)
+			return
+		}
+	}
+}
+
+// restoreNativeResponse applies the shared event restoration adapter to a
+// complete native response. The original part order, identifiers and signatures
+// are retained; only the restorable text/thinking/argument payloads are
+// replaced by their restored form. A signature whose covered content changed is
+// refused instead of being reattached to bytes it no longer signs.
+func (r *relayRun) restoreNativeResponse(resp *protocol.Response) (*protocol.Response, map[string]uint64, error) {
+	restore := newNativeRestore(r.restorer)
+	text := make(map[int]*strings.Builder)
+	thinking := make(map[int]*strings.Builder)
+	arguments := make(map[int]*strings.Builder)
+	for i, part := range resp.Parts {
+		switch part.Kind {
+		case protocol.PartText:
+			text[i] = &strings.Builder{}
+		case protocol.PartThinking:
+			thinking[i] = &strings.Builder{}
+		case protocol.PartToolCall:
+			arguments[i] = &strings.Builder{}
+		}
+	}
+	counts := make(map[string]uint64)
+	collect := func(outputs []nativeRestoredEvent) {
+		for _, output := range outputs {
+			event := output.Event
+			switch event.Kind {
+			case protocol.EventText:
+				if builder := text[event.ItemIndex]; builder != nil {
+					builder.WriteString(event.Text)
+				}
+			case protocol.EventThinking:
+				if builder := thinking[event.ItemIndex]; builder != nil {
+					builder.WriteString(event.Text)
+				}
+			case protocol.EventToolArgs:
+				if builder := arguments[event.Index]; builder != nil {
+					builder.WriteString(event.Text)
+				}
+			}
+			for replacement, count := range output.Restored {
+				counts[replacement] += count
+			}
+		}
+	}
+	push := func(event protocol.Event) error {
+		outputs, err := restore.pushTracked(event)
+		if err != nil {
+			return err
+		}
+		collect(outputs)
+		return nil
+	}
+	for i, part := range resp.Parts {
+		switch part.Kind {
+		case protocol.PartText:
+			if part.Text != "" {
+				if err := push(protocol.Event{Kind: protocol.EventText, ItemIndex: i, Text: part.Text}); err != nil {
+					return nil, nil, err
+				}
+			}
+		case protocol.PartThinking:
+			if part.Text != "" {
+				if err := push(protocol.Event{Kind: protocol.EventThinking, ItemIndex: i, Text: part.Text}); err != nil {
+					return nil, nil, err
+				}
+			}
+		case protocol.PartToolCall:
+			if err := push(protocol.Event{Kind: protocol.EventToolStart, Index: i, ID: part.ID, Name: part.Name}); err != nil {
+				return nil, nil, err
+			}
+			if args := nativePartArguments(part); args != "" {
+				if err := push(protocol.Event{Kind: protocol.EventToolArgs, Index: i, Text: args}); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if part.Signature != "" {
+			if err := push(protocol.Event{Kind: protocol.EventSignature, ItemIndex: i, Signature: part.Signature, Origin: part.Origin}); err != nil {
+				return nil, nil, err
+			}
+		}
+		if part.Opaque != "" {
+			if err := push(protocol.Event{Kind: protocol.EventOpaque, ItemIndex: i, Text: part.Opaque, Origin: part.Origin}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	tail, err := restore.finishTracked()
+	if err != nil {
+		return nil, nil, err
+	}
+	collect(tail)
+
+	out := *resp
+	out.Parts = append([]protocol.Part(nil), resp.Parts...)
+	for i := range out.Parts {
+		switch out.Parts[i].Kind {
+		case protocol.PartText:
+			if builder := text[i]; builder != nil {
+				out.Parts[i].Text = builder.String()
+			}
+		case protocol.PartThinking:
+			if builder := thinking[i]; builder != nil {
+				out.Parts[i].Text = builder.String()
+			}
+		case protocol.PartToolCall:
+			builder := arguments[i]
+			if builder == nil {
+				continue
+			}
+			value := builder.String()
+			out.Parts[i].ArgsText = value
+			if out.Parts[i].Args != nil {
+				if isJSONObject(value) {
+					out.Parts[i].Args = json.RawMessage(value)
+				} else {
+					out.Parts[i].Args = nil
+				}
+			}
+		}
+		// A same-protocol signature covers the content it accompanied. The
+		// generic event adapter already rejects rewritten text/thinking
+		// channels; tool arguments are compared here so a restored ordinary
+		// Gemini functionCall never keeps a signature for bytes it no longer
+		// covers.
+		if nativeSignedContentChanged(resp.Parts[i], out.Parts[i]) {
+			return nil, nil, errPrivacyRestore
+		}
+	}
+	if len(counts) == 0 {
+		counts = nil
+	}
+	return &out, counts, nil
+}
+
+func nativePartArguments(part protocol.Part) string {
+	if part.ArgsText != "" {
+		return part.ArgsText
+	}
+	if part.Args != nil {
+		return string(part.Args)
+	}
+	return ""
+}
+
+// nativeSignedContentChanged reports whether restoration replaced content that a
+// same-protocol signature covers. A signature-only part has no covered bytes and
+// stays valid; an unchanged part keeps its original structure.
+func nativeSignedContentChanged(before, after protocol.Part) bool {
+	if after.Signature == "" {
+		return false
+	}
+	switch after.Kind {
+	case protocol.PartText, protocol.PartThinking:
+		return after.Text != before.Text
+	case protocol.PartToolCall:
+		return nativePartArguments(after) != nativePartArguments(before)
+	}
+	return false
+}
+
+func isJSONObject(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid([]byte(trimmed))
+}
+
+func nativeResponseSemantic(resp *protocol.Response) bool {
+	for _, part := range resp.Parts {
+		switch part.Kind {
+		case protocol.PartText, protocol.PartThinking:
+			if part.Text != "" {
+				return true
+			}
+		case protocol.PartToolCall:
+			if part.Name != "" || nativePartArguments(part) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *relayRun) observeNativeFinish(finish protocol.Finish) {
+	if finish == "" {
+		return
+	}
+	value := string(finish)
+	r.res.FinishReason = &value
+}
+
+func nativeEnvelopeKind(id protocol.ID) upstream.ErrorEnvelopeKind {
+	switch id {
+	case protocol.OpenAIChat:
+		return upstream.EnvelopeChat
+	case protocol.OpenAIResponses:
+		return upstream.EnvelopeResponses
+	case protocol.AnthropicMessages:
+		return upstream.EnvelopeMessages
+	case protocol.Gemini:
+		return upstream.EnvelopeGemini
+	case protocol.Ollama:
+		return upstream.EnvelopeOllama
+	}
+	return upstream.EnvelopeHTTP
+}

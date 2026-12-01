@@ -1,0 +1,33 @@
+{
+  "id": "reasoning-mapping",
+  "category": "supported_transformed",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic mapped reasoning fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"mapped reasoning\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"sig-合成\",\"vendor\":9007199254740993}],\"vendor_extension\":9007199254740993}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "completed",
+    "commit_state": "yes",
+    "ordered_semantic_events": ["role:assistant", "content:answer", "finish:stop", "done"],
+    "preserved_fields": {
+      "downstream_event_0.choices[0].delta.reasoning_content": "\"mapped reasoning\"",
+      "downstream_event_0.choices[0].delta.reasoning_details": "[{\"type\":\"reasoning.text\",\"signature\":\"sig-合成\",\"vendor\":9007199254740993}]",
+      "downstream_event_0.choices[0].delta.vendor_extension": "9007199254740993",
+      "downstream_event_1.choices[0].delta.content": "\"answer\""
+    },
+    "usage_state": "missing",
+    "error_code": ""
+  }
+}

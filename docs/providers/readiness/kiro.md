@@ -1,0 +1,10 @@
+# kiro — draft-notimplemented
+
+Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common constraints/license](INDEX.md).
+Inspected [C packages/kiro/index.mjs](https://github.com/magpie-community/plugins/blob/39de03001d399ed878bf074d67f4bcb581e56624/packages/kiro/index.mjs) auth constants, token/register symbols, sendKiro 1135–1175. Root MIT/manifest inspected; copied code/fixtures/notices none; whole-file audit incomplete.
+
+- Auth modes must stay distinct: OIDC `https://oidc.<region>.amazonaws.com/client/register` and `/token` for BuilderID/IdC; social `https://prod.<region>.auth.desktop.kiro.dev/refreshToken`; API ksk key another profile. Source client registration claims Kiro IDE, scopes codewhisperer:completions/analysis/conversations/transformations/taskassist; third-party registration/role scope needs official evidence, not copying client name.
+- Data POST `https://runtime.<saved-region>.kiro.dev/generateAssistantResponse`, JSON request, Accept application/vnd.amazon.eventstream, Bearer source auth; account-bound profile/region. Source uses x-amzn-codewhisperer-optout=true and x-amzn-kiro-agent-mode=vibe plus SDK identity headers. Do not claim Rust/official client identity without permission.
+- Source maps input-length reasons to 400, insufficient capacity to 503, monthly usage reasons to 429; keep original HTTP diagnostics distinct from typed error, never turn synthetic status into Core retry eligibility. Need actual eventstream fields/length/CRC/exception/terminal/usage audit before ready.
+- Golden candidate saved model in conversation envelope with tool id t1; exact model/effort/body fields not yet settled. P6.6 must read build/event decoder and static model registry plus token scopes/expiry before synthetic fixture. Missing cache tokens remain null.
+- Portable conversation/tool schema separate from P5 secrets. No official auth_kv/IDE shared refresh/store writes or cross-login-provider identity merging. HTTP1/official-doc/issue checks NOT_RUN; discovery/quota/pricing/limits unverified; no retries/region probing.

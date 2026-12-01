@@ -1,0 +1,38 @@
+{
+  "method": "POST",
+  "path": "/api/v1/chat/completions",
+  "headers": {
+    "content-type": "application/json",
+    "accept": "application/json",
+    "user-agent": "<client-user-agent>",
+    "authorization": "<redacted-secret>"
+  },
+  "body": {
+    "model": "deepseek/deepseek-v4.1-flash",
+    "provider": {
+      "only": [
+        "deepinfra"
+      ],
+      "allow_fallbacks": false,
+      "require_parameters": true,
+      "data_collection": "deny",
+      "zdr": true,
+      "max_price": {
+        "prompt": 0.25,
+        "completion": 0.75
+      }
+    },
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful coding assistant."
+      },
+      {
+        "role": "user",
+        "content": "Reply with the single word: hello."
+      }
+    ],
+    "stream": false,
+    "max_tokens": 64
+  }
+}

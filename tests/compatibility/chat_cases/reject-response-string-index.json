@@ -1,0 +1,29 @@
+{
+  "id": "reject-response-string-index",
+  "category": "rejected_before_commit",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic string choice index fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":\"0\",\"delta\":{\"role\":\"assistant\",\"content\":\"first\"}}]}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 502,
+    "upstream_calls": 1,
+    "terminal_state": "failed",
+    "commit_state": "yes",
+    "ordered_semantic_events": ["error"],
+    "preserved_fields": {
+      "downstream.error.code": "\"upstream_protocol_mismatch\""
+    },
+    "usage_state": "missing",
+    "error_code": "upstream_protocol_mismatch"
+  }
+}

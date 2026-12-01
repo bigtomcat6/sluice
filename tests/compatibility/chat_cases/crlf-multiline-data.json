@@ -1,0 +1,32 @@
+{
+  "id": "crlf-multiline-data",
+  "category": "supported_preserved",
+  "request": {
+    "model": "chat",
+    "messages": [{"role": "user", "content": "synthetic crlf fixture"}],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\r\ndata: \"delta\":{\"content\":\"多行合成\"},\"finish_reason\":null}]}\r\n\r\ndata: [DONE]\r\n\r\n"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "completed",
+    "commit_state": "yes",
+    "ordered_semantic_events": [
+      "content:多行合成",
+      "done"
+    ],
+    "preserved_fields": {
+      "downstream_event_0.raw": "data: {\"choices\":[{\"index\":0,\r\ndata: \"delta\":{\"content\":\"多行合成\"},\"finish_reason\":null}]}\r\n\r\n",
+      "downstream_event_0.choices[0].delta.content": "\"多行合成\""
+    },
+    "usage_state": "missing",
+    "error_code": ""
+  }
+}

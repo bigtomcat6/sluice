@@ -1,0 +1,74 @@
+{
+  "code": null,
+  "connected": true,
+  "core": {
+    "code": null,
+    "connected": true,
+    "elapsed_ms": 93278357791,
+    "kind": "running",
+    "owned_pid": null,
+    "quit_confirmed": false,
+    "quit_requested": false,
+    "revision": "9007199254740993",
+    "signal": null,
+    "stop_elapsed_ms": 0
+  },
+  "native_seam": {
+    "compatibility": {
+      "build": {
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "version": "0.1.0"
+      },
+      "control_contract": {
+        "configuration": "configuration-v3-v1",
+        "snapshot": "snapshot-v3-configured-v1"
+      },
+      "identity": {
+        "pid": 123,
+        "started_at": 1700000000000
+      },
+      "kind": "verified_contract"
+    },
+    "epoch": "c3eeae091deabdc847d9c62ab68a6b61",
+    "sequence": "1",
+    "version": 1
+  },
+  "status": {
+    "auto_policy": {
+      "enabled": false
+    },
+    "candidate": null,
+    "core": {
+      "build": {
+        "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "version": "0.1.0"
+      },
+      "identity": {
+        "pid": 123,
+        "started_at": 1700000000000
+      },
+      "state": "verified"
+    },
+    "job": null,
+    "launch_target": {
+      "candidate_id": "candidate-1",
+      "config_path": "/private/tmp/nf1.a0atrttd/t/.tmpFWLUrH/Library/Application Support/LocalLLMRouter/config.toml",
+      "source": "bundled",
+      "state_dir": "/private/tmp/nf1.a0atrttd/t/.tmpFWLUrH/Library/Application Support/LocalLLMRouter/state"
+    },
+    "manager_build": {
+      "binary_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": "0.1.0"
+    },
+    "manual_stop": null,
+    "recent_commands": [],
+    "revision": "9007199254740993",
+    "skipped_candidates": []
+  }
+}

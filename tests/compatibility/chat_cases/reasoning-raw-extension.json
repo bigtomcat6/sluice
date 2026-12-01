@@ -1,0 +1,41 @@
+{
+  "id": "reasoning-raw-extension",
+  "category": "supported_preserved",
+  "request": {
+    "model": "chat",
+    "messages": [
+      {
+        "role": "user",
+        "content": "synthetic raw reasoning fixture"
+      }
+    ],
+    "stream": true
+  },
+  "upstream_status": 200,
+  "upstream_headers": {
+    "Content-Type": "text/event-stream"
+  },
+  "chunks": [
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"raw 合成\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"sig-合成\",\"vendor\":9007199254740993}],\"vendor_delta\":{\"n\":9007199254740993,\"escaped\":\"line\\nquote\\\"\"}}}],\"vendor_top\":9007199254740993}\n\n",
+    "data: [DONE]\n\n"
+  ],
+  "expect": {
+    "local_status": 200,
+    "upstream_calls": 1,
+    "terminal_state": "completed",
+    "commit_state": "yes",
+    "ordered_semantic_events": [
+      "role:assistant",
+      "done"
+    ],
+    "preserved_fields": {
+      "downstream_event_0.choices[0].delta.reasoning_content": "\"raw 合成\"",
+      "downstream_event_0.choices[0].delta.reasoning_details": "[{\"type\":\"reasoning.text\",\"signature\":\"sig-合成\",\"vendor\":9007199254740993}]",
+      "downstream_event_0.choices[0].delta.vendor_delta": "{\"n\":9007199254740993,\"escaped\":\"line\\nquote\\\"\"}",
+      "downstream_event_0.vendor_top": "9007199254740993",
+      "downstream_event_0.raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"raw 合成\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"sig-合成\",\"vendor\":9007199254740993}],\"vendor_delta\":{\"n\":9007199254740993,\"escaped\":\"line\\nquote\\\"\"}}}],\"vendor_top\":9007199254740993}\n\n"
+    },
+    "usage_state": "missing",
+    "error_code": ""
+  }
+}

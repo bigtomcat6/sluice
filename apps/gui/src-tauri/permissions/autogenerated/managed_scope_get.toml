@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-scope-get"
+description = "Enables the managed_scope_get command without any pre-configured scope."
+commands.allow = ["managed_scope_get"]
+
+[[permission]]
+identifier = "deny-managed-scope-get"
+description = "Denies the managed_scope_get command without any pre-configured scope."
+commands.deny = ["managed_scope_get"]

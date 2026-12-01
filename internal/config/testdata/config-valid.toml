@@ -1,0 +1,14 @@
+schema_version = 3
+
+[server]
+data_addr = "127.0.0.1:8787"
+control_addr = "127.0.0.1:8788"
+
+[endpoints.deepseek]
+model = "deepseek-v4.1-flash"
+path_prefix = "/deepseek"
+body = { temperature = 0.2, top_p = 0.9 }
+
+[endpoints.code]
+model = "deepseek-v4.1-flash"
+path_prefix = "/code"

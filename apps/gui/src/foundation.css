@@ -1,0 +1,107 @@
+/* Shared reusable controls. Component imports resolve to this single style module. */
+/* Buttons: four tiers and an icon button, as classes rather than a component.
+   A plain <button> is the ordinary tier; .primary-action is a view's main
+   action and the only tier in the accent colour; .text-button reads as text;
+   .danger-outline is a destructive action; .icon-button holds only an icon,
+   including on a details summary, and .icon-button[data-tone="danger"] paints
+   its hover as destructive.
+   .primary-action[data-tone="danger"] is the solid destructive form,
+   [data-size="sm"] the compact size, and .text-button[data-tone="danger"]
+   keeps a destructive action text-only. */
+button { padding: 7px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-size: 13px; cursor: pointer; transition: background .12s; }
+button[data-size="sm"] { padding: 2px 9px; font-size: 12px; }
+button:hover { background: var(--subtle); }
+button:disabled, button[aria-disabled="true"] { opacity: .55; cursor: default; }
+button.primary-action { border-color: var(--accent-ink); background: var(--accent-ink); color: var(--accent-on); }
+button.primary-action:hover:not(:disabled) { background: var(--accent-ink); filter: brightness(1.08); }
+button.primary-action[data-tone="danger"] { border-color: var(--danger); background: var(--danger); color: var(--danger-on); }
+button.primary-action[data-tone="danger"]:hover:not(:disabled) { background: var(--danger); filter: brightness(1.08); }
+button.text-button { padding: 2px 0; border: 0; background: transparent; color: var(--muted-text); font-size: 12px; }
+button.text-button:hover:not(:disabled) { background: transparent; color: var(--ink); }
+button.text-button[data-tone="danger"] { color: var(--danger); }
+button.text-button[data-tone="danger"]:hover:not(:disabled) { background: transparent; color: var(--danger); }
+button.danger-outline { border-color: var(--danger); color: var(--danger); }
+button.danger-outline:hover:not(:disabled) { background: var(--danger-surface); }
+button.icon-button, summary.icon-button { display: inline-grid; place-items: center; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted-text); }
+summary.icon-button { cursor: pointer; }
+button.icon-button:hover:not(:disabled), summary.icon-button:hover { background: var(--subtle); color: var(--ink); }
+button.icon-button[data-tone="danger"]:hover:not(:disabled) { background: var(--danger-surface); color: var(--danger); }
+.foundation-group {
+  min-width: 0;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.foundation-row {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  padding: 18px 20px;
+  color: var(--ink);
+  background: transparent;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.foundation-group > .foundation-row + .foundation-row { border-top: 1px solid var(--border); }
+button.foundation-row { border: 0; border-radius: 0; cursor: pointer; }
+button.foundation-row:hover:not(:disabled) { background: var(--subtle); }
+button.foundation-row:disabled { cursor: default; }
+.foundation-row[aria-disabled="true"] { opacity: .55; }
+.foundation-row:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -3px; }
+.foundation-row-leading { display: grid; place-items: center; flex: none; width: 18px; height: 18px; }
+.foundation-row-leading[data-size="logo"] { width: 40px; height: 40px; }
+.foundation-row-leading > svg, .foundation-row-leading > img { width: 100%; height: 100%; object-fit: contain; }
+.foundation-row-content { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.foundation-row-title { color: var(--ink); font-size: 14px; font-weight: 600; }
+.foundation-row-sentence { color: var(--muted-text); font-size: 12px; line-height: 1.6; }
+.foundation-row-trailing { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; max-width: 100%; min-width: 0; }
+.foundation-metric { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.foundation-metric-value { font-size: 28px; line-height: 1.25; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
+.foundation-metric-label, .foundation-metric-detail { color: var(--muted-text); font-size: 12px; }
+.foundation-metric-detail { font-size: 11px; }
+/* A choice among fixed options: a grey track, a white thumb under the chosen
+   option, the chosen text in ink and the others in --control-text. The thumb is
+   placed by SegmentedControl from the chosen button's measured box. */
+.foundation-segmented { position: relative; isolation: isolate; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; max-width: 100%; padding: 3px; border-radius: 8px; background: var(--seg-track); }
+.foundation-segmented .foundation-segment { position: relative; z-index: 1; padding: 5px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--control-text); font-size: 12px; font-weight: 500; line-height: 1.5; cursor: pointer; overflow-wrap: anywhere; transition: color .15s; }
+.foundation-segmented .foundation-segment:hover:not(:disabled) { background: transparent; color: var(--ink); }
+.foundation-segmented .foundation-segment[aria-pressed="true"] { color: var(--ink); }
+.foundation-segmented .foundation-segment:disabled { cursor: default; }
+.foundation-segmented .foundation-segment:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+.foundation-segment-thumb { position: absolute; top: 0; left: 0; z-index: 0; border-radius: 6px; background: var(--seg-thumb); box-shadow: var(--seg-edge); pointer-events: none; }
+.foundation-segmented[data-size="sm"] { padding: 2px; border-radius: 7px; }
+.foundation-segmented[data-size="sm"] .foundation-segment { padding: 2px 10px; border-radius: 5px; }
+.foundation-segmented[data-size="sm"] .foundation-segment-thumb { border-radius: 5px; }
+.foundation-segment-swatch { display: inline-block; flex: none; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; vertical-align: middle; }
+.foundation-segment:has(.foundation-segment-swatch) { display: inline-flex; align-items: center; }
+.foundation-segment-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+/* The hidden label keeps the button's measured width; the glyph is the only
+   visible content while this range's data is still being read. */
+.foundation-segment-label[data-busy="true"] { visibility: hidden; }
+.foundation-segment-glyph { position: absolute; inset: 0; width: 13px; height: 13px; margin: auto; color: currentColor; animation: foundation-segment-spin .8s linear infinite; pointer-events: none; }
+@keyframes foundation-segment-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .foundation-segment-glyph { animation: none; } }
+/* A checkbox with its title and an optional sentence (CheckRow). */
+.check-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; margin: 8px 0; cursor: pointer; }
+.check-row > input[type="checkbox"] { flex: none; margin: .2em 0 0; }
+.check-row:has(> input:disabled) { cursor: default; }
+.check-row-text { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.check-row-description { color: var(--muted-text); font-size: 12px; }
+.foundation-tag { display: inline-flex; align-items: center; max-width: 100%; padding: 2px 7px; border-radius: 5px; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.foundation-route-tag { font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink); background: var(--subtle); }
+.foundation-status-tag { color: var(--muted-text); background: var(--subtle); }
+.foundation-status-tag[data-tone="muted"] { color: var(--muted-text); background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong); }
+.foundation-status-tag.good { background: var(--success-surface); color: var(--success); }
+.foundation-status-tag[data-tone="accent"] { color: var(--accent-ink); background: var(--accent-surface); }
+.foundation-status-tag[data-tone="success"] { color: var(--success); background: var(--success-surface); }
+.foundation-status-tag[data-tone="warning"] { color: var(--warning); background: var(--warning-surface); }
+.foundation-status-tag[data-tone="danger"] { color: var(--danger); background: var(--danger-surface); }
+@media (max-width: 700px) {
+  .foundation-row { flex-wrap: wrap; gap: 12px; padding: 16px; }
+  .foundation-row-trailing { flex-basis: 100%; justify-content: flex-start; }
+  .foundation-metric-value { font-size: 24px; }
+}

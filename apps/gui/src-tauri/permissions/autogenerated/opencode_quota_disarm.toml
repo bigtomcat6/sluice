@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-quota-disarm"
+description = "Enables the opencode_quota_disarm command without any pre-configured scope."
+commands.allow = ["opencode_quota_disarm"]
+
+[[permission]]
+identifier = "deny-opencode-quota-disarm"
+description = "Denies the opencode_quota_disarm command without any pre-configured scope."
+commands.deny = ["opencode_quota_disarm"]

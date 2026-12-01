@@ -1,0 +1,313 @@
+package protocol
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"sort"
+	"unicode/utf8"
+
+	"sluice/internal/jsonstrict"
+)
+
+// Resource bounds mirror config/config.go and gateway/limits.go so a converted
+// exchange can never exceed what the native path admits. They are duplicated
+// here to keep protocol a leaf package: the configuration stack imports
+// protocol.ID and must not be imported back.
+const (
+	maxRequestBytes  = 8 << 20
+	maxResponseBytes = 32 << 20
+	maxFrameBytes    = 1 << 20
+	// maxAccumulatedBytes bounds what a stream encoder may hold to rebuild a
+	// whole object (a Responses final response, a buffered tool argument).
+	maxAccumulatedBytes = 32 << 20
+)
+
+// checkDocument applies the strict structural boundary to one whole JSON
+// document: size, UTF-8, escaped Unicode, duplicate keys at any depth, depth
+// and trailing data.
+func checkDocument(raw []byte, limit int64) error {
+	if int64(len(raw)) > limit {
+		return errorf(CodeTooLarge, "body exceeds the size limit")
+	}
+	if !utf8.Valid(raw) || !jsonstrict.ValidUnicode(raw) {
+		return errorf(CodeInvalidJSON, "body is not valid UTF-8")
+	}
+	if err := jsonstrict.CheckNoDuplicateKeys(raw); err != nil {
+		if errors.Is(err, jsonstrict.ErrDuplicateKey) {
+			return errorf(CodeInvalidJSON, "body repeats an object key")
+		}
+		return errorf(CodeInvalidJSON, "body fails strict JSON validation")
+	}
+	return nil
+}
+
+// object is one decoded JSON object whose values stay raw until a codec asks
+// for them with an explicit type. A JSON null is treated as absent by get.
+type object map[string]json.RawMessage
+
+func isNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func firstByte(raw json.RawMessage) byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0
+	}
+	return trimmed[0]
+}
+
+func decodeObject(raw json.RawMessage, what string) (object, error) {
+	if firstByte(raw) != '{' {
+		return nil, invalidf("%s must be an object", what)
+	}
+	var o object
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return nil, invalidf("%s must be an object", what)
+	}
+	return o, nil
+}
+
+func decodeArray(raw json.RawMessage, what string) ([]json.RawMessage, error) {
+	if firstByte(raw) != '[' {
+		return nil, invalidf("%s must be an array", what)
+	}
+	var a []json.RawMessage
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, invalidf("%s must be an array", what)
+	}
+	return a, nil
+}
+
+func decodeString(raw json.RawMessage, what string) (string, error) {
+	if firstByte(raw) != '"' {
+		return "", invalidf("%s must be a string", what)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", invalidf("%s must be a string", what)
+	}
+	return s, nil
+}
+
+func decodeBool(raw json.RawMessage, what string) (bool, error) {
+	switch string(bytes.TrimSpace(raw)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, invalidf("%s must be a boolean", what)
+}
+
+func isNumberToken(raw json.RawMessage) bool {
+	b := firstByte(raw)
+	return b == '-' || (b >= '0' && b <= '9')
+}
+
+// decodeInt accepts only an integral JSON number token; strings, fractions and
+// exponents are rejected rather than coerced.
+func decodeInt(raw json.RawMessage, what string) (int64, error) {
+	if !isNumberToken(raw) {
+		return 0, invalidf("%s must be an integer", what)
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, invalidf("%s must be an integer", what)
+	}
+	return v, nil
+}
+
+// decodeNumber keeps a JSON number's original text so it is never routed
+// through float64 on its way to another protocol.
+func decodeNumber(raw json.RawMessage, what string) (json.Number, error) {
+	if !isNumberToken(raw) {
+		return "", invalidf("%s must be a number", what)
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return "", invalidf("%s must be a number", what)
+	}
+	return n, nil
+}
+
+// get returns a present, non-null member.
+func (o object) get(key string) (json.RawMessage, bool) {
+	raw, ok := o[key]
+	if !ok || isNull(raw) {
+		return nil, false
+	}
+	return raw, true
+}
+
+// has reports whether a key is present, including when its value is null.
+func (o object) has(key string) bool {
+	_, ok := o[key]
+	return ok
+}
+
+func (o object) str(key, what string) (string, error) {
+	raw, ok := o.get(key)
+	if !ok {
+		return "", nil
+	}
+	return decodeString(raw, what)
+}
+
+func (o object) requiredStr(key, what string) (string, error) {
+	raw, ok := o.get(key)
+	if !ok {
+		return "", invalidf("%s is required", what)
+	}
+	return decodeString(raw, what)
+}
+
+func (o object) optInt(key, what string) (*int64, error) {
+	raw, ok := o.get(key)
+	if !ok {
+		return nil, nil
+	}
+	v, err := decodeInt(raw, what)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (o object) optBool(key, what string) (*bool, error) {
+	raw, ok := o.get(key)
+	if !ok {
+		return nil, nil
+	}
+	v, err := decodeBool(raw, what)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (o object) optNumber(key, what string) (json.Number, error) {
+	raw, ok := o.get(key)
+	if !ok {
+		return "", nil
+	}
+	return decodeNumber(raw, what)
+}
+
+// fields tracks which members of a top-level object a codec consumed, so the
+// remainder can be rejected instead of disappearing silently.
+type fields struct {
+	o    object
+	used map[string]bool
+}
+
+func newFields(o object) *fields { return &fields{o: o, used: make(map[string]bool, len(o))} }
+
+func (f *fields) take(key string) (json.RawMessage, bool) {
+	f.used[key] = true
+	return f.o.get(key)
+}
+
+// takePresent is take without treating null as absent. It is used for fields
+// whose explicit null is a different, unsupported value.
+func (f *fields) takePresent(key string) (json.RawMessage, bool) {
+	f.used[key] = true
+	raw, ok := f.o[key]
+	return raw, ok
+}
+
+// rest returns the unconsumed keys in sorted order for deterministic reports.
+func (f *fields) rest() []string {
+	var keys []string
+	for key := range f.o {
+		if !f.used[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// restOf lists an object's keys minus the known ones, sorted.
+func restOf(o object, known ...string) []string {
+	knownSet := set(known...)
+	var keys []string
+	for key := range o {
+		if !knownSet[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// marshal encodes without HTML escaping so converted text keeps its bytes.
+func marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, errorf(CodeInvalidBody, "converted body could not be encoded")
+	}
+	return bytes.TrimRight(b.Bytes(), "\n"), nil
+}
+
+// ordered is a JSON object that keeps insertion order, so converted bodies
+// read like the target protocol's own documentation (model first, and so on).
+type ordered struct {
+	keys []string
+	vals []any
+}
+
+func obj() *ordered { return &ordered{} }
+
+func (o *ordered) set(key string, value any) *ordered {
+	for i, k := range o.keys {
+		if k == key {
+			o.vals[i] = value
+			return o
+		}
+	}
+	o.keys = append(o.keys, key)
+	o.vals = append(o.vals, value)
+	return o
+}
+
+// value returns an already-set member, or nil when it is absent.
+func (o *ordered) value(key string) any {
+	for i, k := range o.keys {
+		if k == key {
+			return o.vals[i]
+		}
+	}
+	return nil
+}
+
+func (o *ordered) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, key := range o.keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k, err := marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		v, err := marshal(o.vals[i])
+		if err != nil {
+			return nil, err
+		}
+		b.Write(k)
+		b.WriteByte(':')
+		b.Write(v)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// validJSONObject reports whether raw is one complete JSON object.
+func validJSONObject(raw []byte) bool {
+	return firstByte(raw) == '{' && json.Valid(raw)
+}

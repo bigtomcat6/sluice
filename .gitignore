@@ -1,0 +1,24 @@
+.DS_Store
+llm-router-mvp-r1.zip
+node_modules
+dist/
+*.bun-build
+.env
+.env.*
+.router-live-tests/
+configs/live-opencode-profiles.local.json
+__pycache__/
+.superpowers/
+
+# Tart acceptance archives, logs, screenshots and fetch output
+/tart-ci-results/
+
+# Local release credentials and packaging scratch
+*.p8
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+.release-local/
+*.xcarchive/
+apps/gui/macos/Sluice.xcodeproj/project.xcworkspace/xcuserdata/

@@ -1,0 +1,10 @@
+data: {"id":"gen-synth-or-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek/deepseek-v4.1-flash","provider":"DeepInfra","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Two plus two is four."},"finish_reason":null}]}
+
+data: {"id":"gen-synth-or-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek/deepseek-v4.1-flash","provider":"DeepInfra","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"Two plus two is four.","signature":"synth-signature"}]},"finish_reason":null}]}
+
+data: {"id":"gen-synth-or-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek/deepseek-v4.1-flash","provider":"DeepInfra","choices":[{"index":0,"delta":{"content":"4"},"finish_reason":null}]}
+
+data: {"id":"gen-synth-or-3","object":"chat.completion.chunk","created":1758384000,"model":"deepseek/deepseek-v4.1-flash","provider":"DeepInfra","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

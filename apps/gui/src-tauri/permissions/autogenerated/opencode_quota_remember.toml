@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-quota-remember"
+description = "Enables the opencode_quota_remember command without any pre-configured scope."
+commands.allow = ["opencode_quota_remember"]
+
+[[permission]]
+identifier = "deny-opencode-quota-remember"
+description = "Denies the opencode_quota_remember command without any pre-configured scope."
+commands.deny = ["opencode_quota_remember"]

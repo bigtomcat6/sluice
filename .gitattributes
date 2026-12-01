@@ -1,0 +1,13 @@
+# SSE golden fixtures must keep their trailing event delimiter ("\n\n").
+# Scoped narrowly so the required blank-at-eof is not reported by
+# `git diff --check` while every other file keeps the default whitespace rules.
+tests/fixtures/wire/**/*.sse text eol=lf whitespace=-blank-at-eof
+# Tests mutate TOML lines and compare generated TypeScript byte-for-byte.
+internal/config/testdata/*.toml text eol=lf
+apps/tui/src/api/schema.d.ts text eol=lf
+# Unified patches require a single space on empty context lines. Preserve the
+# upstream patch bytes; all other source files keep default whitespace checks.
+native/privacy-filter/patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+# The generated provider companion is Bun-minified source whose template literal
+# legitimately ends with a space; its bytes are pinned by managed-provider-ai.json.
+apps/gui/src-tauri/resources/opencode-managed-switch/managed-provider-ai.mjs text eol=lf whitespace=-blank-at-eol
