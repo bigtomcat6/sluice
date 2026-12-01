@@ -189,6 +189,26 @@ describe("request limit settings", () => {
     expect(x.input().element.value).toBe("64");
   });
 
+  it("preserves saved System One limits in a concurrency-only PUT", async () => {
+    const initial = limitDocument(32);
+    initial.models.push({ id: "decision", context_limit: 64000, output_limit: 8000 });
+    initial.providers.push({
+      ...initial.providers[1]!, id: "decision", protocol: "system-one", base_url: "https://decision.invalid/v1",
+      models: [{ model: "decision", spec: { context_limit: 32000, output_limit: 4000, tools: false } }],
+    });
+    const x = harness({ initial });
+    await x.input().setValue("64");
+    await x.save().trigger("click"); await flushPromises();
+    expect(x.puts).toHaveLength(1);
+    expect(x.puts[0].body).toMatchObject({
+      max_concurrent_requests: 64,
+      models: expect.arrayContaining([{ id: "decision", context_limit: 64000, output_limit: 8000 }]),
+      providers: expect.arrayContaining([expect.objectContaining({ id: "decision", models: [expect.objectContaining({
+        spec: { context_limit: 32000, output_limit: 4000, tools: false },
+      })] })]),
+    });
+  });
+
   it("keeps waiting when the immediate reload is superseded, then confirms on the next matching document", async () => {
     const x = harness(); await flushPromises();
     x.setReload(async () => false);
