@@ -287,7 +287,7 @@ func (e *Engine) MaskProtocolJSON(ctx context.Context, p Policy, scope Scope, id
 	if err := maskingContextError(ctx); err != nil {
 		return prep, err
 	}
-	texts, err := collectProtocolTextsWithin(id, raw, limits)
+	texts, err := collectProtocolTextsWithin(id, raw, limits, walkOptions{vibeAttribution: scope.VibeAttribution})
 	if err != nil {
 		if errors.Is(err, errInvalidJSON) {
 			return prep, invalidError()
@@ -502,7 +502,7 @@ func (e *Engine) MaskProtocolJSON(ctx context.Context, p Policy, scope Scope, id
 		prep.hits = hits
 		return prep, err
 	}
-	out, err := transformProtocolTextsWithin(id, raw, plans, limits)
+	out, err := transformProtocolTextsWithin(id, raw, plans, limits, walkOptions{vibeAttribution: scope.VibeAttribution})
 	if err != nil {
 		prep.hits = hits
 		if errors.Is(err, errInvalidJSON) {

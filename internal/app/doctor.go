@@ -19,8 +19,10 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/imagecapability"
+	"sluice/internal/mistralkey"
 	"sluice/internal/outbound"
 	"sluice/internal/platform"
+	"sluice/internal/quota"
 	"sluice/internal/upstream"
 )
 
@@ -125,6 +127,12 @@ func (e cliEnv) runDoctor(args []string) int {
 	}
 	if *live {
 		fmt.Fprintln(e.stderr, "sluice doctor --live will send one small request to each requested account and may incur provider cost")
+		// A standalone doctor has no running Core. Give this command its own
+		// ordinary quota service so Mistral key-kind whoami uses the same
+		// direct client, timeout and proxy rule as the Core's readers.
+		quotaService := quota.New()
+		restoreMistralLookup := mistralkey.SetLookup(quotaService.MistralKeyKind)
+		defer func() { mistralkey.SetLookup(restoreMistralLookup) }()
 	}
 	report := e.diagnoseRouting(cfg, configPath, stateDir, view, *live, *provider)
 	if *asJSON {
@@ -229,6 +237,11 @@ func probeRoute(ctx context.Context, deps cliDeps, route configured.Route, key s
 		(hasMaxTokens && string(bytes.TrimSpace(maxTokens)) != "1") ||
 		(hasMaxCompletion && string(bytes.TrimSpace(maxCompletion)) != "1") {
 		return errors.New("unsafe_probe_budget: configuration must leave exactly one output cap (max_tokens or max_completion_tokens) as JSON integer 1")
+	}
+	if upstream.IsMistralChat(route) {
+		// Resolve the key kind before preparation. A failed or timed-out lookup
+		// leaves the probe body exactly as assembled.
+		mistralkey.Ensure(ctx, key)
 	}
 	prepared, err := upstream.PrepareRequest(route, assembled, key, liveProbeSession)
 	if err != nil {
