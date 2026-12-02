@@ -4,16 +4,21 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from scripts.release import actions_post as module
+from scripts.release import actions_post as module, dmg, signing as native_signing
 from scripts.release.actions_post import ActionsDeps,ActionsBuild,context,package,receipt,smoke,upload
 from scripts.release.contract import ReleaseError,parse_candidate_tag,parse_identity
 from scripts.release.github import EXTERNAL_REGRESSION,REQUIRED_CHECKS
 from scripts.release.signing import SigningConfig
+from scripts.release.tests.fakes import FakeCommands
+from scripts.release.tests import test_archive
+from scripts.release.tests.test_signing import add_guard_fixture
 
 
 CANDIDATE_SHA='a'*40
@@ -224,6 +229,121 @@ class ActionsPostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReleaseError,'actions_archive_receipt_mismatch'):
                     package(values,deps_value)
 
+    def test_package_failure_codes_are_safe_and_never_leave_a_ready_receipt(self):
+        cases=[
+            ('preflight', 'updater_preflight_failed'),
+            ('create-keychain', 'keychain_create_failed'),
+            ('list-keychains', 'keychain_search_list_failed'),
+            ('set-keychain-settings', 'keychain_settings_failed'),
+            ('unlock-keychain', 'keychain_unlock_failed'),
+            ('import', 'keychain_import_failed'),
+            ('import-and-delete', 'keychain_import_failed'),
+            ('set-key-partition-list', 'keychain_partition_list_failed'),
+            ('find-identity', 'keychain_find_identity_failed'),
+            ('delete-keychain', 'keychain_cleanup_failed'),
+            ('codesign.app', 'codesign_app_failed'),
+            ('ditto', 'notary_app_zip_failed'),
+            ('submit.app', 'notary_app_submit_failed'),
+            ('info', 'notary_app_info_failed'),
+            ('staple', 'notary_app_staple_failed'),
+            ('create', 'dmg_create_failed'),
+            ('codesign.dmg', 'codesign_dmg_failed'),
+            ('submit.dmg', 'notary_dmg_submit_failed'),
+            ('validate.dmg', 'notary_dmg_validate_failed'),
+            ('attach', 'dmg_attach_failed'),
+        ]
+        fixture=test_archive.ArchiveTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
+        add_guard_fixture(fixture.app)
+        real_command=native_signing.command
+        for target,code in cases:
+            with self.subTest(target=target),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve();work=root/module.SIGNING_DIRECTORY
+                values=env(root,ASC_PRIVATE_KEY_P8='SYNTHETIC-PEM',ASC_ISSUER_ID='SYNTHETIC-ISSUER',
+                           ASC_KEY_ID='SYNTHETIC-KEY-ID',APPLE_CERTIFICATE_PASSWORD='SYNTHETIC-PASSWORD',
+                           APPLE_CERTIFICATE_P12_BASE64='RklYVFVSRQ==',
+                           SLUICE_ARCHIVE_PATH=str(fixture.archive),
+                           MODELROUTER_RELEASE_UPDATER='1' if target=='preflight' else '')
+                archive_receipt(values,module._archive_digest(fixture.archive))
+                fake=FakeCommands();calls=[];keychain=None;listed=False
+
+                def child_failure():
+                    if target=='codesign.app':
+                        return real_command([root/'SYNTHETIC-LAUNCH-EXCEPTION'])
+                    return real_command([sys.executable,'-c',
+                                         'import sys; print("SYNTHETIC-STDOUT"); '
+                                         'sys.stderr.write("SYNTHETIC-STDERR\\n"); sys.exit(7)',
+                                         'SYNTHETIC-ARGV'])
+
+                def commands(args,**kwargs):
+                    nonlocal keychain,listed
+                    args=[str(a) for a in args]
+                    self.assertFalse(set(module.CREDENTIAL_NAMES).intersection(os.environ))
+                    self.assertNotIn('GITHUB_TOKEN',os.environ)
+                    operation=args[1]
+                    if args[:2]==['/usr/bin/security','-i']:
+                        parts=shlex.split(kwargs['input'].decode());operation=parts[0]
+                        if operation=='create-keychain':
+                            keychain=Path(parts[-1]);keychain.touch();listed=True
+                        if operation=='import':
+                            self.assertEqual(Path(parts[1]).read_bytes(),b'FIXTURE')
+                            self.assertEqual(parts[parts.index('-P')+1],'SYNTHETIC-PASSWORD')
+                            self.assertNotIn('SYNTHETIC-PASSWORD',args)
+                    elif args[0]=='/usr/bin/codesign' and '--force' in args:
+                        operation='codesign'+Path(args[-1]).suffix
+                    elif args[:2]==['/usr/bin/ditto','-c']:operation='ditto'
+                    elif args[0]=='xcrun':
+                        operation=args[2]
+                        if operation=='submit':operation+=('.dmg' if args[3].endswith('.dmg') else '.app')
+                        if operation=='validate' and args[-1].endswith('.dmg'):operation+='.dmg'
+                    elif args[:2]==['/usr/bin/security','list-keychains'] and '-s' in args:
+                        operation='set-search-list'
+                    calls.append(operation)
+                    if (operation==target and calls.count(operation)==1
+                            or target=='import-and-delete' and operation in ('import','delete-keychain')):
+                        if operation=='delete-keychain':listed=True
+                        # A command can change state before reporting failure.
+                        if operation in ('create','attach'):fake(args,**kwargs)
+                        return child_failure()
+                    if operation=='delete-keychain':Path(args[-1]).unlink()
+                    if operation=='set-search-list':listed=False
+                    if operation=='list-keychains' and listed:
+                        return subprocess.CompletedProcess(args,0,f'"/fixture/login.keychain-db"\n"{keychain}"\n'.encode(),b'')
+                    return fake(args,**kwargs)
+
+                output=io.StringIO();errors=io.StringIO()
+                with patch.dict(os.environ,values,clear=True), \
+                     patch.object(module.signal,'signal'),patch.object(module,'_verify_source'), \
+                     patch.object(module,'_verify_external_archive'), \
+                     patch.object(dmg,'inspect_archive',return_value={'app_path':str(fixture.app)}), \
+                     patch.object(dmg,'inspect_app'), \
+                     patch.object(dmg,'smoke_app',side_effect=AssertionError('candidate executed')), \
+                     patch.object(native_signing,'command',side_effect=commands), \
+                     patch.object(module.updater_artifacts,'require_ready',side_effect=lambda _:child_failure()), \
+                     contextlib.redirect_stdout(output),contextlib.redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as exited:module.main(['package'])
+                    self.assertEqual(exited.exception.code,1)
+                    self.assertFalse(set(module.CREDENTIAL_NAMES).intersection(os.environ))
+
+                public=output.getvalue()+errors.getvalue()
+                self.assertNotIn('SYNTHETIC-',public)
+                self.assertNotIn(str(root),public)
+                self.assertNotIn('Traceback',public)
+                self.assertEqual(json.loads(output.getvalue().splitlines()[-1]),{'status':'failed','code':code})
+                self.assertFalse((root/module.PACKAGE_RECEIPT).exists())
+                self.assertFalse((root/module.SMOKE_RECEIPT).exists())
+                self.assertFalse((root/'github-output').exists())
+                self.assertEqual(list((root/module.PACKAGE_DIRECTORY).iterdir()),[])
+                if target=='preflight':self.assertEqual(calls,[])
+                else:self.assertIn('delete-keychain',calls)
+                if target=='attach':self.assertIn('detach',calls)
+                self.assertFalse(listed)
+                if target in ('import-and-delete','delete-keychain'):
+                    self.assertIn('keychain_cleanup_failed',errors.getvalue())
+                    self.assertTrue(keychain.exists())  # retain for the workflow fallback
+                    self.assertFalse((work/'AuthKey.p8').exists())
+                    self.assertFalse((work/'DeveloperID.p12').exists())
+                else:self.assertFalse(work.exists())
+
     def test_smoke_mounts_the_final_dmg_without_signing_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);values=env(root);package_value=package_receipt(values)
@@ -240,7 +360,7 @@ class ActionsPostTests(unittest.TestCase):
             with patch.object(module,'mounted_readonly',side_effect=mount), \
                  patch.object(module,'inspect_app'), \
                  patch.object(module,'verify_signature'), \
-                 patch.object(module,'signing_command'), \
+                 patch.object(module,'signing_operation'), \
                  patch.object(module,'smoke_app',side_effect=smoke_app):
                 result=smoke(without_token)
             value=json.loads((root/module.SMOKE_RECEIPT).read_text())
