@@ -610,3 +610,12 @@ func TestSystemOneHTTPStatusOnlyFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudflareSystemOneHTTPFailureDiscardsEnvelope(t *testing.T) {
+	classifier := NewFailureClassifier(configured.ProviderSpec{API: "system-one", SystemOneUpstreamFormat: "cloudflare-workers-ai"})
+	body := strings.NewReader(`{"success":false,"errors":[{"message":"private"}],"error":{"message":"private"},"usage":{"input_tokens":7}}`)
+	got, message, err := ReadHTTPFailureMessage(body, 503, classifier)
+	if err != nil || message != "" || got.RawUsage != nil || got.Failure.Class != FailureTemporary || !got.Failure.CanFallback {
+		t.Fatalf("HTTP failure should retain status-only classification: %+v, message=%q, err=%v", got, message, err)
+	}
+}

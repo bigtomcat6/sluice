@@ -59,7 +59,7 @@ export interface ConfigModel { id: string; name?: string; context_limit: number;
 export interface SavedAuth { type: "api" | "opencode" | "env"; ref?: string; env?: string; has_key: boolean; key_hint: string }
 export type Credential = { type: "api"; key: string } | { type: "opencode"; ref: string } | { type: "env"; env: string };
 export type ThinkingStyle = "deepseek" | "chat_template_kwargs";
-export interface ConfigProvider { protocol: Protocol; id: string; name?: string; preset: string | null; base_url?: string; cache_ttl_seconds: number; auth: SavedAuth; models: ConfigProviderModel[]; limits?: RouterLimits; openrouter_quantizations?: string[]; thinking_style?: ThinkingStyle; amd_daily_pts_limit?: number; first_token_timeout_exempt?: boolean; upstream_stream?: "follow" | "whole"; billing?: Billing }
+export interface ConfigProvider { protocol: Protocol; id: string; name?: string; preset: string | null; base_url?: string; cache_ttl_seconds: number; auth: SavedAuth; models: ConfigProviderModel[]; limits?: RouterLimits; openrouter_quantizations?: string[]; thinking_style?: ThinkingStyle; amd_daily_pts_limit?: number; first_token_timeout_exempt?: boolean; upstream_stream?: "follow" | "whole"; system_one_upstream_format?: "cloudflare-workers-ai"; billing?: Billing }
 // One entry of a route list, a failover member or a rule branch: one concrete
 // instance {provider, model} or one group reference. The legacy provider-only
 // form is only valid in an un-converted legacy route or group.
@@ -308,7 +308,7 @@ export function decodeConfig(raw: unknown): ConfigDocument {
     providers: arr(r.providers, v => {
       if (!v || typeof v !== "object" || Array.isArray(v)) return fail();
       if (!Object.hasOwn(v, "protocol")) throw new ConfigUpgradeRequiredError();
-      const p = obj(v, ["protocol", "id", "preset", "cache_ttl_seconds", "auth", "models"], ["name", "base_url", "limits", "openrouter_quantizations", "thinking_style", "amd_daily_pts_limit", "first_token_timeout_exempt", "upstream_stream", "billing"]);
+      const p = obj(v, ["protocol", "id", "preset", "cache_ttl_seconds", "auth", "models"], ["name", "base_url", "limits", "openrouter_quantizations", "thinking_style", "amd_daily_pts_limit", "first_token_timeout_exempt", "upstream_stream", "system_one_upstream_format", "billing"]);
       if (!isProtocol(p.protocol) || p.thinking_style !== undefined && !isThinkingStyle(p.thinking_style)) return fail();
       return { protocol: p.protocol, id: str(p.id, 64), ...(p.name === undefined ? {} : { name: str(p.name, 256) }), preset: p.preset === null ? null : str(p.preset, 64),
         ...(p.base_url === undefined ? {} : { base_url: str(p.base_url) }), cache_ttl_seconds: num(p.cache_ttl_seconds, 0, 86400), auth: auth(p.auth),
@@ -321,6 +321,7 @@ export function decodeConfig(raw: unknown): ConfigDocument {
         ...(p.thinking_style === undefined ? {} : { thinking_style: p.thinking_style as ThinkingStyle }),
         ...(p.first_token_timeout_exempt === undefined ? {} : typeof p.first_token_timeout_exempt === "boolean" ? { first_token_timeout_exempt: p.first_token_timeout_exempt } : fail()),
         ...(p.upstream_stream === undefined ? {} : p.upstream_stream === "follow" || p.upstream_stream === "whole" ? { upstream_stream: p.upstream_stream } : fail()),
+        ...(p.system_one_upstream_format === undefined ? {} : p.protocol === "system-one" && p.system_one_upstream_format === "cloudflare-workers-ai" ? { system_one_upstream_format: p.system_one_upstream_format } : fail()),
         ...(p.billing === undefined ? {} : { billing: billingValue(p.billing) }) };
     }),
     links: arr(r.links, v => {
@@ -744,6 +745,7 @@ export function buildConfigPut(base: ConfigDocument, draft: ConfigDocument, cred
       ...(p.amd_daily_pts_limit === undefined || !amdDailyPtsActive(draft, p) ? {} : { amd_daily_pts_limit: p.amd_daily_pts_limit }),
       ...(p.first_token_timeout_exempt === undefined ? {} : { first_token_timeout_exempt: p.first_token_timeout_exempt }),
       ...(p.upstream_stream === undefined ? {} : { upstream_stream: p.upstream_stream }),
+      ...(p.protocol !== "system-one" || p.system_one_upstream_format === undefined ? {} : { system_one_upstream_format: p.system_one_upstream_format }),
       ...(p.billing === undefined ? {} : { billing: p.billing }),
       auth: credential ? { ...credential } : { type: "keep" as const } };
   });

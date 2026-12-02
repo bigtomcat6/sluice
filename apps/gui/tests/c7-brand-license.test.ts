@@ -58,3 +58,12 @@ it("keeps the official Zro mark byte-identical and inert", () => {
   expect(readme).toContain("`zro.svg`");
   expect(readme).toContain("80c77fbfca498873b19beddff525e3c4fb2cda8b12501fb8dc4535b5a12451ab");
 });
+
+it("keeps the official OpenKodo mark byte-identical and inert", () => {
+  const openkodo = readFileSync("src/assets/brands/openkodo.svg", "utf8");
+  expect(createHash("sha256").update(openkodo).digest("hex")).toBe("5715880f44046e53730a78e3122f493897dff1469babc8f6b9c2937a697689d2");
+  expect(openkodo).not.toMatch(/<script|\son[a-z]+\s*=|(?:href|src)\s*=\s*["']https?:/i);
+  const readme = readFileSync("src/assets/brands/README.md", "utf8");
+  expect(readme).toContain("`openkodo.svg`");
+  expect(readme).toContain("5715880f44046e53730a78e3122f493897dff1469babc8f6b9c2937a697689d2");
+});

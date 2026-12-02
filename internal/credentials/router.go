@@ -125,6 +125,11 @@ type RouterProvider struct {
 	UpstreamStream string `json:"upstream_stream,omitempty"`
 	// Billing overrides automatic per-provider metering classification.
 	Billing *RouterBilling `json:"billing,omitempty"`
+	// SystemOneUpstreamFormat selects the saved System One envelope for this
+	// provider. Empty is the ordinary System One wire; the only other
+	// supported value is protocol.SystemOneUpstreamCloudflare. It is additive
+	// metadata and never changes routing or request limits.
+	SystemOneUpstreamFormat string `json:"system_one_upstream_format,omitempty"`
 }
 type RouterProviderModel struct {
 	Model    string              `json:"model"`
@@ -287,6 +292,9 @@ func routerShape(raw json.RawMessage, typ reflect.Type, path string) error {
 		if typ == reflect.TypeFor[RouterProvider]() {
 			if !bytes.Equal(bytes.TrimSpace(obj["preset"]), []byte("null")) && obj["base_url"] != nil {
 				return routerError(path+".base_url", "must be absent for presets")
+			}
+			if bytes.Equal(bytes.TrimSpace(obj["system_one_upstream_format"]), []byte(`""`)) {
+				return routerError(path+".system_one_upstream_format", "must be "+protocol.SystemOneUpstreamCloudflare)
 			}
 		}
 		if typ == reflect.TypeFor[RouterModel]() && bytes.Equal(bytes.TrimSpace(obj["thinking"]), []byte(`""`)) {

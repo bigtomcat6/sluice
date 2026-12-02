@@ -1,8 +1,120 @@
 <script setup lang="ts">
+import { onUnmounted, ref, watch } from "vue";
 import type { CapabilityValues, ConfigModel } from "../control/config-client";
+import { validBaseURL } from "../control/config-client";
+import { CONTROL_URL } from "../transport/tauri-fetch";
+import { DEFAULT_CONTEXT_LIMIT, DEFAULT_OUTPUT_LIMIT, describeModels, parseLimitInput, resolveDefaultLimits, type LimitSource } from "../control/model-catalog-client";
 import { routingExtensions } from "../control/routing-extensions";
 import { SYSTEM_ONE_OUTPUT_HINT } from "../models/system-one";
-const props = defineProps<{ model: ConfigModel; existing: boolean; systemOneOnly?: boolean }>();
+
+const props = defineProps<{ model: ConfigModel; existing: boolean; systemOneOnly?: boolean; baseUrl?: string; fetch?: (url: string, init?: any) => Promise<any> }>();
+
+// Track whether the user has manually edited each limit field. Only untouched
+// fields are eligible for auto-fill from describe or defaults. Manual edits
+// (including clearing) are authoritative and never overwritten.
+const contextEdited = ref(false);
+const outputEdited = ref(false);
+const contextText = ref<string | null>(null);
+const outputText = ref<string | null>(null);
+const contextSource = ref<LimitSource | null>(null);
+const outputSource = ref<LimitSource | null>(null);
+
+function sourceLabel(source: LimitSource | null): string {
+  return source === "provider" ? "厂商" : source === "catalog" ? "models.dev" : source === "default" ? "默认" : "";
+}
+function setContext(event: Event) {
+  const raw = (event.target as HTMLInputElement).value;
+  contextEdited.value = true;
+  contextSource.value = null;
+  contextText.value = raw;
+  props.model.context_limit = parseLimitInput(raw) ?? 0;
+}
+function setOutput(event: Event) {
+  const raw = (event.target as HTMLInputElement).value;
+  outputEdited.value = true;
+  outputSource.value = null;
+  outputText.value = raw;
+  props.model.output_limit = parseLimitInput(raw) ?? 0;
+}
+// Restore the canonical numeric display after a valid edit; keep the raw text
+// while it is still invalid so the user can correct it.
+function blurContext() { if (props.model.context_limit > 0) contextText.value = null; }
+function blurOutput() { if (props.model.output_limit > 0) outputText.value = null; }
+
+// Debounced describe: when the model id changes on a new model form, query
+// /api/v3/models/describe after 400ms of stability. The optional base_url is
+// omitted on the global Models page. Stale responses (id changed/cleared before
+// arrival or the form unmounted) are discarded. Errors and misses leave
+// defaults in place.
+let describeTimer: ReturnType<typeof setTimeout> | null = null;
+let describeSeq = 0;
+let disposed = false;
+
+function scheduleDescribe(id: string) {
+  if (props.existing || props.systemOneOnly) return;
+  if (!id || !props.fetch) return;
+  // Missing or blank base_url is omitted; the global Models page has no
+  // provider address and still asks Core for a cross-provider match.
+  const baseUrl = props.baseUrl && props.baseUrl.trim() ? props.baseUrl : undefined;
+  if (baseUrl !== undefined && !validBaseURL(baseUrl)) return;
+  if (describeTimer !== null) clearTimeout(describeTimer);
+  const seq = ++describeSeq;
+  describeTimer = setTimeout(async () => {
+    try {
+      const resp = await describeModels(
+        { baseUrl: CONTROL_URL, token: "rust-owned", fetch: props.fetch!, signal: new AbortController().signal },
+        { ...(baseUrl !== undefined ? { base_url: baseUrl } : {}), ids: [id] },
+      );
+      if (disposed || seq !== describeSeq) return;
+      const item = resp.items.find(i => i.id === id);
+      if (!item) return;
+      const outputDefaulted = item.outputDefaulted ?? resp.outputDefaulted === true;
+      if (!contextEdited.value) {
+        props.model.context_limit = item.context_limit ?? DEFAULT_CONTEXT_LIMIT;
+        contextSource.value = item.context_limit !== null ? "catalog" : "default";
+        contextText.value = null;
+      }
+      if (!props.systemOneOnly && !outputEdited.value) {
+        // min(DEFAULT_OUTPUT_LIMIT, effective chosen context), including a
+        // user-edited context; a synthesized output is labelled default.
+        const resolved = resolveDefaultLimits(props.model.context_limit, outputDefaulted ? null : item.output_limit);
+        props.model.output_limit = resolved.output ?? DEFAULT_OUTPUT_LIMIT;
+        outputSource.value = !outputDefaulted && item.output_limit !== null ? "catalog" : "default";
+        outputText.value = null;
+      }
+    } catch {
+      // Old Tauri bridge throws Error('invalid_request') for unknown routes;
+      // like 404/unsupported, this leaves the current draft unchanged.
+    }
+  }, 400);
+}
+
+onUnmounted(() => { disposed = true; describeSeq++; if (describeTimer !== null) clearTimeout(describeTimer); });
+
+// Seed defaults for new models so they are immediately saveable. Existing models
+// keep their saved values; only new ones get pre-filled.
+if (!props.existing) {
+  if (!props.model.context_limit) { props.model.context_limit = DEFAULT_CONTEXT_LIMIT; contextSource.value = "default"; }
+  if (!props.systemOneOnly && !props.model.output_limit) { props.model.output_limit = DEFAULT_OUTPUT_LIMIT; outputSource.value = "default"; }
+}
+
+watch(() => props.model.id, (id) => {
+  // Every id change invalidates any in-flight lookup, including a cleared id.
+  describeSeq++;
+  if (describeTimer !== null) clearTimeout(describeTimer);
+  if (props.existing || props.systemOneOnly) return;
+  // Drop values tied to the previous id before the next lookup or save. A
+  // source is set only for automatic values, never for a user edit.
+  if (contextSource.value !== null) {
+    props.model.context_limit = DEFAULT_CONTEXT_LIMIT;
+    contextSource.value = "default";
+  }
+  if (outputSource.value !== null) {
+    props.model.output_limit = resolveDefaultLimits(props.model.context_limit, null).output ?? DEFAULT_OUTPUT_LIMIT;
+    outputSource.value = "default";
+  }
+  if (id) scheduleDescribe(id);
+}, { flush: "sync" });
 const capabilities = [
   { key: "tools", label: "工具调用", hint: "全局开启不能覆盖实例的明确不支持；全局关闭会关闭所有实例。" },
   { key: "images", label: "图片输入", hint: "只保存上游图片声明；能力声明受实际路由支持限制，严格实例暂不支持图片。" },
@@ -42,8 +154,8 @@ function setChoice(key: CapabilityKey, event: Event) {
 <template>
   <label>模型 id<input v-model="model.id" name="id" :disabled="existing" maxlength="64" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
   <label>名称<input v-model="model.name" name="name" maxlength="256"></label>
-  <label>上下文上限<input v-model.number="model.context_limit" name="context_limit" type="number" min="1" step="1"></label>
-  <label v-if="!systemOneOnly">输出上限<input v-model.number="model.output_limit" name="output_limit" type="number" min="1" step="1"></label>
+  <label>上下文上限<span v-if="sourceLabel(contextSource)" class="model-limit-origin" data-limit-origin="context">{{ sourceLabel(contextSource) }}</span><input :value="contextText ?? (model.context_limit > 0 ? model.context_limit : '')" name="context_limit" type="text" inputmode="numeric" @input="setContext" @blur="blurContext"></label>
+  <label v-if="!systemOneOnly">输出上限<span v-if="sourceLabel(outputSource)" class="model-limit-origin" data-limit-origin="output">{{ sourceLabel(outputSource) }}</span><input :value="outputText ?? (model.output_limit > 0 ? model.output_limit : '')" name="output_limit" type="text" inputmode="numeric" @input="setOutput" @blur="blurOutput"></label>
   <p v-if="systemOneOnly" data-system-one-output>{{ SYSTEM_ONE_OUTPUT_HINT }}</p>
   <p v-else>两项都须为正整数，输出上限不能超过上下文上限。</p>
   <fieldset class="model-capabilities" data-model-capabilities>
@@ -64,3 +176,6 @@ function setChoice(key: CapabilityKey, event: Event) {
     </template>
   </fieldset>
 </template>
+<style scoped>
+.model-limit-origin { margin-left: 4px; font-size: 11px; color: var(--muted-text); font-weight: 400; }
+</style>

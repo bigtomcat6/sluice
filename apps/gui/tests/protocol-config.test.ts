@@ -62,6 +62,30 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 
+  it("preserves the saved Workers AI opt-in on an unrelated config save", () => {
+    const raw = configFixture();
+    Object.assign(raw.providers[1], {
+      protocol: "system-one", base_url: "https://api.cloudflare.com/client/v4/accounts/synthetic-account",
+      system_one_upstream_format: "cloudflare-workers-ai",
+    });
+    const base = decodeConfig(raw);
+    const draft = structuredClone(base);
+    draft.providers[1].name = "Renamed";
+    expect(buildConfigPut(base, draft)).toMatchObject({ router_version: 6 });
+    expect(buildConfigPut(base, draft).providers[1]).toMatchObject({ system_one_upstream_format: "cloudflare-workers-ai" });
+    expect(buildConfigPut(base, draft).providers[0]).not.toHaveProperty("system_one_upstream_format");
+  });
+
+  it("rejects a Workers AI opt-in on another protocol or an unknown System One format", () => {
+    const raw = configFixture();
+    const provider = raw.providers[1] as Record<string, unknown>;
+    provider.system_one_upstream_format = "cloudflare-workers-ai";
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+    provider.protocol = "system-one";
+    provider.system_one_upstream_format = "some-other-envelope";
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+  });
+
   it("roundtrips every canonical protocol and always writes router_version 6", () => {
     const base = decodeConfig(configFixture());
     base.providers[1].limits = { concurrency: 2 };

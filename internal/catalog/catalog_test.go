@@ -30,6 +30,7 @@ func TestCatalogFrozenProviders(t *testing.T) {
 		{"zro", "Zro", "https://zro.moonmath.ai/v1", "deepseek-v4.1-flash", "", 1_000_000, 65_536, false},
 		{"ratecloud", "Rate Cloud", "https://llm.rate-cloud.com/v1", "deepseek-v4.1-flash", "", 1_000_000, 65_536, false},
 		{"openscale", "OpenScale", "https://api.openscale.so/v1", "deepseek/deepseek-v4.1-flash", "", 1_048_568, 384_000, false},
+		{"openkodo", "OpenKodo", "https://api.openkodo.dev/v1", "deepseek-v4.1-flash-1017", "", 1_000_000, 65_536, false},
 	}
 
 	got := Builtins()

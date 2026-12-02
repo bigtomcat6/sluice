@@ -101,7 +101,7 @@ it("acquisition lists backend reference choices even when live rows win and send
   expect(calls.at(-1)!.url).toContain("catalog_provider=deepseek");
 });
 
-it("acquisition imports reference-only rows only after explicit limits and never borrows capabilities", async () => {
+it("acquisition imports reference-only rows with GUI defaults and never borrows capabilities", async () => {
   const base = document([provider("openrouter-main", "主账号")]);
   const reference = referenceItem("vendor/reference", "reference-model");
   const fetch = async () => new Response(JSON.stringify({
@@ -120,16 +120,18 @@ it("acquisition imports reference-only rows only after explicit limits and never
   expect(box.attributes("disabled")).toBeUndefined();
   await box.setValue(true);
   const apply = w.findAll("button").find(button => button.text() === "导入")!;
-  expect(apply.attributes("disabled")).toBeDefined();
-  const inputs = w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]');
-  await inputs[0]!.setValue("4096");
-  await inputs[1]!.setValue("512");
-  await flushPromises();
+  // A reference directory has no limits, so the GUI defaults make it saveable
+  // without typing and label both values 默认.
   expect(apply.attributes("disabled")).toBeUndefined();
+  const settings = w.get("[data-import-settings]");
+  expect(settings.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("128000");
+  expect(settings.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("32000");
+  expect(settings.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(settings.get('[data-limit-origin="output"]').text()).toBe("默认");
   await w.get("form").trigger("submit");
   const saved = w.emitted("save")![0][0] as ConfigDocument;
   expect(saved.providers.find(item => item.id === "openrouter-main")?.models).toEqual([{ model: "reference-model", upstream: "vendor/reference", declared_capabilities: { tools: null, images: null, reasoning: null } }]);
-  expect(saved.models.find(model => model.id === "reference-model")).toEqual({ id: "reference-model", context_limit: 4096, output_limit: 512 });
+  expect(saved.models.find(model => model.id === "reference-model")).toEqual({ id: "reference-model", context_limit: 128000, output_limit: 32000 });
 });
 
 it("acquisition keeps a failed provider refresh prominent while the reference fallback loads and its success age does not advance", async () => {
@@ -162,7 +164,7 @@ it("acquisition keeps a failed provider refresh prominent while the reference fa
   expect(w.get("[data-reference-unverified]").text()).toContain("参考目录；当前账号可用性未验证");
   await w.get('[data-model-row="vendor/reference"]').trigger("click");
   await w.get("article input[type=checkbox]").setValue(true);
-  const limits = w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]');
+  const limits = w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]');
   await limits[0]!.setValue("2048");
   await limits[1]!.setValue("256");
   expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeUndefined();
@@ -435,7 +437,7 @@ it("acquisition prefills editable limits from a fresh provider declaration and k
   expect(w.get('[data-fact="上下文"]').text()).toBe("125K");
   await w.get('[aria-label="导入 vendor/detail"]').setValue(true);
   const settings = w.get("[data-import-settings]");
-  const [context, output] = settings.findAll<HTMLInputElement>('input[type="number"]');
+  const [context, output] = settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]');
   // The provider declared both limits for this exact row, so a new entry opens
   // with them already editable and import enabled; nothing has to be retyped.
   expect(context!.element.value).toBe("128000");
@@ -467,18 +469,15 @@ it("acquisition keeps an explicit provider zero visible as unusable instead of b
   expect(w.get('[data-fact="上下文"]').text()).toBe("0");
   await w.get('[aria-label="导入 vendor/zero"]').setValue(true);
   const settings = w.get("[data-import-settings]");
-  expect(settings.find('[data-fill="context"]').exists()).toBe(false);
-  expect(settings.get('[data-limit-note="context"]').text()).toContain("服务商声明了 0");
-  expect(settings.get('[data-limit-note="context"]').text()).toContain("请手动填写");
-  expect(settings.find('[data-limit-note="output"]').exists()).toBe(false);
-  const [context, output] = settings.findAll<HTMLInputElement>('input[type="number"]');
-  expect(context!.element.value).toBe("");
-  expect(output!.element.value).toBe("4096");
-  expect(settings.find('[data-fill="output"]').exists()).toBe(false);
-  await context!.setValue("8192");
-  await flushPromises();
+  expect(settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').map(input => input.element.value)).toEqual(["128000", "4096"]);
+  expect(settings.get('[data-limit-origin="context"]').text()).toBe("默认");
   expect(settings.find('[data-limit-note="context"]').exists()).toBe(false);
+  expect(settings.find('[data-fill="context"]').exists()).toBe(false);
+  expect(settings.find('[data-fill="output"]').exists()).toBe(false);
   expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeUndefined();
+  await w.get("form").trigger("submit");
+  const saved = w.emitted("save")![0][0] as ConfigDocument;
+  expect(saved.models.find(model => model.id === "zero-model")).toEqual({ id: "zero-model", context_limit: 128000, output_limit: 4096 });
 });
 
 it("acquisition keeps a manually edited limit across row selection and offers an input cap on request", async () => {
@@ -489,19 +488,19 @@ it("acquisition keeps a manually edited limit across row selection and offers an
   await w.get('[data-model-row="vendor/first"]').trigger("click");
   await w.get('[aria-label="导入 vendor/first"]').setValue(true);
   await w.get('[aria-label="导入 vendor/second"]').setValue(true);
-  const context = w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]')[0]!;
+  const context = w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]')[0]!;
   await context.setValue("48000");
   await w.get('[data-model-row="vendor/second"]').trigger("click");
   const settings = w.get("[data-import-settings]");
   // The provider declared only an input cap: it stays a separate explicit
   // action and never becomes the context window, which is still missing.
   expect(settings.find('[data-fill="context"]').exists()).toBe(false);
-  expect(settings.findAll<HTMLInputElement>('input[type="number"]')[0]!.element.value).toBe("");
+  expect(settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]')[0]!.element.value).toBe("128000");
   expect(settings.get<HTMLInputElement>('[data-limit="input"]').element.value).toBe("");
   expect(settings.get('[data-fill="input"]').text()).toBe("填入最大输入 64K");
   expect(settings.get('[data-limit-note="input"]').text()).toContain("不是完整上下文窗口");
   await w.get('[data-model-row="vendor/first"]').trigger("click");
-  expect(w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]')[0]!.element.value).toBe("48000");
+  expect(w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]')[0]!.element.value).toBe("48000");
   expect(w.get("[data-import-settings]").find('[data-fill="context"]').text()).toBe("填入 125K");
 });
 
@@ -525,7 +524,7 @@ it("acquisition applies a provider input cap only on request and saves it to the
   const input = settings.get<HTMLInputElement>('[data-limit="input"]');
   // The total window still comes only from context_window; an input cap is not
   // a total window, is never prefilled, and is not written to the global model.
-  expect(settings.findAll<HTMLInputElement>('input[type="number"]').slice(0, 2).map(field => field.element.value)).toEqual(["128000", "8192"]);
+  expect(settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2).map(field => field.element.value)).toEqual(["128000", "8192"]);
   expect(input.element.value).toBe("");
   expect(settings.find('[data-fill="input"]').text()).toBe("填入最大输入 64K");
   expect(settings.find('[data-fill="input"]').attributes("title")).toContain("不是完整上下文窗口");
@@ -553,7 +552,7 @@ it("acquisition applies a provider input cap only on request and saves it to the
   expect(saved.providers.find(item => item.id === "openrouter-main")!.models.find(m => m.model === "plain-model")!).not.toHaveProperty("spec");
 });
 
-it("acquisition does not prefill from a stale provider cache but still offers the fill", async () => {
+it("acquisition falls back to defaults from a stale provider cache and keeps the explicit fill", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   vi.setSystemTime(new Date("2026-10-28T02:00:00Z"));
   const live = catalogItem("vendor/stale", {
@@ -566,12 +565,15 @@ it("acquisition does not prefill from a stale provider cache but still offers th
   await w.get('[data-model-row="vendor/stale"]').trigger("click");
   await w.get('[aria-label="导入 vendor/stale"]').setValue(true);
   const settings = w.get("[data-import-settings]");
-  expect(settings.findAll<HTMLInputElement>('input[type="number"]').every(input => input.element.value === "")).toBe(true);
-  expect(settings.get('[data-limit-note="context"]').text()).toContain("缓存可能已过期");
-  expect(settings.get('[data-fill="context"]').attributes("title")).toContain("缓存可能已过期");
-  await settings.get('[data-fill="context"]').trigger("click");
+  // An unusable stale declaration falls through to the GUI defaults.
+  expect(settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(settings.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(settings.find('[data-limit-note="context"]').exists()).toBe(false);
+  // The explicit stale provider fill remains available for output.
+  expect(settings.get('[data-fill="output"]').attributes("title")).toContain("缓存可能已过期");
+  await settings.get('[data-fill="output"]').trigger("click");
   await flushPromises();
-  expect(settings.findAll<HTMLInputElement>('input[type="number"]')[0]!.element.value).toBe("128000");
+  expect(settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]')[1]!.element.value).toBe("4096");
 });
 
 it("acquisition explains an acquired pair whose output exceeds the context instead of silently disabling import", async () => {
@@ -584,7 +586,7 @@ it("acquisition explains an acquired pair whose output exceeds the context inste
   await w.get('[data-model-row="vendor/mismatch"]').trigger("click");
   await w.get('[aria-label="导入 vendor/mismatch"]').setValue(true);
   const settings = w.get("[data-import-settings]");
-  const [context, output] = settings.findAll<HTMLInputElement>('input[type="number"]');
+  const [context, output] = settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]');
   expect(context!.element.value).toBe("8192");
   expect(output!.element.value).toBe("16384");
   expect(settings.get('[data-limit-note="range"]').text()).toContain("输出上限不能大于上下文上限");
@@ -617,7 +619,7 @@ it("acquisition recomputes only untouched prefilled limits after a successful pr
   await flushPromises();
   const open = async (id: string) => { await w.get(`[data-model-row="${id}"]`).trigger("click"); };
   const check = async (id: string) => { await w.get(`[aria-label="导入 ${id}"]`).setValue(true); };
-  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]').slice(0, 2);
+  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2);
   await open("vendor/auto"); await check("vendor/auto");
   expect(numbers().map(input => input.element.value)).toEqual(["65536", "4096"]);
   await open("vendor/manual"); await check("vendor/manual");
@@ -663,7 +665,7 @@ it("acquisition keeps saved limits unchanged and never overwrites them with a re
   await flushPromises();
   await w.get('[data-model-row="vendor/saved"]').trigger("click");
   await w.get('[aria-label="导入 vendor/saved"]').setValue(true);
-  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]').slice(0, 2);
+  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2);
   expect(numbers().map(input => input.element.value)).toEqual(["50000", "2000"]);
   expect(w.find("[data-import-settings]").text()).toContain("已有模型");
   await w.get("[data-refresh]").trigger("click");
@@ -698,7 +700,7 @@ it("acquisition drops automatic limits on conflict, stale or missing refresh dat
   await flushPromises();
   const open = async (id: string) => { await w.get(`[data-model-row="${id}"]`).trigger("click"); };
   const check = async (id: string) => { await w.get(`[aria-label="导入 ${id}"]`).setValue(true); };
-  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]').slice(0, 2);
+  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2);
   for (const [id, context, output] of [["vendor/conflict", "65536", "4096"], ["vendor/stale", "32768", "2048"], ["vendor/missing", "16384", "1024"]]) {
     await open(id!); await check(id!);
     expect(numbers().map(input => input.element.value)).toEqual([context, output]);
@@ -709,19 +711,26 @@ it("acquisition drops automatic limits on conflict, stale or missing refresh dat
   await open("vendor/conflict"); await check("vendor/conflict");
   expect(w.get("[data-limit-conflict]").text()).toContain("重复声明");
   expect(w.get("[data-limit-conflict-note]").text()).toContain("不会自动填入");
-  expect(numbers().map(input => input.element.value)).toEqual(["", ""]);
+  // A duplicate declaration suppresses provider/catalog values, but the GUI
+  // defaults still make the row saveable.
+  expect(numbers().map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(w.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(w.get('[data-limit-origin="output"]').text()).toBe("默认");
   await w.get('[data-fill="context"]').trigger("click");
   await w.get('[data-fill="output"]').trigger("click");
   await flushPromises();
   expect(numbers().map(input => input.element.value)).toEqual(["65536", "4096"]);
   expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeUndefined();
   await open("vendor/stale"); await check("vendor/stale");
-  expect(numbers().map(input => input.element.value)).toEqual(["", ""]);
-  expect(w.get('[data-limit-note="context"]').text()).toContain("缓存可能已过期");
-  expect(w.get('[data-fill="context"]').attributes("title")).toContain("缓存可能已过期");
+  // Unusable stale declarations fall through to defaults.
+  expect(numbers().map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(w.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(w.get('[data-fill="output"]').attributes("title")).toContain("缓存可能已过期");
   await open("vendor/missing"); await check("vendor/missing");
-  expect(numbers().map(input => input.element.value)).toEqual(["", ""]);
-  expect(w.get('[data-limit-note="context"]').text()).toContain("服务商和目录都没有提供");
+  // No provider/catalog value at all: defaults.
+  expect(numbers().map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(w.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(w.find('[data-limit-note="context"]').exists()).toBe(false);
   expect(w.find('[data-fill="context"]').exists()).toBe(false);
   expect(w.find('[data-fill="output"]').exists()).toBe(false);
   await w.get('[aria-label="导入 vendor/missing"]').setValue(false);
@@ -740,9 +749,13 @@ it("acquisition never prefills a row Core already marks as a duplicate upstream 
   expect(w.get("[data-limit-conflict]").text()).toContain("不会自动填入");
   expect(w.get("[data-limit-conflict-note]").text()).toContain("不会自动填入");
   const settings = w.get("[data-import-settings]");
-  const numbers = settings.findAll<HTMLInputElement>('input[type="number"]').slice(0, 2);
-  expect(numbers.map(input => input.element.value)).toEqual(["", ""]);
-  // Nothing is automatic, but the live declaration and the models.dev reference stay explicit.
+  const numbers = settings.findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2);
+  // Conflict suppresses the declaration and catalog values, but defaults keep
+  // the row saveable and are labelled 默认.
+  expect(numbers.map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(settings.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(settings.get('[data-limit-origin="output"]').text()).toBe("默认");
+  // The live declaration and the models.dev reference stay explicit.
   expect(settings.get('[data-fill="context"]').text()).toBe("填入 64K");
   expect(settings.get('[data-fill="context-reference"]').text()).toBe("models.dev 参考上下文 8K");
   await settings.get('[data-fill="context"]').trigger("click");
@@ -766,11 +779,13 @@ it("acquisition offers an explicit input cap beside the models.dev reference whe
   await flushPromises();
   const open = async (id: string) => { await w.get(`[data-model-row="${id}"]`).trigger("click"); };
   const check = async (id: string) => { await w.get(`[aria-label="导入 ${id}"]`).setValue(true); };
-  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('input[type="number"]').slice(0, 2);
+  const numbers = () => w.get("[data-import-settings]").findAll<HTMLInputElement>('[data-limit="context"],[data-limit="output"]').slice(0, 2);
   await open("vendor/input"); await check("vendor/input");
-  // max_input_tokens is not a total window and models.dev is not auto-applied.
-  expect(numbers().map(input => input.element.value)).toEqual(["", ""]);
-  expect(w.get('[data-limit-note="context"]').text()).toContain("服务商只声明了最大输入（不是完整上下文窗口）");
+  // max_input_tokens is not a total window, so context/output fall back to the
+  // GUI defaults; models.dev remains an explicit alternative.
+  expect(numbers().map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(w.get('[data-limit-origin="context"]').text()).toBe("默认");
+  expect(w.find('[data-limit-note="context"]').exists()).toBe(false);
   expect(w.find('[data-fill="context"]').exists()).toBe(false);
   expect(w.get('[data-fill="context-reference"]').text()).toBe("models.dev 参考上下文 8K");
   // The cap has its own explicit action; the context field is never filled from it.
@@ -781,7 +796,7 @@ it("acquisition offers an explicit input cap beside the models.dev reference whe
   expect(w.get('[data-fill="input"]').attributes("title")).toContain("不是完整上下文窗口");
   await w.get('[data-fill="input"]').trigger("click");
   await flushPromises();
-  expect(numbers()[0]!.element.value).toBe("");
+  expect(numbers()[0]!.element.value).toBe("128000");
   expect(input.element.value).toBe("64000");
   // The cap cannot exceed the context eventually chosen for the instance.
   await numbers()[0]!.setValue("32000");
@@ -790,10 +805,9 @@ it("acquisition offers an explicit input cap beside the models.dev reference whe
   expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeDefined();
   await numbers()[0]!.setValue("64000");
   await flushPromises();
-  // The cap now fits, but the required output is still missing, so import
-  // stays disabled until that value is provided too.
+  // The cap now fits and the default output is present, so import is enabled.
   expect(w.find('[data-limit-note="range"]').exists()).toBe(false);
-  expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeDefined();
+  expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeUndefined();
   // No provider output exists, so models.dev stays an explicit alternative and
   // never takes the primary provider chip.
   expect(w.find('[data-fill="output"]').exists()).toBe(false);
@@ -810,11 +824,171 @@ it("acquisition offers an explicit input cap beside the models.dev reference whe
   expect(w.get('[data-limit-note="range"]').text()).toContain("输入上限不能大于上下文上限");
   expect(w.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeDefined();
   await open("vendor/input-same"); await check("vendor/input-same");
-  // Equal numbers do not make an input cap a context window: both the cap and
-  // the models.dev context reference stay visible and explicit.
-  expect(numbers().map(input => input.element.value)).toEqual(["", ""]);
-  expect(w.get('[data-limit-note="context"]').text()).toContain("服务商只声明了最大输入");
+  // Equal numbers do not make an input cap a context window: the defaults,
+  // the cap and the models.dev context reference stay separately visible.
+  expect(numbers().map(input => input.element.value)).toEqual(["128000", "32000"]);
+  expect(w.get('[data-limit-origin="context"]').text()).toBe("默认");
   expect(w.get('[data-fill="input"]').text()).toBe("填入最大输入 8K");
   expect(w.get('[data-fill="context-reference"]').text()).toBe("models.dev 参考上下文 8K");
   expect(w.get('[data-fill="output-reference"]').text()).toBe("models.dev 参考输出 1K");
+});
+
+it.each([
+  { source: "厂商", limits: { details: detailsOf({ context_window: 64000, max_output_tokens: 8000 }) } },
+  { source: "models.dev", limits: { catalog_match: "same_model" as const, context_limit: 64000, output_limit: 8000 } },
+])("acquisition keeps both $source limits without a describe lookup", async ({ source, limits }) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let describes = 0;
+  const fetch: FetchLike = async url => {
+    if (url.endsWith("/models/describe")) {
+      describes++;
+      return Response.json({ items: [{ id: "vendor/model", context_limit: null, output_limit: null, match: null }] });
+    }
+    return Response.json(page("openrouter-main", [catalogItem("vendor/model", limits)]));
+  };
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/model"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/model"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  expect(w.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("64000");
+  expect(w.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("8000");
+  expect(w.get('[data-limit-origin="context"]').text()).toBe(source);
+  expect(w.get('[data-limit-origin="output"]').text()).toBe(source);
+  expect(describes).toBe(0);
+});
+
+it.each([
+  {
+    source: "provider context", limits: { details: detailsOf({ context_window: 8192 }) },
+    outputDefaulted: true, pair: ["8192", "8192"], origins: ["厂商", "默认"],
+  },
+  {
+    source: "matched catalog output", limits: { catalog_match: "exact" as const, context_limit: null, output_limit: 8000 },
+    outputDefaulted: false, pair: ["64000", "8000"], origins: ["models.dev", "models.dev"],
+  },
+])("acquisition describes only the missing field alongside $source", async ({ limits, outputDefaulted, pair, origins }) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const fetch: FetchLike = async url => url.endsWith("/models/describe")
+    ? Response.json({ items: [{ id: "vendor/model", context_limit: 64000, output_limit: 2048, match: "same_model", output_defaulted: outputDefaulted }] })
+    : Response.json(page("openrouter-main", [catalogItem("vendor/model", limits)]));
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/model"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/model"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  expect(w.findAll<HTMLInputElement>('[data-limit="context"], [data-limit="output"]').map(field => field.element.value)).toEqual(pair);
+  expect(w.findAll("[data-limit-origin]").map(label => label.text())).toEqual(origins);
+});
+
+it("acquisition retains a described row without requerying it when another page arrives", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let describes = 0;
+  const fetch: FetchLike = async url => {
+    if (url.endsWith("/models/describe")) {
+      describes++;
+      return Response.json({ items: [{ id: "vendor/first", context_limit: 64000, output_limit: 8000, match: "same_model" }] });
+    }
+    if (new URL(url).searchParams.has("cursor")) return Response.json(page("openrouter-main", [referenceItem("vendor/second", "second")]));
+    return Response.json({ ...page("openrouter-main", [referenceItem("vendor/first", "first")]), next_cursor: "c1", total: 2 });
+  };
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/first"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/first"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  expect(w.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("64000");
+  await w.findAll("button").find(button => button.text() === "加载下一页")!.trigger("click");
+  await flushPromises();
+  expect(w.find('[data-model-row="vendor/second"]').exists()).toBe(true);
+  expect(w.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("64000");
+  await vi.advanceTimersByTimeAsync(400);
+  expect(describes).toBe(1);
+});
+
+it("acquisition describes a selected reference row with the provider base_url and caps a defaulted output", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "setInterval", "clearInterval"] });
+  const calls: { url: string; method: string; body: any }[] = [];
+  const fetch = async (url: string, init: { method: string; body?: string }) => {
+    calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/models/describe")) return Response.json({ items: [{ id: "vendor/reference", context_limit: 64000, output_limit: 64000, match: "exact" }], output_defaulted: true });
+    return Response.json(referencePage("openrouter-main", "openrouter", [referenceItem("vendor/reference", "reference-model")]));
+  };
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/reference"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/reference"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  const describe = calls.find(call => call.url.endsWith("/models/describe"))!;
+  expect(describe.body).toEqual({ base_url: "https://openrouter.ai/api/v1", ids: ["vendor/reference"] });
+  const settings = w.get("[data-import-settings]");
+  expect(settings.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("64000");
+  expect(settings.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("32000");
+  expect(settings.get('[data-limit-origin="context"]').text()).toBe("models.dev");
+  expect(settings.get('[data-limit-origin="output"]').text()).toBe("默认");
+});
+
+it("acquisition preserves a user-edited context while a defaulted describe result arrives", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "setInterval", "clearInterval"] });
+  const fetch = async (url: string) => url.endsWith("/models/describe")
+    ? Response.json({ items: [{ id: "vendor/reference", context_limit: 64000, output_limit: 64000, match: "exact" }], output_defaulted: true })
+    : Response.json(referencePage("openrouter-main", "openrouter", [referenceItem("vendor/reference", "reference-model")]));
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/reference"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/reference"]').setValue(true);
+  await w.get<HTMLInputElement>('[data-limit="context"]').setValue("48000");
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  const settings = w.get("[data-import-settings]");
+  expect(settings.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("48000");
+  expect(settings.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("32000");
+  expect(settings.find('[data-limit-origin="context"]').exists()).toBe(false);
+  expect(settings.get('[data-limit-origin="output"]').text()).toBe("默认");
+});
+
+it("acquisition discards a late describe after the row is unchecked", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "setInterval", "clearInterval"] });
+  const pending: Array<(response: Response) => void> = [];
+  const fetch = async (url: string) => url.endsWith("/models/describe")
+    ? new Promise<Response>(resolve => pending.push(resolve))
+    : Response.json(referencePage("openrouter-main", "openrouter", [referenceItem("vendor/reference", "reference-model")]));
+  const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+  await flushPromises();
+  await w.get('[data-model-row="vendor/reference"]').trigger("click");
+  await w.get('[aria-label="导入 vendor/reference"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(pending).toHaveLength(1);
+  await w.get('[aria-label="导入 vendor/reference"]').setValue(false);
+  pending[0]!(Response.json({ items: [{ id: "vendor/reference", context_limit: 64000, output_limit: 64000, match: "exact" }], output_defaulted: true }));
+  await flushPromises();
+  await w.get('[aria-label="导入 vendor/reference"]').setValue(true);
+  await flushPromises();
+  expect(w.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("128000");
+  expect(w.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("32000");
+});
+
+it("acquisition keeps defaults when describe is a 404 or the old bridge rejects the route", async () => {
+  for (const failure of [new Response("{}", { status: 404 }), new Error("invalid_request"), new Error("unsupported")]) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "setInterval", "clearInterval"] });
+    const fetch = async (url: string) => {
+      if (url.endsWith("/models/describe")) { if (failure instanceof Response) return failure; throw failure; }
+      return Response.json(referencePage("openrouter-main", "openrouter", [referenceItem("vendor/reference", "reference-model")]));
+    };
+    const w = mounted({ base: document([provider("openrouter-main", "主账号")]), identity: "epoch/" + revision, fetch });
+    await flushPromises();
+    await w.get('[data-model-row="vendor/reference"]').trigger("click");
+    await w.get('[aria-label="导入 vendor/reference"]').setValue(true);
+    await vi.advanceTimersByTimeAsync(400);
+    await flushPromises();
+    const settings = w.get("[data-import-settings]");
+    expect(settings.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("128000");
+    expect(settings.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe("32000");
+    expect(settings.get('[data-limit-origin="context"]').text()).toBe("默认");
+    w.unmount();
+  }
 });

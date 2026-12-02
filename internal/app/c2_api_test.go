@@ -143,6 +143,30 @@ func TestC2HTTPModelContinuationExpiryInjectedClock(t *testing.T) {
 	}
 }
 
+func TestConfigGetExposesOpenKodoPresetDefaults(t *testing.T) {
+	d, runtime, _, path, p := c2MutationCompositionFull(t)
+	api := configurationForControl(d.router, runtime, path, catalog.Builtins(), p.generate)
+	doc, err := api.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, preset := range doc.Presets {
+		if preset.ID != "openkodo" {
+			continue
+		}
+		if preset.Name != "OpenKodo" || preset.BaseURL != "https://api.openkodo.dev/v1" || preset.Verified {
+			t.Fatalf("openkodo preset = %+v, want the docs-only OpenAI Chat identity", preset)
+		}
+		if len(preset.Models) != 1 || preset.Models[0].ID != catalog.PublicModel ||
+			preset.Models[0].Upstream != "deepseek-v4.1-flash-1017" ||
+			preset.Models[0].ContextLimit != 1_000_000 || preset.Models[0].OutputLimit != 65_536 {
+			t.Fatalf("openkodo models = %+v, want the documented model and limits", preset.Models)
+		}
+		return
+	}
+	t.Fatal("openkodo preset missing from configuration GET")
+}
+
 func TestC2HTTPConfigRedactionConflictModelAndKeep(t *testing.T) {
 	d, runtime, _, path, p := c2MutationCompositionFull(t)
 	api := configurationForControl(d.router, runtime, path, catalog.Builtins(), p.generate)
@@ -152,7 +176,7 @@ func TestC2HTTPConfigRedactionConflictModelAndKeep(t *testing.T) {
 		t.Fatal("GET", get.Code, get.Body.String())
 	}
 	var doc control.ConfigDocument
-	if json.Unmarshal(get.Body.Bytes(), &doc) != nil || doc.Revision != runtime.Load().Revision() || len(doc.Presets) != 10 || doc.Providers[0].Auth.Type != "api" || !doc.Providers[0].Auth.HasKey || doc.Providers[0].Auth.KeyHint != "CRET" {
+	if json.Unmarshal(get.Body.Bytes(), &doc) != nil || doc.Revision != runtime.Load().Revision() || len(doc.Presets) != len(catalog.Builtins()) || doc.Providers[0].Auth.Type != "api" || !doc.Providers[0].Auth.HasKey || doc.Providers[0].Auth.KeyHint != "CRET" {
 		t.Fatal("redacted document shape", get.Body.String())
 	}
 	if strings.Contains(get.Body.String(), "C1_FAKE_SECRET") || strings.Contains(get.Body.String(), `"key":`) || strings.Contains(get.Body.String(), "retired") {

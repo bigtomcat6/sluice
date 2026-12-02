@@ -14,8 +14,10 @@ relying on a note.
 
 ## Shipped docs-only presets
 
-Two catalog presets were added from official pages without a live key:
-`ratecloud` (Rate Cloud) and `openscale` (OpenScale). Their setup and limit
-notes are [ratecloud.md](ratecloud.md) and [openscale.md](openscale.md). Both
-are marked `Verified: false` in the catalog until a live request confirms the
-wire behavior, including the OpenScale slot-busy path.
+Three catalog presets were added from official pages without a live key:
+`ratecloud` (Rate Cloud), `openscale` (OpenScale) and `openkodo` (OpenKodo).
+Their setup and limit notes are [ratecloud.md](ratecloud.md),
+[openscale.md](openscale.md) and [openkodo.md](openkodo.md). All are marked
+`Verified: false` in the catalog until a live request confirms the wire
+behavior, including the OpenScale slot-busy path and OpenKodo's streamed
+reasoning and plan-error shapes.

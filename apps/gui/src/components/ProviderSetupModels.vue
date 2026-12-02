@@ -3,8 +3,8 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { HttpError, type FetchLike } from "../control/api/client";
 import type { Snapshot } from "../control/api/schema";
 import {
-  availableImportID, importDocument, listCatalog, prefillLimits, previewModels, refreshProviderCatalog,
-  type CatalogItem,
+  availableImportID, DEFAULT_CONTEXT_LIMIT, DEFAULT_OUTPUT_LIMIT, describeModels, importDocument, listCatalog, parseLimitInput, prefillLimitSources, previewModels, refreshProviderCatalog,
+  resolveDefaultLimits, type CatalogItem, type LimitSource,
 } from "../control/model-catalog-client";
 import { validBaseURL, validID, type ConfigDocument, type ConfigModel, type ConfigProvider, type ConfigProviderModel, type RouterLimits } from "../control/config-client";
 import { sanitize } from "../control/display";
@@ -31,7 +31,8 @@ interface SetupRow {
   name?: string;
   context: number | null;
   output: number | null;
-  limitOrigins?: Partial<Record<LimitField, "catalog" | "edited">>;
+  limitOrigins?: Partial<Record<LimitField, LimitSource | "edited">>;
+  limitText?: Partial<Record<LimitField, string>>;
   selected: boolean;
   mapping: ConfigProviderModel;
   item?: CatalogItem;
@@ -139,11 +140,22 @@ function snapshotOf(item: CatalogItem) {
   return { tools: item.declared_capabilities.tools, images: item.declared_capabilities.vision, reasoning: item.declared_capabilities.reasoning };
 }
 function fillCatalogLimits(row: SetupRow, item: CatalogItem) {
-  const limits = prefillLimits(item);
-  for (const field of limitFields) {
-    if (row[field] !== null || limits[field] === null || row.limitOrigins?.[field] === "edited") continue;
-    (row.limitOrigins ??= {})[field] = "catalog";
-    row[field] = limits[field];
+  if (!editableLimits(row) || !item.importable) return;
+  const limits = prefillLimitSources(item);
+  const contextOrigin = row.limitOrigins?.context;
+  if (contextOrigin !== "edited" && !(contextOrigin === undefined && row.context !== null)) {
+    row.context = resolveDefaultLimits(limits.context.value, null).context;
+    (row.limitOrigins ??= {}).context = limits.context.value !== null ? limits.context.source : "default";
+    delete row.limitText?.context;
+  }
+  const outputOrigin = row.limitOrigins?.output;
+  if (outputOrigin !== "edited" && !(outputOrigin === undefined && row.output !== null)) {
+    // A task-A synthesized output is capped by the effective chosen context,
+    // including a value the user already edited on this row.
+    const resolved = resolveDefaultLimits(row.context, limits.output.value);
+    row.output = resolved.output;
+    (row.limitOrigins ??= {}).output = limits.output.value !== null ? limits.output.source : "default";
+    delete row.limitText?.output;
   }
 }
 function mergeCatalog(items: CatalogItem[]) {
@@ -310,24 +322,106 @@ function setUpstream(row: SetupRow, event: Event) {
 function setLimit(row: SetupRow, field: LimitField, event: Event) {
   const raw = (event.target as HTMLInputElement).value;
   (row.limitOrigins ??= {})[field] = "edited";
-  row[field] = raw.trim() ? Number(raw) : null;
+  (row.limitText ??= {})[field] = raw;
+  row[field] = parseLimitInput(raw);
+}
+const limitSourceLabel: Record<LimitSource, string> = { provider: "厂商", catalog: "models.dev", default: "默认" };
+function originLabel(row: SetupRow, field: LimitField): string {
+  if (row[field] === null) return "";
+  const origin = row.limitOrigins?.[field];
+  return origin && origin !== "edited" ? limitSourceLabel[origin] : "";
 }
 
-function addModel(upstream: string, context: number | null): boolean {
-  if (rows.value.some(row => wireUpstream(row) === upstream)) return false;
+// Batch-set applies only to selected, editable rows. A non-empty field is
+// parsed like a row input and becomes a user edit that later refreshes keep.
+const batchContext = ref(""), batchOutput = ref("");
+function applyBatch() {
+  const context = parseLimitInput(batchContext.value);
+  const output = parseLimitInput(batchOutput.value);
+  for (const row of rows.value) {
+    if (!row.selected || !editableLimits(row)) continue;
+    if (context !== null) {
+      (row.limitOrigins ??= {}).context = "edited";
+      delete row.limitText?.context;
+      row.context = context;
+    }
+    if (!systemOne.value && output !== null) {
+      (row.limitOrigins ??= {}).output = "edited";
+      delete row.limitText?.output;
+      row.output = output;
+    }
+  }
+}
+
+// Manual-add describe: call /api/v3/models/describe with the current
+// connection's effective base URL. If the address is unknown or preset-driven,
+// omit base_url: Core still answers for supported immutable upstream IDs. The
+// request is advisory: 404/unsupported (including the old native bridge's
+// pre-IPC invalid_request) and lookup misses leave the defaults in place.
+async function describeManualRow(row: SetupRow) {
+  if (systemOne.value || row.source !== "manual") return;
+  const baseUrl = effectiveBase(props.provider, props.document);
+  const endpoint = canonicalProviderBase(baseUrl);
+  const { id: providerId, protocol } = props.provider;
+  const upstream = wireUpstream(row);
+  try {
+    const response = await describeModels(
+      { baseUrl: CONTROL_URL, token: "rust-owned", fetch: props.fetch!, signal: new AbortController().signal },
+      { ...(validBaseURL(baseUrl) ? { base_url: baseUrl } : {}), ids: [upstream] },
+    );
+    // Describe uses the endpoint and wire ID, not the provider credential.
+    if (!rows.value.includes(row) || props.provider.id !== providerId || props.provider.protocol !== protocol ||
+      canonicalProviderBase(effectiveBase(props.provider, props.document)) !== endpoint || wireUpstream(row) !== upstream) return;
+    const result = response.items.find(item => item.id === upstream);
+    if (!result) return;
+    const outputDefaulted = result.outputDefaulted ?? response.outputDefaulted === true;
+    // Only an untouched default field follows the advisory response. A live
+    // provider/catalog fill or a user edit is stronger.
+    if ((row.limitOrigins?.context === "default" || row.limitOrigins?.context === undefined) && result.context_limit !== null) {
+      row.context = result.context_limit;
+      (row.limitOrigins ??= {}).context = "catalog";
+      delete row.limitText?.context;
+    }
+    if (row.limitOrigins?.output === "default" || row.limitOrigins?.output === undefined) {
+      const resolved = resolveDefaultLimits(row.context, outputDefaulted ? null : result.output_limit);
+      const value = resolved.output ?? row.output;
+      if (value !== null) {
+        row.output = value;
+        (row.limitOrigins ??= {}).output = !outputDefaulted && result.output_limit !== null ? "catalog" : "default";
+        delete row.limitText?.output;
+      }
+    }
+  } catch {
+    // No values are safer than mislabelled ones: the defaults inserted at add
+    // time stay unless the user has edited them.
+  }
+}
+
+function addModel(upstream: string, context: number | null, output: number | null = null): SetupRow | null {
+  if (rows.value.some(row => wireUpstream(row) === upstream)) return null;
   const suggested = providerSlug(upstream.split("/").pop() || upstream, "model");
   const item: CatalogItem = { upstream_id: upstream, suggested_id: suggested, importable: true, conflict: false, ambiguous: false, name: null, context_limit: context, output_limit: context, declared_capabilities: { tools: null, vision: null, reasoning: null }, source_metadata: {}, list_price: null };
   const local = availableImportID(props.document, props.provider.id, item, new Set(rows.value.map(row => row.local)));
-  rows.value.push({ key: `manual:${upstream}`, source: "manual", local, upstream, context, output: null, selected: true, mapping: { model: local, upstream } });
-  return true;
+  const row: SetupRow = { key: `manual:${upstream}`, source: "manual", local, upstream, context, output, selected: true, mapping: { model: local, upstream } };
+  rows.value.push(row);
+  // Push stores the raw object; callers must mutate through this reactive proxy
+  // so the synchronous document projection sees later default updates.
+  return rows.value[rows.value.length - 1] ?? null;
 }
-function addManual() {
+async function addManual() {
   manualError.value = "";
   const upstream = manual.value.trim();
   if (!upstreamOK(upstream, 4096)) { manualError.value = "上游模型 ID 必须是 1–4096 个可打印 ASCII 字符"; return; }
-  if (!addModel(upstream, null)) { manualError.value = "这个上游模型 ID 已在列表里"; return; }
+  const row = addModel(upstream, systemOne.value ? null : DEFAULT_CONTEXT_LIMIT, systemOne.value ? null : DEFAULT_OUTPUT_LIMIT);
+  if (!row) { manualError.value = "这个上游模型 ID 已在列表里"; return; }
   manual.value = "";
   query.value = "";
+  if (!systemOne.value) {
+    // Defaults allow saving immediately; describe overwrites them only when
+    // Core answers and this row is still untouched.
+    row.limitOrigins = { context: "default", output: "default" };
+    void describeManualRow(row);
+  }
 }
 
 function effectiveBase(provider: ConfigProvider, document: ConfigDocument): string {
@@ -399,9 +493,13 @@ function clearCatalogScope() {
     row.item = undefined;
     if (row.catalogCapabilities) { delete row.mapping.declared_capabilities; delete row.catalogCapabilities; }
     for (const field of limitFields) {
-      if (row.limitOrigins?.[field] !== "catalog") continue;
+      const origin = row.limitOrigins?.[field];
+      // Values borrowed from the provider/catalog list belong to one
+      // connection identity and are dropped when it changes. Defaults and
+      // explicit user edits stay.
+      if (origin !== "catalog" && origin !== "provider") continue;
       row[field] = null;
-      delete row.limitOrigins[field];
+      delete row.limitOrigins?.[field];
     }
   }
   loaded.value = false;
@@ -541,6 +639,11 @@ onUnmounted(cancelRead);
       <template #toolbar>
         <button type="button" data-model-select-all @click="selectAll">全选</button>
         <button type="button" data-model-clear-all @click="clearAll">清空</button>
+        <template v-if="!systemOne">
+          <label class="setup-bulk-field">上下文<input inputmode="numeric" v-model="batchContext" data-bulk-context></label>
+          <label class="setup-bulk-field">输出<input inputmode="numeric" v-model="batchOutput" data-bulk-output></label>
+          <button type="button" data-bulk-apply @click="applyBatch">应用</button>
+        </template>
         <button v-if="!systemOne" type="button" data-read-models :disabled="reading" @click="readModels">{{ reading ? "正在读取…" : "重新读取模型列表" }}</button>
       </template>
       <template #row="{ row }">
@@ -560,8 +663,8 @@ onUnmounted(cancelRead);
             <label>本地 ID<input :value="rowOf(row)!.local" :name="`local-${rowOf(row)!.key}`" :disabled="rowOf(row)!.source === 'saved'" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false" @change="setLocal(rowOf(row)!, $event)"></label>
             <label>上游模型名<input :value="rowOf(row)!.upstream" :name="`upstream-${rowOf(row)!.local}`" maxlength="4096" autocapitalize="off" autocorrect="off" spellcheck="false" @input="setUpstream(rowOf(row)!, $event)"></label>
             <template v-if="editableLimits(rowOf(row)!)">
-              <label>上下文<input type="number" min="1" step="1" :value="rowOf(row)!.context ?? ''" data-row-context @input="setLimit(rowOf(row)!, 'context', $event)"></label>
-              <label v-if="!systemOne">输出<input type="number" min="1" step="1" :value="rowOf(row)!.output ?? ''" data-row-output @input="setLimit(rowOf(row)!, 'output', $event)"></label>
+              <label>上下文<span class="setup-limit-source" v-if="originLabel(rowOf(row)!, 'context')" :title="originLabel(rowOf(row)!, 'context')">{{ originLabel(rowOf(row)!, 'context') }}</span><input inputmode="numeric" :value="rowOf(row)!.limitText?.context ?? (rowOf(row)!.context ?? '')" data-row-context @input="setLimit(rowOf(row)!, 'context', $event)"></label>
+              <label v-if="!systemOne">输出<span class="setup-limit-source" v-if="originLabel(rowOf(row)!, 'output')" :title="originLabel(rowOf(row)!, 'output')">{{ originLabel(rowOf(row)!, 'output') }}</span><input inputmode="numeric" :value="rowOf(row)!.limitText?.output ?? (rowOf(row)!.output ?? '')" data-row-output @input="setLimit(rowOf(row)!, 'output', $event)"></label>
             </template>
             <p v-else-if="globalModel(rowOf(row)!.local)" class="supporting">上下文 {{ exactTokens(globalModel(rowOf(row)!.local)!.context_limit) }}<template v-if="!systemOne"> · 输出 {{ exactTokens(globalModel(rowOf(row)!.local)!.output_limit) }}</template>（修改请到模型页）</p>
             <p v-if="systemOne" class="supporting" data-row-system-one-output>{{ SYSTEM_ONE_OUTPUT_NOTE }}</p>
@@ -617,6 +720,14 @@ onUnmounted(cancelRead);
 .setup-row-sub { min-width: 0; margin-top: 2px; }
 .setup-row-sub > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--muted-text); font-size: 12px; }
 .setup-row-sub[open] > summary { margin-bottom: 8px; }
+.setup-limit-source {
+  font-size: 11px; color: var(--muted-text); margin-left: 6px; white-space: nowrap; padding: 0 2px 1px; border-radius: 3px; border: 1px solid transparent;
+}
+.acq-origin {
+  font-size: 11px; color: var(--muted-text); margin-left: 4px; white-space: nowrap; padding: 0 2px 1px; border-radius: 3px; border: 1px solid transparent;
+}
+.setup-bulk-field { font-size: 12px; color: var(--muted-text); display: grid; gap: 2px; min-width: 0; }
+.setup-bulk-field input { box-sizing: border-box; width: 100%; }
 .setup-system-one { display: grid; gap: 6px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: 10px; background: var(--surface); }
 .setup-system-one > label { display: grid; gap: 4px; font-size: 12px; color: var(--muted-text); }
 .setup-system-one select { box-sizing: border-box; width: 100%; }
