@@ -130,8 +130,26 @@ func writeDataMethodNotAllowedFor(w http.ResponseWriter, id protocol.ID, allow s
 }
 
 // protocolRequestHeaders applies the fixed inbound version contract for
-// Messages. It runs after authentication and before any body read.
+// Messages and the unsupported capability boundary for System One. It runs
+// after authentication and before any body read.
 func protocolRequestHeaders(r *http.Request, id protocol.ID) (status int, code, message string) {
+	if id == protocol.SystemOne {
+		for name, values := range r.Header {
+			lower := strings.ToLower(name)
+			if strings.HasPrefix(lower, "typesafe-danger-zone-") {
+				return http.StatusBadRequest, "unsupported_feature", "TypeSafe danger-zone capabilities are not supported"
+			}
+			if lower != "content-encoding" {
+				continue
+			}
+			for _, value := range values {
+				if encoding := strings.TrimSpace(strings.ToLower(value)); encoding != "" && encoding != "identity" {
+					return http.StatusBadRequest, "unsupported_feature", "compressed request bodies are not supported"
+				}
+			}
+		}
+		return 0, "", ""
+	}
 	if id != protocol.AnthropicMessages {
 		return 0, "", ""
 	}
