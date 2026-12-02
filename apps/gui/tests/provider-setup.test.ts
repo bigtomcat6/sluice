@@ -413,6 +413,7 @@ it.each(["refresh", "first page", "second page"])("rejects a different config re
   const calls: string[] = [];
   const fetch: FetchLike = async url => {
     calls.push(url);
+    if (url.endsWith("/models/describe")) return new Response("{}", { status: 404 });
     if (url.endsWith("/models/refresh")) return Response.json(refreshReceipt("c", staleAt === "refresh" ? newerRevision : baseRevision));
     if (url.includes("cursor=next")) return Response.json(catalogPage("c", newerRevision, [wireItem()]));
     return Response.json(catalogPage("c", staleAt === "first page" ? newerRevision : baseRevision,
@@ -424,10 +425,11 @@ it.each(["refresh", "first page", "second page"])("rejects a different config re
   await wrapper.get("[data-manual-add]").trigger("click");
   await wrapper.get("[data-read-models]").trigger("click");
   await flushPromises();
-  expect(calls).toHaveLength(staleAt === "refresh" ? 1 : staleAt === "first page" ? 2 : 3);
+  // Manual add triggers one describe probe before the catalog read.
+  expect(calls).toHaveLength((staleAt === "refresh" ? 1 : staleAt === "first page" ? 2 : 3) + 1);
   expect(wrapper.find("[data-read-error]").element?.textContent).toContain("配置已变化");
   expect(wrapper.find('input[name="model-catalog"]').exists()).toBe(false);
-  expect(document.models.map(model => model.id)).toEqual(["big", "small"]);
+  expect(document.models.map(model => model.id)).toEqual(["big", "small", "manual"]);
   expect(document.providers.find(provider => provider.id === "c")!.models).toEqual([{ model: "small" }, { model: "manual", upstream: "vendor/manual" }]);
 });
 
@@ -590,4 +592,189 @@ it("does not add duplicate catalog rows for a repeated upstream", async () => {
   await flushPromises();
   expect(x.wrapper.find('input[name="model-dup"]').exists()).toBe(true);
   expect(x.wrapper.find('input[name="model-dup-2"]').exists()).toBe(false);
+});
+it("describes a manual model with the selected base_url and treats output_defaulted as a capped default", async () => {
+  const calls: { url: string; body: any }[] = [];
+  const fetch: FetchLike = async (url, init) => {
+    calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/models/describe")) return Response.json({ items: [{ id: "vendor/manual", context_limit: 8192, output_limit: 8192, match: "exact" }], output_defaulted: true });
+    return new Response("{}", { status: 404 });
+  };
+  const x = setup({ fetch });
+  await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="base_url"]').setValue("https://provider.invalid/v1");
+  await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+  await x.wrapper.get("[data-manual-add]").trigger("click");
+  await flushPromises();
+  expect(calls[0]!.url).toContain("/api/v3/models/describe");
+  expect(calls[0]!.body).toEqual({ base_url: "https://provider.invalid/v1", ids: ["vendor/manual"] });
+  expect((x.wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("8192");
+  expect((x.wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("8192");
+  expect(x.wrapper.get('[data-model-settings="manual"]').text()).toContain("models.dev");
+  expect(x.wrapper.get('[data-model-settings="manual"]').text()).toContain("默认");
+});
+
+it("describes a manual model without base_url when the address is unknown", async () => {
+  const bodies: any[] = [];
+  const fetch: FetchLike = async (url, init) => {
+    if (url.endsWith("/models/describe")) { bodies.push(JSON.parse(init.body as string)); return Response.json({ items: [{ id: "vendor/manual", context_limit: 64000, output_limit: null, match: "same_model" }] }); }
+    return new Response("{}", { status: 404 });
+  };
+  const x = setup({ fetch });
+  await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+  await flushPromises();
+  await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+  await x.wrapper.get("[data-manual-add]").trigger("click");
+  await flushPromises();
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toEqual({ ids: ["vendor/manual"] });
+  expect((x.wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("64000");
+  expect((x.wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("32000");
+});
+
+it("keeps defaults when manual describe is unsupported or 404", async () => {
+  for (const error of [new Response("{}", { status: 404 }), new Error("invalid_request"), new Error("unsupported")]) {
+    const fetch: FetchLike = async url => {
+      if (url.endsWith("/models/describe")) { if (error instanceof Response) return error; throw error; }
+      return new Response("{}", { status: 404 });
+    };
+    const x = setup({ fetch });
+    await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+    await flushPromises();
+    await x.wrapper.get('input[name="base_url"]').setValue("https://provider.invalid/v1");
+    await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+    await x.wrapper.get("[data-manual-add]").trigger("click");
+    await flushPromises();
+    expect((x.wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("128000");
+    expect((x.wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("32000");
+    expect(x.wrapper.get('[data-model-settings="manual"]').text()).toContain("默认");
+  }
+});
+
+it("applies a pending credential-free manual describe after the provider key changes", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  const fetch: FetchLike = async url => url.endsWith("/models/describe") ? pending : new Response("{}", { status: 404 });
+  const x = mountProviderSetup(reactive(decodeConfig(customAPIFixture())), { providerId: "d", fetch });
+  wrappers.push(x.wrapper);
+  await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+  await x.wrapper.get("[data-manual-add]").trigger("click");
+  await x.wrapper.get('input[name="password"]').setValue("SYNTHETIC_KEY");
+  release(Response.json({ items: [{ id: "vendor/manual", context_limit: 64000, output_limit: 8000, match: "exact" }] }));
+  await flushPromises();
+  expect(x.wrapper.get<HTMLInputElement>("[data-row-context]").element.value).toBe("64000");
+  expect(x.wrapper.get<HTMLInputElement>("[data-row-output]").element.value).toBe("8000");
+});
+
+it("ignores a late manual describe after the provider address changes", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  const fetch: FetchLike = async url => url.endsWith("/models/describe") ? pending : new Response("{}", { status: 404 });
+  const x = setup({ fetch });
+  await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="base_url"]').setValue("https://one.invalid/v1");
+  await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+  await x.wrapper.get("[data-manual-add]").trigger("click");
+  await x.wrapper.get('input[name="base_url"]').setValue("https://two.invalid/v1");
+  await flushPromises();
+  release(Response.json({ items: [{ id: "vendor/manual", context_limit: 64000, output_limit: 2048, match: "exact" }] }));
+  await flushPromises();
+  expect((x.wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("128000");
+  expect((x.wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("32000");
+});
+
+it("falls back from provider zeros to catalog/default and leaves saved rows untouched", async () => {
+  const document = reactive(decodeConfig(configFixture())) as ConfigDocument;
+  const fetch: FetchLike = async url => {
+    if (url.endsWith("/providers/c/models/refresh")) return Response.json(refreshReceipt("c", document.revision));
+    if (url.includes("/providers/c/models/catalog")) return Response.json(catalogPage("c", document.revision, [wireItem({
+      upstream_id: "vendor/zero", suggested_id: "zero", details: { ...declaredDetails, context_window: 0, max_output_tokens: 0 },
+      catalog_match: "exact", context_limit: 8192, output_limit: null,
+      source_metadata: { context_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" } },
+    })]));
+    throw new Error(`unexpected ${url}`);
+  };
+  const { wrapper, base } = mountProviderSetup(document, { providerId: "c", authType: "opencode", reference: "saved-key", fetch });
+  wrappers.push(wrapper);
+  await wrapper.get("[data-read-models]").trigger("click");
+  await flushPromises();
+  await wrapper.get('input[name="model-zero"]').setValue(true);
+  await flushPromises();
+  expect((wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("8192");
+  expect((wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("8192");
+  expect(document.models.find(model => model.id === "small")).toMatchObject({ context_limit: 50000, output_limit: 5000 });
+  expect(buildConfigPut(base, document).models.find(model => model.id === "zero")).toMatchObject({ context_limit: 8192, output_limit: 8192 });
+});
+
+it("applies batch limits only to selected editable rows", async () => {
+  const document = reactive(decodeConfig(configFixture())) as ConfigDocument;
+  const fetch: FetchLike = async url => url.endsWith("/models/refresh")
+    ? Response.json(refreshReceipt("c", document.revision))
+    : Response.json(catalogPage("c", document.revision, [
+      wireItem({ upstream_id: "vendor/a", suggested_id: "a", context_limit: 8192, output_limit: 1024, catalog_match: "exact", source_metadata: { context_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" }, output_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" } } }),
+      wireItem({ upstream_id: "vendor/b", suggested_id: "b", context_limit: 4096, output_limit: 512, catalog_match: "exact", source_metadata: { context_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" }, output_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" } } }),
+    ]));
+  const { wrapper } = mountProviderSetup(document, { providerId: "c", authType: "opencode", reference: "saved-key", fetch });
+  wrappers.push(wrapper);
+  await wrapper.get("[data-read-models]").trigger("click");
+  await flushPromises();
+  await wrapper.get('input[name="model-small"]').setValue(true);
+  await wrapper.get('input[name="model-a"]').setValue(true);
+  await flushPromises();
+  await wrapper.get("[data-bulk-context]").setValue("64k");
+  await wrapper.get("[data-bulk-output]").setValue("8k");
+  await wrapper.get("[data-bulk-apply]").trigger("click");
+  await flushPromises();
+  expect((wrapper.get('[data-model-settings="a"] [data-row-context]').element as HTMLInputElement).value).toBe("64000");
+  expect((wrapper.get('[data-model-settings="a"] [data-row-output]').element as HTMLInputElement).value).toBe("8000");
+  // The saved shared row is not editable and keeps its own values.
+  expect(document.models.find(model => model.id === "small")).toMatchObject({ context_limit: 50000, output_limit: 5000 });
+  // The unselected catalog row was not changed.
+  await wrapper.get('input[name="model-b"]').setValue(true);
+  await flushPromises();
+  expect((wrapper.get('[data-model-settings="b"] [data-row-context]').element as HTMLInputElement).value).toBe("4096");
+  expect((wrapper.get('[data-model-settings="b"] [data-row-output]').element as HTMLInputElement).value).toBe("512");
+});
+
+it("consumes preview output_defaulted as a default capped by the catalog context", async () => {
+  const fetch: FetchLike = async () => Response.json({ status: "loaded", total: 1, truncated: false, output_defaulted: true, items: [wireItem({
+    upstream_id: "vendor/synth", suggested_id: "synth", context_limit: 8192, output_limit: 8192,
+    catalog_match: "exact", source_metadata: { context_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" }, output_limit: { source: "catalog", status: "fresh", fetched_at: "2026-11-25T00:00:00Z" } },
+  })] });
+  const x = setup({ fetch });
+  await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="base_url"]').setValue("https://provider.invalid/v1");
+  await x.wrapper.get('input[name="password"]').setValue("SYNTHETIC_KEY");
+  await x.wrapper.get("[data-read-models]").trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="model-synth"]').setValue(true);
+  await flushPromises();
+  expect((x.wrapper.get("[data-row-context]").element as HTMLInputElement).value).toBe("8192");
+  expect((x.wrapper.get("[data-row-output]").element as HTMLInputElement).value).toBe("8192");
+  expect(x.wrapper.get('[data-model-settings="synth"]').text()).toContain("models.dev");
+  expect(x.wrapper.get('[data-model-settings="synth"]').text()).toContain("默认");
+});
+
+it("parses k/M shorthand in editable row limits and keeps invalid text as an error", async () => {
+  const document = reactive(decodeConfig(configFixture())) as ConfigDocument;
+  const fetch: FetchLike = async () => Response.json({ status: "loaded", total: 1, truncated: false, items: [wireItem({ upstream_id: "vendor/short", suggested_id: "short", context_limit: 8192, output_limit: 1024 })] });
+  const x = setup({ fetch });
+  await x.wrapper.get('[data-provider-tile="protocol:openai-chat"]').trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="base_url"]').setValue("https://provider.invalid/v1");
+  await x.wrapper.get('input[name="password"]').setValue("SYNTHETIC_KEY");
+  await x.wrapper.get("[data-read-models]").trigger("click");
+  await flushPromises();
+  await x.wrapper.get('input[name="model-short"]').setValue(true);
+  await flushPromises();
+  await x.wrapper.get("[data-row-context]").setValue("96k");
+  await x.wrapper.get("[data-row-output]").setValue("16k");
+  await flushPromises();
+  expect(x.document.models.find(model => model.id === "short")).toMatchObject({ context_limit: 96000, output_limit: 16000 });
+  await x.wrapper.get("[data-row-context]").setValue("abc");
+  await flushPromises();
+  expect(x.wrapper.get("[data-models-invalid]").text()).toContain("上下文和输出上限");
 });
