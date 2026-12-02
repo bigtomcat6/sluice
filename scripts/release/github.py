@@ -13,9 +13,10 @@ from .contract import ReleaseError,parse_identity,require_distribution_version,p
 from .http import MAX_BUFFER_BYTES,MAX_STREAM_BYTES
 
 API='https://api.github.com'
-PROOF_SCHEMA=1
-PROOF_FIELDS={'schema_version','version','commit','release_id','cloud_run_id','dmg_sha256','manifest_sha256','sidecar_sha256','assets'}
+PROOF_SCHEMA=2
+PROOF_FIELDS={'schema_version','version','commit','release_id','dispatch_sha','actions_run_id','actions_run_attempt','actions_job','actions_job_id','dmg_sha256','manifest_sha256','sidecar_sha256','assets'}
 PROOF_ASSET_FIELDS={'name','id','size','sha256'}
+PIN_FIELDS=('release_id','dispatch_sha','actions_run_id','actions_run_attempt','actions_job','actions_job_id','dmg_sha256','proof_sha256')
 MARKER=re.compile(r'<!-- model-router-release:([^\n]+) -->')
 REQUIRED_CHECKS=['unit_regression','developer_id','app_notarization','dmg_notarization','gatekeeper','readonly_mount','mount_detached','core_prepared','health','snapshot','normal_exit','private_state']
 EXTERNAL_REGRESSION_CONTEXT='modelrouter/release-regression/v1'
@@ -26,6 +27,14 @@ LINUX_RACE_CREATOR='github-actions[bot]'
 LINUX_RACE_WORKFLOW='.github/workflows/nightly.yml'
 LINUX_RACE_EVENTS=frozenset(['schedule','workflow_dispatch'])
 LINUX_RACE_TARGET=re.compile(r'/([A-Za-z0-9][A-Za-z0-9_.-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)/actions/runs/([1-9][0-9]{0,19})')
+RELEASE_WORKFLOW='.github/workflows/release-macos.yml'
+RELEASE_EVENT='workflow_dispatch'
+RELEASE_BRANCH='main'
+RELEASE_PRODUCER_JOB='build-macos'
+RELEASE_RUNNER_LABEL='macos-26'
+RELEASE_RUNNER_GROUP='GitHub Actions'
+MAX_RUN_ID=10**20-1
+MAX_JOB_ID=10**20-1
 MAX_RELEASE_ID=2**63-1
 MAX_MANIFEST_BYTES=65536
 MAX_SIGNATURE_BYTES=65536
@@ -57,27 +66,47 @@ def canonical_id(value):
     except (ValueError,TypeError,AttributeError):return value
 
 
+def _positive_actions_number(value,maximum,code='release_proof_incomplete'):
+    if type(value) is not int or value<=0 or value>maximum:raise ReleaseError(code)
+    return value
+
+
+def _dispatch_sha(value,code='release_proof_incomplete'):
+    if not isinstance(value,str) or not re.fullmatch('[0-9a-f]{40}',value,flags=re.ASCII):
+        raise ReleaseError(code)
+    return value
+
+
 def verification_proof(verified,identity):
     """Build the immutable candidate fingerprint from one verified asset set.
 
-    The build job exports a digest of this record so automatic promotion can
-    prove it is publishing the same draft, Cloud run, asset ids and bytes.
-    A v2 manifest adds the updater archive and its signature, so the proof
-    covers exactly five assets; a v1 manifest still covers exactly three.
+    The release job exports a digest of this record so automatic promotion can
+    prove it is publishing the same draft, producer job, dispatch commit,
+    asset ids and bytes. The macOS manifest identifies the producer by run,
+    attempt and fixed job name; the numeric job id is proved through the
+    attempt-scoped Actions API before it enters the fingerprint. A v2 manifest
+    adds the updater archive and its signature, so the proof covers exactly
+    five assets; a v1 manifest still covers exactly three.
     """
     if not isinstance(verified,dict):raise ReleaseError('release_proof_incomplete')
-    records=verified.get('assets')
     filename='Sluice-'+identity.version+'-macos-arm64.dmg'
     updater_filename='Sluice-'+identity.version+'-macos-arm64.app.tar.gz'
     schema=verified.get('schema_version')
-    updater_present='updater' in verified
-    if updater_present:
+    if 'updater' in verified:
         # A v2 manifest must prove both updater assets, not just the DMG trio.
         if schema not in (None,2):raise ReleaseError('release_proof_incomplete')
         expected={filename,filename+'.sha256','release-manifest.json',updater_filename,updater_filename+'.sig'}
     else:
         if schema not in (None,1):raise ReleaseError('release_proof_incomplete')
         expected={filename,filename+'.sha256','release-manifest.json'}
+    return _proof_record(verified,identity,expected)
+
+
+def _proof_record(verified,identity,expected):
+    """Validate one complete proof record against the expected asset set."""
+    if not isinstance(verified,dict):raise ReleaseError('release_proof_incomplete')
+    records=verified.get('assets')
+    filename='Sluice-'+identity.version+'-macos-arm64.dmg'
     if not isinstance(records,list) or len(records)!=len(expected):raise ReleaseError('release_proof_incomplete')
     assets=[]
     for record in records:
@@ -90,14 +119,20 @@ def verification_proof(verified,identity):
         assets.append({key:record[key] for key in ['name','id','size','sha256']})
     by_name={record['name']:record for record in assets}
     if set(by_name)!=expected:raise ReleaseError('release_proof_incomplete')
-    release_id=verified.get('release_id')
-    digest=verified.get('dmg_sha256');run_id=canonical_id(verified.get('cloud_run_id'))
-    if type(release_id) is not int or release_id<=0:raise ReleaseError('release_proof_incomplete')
-    if not isinstance(run_id,str) or not run_id:raise ReleaseError('release_proof_incomplete')
+    release_id=_positive_actions_number(verified.get('release_id'),MAX_RELEASE_ID)
+    digest=verified.get('dmg_sha256')
     if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest):raise ReleaseError('release_proof_incomplete')
     if digest!=by_name[filename]['sha256']:raise ReleaseError('release_proof_incomplete')
+    dispatch_sha=_dispatch_sha(verified.get('dispatch_sha'))
+    actions_run_id=_positive_actions_number(verified.get('actions_run_id'),MAX_RUN_ID)
+    actions_run_attempt=_positive_actions_number(verified.get('actions_run_attempt'),MAX_RUN_ID)
+    actions_job=verified.get('actions_job')
+    if actions_job!=RELEASE_PRODUCER_JOB:raise ReleaseError('release_proof_incomplete')
+    actions_job_id=_positive_actions_number(verified.get('actions_job_id'),MAX_JOB_ID)
     proof={'schema_version':PROOF_SCHEMA,'version':identity.version,'commit':identity.commit,
-           'release_id':release_id,'cloud_run_id':run_id,'dmg_sha256':digest,
+           'release_id':release_id,'dispatch_sha':dispatch_sha,
+           'actions_run_id':actions_run_id,'actions_run_attempt':actions_run_attempt,
+           'actions_job':actions_job,'actions_job_id':actions_job_id,'dmg_sha256':digest,
            'manifest_sha256':by_name['release-manifest.json']['sha256'],
            'sidecar_sha256':by_name[filename+'.sha256']['sha256'],
            'assets':sorted(assets,key=lambda record:record['name'])}
@@ -105,17 +140,100 @@ def verification_proof(verified,identity):
     return proof
 
 
+def validate_verification_proof(record,identity):
+    """Revalidate a stored proof without inferring a manifest or build state."""
+    if not isinstance(record,dict) or record.get('schema_version')!=PROOF_SCHEMA:
+        raise ReleaseError('release_proof_incomplete')
+    filename='Sluice-'+identity.version+'-macos-arm64.dmg'
+    updater_filename='Sluice-'+identity.version+'-macos-arm64.app.tar.gz'
+    records=record.get('assets')
+    names={item.get('name') for item in records} if isinstance(records,list) else set()
+    legacy={filename,filename+'.sha256','release-manifest.json'}
+    updater={*legacy,updater_filename,updater_filename+'.sig'}
+    if names==updater:expected=updater
+    elif names==legacy:expected=legacy
+    else:raise ReleaseError('release_proof_incomplete')
+    return _proof_record(record,identity,expected)
+
+
+def require_journal_proof(journal,identity):
+    """Return the durable verified proof and numeric producer job id.
+
+    A prepared journal has no numeric job id, dispatch proof or attachment
+    descriptor. Resume and promotion fail closed instead of minting a fresh
+    proof from whatever the mutable draft currently contains.
+    """
+    if not isinstance(journal,dict) or journal.get('phase')!='verified':
+        raise ReleaseError('release_actions_journal_unverified')
+    proof=validate_verification_proof(journal.get('proof'),identity)
+    digest=proof_sha256(proof)
+    if journal.get('proof_sha256')!=digest:
+        raise ReleaseError('release_journal_proof_mismatch')
+    if (journal.get('commit')!=proof['commit']
+            or journal.get('dispatch_sha')!=proof['dispatch_sha']
+            or journal.get('actions_run_id')!=proof['actions_run_id']
+            or journal.get('actions_run_attempt')!=proof['actions_run_attempt']
+            or journal.get('actions_job')!=proof['actions_job']
+            or journal.get('actions_job_id')!=proof['actions_job_id']
+            or journal.get('release_id') not in (None,proof['release_id'])):
+        raise ReleaseError('release_journal_proof_mismatch')
+    return {'job_id':proof['actions_job_id'],'proof':proof,'proof_sha256':digest}
+
+
+def producer_coordinates(expected):
+    """Validate the exact producer identity accepted by manifest verification."""
+    if not isinstance(expected,dict):raise ReleaseError('actions_job_proof_invalid')
+    dispatch_sha=_dispatch_sha(expected.get('dispatch_sha'),'actions_job_proof_invalid')
+    actions_run_id=_positive_actions_number(expected.get('actions_run_id'),MAX_RUN_ID,'actions_job_proof_invalid')
+    actions_run_attempt=_positive_actions_number(expected.get('actions_run_attempt'),MAX_RUN_ID,'actions_job_proof_invalid')
+    actions_job=expected.get('actions_job')
+    if actions_job!=RELEASE_PRODUCER_JOB:raise ReleaseError('actions_job_proof_invalid')
+    actions_job_id=_positive_actions_number(expected.get('actions_job_id'),MAX_JOB_ID,'actions_job_proof_invalid')
+    return {'dispatch_sha':dispatch_sha,'actions_run_id':actions_run_id,
+            'actions_run_attempt':actions_run_attempt,'actions_job':actions_job,
+            'actions_job_id':actions_job_id}
+
+
 def proof_sha256(proof):
     return hashlib.sha256(json.dumps(proof,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
+def asset_fingerprint(assets):
+    """Digest the exact uploaded attachment descriptors by filename.
+
+    The upload step emits this digest and the Linux verifier recomputes it
+    from its own downloads before it trusts or journals the draft. Names are
+    sorted so the digest is independent of listing order; each descriptor is
+    the canonical ``{name,id,size,sha256}`` record used by the proof.
+    """
+    if not isinstance(assets,list):raise ReleaseError('release_proof_incomplete')
+    records=[]
+    for record in assets:
+        if not isinstance(record,dict) or set(record)!=PROOF_ASSET_FIELDS:
+            raise ReleaseError('release_proof_incomplete')
+        if type(record.get('id')) is not int or record['id']<=0:
+            raise ReleaseError('release_proof_incomplete')
+        if type(record.get('size')) is not int or record['size']<0:
+            raise ReleaseError('release_proof_incomplete')
+        if not isinstance(record.get('name'),str) or not record['name']:
+            raise ReleaseError('release_proof_incomplete')
+        if not isinstance(record.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',record['sha256']):
+            raise ReleaseError('release_proof_incomplete')
+        records.append({key:record[key] for key in ['name','id','size','sha256']})
+    if len({record['name'] for record in records})!=len(records):
+        raise ReleaseError('release_proof_incomplete')
+    records.sort(key=lambda record:record['name'])
+    return hashlib.sha256(json.dumps(records,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
 def require_verification_proof(verified,identity,pinned):
     """Return the proof digest only when it matches the build job's fingerprint."""
+    if not isinstance(pinned,dict) or set(pinned)!=set(PIN_FIELDS):
+        raise ReleaseError('release_proof_mismatch')
     proof=verification_proof(verified,identity);digest=proof_sha256(proof)
-    if (proof['release_id']!=pinned.get('release_id')
-            or canonical_id(proof['cloud_run_id'])!=canonical_id(pinned.get('cloud_run_id'))
-            or proof['dmg_sha256']!=pinned.get('dmg_sha256')
-            or digest!=pinned.get('proof_sha256')):
+    if any(proof.get(field)!=pinned.get(field) for field in PIN_FIELDS if field!='proof_sha256'):
+        raise ReleaseError('release_proof_mismatch')
+    if digest!=pinned.get('proof_sha256'):
         raise ReleaseError('release_proof_mismatch')
     return digest
 
@@ -173,8 +291,112 @@ class GitHubClient:
             if len(data)<page_size:return result
         raise ReleaseError('github_collection_too_large')
 
-    def _tag(self,identity,tag=None):
-        ref=self._json('GET','/git/ref/tags/'+quote(tag or identity.tag,safe=''),missing=True)
+    @staticmethod
+    def _actions_number(value,maximum,code):
+        if type(value) is not int or value<=0 or value>maximum:raise ReleaseError(code)
+        return value
+
+    def _actions_attempt(self,run_id,attempt):
+        """Read the exact original attempt, never the latest run state."""
+        run_id=self._actions_number(run_id,MAX_RUN_ID,'actions_run_proof_invalid')
+        attempt=self._actions_number(attempt,MAX_RUN_ID,'actions_run_proof_invalid')
+        run=self._json('GET','/actions/runs/'+str(run_id)+'/attempts/'+str(attempt))
+        if not isinstance(run,dict):
+            raise ReleaseError('actions_run_proof_invalid')
+        repository=run.get('repository')
+        if (not isinstance(repository,dict) or repository.get('full_name')!=self.repository
+                or type(run.get('id')) is not int or run['id']!=run_id
+                or type(run.get('run_attempt')) is not int or run['run_attempt']!=attempt
+                or run.get('path') not in (RELEASE_WORKFLOW,RELEASE_WORKFLOW+'@refs/heads/'+RELEASE_BRANCH)
+                or run.get('event')!=RELEASE_EVENT or run.get('head_branch')!=RELEASE_BRANCH
+                or not isinstance(run.get('head_sha'),str)
+                or not re.fullmatch('[0-9a-f]{40}',run['head_sha'],flags=re.ASCII)):
+            raise ReleaseError('actions_run_proof_invalid')
+        return run
+
+    def _actions_jobs(self,run_id,attempt):
+        run_id=self._actions_number(run_id,MAX_RUN_ID,'actions_run_proof_invalid')
+        attempt=self._actions_number(attempt,MAX_RUN_ID,'actions_run_proof_invalid')
+        result=[];total=None
+        for page in range(1,11):
+            data=self._json('GET','/actions/runs/'+str(run_id)+'/attempts/'+str(attempt)
+                            +'/jobs?per_page=100&page='+str(page))
+            if (not isinstance(data,dict) or not isinstance(data.get('jobs'),list)
+                    or type(data.get('total_count')) is not int or data['total_count']<0):
+                raise ReleaseError('actions_job_proof_invalid')
+            if total is None:total=data['total_count']
+            elif total!=data['total_count']:raise ReleaseError('actions_job_proof_invalid')
+            result.extend(data['jobs'])
+            if len(result)>=total:break
+        if total is None or len(result)!=total:raise ReleaseError('actions_job_proof_invalid')
+        return result
+
+    def require_actions_job(self,expected):
+        """Prove the unique hosted producer job for the exact original attempt.
+
+        The manifest carries only run, attempt and the fixed job name. This
+        method supplies the numeric job id and rejects a whole-run success, a
+        later attempt, a self-hosted runner and a caller-chosen runner name.
+        """
+        if not isinstance(expected,dict):raise ReleaseError('actions_job_proof_invalid')
+        run_id=self._actions_number(expected.get('actions_run_id'),MAX_RUN_ID,'actions_job_proof_invalid')
+        attempt=self._actions_number(expected.get('actions_run_attempt'),MAX_RUN_ID,'actions_job_proof_invalid')
+        if expected.get('actions_job')!=RELEASE_PRODUCER_JOB:raise ReleaseError('actions_job_proof_invalid')
+        dispatch_sha=expected.get('dispatch_sha')
+        if (not isinstance(dispatch_sha,str)
+                or not re.fullmatch('[0-9a-f]{40}',dispatch_sha,flags=re.ASCII)):
+            raise ReleaseError('actions_job_proof_invalid')
+        run=self._actions_attempt(run_id,attempt)
+        if run['head_sha']!=dispatch_sha:raise ReleaseError('actions_run_proof_invalid')
+        jobs=[job for job in self._actions_jobs(run_id,attempt)
+              if isinstance(job,dict) and job.get('name')==RELEASE_PRODUCER_JOB]
+        if len(jobs)!=1:raise ReleaseError('actions_job_missing_or_ambiguous')
+        job=jobs[0]
+        labels=job.get('labels')
+        if (type(job.get('id')) is not int or job['id']<=0 or job['id']>MAX_JOB_ID
+                or type(job.get('run_id')) is not int or job['run_id']!=run_id
+                or type(job.get('run_attempt')) is not int or job['run_attempt']!=attempt
+                or job.get('head_branch')!=RELEASE_BRANCH or job.get('head_sha')!=dispatch_sha
+                or job.get('status')!='completed' or job.get('conclusion')!='success'
+                or not isinstance(labels,list) or RELEASE_RUNNER_LABEL not in labels
+                or not all(isinstance(label,str) for label in labels)
+                or job.get('runner_group_name')!=RELEASE_RUNNER_GROUP):
+            raise ReleaseError('actions_job_proof_invalid')
+        expected_id=expected.get('actions_job_id')
+        if expected_id is not None:
+            expected_id=self._actions_number(expected_id,MAX_JOB_ID,'actions_job_identity_mismatch')
+            if job['id']!=expected_id:raise ReleaseError('actions_job_identity_mismatch')
+        return {'dispatch_sha':dispatch_sha,'actions_run_id':run_id,
+                'actions_run_attempt':attempt,'actions_job':RELEASE_PRODUCER_JOB,
+                'actions_job_id':job['id']}
+
+    def actions_journal(self,journal,*,require_verified=False):
+        """Parse the durable producer coordinates from a draft journal."""
+        if not isinstance(journal,dict):raise ReleaseError('release_actions_journal_required')
+        if require_verified:
+            if journal.get('phase')!='verified':raise ReleaseError('release_actions_journal_unverified')
+        elif journal.get('phase') not in ('prepared','verified'):
+            raise ReleaseError('release_actions_journal_required')
+        expected={'commit':journal.get('commit'),
+                  'dispatch_sha':journal.get('dispatch_sha'),
+                  'actions_run_id':journal.get('actions_run_id'),
+                  'actions_run_attempt':journal.get('actions_run_attempt'),
+                  'actions_job':journal.get('actions_job')}
+        if (not isinstance(expected['commit'],str)
+                or not re.fullmatch('[0-9a-f]{40}',expected['commit'],flags=re.ASCII)
+                or not isinstance(expected['dispatch_sha'],str)
+                or not re.fullmatch('[0-9a-f]{40}',expected['dispatch_sha'],flags=re.ASCII)
+                or expected['actions_job']!=RELEASE_PRODUCER_JOB):
+            raise ReleaseError('release_actions_journal_invalid')
+        self._actions_number(expected['actions_run_id'],MAX_RUN_ID,'release_actions_journal_invalid')
+        self._actions_number(expected['actions_run_attempt'],MAX_RUN_ID,'release_actions_journal_invalid')
+        if journal.get('phase')=='verified':
+            self._actions_number(journal.get('actions_job_id'),MAX_JOB_ID,'release_actions_journal_invalid')
+            expected['actions_job_id']=journal['actions_job_id']
+        return expected
+
+    def _tag_value(self, tag):
+        ref=self._json('GET','/git/ref/tags/'+quote(tag,safe=''),missing=True)
         if ref is None:return None
         for _ in range(5):
             obj=ref['object']
@@ -182,6 +404,24 @@ class GitHubClient:
             if obj['type']!='tag':break
             ref=self._json('GET','/git/tags/'+quote(obj['sha'],safe=''))
         raise ReleaseError('github_tag_invalid')
+
+    def _tag(self,identity,tag=None):
+        return self._tag_value(tag or identity.tag)
+
+    def _create_tag(self,tag,sha):
+        """Create one exact tag and prove it points at the requested commit.
+
+        GitHub may refuse an Actions token tag write (for example after main
+        advances). Reconcile once; otherwise report only the tag, commit and
+        status code and fail without creating a Release from target_commitish.
+        """
+        try:
+            self._json('POST','/git/refs',{'ref':'refs/tags/'+tag,'sha':sha},expected=(201,))
+        except ReleaseError as error:
+            print(json.dumps({'event':'release_tag_create_failed','tag':tag,
+                              'commit':sha,'code':error.code}),flush=True)
+            if self._tag_value(tag)!=sha:raise ReleaseError('release_tag_create_failed') from None
+        if self._tag_value(tag)!=sha:raise ReleaseError('release_tag_create_failed')
 
     def _marker_record(self,release):
         body=release.get('body') or '';matches=MARKER.findall(body)
@@ -233,7 +473,7 @@ class GitHubClient:
         if not isinstance(comparison,dict) or comparison.get('status') not in ['ahead','identical']:
             raise ReleaseError('release_source_not_default_branch')
 
-    def bound_identity(self,version):
+    def bound_identity(self,version,*,require_verified=False):
         """Read an existing request; never infer a source from a draft title."""
         repository=self._json('GET',self.base)
         head=self._json('GET','/git/ref/heads/'+quote(repository['default_branch'],safe=''))['object']['sha']
@@ -244,10 +484,16 @@ class GitHubClient:
         if not isinstance(record.get('commit'),str):raise ReleaseError('release_request_invalid')
         identity=require_distribution_version(parse_identity(version,record['commit']))
         release=self._draft(matches[0],identity);journal=self._marker(release,identity).get('journal')
-        if (not isinstance(journal,dict) or journal.get('phase')!='bound'
-                or not isinstance(journal.get('run_id'),str) or not journal['run_id']
-                or journal.get('commit')!=identity.commit):
-            raise ReleaseError('release_bound_request_required')
+        if require_verified:
+            self.actions_journal(journal,require_verified=True)
+            require_journal_proof(journal,identity)
+        else:
+            if isinstance(journal,dict) and journal.get('phase') in ('prepared','verified'):
+                self.actions_journal(journal)
+            elif (not isinstance(journal,dict) or journal.get('phase')!='bound'
+                    or not isinstance(journal.get('run_id'),str) or not journal['run_id']):
+                raise ReleaseError('release_bound_request_required')
+        if journal.get('commit')!=identity.commit:raise ReleaseError('release_journal_identity_mismatch')
         self._require_default_source(identity,head)
         return identity
 
@@ -268,12 +514,12 @@ class GitHubClient:
             return release['id']
         self._require_default_source(identity,head)
         if tag is None:
-            try:self._json('POST','/git/refs',{'ref':'refs/tags/'+self.candidate_tag,'sha':identity.commit},expected=(201,))
-            except ReleaseError:
-                if self._tag(identity,self.candidate_tag)!=identity.commit:raise
+            self._create_tag(self.candidate_tag,identity.commit)
         marker={'schema_version':1,'version':identity.version,'commit':identity.commit,'candidate_tag':self.candidate_tag,'journal':None}
         body='TRIAL / 试用: macOS ARM64 release candidate; external regression and installation acceptance are pending. Source: '+identity.commit+'\n\n<!-- model-router-release:'+json.dumps(marker,separators=(',',':'))+' -->'
-        try:release=self._json('POST','/releases',{'tag_name':self.candidate_tag,'target_commitish':identity.commit,'name':'Sluice '+identity.version+' candidate','body':body,'draft':True,'prerelease':False},expected=(201,))
+        # The exact candidate tag above pins the commit. Never let Release
+        # creation create or move a tag from target_commitish.
+        try:release=self._json('POST','/releases',{'tag_name':self.candidate_tag,'name':'Sluice '+identity.version+' candidate','body':body,'draft':True,'prerelease':False},expected=(201,))
         except ReleaseError:release=self.existing_draft(identity)
         return self._draft(release,identity)['id']
 
@@ -298,15 +544,26 @@ class GitHubClient:
     def write_journal(self,release_id,journal):
         number=self._release_number(release_id);release=self._bound(number);marker=self._marker(release,self.identity);old=marker.get('journal')
         if old:
-            immutable=['request_id','reference_id','workflow_id','product_id','commit','known_run_ids','requested_at']
-            if any(old.get(k)!=journal.get(k) for k in immutable) or (old.get('run_id') and old['run_id']!=journal.get('run_id')):
+            # A bound request may gain its verified job id and proof exactly
+            # once; neither those nor the source/dispatch/run coordinates may
+            # ever change afterwards.
+            immutable=['request_id','commit','dispatch_sha','candidate_tag','run_id',
+                       'actions_run_id','actions_run_attempt','actions_job',
+                       'actions_job_id','release_id','proof']
+            for key in immutable:
+                previous=old.get(key)
+                if previous is not None and journal.get(key)!=previous:
+                    raise ReleaseError('release_journal_conflict')
+            if old.get('phase')=='verified' and journal.get('phase')!='verified':
                 raise ReleaseError('release_journal_conflict')
         marker['journal']=journal
         body=MARKER.sub(lambda _: '<!-- model-router-release:'+json.dumps(marker,separators=(',',':'))+' -->',release['body'])
         # A body-only draft update can lose GitHub's tag association. Preserve
         # the already-verified identity explicitly, then validate the response.
+        # _bound/_draft already proved the tag ref pins this commit. Never
+        # ask Release to create or move it from target_commitish.
         updated=self._json('PATCH','/releases/'+str(number),{
-            'tag_name':release['tag_name'],'target_commitish':self.identity.commit,
+            'tag_name':release['tag_name'],
             'draft':True,'prerelease':'-' in self.identity.version,'body':body})
         self._draft(updated,self.identity)
         if self._marker(updated,self.identity).get('journal')!=journal:
@@ -420,8 +677,9 @@ class GitHubClient:
         if sha256(signature)!=updater['signature_sha256']:
             raise ReleaseError('release_updater_asset_mismatch')
 
-    def verify_assets(self,release_id,identity,run_id,work:Path,*,allow_published=False,require_updater_ready=False,verify_updater=None,require_updater_verification=False):
+    def verify_assets(self,release_id,identity,expected,work:Path,*,allow_published=False,require_updater_ready=False,verify_updater=None,require_updater_verification=False):
         self.identity=identity;number=self._release_number(release_id);self._bound(number,allow_published=allow_published)
+        producer=producer_coordinates(expected)
         assets=self.list_assets(number,allow_published=allow_published)
         filename='Sluice-'+identity.version+'-macos-arm64.dmg'
         updater_filename='Sluice-'+identity.version+'-macos-arm64.app.tar.gz'
@@ -454,7 +712,10 @@ class GitHubClient:
             if sorted(by_name)!=sorted(expected):raise ReleaseError('release_manifest_updater_mismatch')
             if schema==1 and 'updater' in manifest:raise ReleaseError('release_manifest_updater_mismatch')
             fields={'version':identity.version,'marketing_version':identity.marketing_version,'commit':identity.commit,'dmg_filename':filename,'team_id':self.team_id}
-            if not self.team_id or any(manifest.get(k)!=v for k,v in fields.items()) or canonical_id(manifest.get('cloud_run_id'))!=canonical_id(run_id):
+            if (not self.team_id or any(manifest.get(k)!=v for k,v in fields.items())
+                    or manifest.get('actions_run_id')!=str(producer['actions_run_id'])
+                    or manifest.get('actions_run_attempt')!=str(producer['actions_run_attempt'])
+                    or manifest.get('actions_job')!=producer['actions_job']):
                 raise ReleaseError('release_manifest_identity_mismatch')
             digest=manifest.get('dmg_sha256','')
             if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest):raise ReleaseError('release_digest_invalid')
@@ -491,9 +752,15 @@ class GitHubClient:
                 elif require_updater_verification:
                     raise ReleaseError('release_updater_promotion_unverified')
         result={**manifest,'release_id':number,'assets':records,
+                'dispatch_sha':producer['dispatch_sha'],
+                'actions_run_id':producer['actions_run_id'],
+                'actions_run_attempt':producer['actions_run_attempt'],
+                'actions_job':producer['actions_job'],
+                'actions_job_id':producer['actions_job_id'],
                 'asset_ids':{name:asset['id'] for name,asset in by_name.items()},
                 'asset_sizes':{name:asset['size'] for name,asset in by_name.items()},
                 'manifest_sha256':manifest_sha256}
+        result['asset_fingerprint']=asset_fingerprint(result['assets'])
         if schema==2:result['native_updater_verified']=native
         result['proof_sha256']=proof_sha256(verification_proof(result,identity))
         return result
@@ -759,13 +1026,22 @@ class GitHubClient:
             raise ReleaseError('linux_race_not_verified')
         return state['status']
 
-    def promote(self,release_id,identity,run_id,work:Path,*,pinned_proof=None,require_updater_ready=False,verify_updater=None):
+    def promote(self,release_id,identity,expected,work:Path,*,pinned_proof=None,require_updater_ready=False,verify_updater=None):
         self.identity=identity;number=self._release_number(release_id);release=self._bound(number)
         if not self.candidate_tag:raise ReleaseError('candidate_reference_required')
+        expected=producer_coordinates(expected)
         journal=self.read_journal(number)
-        if not isinstance(journal,dict) or journal.get('phase')!='bound' or canonical_id(journal.get('run_id'))!=canonical_id(run_id):
-            raise ReleaseError('release_bound_request_required')
-        verified=self.verify_assets(number,identity,run_id,work/'candidate',
+        if not isinstance(journal,dict) or journal.get('phase') not in ('prepared','verified'):
+            raise ReleaseError('release_actions_journal_required')
+        if (journal.get('commit')!=identity.commit
+                or journal.get('dispatch_sha')!=expected['dispatch_sha']
+                or journal.get('actions_run_id')!=expected['actions_run_id']
+                or journal.get('actions_run_attempt')!=expected['actions_run_attempt']
+                or journal.get('actions_job')!=expected['actions_job']):
+            raise ReleaseError('release_actions_journal_identity_mismatch')
+        if journal.get('phase')=='verified' and journal.get('actions_job_id')!=expected['actions_job_id']:
+            raise ReleaseError('release_actions_journal_identity_mismatch')
+        verified=self.verify_assets(number,identity,expected,work/'candidate',
                                     require_updater_ready=require_updater_ready,
                                     verify_updater=verify_updater,
                                     require_updater_verification=True)
@@ -784,7 +1060,7 @@ class GitHubClient:
         if require_updater_ready and not native_verified:
             raise ReleaseError('release_updater_promotion_unverified')
         # The final pre-write verification must still be the build job's exact
-        # draft, Cloud run, asset ids and bytes, even after a long gate wait.
+        # draft, producer job, asset ids and bytes, even after a long gate wait.
         if pinned_proof is not None:require_verification_proof(verified,identity,pinned_proof)
         # Only a v2 result layers attachment and byte revalidation over main's
         # gate and pinned-inventory sequence. A v1 candidate keeps main's exact
@@ -818,9 +1094,7 @@ class GitHubClient:
 
         if tag is None:
             check_before_write(work/'snapshot')
-            try:self._json('POST','/git/refs',{'ref':'refs/tags/'+identity.tag,'sha':identity.commit},expected=(201,))
-            except ReleaseError:
-                if self._tag(identity)!=identity.commit:raise
+            self._create_tag(identity.tag,identity.commit)
         # Tag creation/reconciliation may have taken time; GitHub cannot make
         # the status snapshot, asset inventory and release update atomic.
         check_before_write(work/'snapshot-before-publish')
@@ -829,7 +1103,7 @@ class GitHubClient:
         write_failed=False
         try:
             self._json('PATCH','/releases/'+str(number),{
-                'tag_name':identity.tag,'target_commitish':identity.commit,'name':'Sluice '+identity.version,
+                'tag_name':identity.tag,'name':'Sluice '+identity.version,
                 'draft':False,'prerelease':False,'make_latest':'true','body':body})
         except ReleaseError:
             # The write outcome is unknown; reconcile below and never publish again.
@@ -850,7 +1124,7 @@ class GitHubClient:
         try:self._published(promoted,identity)
         except ReleaseError as error:raise self._publish_failure('release_published_verification_failed',number,error.code) from None
         try:
-            result=self.verify_assets(number,identity,run_id,work/'published',allow_published=True,
+            result=self.verify_assets(number,identity,expected,work/'published',allow_published=True,
                                       require_updater_ready=require_updater_ready,
                                       verify_updater=verify_updater,
                                       require_updater_verification=True)

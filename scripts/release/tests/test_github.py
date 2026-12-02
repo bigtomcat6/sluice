@@ -11,13 +11,23 @@ from urllib.parse import unquote,urlsplit
 from scripts.release.github import (GitHubClient,EXTERNAL_REGRESSION,EXTERNAL_REGRESSION_CONTEXT,
                                     LINUX_RACE_CONTEXT,LINUX_RACE_CREATOR,REQUIRED_CHECKS,
                                     MAX_BUFFERED_BYTES,MAX_DOWNLOAD_BYTES,MAX_MANIFEST_BYTES,
-                                    MAX_RELEASE_ID,MAX_SIGNATURE_BYTES,verification_proof,
-                                    require_verification_proof)
+                                    MAX_RELEASE_ID,MAX_SIGNATURE_BYTES,asset_fingerprint,verification_proof,
+                                    require_verification_proof,PIN_FIELDS,require_journal_proof)
 from scripts.release.http import HttpResponse
 from scripts.release.contract import ReleaseError,parse_identity,candidate_tag
 
 
+def _pin(verified):
+    values={field:verified[field] for field in PIN_FIELDS if field!='proof_sha256'}
+    values['proof_sha256']=verified['proof_sha256']
+    return values
+
+
 RUN_URL='https://github.com/bigtomcat6/sluice/actions/runs/1'
+RUN_ID=9001
+RUN_ATTEMPT=1
+JOB_ID=77
+DISPATCH='a'*40
 
 
 class Api:
@@ -29,7 +39,17 @@ class Api:
         self.run={'id':1,'path':'.github/workflows/nightly.yml','head_branch':'main',
                   'event':'workflow_dispatch','head_sha':'a'*40,
                   'status':'in_progress','conclusion':None}
-        self.run_status=200;self.statuses_code=200;self.reset_draft_tag=False;self.on_run=None
+        self.release_run={'id':RUN_ID,'run_attempt':RUN_ATTEMPT,
+                          'path':'.github/workflows/release-macos.yml',
+                          'event':'workflow_dispatch','head_branch':'main','head_sha':DISPATCH,
+                          'status':'completed','conclusion':'success',
+                          'repository':{'full_name':'bigtomcat6/sluice'}}
+        self.jobs=[{'id':JOB_ID,'run_id':RUN_ID,'run_attempt':RUN_ATTEMPT,'name':'build-macos',
+                    'head_branch':'main','head_sha':DISPATCH,'status':'completed','conclusion':'success',
+                    'labels':['macos-26'],'runner_group_name':'GitHub Actions'}]
+        self.attempt_runs={};self.attempt_jobs={}
+        self.run_status=200;self.release_run_status=200;self.statuses_code=200
+        self.reset_draft_tag=False;self.on_run=None
         self.compare_status='ahead';self.compare_code=200;self.compare_payload=None
         self.require_upload_json_accept=False
     @property
@@ -65,6 +85,13 @@ class Api:
                 if self.reset_draft_tag and 'tag_name' not in payload:self.releases[0]['tag_name']='untagged-fixture'
             data={**self.releases[0],'assets':self.assets}
         elif path.endswith('/statuses'):status=self.statuses_code;data=self.statuses
+        elif '/attempts/' in path and path.endswith('/jobs'):
+            attempt=int(path.rsplit('/attempts/',1)[1].split('/')[0])
+            jobs=self.attempt_jobs.get(attempt,self.jobs)
+            data={'total_count':len(jobs),'jobs':jobs}
+        elif '/attempts/' in path:
+            attempt=int(path.rsplit('/',1)[1])
+            status=self.release_run_status;data=self.attempt_runs.get(attempt,self.release_run)
         elif path.startswith('/repos/bigtomcat6/sluice/actions/runs/'):
             status=self.run_status;data=self.run
             if self.on_run is not None:
@@ -91,10 +118,20 @@ class GitHubTests(unittest.TestCase):
         return GitHubClient(api,self.client.repository,'FIXTURE_GH_TOKEN',
                             expected_team_id='TESTTEAM01',candidate_tag=self.candidate)
 
+    def _producer(self,**overrides):
+        return {'dispatch_sha':DISPATCH,'actions_run_id':RUN_ID,'actions_run_attempt':RUN_ATTEMPT,
+                'actions_job':'build-macos','actions_job_id':JOB_ID,**overrides}
+
+    def _journal(self,**overrides):
+        return {'request_id':'fixture','phase':'prepared','commit':self.identity.commit,
+                'dispatch_sha':DISPATCH,'candidate_tag':self.candidate,
+                'actions_run_id':RUN_ID,'actions_run_attempt':RUN_ATTEMPT,
+                'actions_job':'build-macos','release_id':1,**overrides}
+
     def _bound(self,api=None,client=None):
         api=api or self.api;client=client or self.client
         release=client.ensure_draft(self.identity)
-        client.write_journal(release,{'commit':self.identity.commit,'run_id':'run','phase':'bound'})
+        client.write_journal(release,self._journal())
         return release
 
     def _status(self,**overrides):
@@ -105,7 +142,7 @@ class GitHubTests(unittest.TestCase):
         api.calls.clear()
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':True}}):
-            self.assertEqual(client.promote(release,self.identity,'run',Path(tmp))['status'],'published')
+            self.assertEqual(client.promote(release,self.identity,self._producer(),Path(tmp))['status'],'published')
         self.assertEqual(api.tags[self.identity.tag],self.identity.commit)
         self.assertEqual((api.releases[0]['tag_name'],api.releases[0]['draft']),(self.identity.tag,False))
 
@@ -116,7 +153,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':True}}), \
              contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(ReleaseError,'linux_race_not_verified'):
-                client.promote(release,self.identity,'run',Path(tmp))
+                client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertEqual(output.getvalue().count(
             'gh workflow run nightly.yml --ref main -f sha='+self.identity.commit),1)
         self.assertEqual(output.getvalue().count('linux_race_not_verified'),1)
@@ -138,13 +175,13 @@ class GitHubTests(unittest.TestCase):
 
     def test_promotion_verifies_assets_before_creating_tag_and_publishes_same_release(self):
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':'run','phase':'bound'})
+        self.client.write_journal(release,self._journal())
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(self.client,'verify_assets',side_effect=ReleaseError('bad_assets')):
-                with self.assertRaisesRegex(ReleaseError,'bad_assets'):self.client.promote(release,self.identity,'run',Path(tmp))
+                with self.assertRaisesRegex(ReleaseError,'bad_assets'):self.client.promote(release,self.identity,self._producer(),Path(tmp))
             self.assertNotIn(self.identity.tag,self.api.tags)
             with patch.object(self.client,'verify_assets',return_value={'release_id':release}) as verify:
-                result=self.client.promote(release,self.identity,'run',Path(tmp))
+                result=self.client.promote(release,self.identity,self._producer(),Path(tmp))
             self.assertEqual(verify.call_count,2)
         self.assertEqual(self.api.tags[self.identity.tag],self.identity.commit)
         self.assertEqual((self.api.releases[0]['id'],self.api.releases[0]['tag_name'],self.api.releases[0]['draft']),(release,self.identity.tag,False))
@@ -163,7 +200,7 @@ class GitHubTests(unittest.TestCase):
                 if '/statuses?' in path:return [self._status(),*invalid]
                 return original(method,path,*args,**kwargs)
             with self.subTest(invalid=invalid),tempfile.TemporaryDirectory() as tmp,patch.object(self.client,'verify_assets',return_value=candidate),patch.object(self.client,'_json',side_effect=json_with_invalid_status):
-                with self.assertRaises(ReleaseError):self.client.promote(release,self.identity,'run',Path(tmp))
+                with self.assertRaises(ReleaseError):self.client.promote(release,self.identity,self._producer(),Path(tmp))
             self.assertNotIn(self.identity.tag,self.api.tags)
         def json_with_status(method,path,*args,**kwargs):
             if '/statuses?' in path:
@@ -171,7 +208,7 @@ class GitHubTests(unittest.TestCase):
                 return [self._status(),success,{**success,'state':'failure'}]
             return original(method,path,*args,**kwargs)
         with tempfile.TemporaryDirectory() as tmp,patch.object(self.client,'verify_assets',return_value=candidate),patch.object(self.client,'_json',side_effect=json_with_status):
-            self.assertEqual(self.client.promote(release,self.identity,'run',Path(tmp))['status'],'published')
+            self.assertEqual(self.client.promote(release,self.identity,self._producer(),Path(tmp))['status'],'published')
 
     def _fresh(self):
         api=Api();client=self._client(api);release=self._bound(api,client)
@@ -184,7 +221,7 @@ class GitHubTests(unittest.TestCase):
         filename='Sluice-0.1.0-macos-arm64.dmg'
         image=b'pinned candidate bytes';digest=hashlib.sha256(image).hexdigest()
         manifest={'schema_version':1,'version':'0.1.0','marketing_version':'0.1.0',
-                  'commit':self.identity.commit,'cloud_run_id':'run','dmg_filename':filename,
+                  'commit':self.identity.commit,'actions_run_id':str(RUN_ID),'actions_run_attempt':str(RUN_ATTEMPT),'actions_job':'build-macos','dmg_filename':filename,
                   'dmg_sha256':digest,'team_id':'TESTTEAM01',
                   'app_notarization_id':'00000000-0000-0000-0000-000000000002',
                   'dmg_notarization_id':'00000000-0000-0000-0000-000000000003',
@@ -203,8 +240,8 @@ class GitHubTests(unittest.TestCase):
                 return HttpResponse(200,{},body)
             return original(method,url,**kwargs)
         api.request=request
-        verified=client.verify_assets(release,self.identity,'run',work)
-        pin={key:verified[key] for key in ('release_id','cloud_run_id','dmg_sha256','proof_sha256')}
+        verified=client.verify_assets(release,self.identity,self._producer(),work)
+        pin=_pin(verified)
         api.calls.clear()
         return api,client,release,pin
 
@@ -347,7 +384,7 @@ class GitHubTests(unittest.TestCase):
 
     def test_newer_case_variant_linux_race_failure_blocks_older_success(self):
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':'run','phase':'bound'})
+        self.client.write_journal(release,self._journal())
         # The older success is fully passable (canonical URL plus a matching run),
         # so only the newer case-variant failure can explain the rejection.
         statuses=[self._status(context='CI/Linux-Race',state='failure'),self._status()]
@@ -359,7 +396,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(self.client,'verify_assets',return_value={'checks':{'unit_regression':True}}), \
              patch.object(self.client,'_json',side_effect=json_with_statuses):
             with self.assertRaisesRegex(ReleaseError,'linux_race_not_verified'):
-                self.client.promote(release,self.identity,'run',Path(tmp))
+                self.client.promote(release,self.identity,self._producer(),Path(tmp))
             self.assertFalse(any(call[1].endswith('/actions/runs/1')
                                  for call in self.api.calls))
         self.assertNotIn(self.identity.tag,self.api.tags)
@@ -386,14 +423,14 @@ class GitHubTests(unittest.TestCase):
                 api=Api();client=GitHubClient(api,self.client.repository,'FIXTURE_GH_TOKEN',
                                               expected_team_id='TESTTEAM01',candidate_tag=self.candidate)
                 release=client.ensure_draft(self.identity)
-                client.write_journal(release,{'commit':'a'*40,'run_id':'run','phase':'bound'})
+                client.write_journal(release,self._journal())
                 if existing_tag:api.tags[self.identity.tag]=self.identity.commit
                 def verify_assets(*args,**kwargs):
                     api.statuses=[{**trusted,'state':'failure'},trusted]
                     return {'checks':{'unit_regression':True}}
                 with tempfile.TemporaryDirectory() as tmp,patch.object(client,'verify_assets',side_effect=verify_assets):
                     with self.assertRaisesRegex(ReleaseError,'linux_race_not_verified'):
-                        client.promote(release,self.identity,'run',Path(tmp))
+                        client.promote(release,self.identity,self._producer(),Path(tmp))
                 if existing_tag:self.assertEqual(api.tags[self.identity.tag],self.identity.commit)
                 else:self.assertNotIn(self.identity.tag,api.tags)
                 self.assertTrue(api.releases[0]['draft'])
@@ -403,7 +440,7 @@ class GitHubTests(unittest.TestCase):
 
     def test_unknown_promotion_response_is_reconciled_without_a_second_publish(self):
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':'run','phase':'bound'})
+        self.client.write_journal(release,self._journal())
         original=self.api.request;published=[]
         def request(method,url,**kwargs):
             response=original(method,url,**kwargs)
@@ -412,7 +449,7 @@ class GitHubTests(unittest.TestCase):
             return response
         self.api.request=request
         with tempfile.TemporaryDirectory() as tmp,patch.object(self.client,'verify_assets',return_value={}):
-            self.assertEqual(self.client.promote(release,self.identity,'run',Path(tmp))['status'],'published')
+            self.assertEqual(self.client.promote(release,self.identity,self._producer(),Path(tmp))['status'],'published')
         self.assertEqual(len(published),1)
 
     def test_new_requests_require_a_candidate_and_promotion_refuses_a_conflicting_formal_tag(self):
@@ -420,10 +457,10 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError,'candidate_reference_required'):client.ensure_draft(self.identity)
         self.assertEqual(self.api.calls,[])
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':'run','phase':'bound'})
+        self.client.write_journal(release,self._journal())
         self.api.tags[self.identity.tag]='b'*40
         with tempfile.TemporaryDirectory() as tmp,patch.object(self.client,'verify_assets',return_value={}):
-            with self.assertRaisesRegex(ReleaseError,'tag_mismatch'):self.client.promote(release,self.identity,'run',Path(tmp))
+            with self.assertRaisesRegex(ReleaseError,'tag_mismatch'):self.client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertTrue(self.api.releases[0]['draft'])
     def test_wrong_tag_or_diverged_source_never_creates_a_release(self):
         for sha,tag,status in [('b'*40,None,'diverged'),('a'*40,'b'*40,'ahead')]:
@@ -454,10 +491,10 @@ class GitHubTests(unittest.TestCase):
 
     def test_downloaded_manifest_source_run_and_final_bytes_must_all_match(self):
         import hashlib
-        run='00000000-0000-0000-0000-000000000001'
+        run=str(RUN_ID)
         image=b'final immutable DMG bytes';digest=hashlib.sha256(image).hexdigest()
         filename='Sluice-0.1.0-macos-arm64.dmg'
-        manifest={'schema_version':1,'version':'0.1.0','marketing_version':'0.1.0','commit':'a'*40,'cloud_run_id':run,'dmg_filename':filename,'dmg_sha256':digest,'team_id':'TESTTEAM01','app_notarization_id':'00000000-0000-0000-0000-000000000002','dmg_notarization_id':'00000000-0000-0000-0000-000000000003','checks':{name:True for name in ['unit_regression','developer_id','app_notarization','dmg_notarization','gatekeeper','readonly_mount','mount_detached','health','snapshot','normal_exit','private_state']}}
+        manifest={'schema_version':1,'version':'0.1.0','marketing_version':'0.1.0','commit':'a'*40,'actions_run_id':str(RUN_ID),'actions_run_attempt':str(RUN_ATTEMPT),'actions_job':'build-macos','dmg_filename':filename,'dmg_sha256':digest,'team_id':'TESTTEAM01','app_notarization_id':'00000000-0000-0000-0000-000000000002','dmg_notarization_id':'00000000-0000-0000-0000-000000000003','checks':{name:True for name in ['unit_regression','developer_id','app_notarization','dmg_notarization','gatekeeper','readonly_mount','mount_detached','health','snapshot','normal_exit','private_state']}}
         manifest['checks']['developer_tools_on_path']=False
         manifest['checks']['core_prepared']=True
         self.client.ensure_draft(self.identity)
@@ -465,11 +502,11 @@ class GitHubTests(unittest.TestCase):
         original=self._serve_downloads(bodies)
         self.api.assets=[{'id':i,'name':name,'state':'uploaded','size':len(bodies[i])} for i,name in [(1,filename),(2,filename+'.sha256'),(3,'release-manifest.json')]]
         with tempfile.TemporaryDirectory() as tmp:
-            verified=self.client.verify_assets(1,self.identity,run,Path(tmp))
-            self.assertEqual(verified['cloud_run_id'],run)
+            verified=self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
+            self.assertEqual((verified['actions_run_id'],verified['actions_run_attempt'],verified['actions_job']),(RUN_ID,RUN_ATTEMPT,'build-macos'))
             from scripts.release.github import verification_proof,proof_sha256
             proof=verification_proof(verified,self.identity)
-            self.assertEqual((proof['release_id'],proof['cloud_run_id'],proof['dmg_sha256']),(1,run,digest))
+            self.assertEqual((proof['release_id'],proof['actions_run_id'],proof['actions_run_attempt'],proof['actions_job'],proof['actions_job_id'],proof['dmg_sha256']),(1,RUN_ID,RUN_ATTEMPT,'build-macos',JOB_ID,digest))
             self.assertEqual(proof['manifest_sha256'],hashlib.sha256(bodies[3]).hexdigest())
             self.assertEqual(proof['sidecar_sha256'],hashlib.sha256(bodies[2]).hexdigest())
             self.assertEqual([a['name'] for a in proof['assets']],
@@ -481,17 +518,17 @@ class GitHubTests(unittest.TestCase):
             missing_proof={**manifest,'checks':{k:v for k,v in manifest['checks'].items() if k!='core_prepared'}}
             bodies[3]=json.dumps(missing_proof).encode();self.api.assets[2]['size']=len(bodies[3])
             with self.assertRaisesRegex(ReleaseError,'release_checks_incomplete'):
-                self.client.verify_assets(1,self.identity,run,Path(tmp))
+                self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
             from scripts.release.github import EXTERNAL_REGRESSION
             trial={**manifest,'checks':{**manifest['checks'],'unit_regression':False},'regression':dict(EXTERNAL_REGRESSION)}
             bodies[3]=json.dumps(trial).encode();self.api.assets[2]['size']=len(bodies[3])
-            self.assertFalse(self.client.verify_assets(1,self.identity,run,Path(tmp))['checks']['unit_regression'])
-            trial['regression']={'scope':'cloud'};bodies[3]=json.dumps(trial).encode();self.api.assets[2]['size']=len(bodies[3])
+            self.assertFalse(self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))['checks']['unit_regression'])
+            trial['regression']={'scope':'hosted'};bodies[3]=json.dumps(trial).encode();self.api.assets[2]['size']=len(bodies[3])
             with self.assertRaisesRegex(ReleaseError,'release_checks_incomplete'):
-                self.client.verify_assets(1,self.identity,run,Path(tmp))
-            for field,value in [('commit','b'*40),('cloud_run_id','other-run'),('dmg_sha256','0'*64)]:
+                self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
+            for field,value in [('commit','b'*40),('actions_run_id','1'),('actions_run_attempt','2'),('actions_job','other'),('dmg_sha256','0'*64)]:
                 changed={**manifest,field:value};bodies[3]=json.dumps(changed).encode();self.api.assets[2]['size']=len(bodies[3])
-                with self.subTest(field=field),self.assertRaises(ReleaseError):self.client.verify_assets(1,self.identity,run,Path(tmp))
+                with self.subTest(field=field),self.assertRaises(ReleaseError):self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
         self.api.request=original
 
     def test_existing_tag_is_authoritative_when_github_returns_a_branch_target(self):
@@ -513,10 +550,12 @@ class GitHubTests(unittest.TestCase):
         self.client.write_journal(release,journal)
         self.assertEqual(self.client.read_journal(release),journal)
         payload=json.loads(next(args['body'] for method,url,args in reversed(self.api.calls) if method=='PATCH'))
-        self.assertEqual((payload['tag_name'],payload['target_commitish'],payload['draft'],payload['prerelease']),(self.candidate,'a'*40,True,False))
+        self.assertEqual((payload['tag_name'],payload['draft'],payload['prerelease']),(self.candidate,True,False))
+        # The exact tag ref already pins the commit; Release must not move it.
+        self.assertNotIn('target_commitish',payload)
         self.assertEqual(self.api.tag,'a'*40)
 
-    def test_journal_rejects_a_mismatched_update_response_before_cloud_start(self):
+    def test_journal_rejects_a_mismatched_update_response_before_any_build(self):
         release=self.client.ensure_draft(self.identity);original=self.api.request
         def request(method,url,**kwargs):
             result=original(method,url,**kwargs)
@@ -541,6 +580,105 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError,'journal_update_mismatch'):
             self.client.write_journal(release,{'commit':'a'*40,'run_id':None})
 
+    def test_actions_job_is_the_unique_completed_hosted_job_from_the_exact_attempt(self):
+        expected={key:value for key,value in self._producer().items() if key!='actions_job_id'}
+        self.assertEqual(self.client.require_actions_job(expected),self._producer())
+        calls=[url for _,url,_ in self.api.calls]
+        self.assertTrue(any(url.endswith('/actions/runs/'+str(RUN_ID)+'/attempts/1') for url in calls))
+        self.assertTrue(any('/actions/runs/'+str(RUN_ID)+'/attempts/1/jobs?' in url for url in calls))
+        self.assertFalse(any(url.endswith('/actions/runs/'+str(RUN_ID)) for url in calls))
+        # The attempt endpoint is authoritative even when the run's latest
+        # attempt is newer; the producer must stay bound to attempt 1.
+        self.api.attempt_runs={1:dict(self.api.release_run)}
+        self.api.attempt_jobs={1:[dict(self.api.jobs[0])]}
+        self.api.release_run={**self.api.release_run,'run_attempt':2}
+        self.api.jobs=[{**self.api.jobs[0],'run_attempt':2}]
+        self.api.calls.clear()
+        self.assertEqual(self.client.require_actions_job(expected),self._producer())
+        self.assertFalse(any('/attempts/2' in url for _,url,_ in self.api.calls))
+
+    def test_actions_job_rejects_a_wrong_run_attempt_job_or_runner(self):
+        base_expected={key:value for key,value in self._producer().items() if key!='actions_job_id'}
+        run_changes=[
+            ('path',{'path':'.github/workflows/ci.yml'}),
+            ('path-ref',{'path':'.github/workflows/release-macos.yml@refs/heads/dev'}),
+            ('event',{'event':'push'}),('branch',{'head_branch':'dev'}),
+            ('dispatch',{'head_sha':'b'*40}),('attempt',{'run_attempt':2}),
+            ('id',{'id':RUN_ID+1}),('repository',{'repository':{'full_name':'other/repo'}}),
+            ('repository-missing',{'repository':None})]
+        job_changes=[
+            ('name',{'name':'release'}),('id',{'id':0}),('run-id',{'run_id':RUN_ID+1}),
+            ('attempt',{'run_attempt':2}),('branch',{'head_branch':'dev'}),
+            ('dispatch',{'head_sha':'b'*40}),('status',{'status':'in_progress'}),
+            ('conclusion',{'conclusion':'failure'}),('labels',{'labels':['ubuntu-24.04']}),
+            ('labels-missing',{'labels':None}),('runner-group',{'runner_group_name':'Default'})]
+        for label,changes in run_changes:
+            with self.subTest(case='run-'+label):
+                api=Api();api.release_run.update(changes);client=self._client(api)
+                with self.assertRaises(ReleaseError):client.require_actions_job(base_expected)
+        for label,changes in job_changes:
+            with self.subTest(case='job-'+label):
+                api=Api();api.jobs[0].update(changes);client=self._client(api)
+                with self.assertRaises(ReleaseError):client.require_actions_job(base_expected)
+        api=Api();api.jobs.append({'id':JOB_ID+1,'run_id':RUN_ID,'run_attempt':RUN_ATTEMPT,
+                                   'name':'build-macos','head_branch':'main','head_sha':DISPATCH,
+                                   'status':'completed','conclusion':'success',
+                                   'labels':['macos-26'],'runner_group_name':'GitHub Actions'})
+        with self.assertRaisesRegex(ReleaseError,'missing_or_ambiguous'):
+            self._client(api).require_actions_job(base_expected)
+        api=Api();api.jobs[0]['name']='release'
+        with self.assertRaisesRegex(ReleaseError,'missing_or_ambiguous'):
+            self._client(api).require_actions_job(base_expected)
+
+    def test_actions_journal_requires_numeric_producer_coordinates(self):
+        prepared=self._journal()
+        self.assertEqual(self.client.actions_journal(prepared),
+                         {'commit':'a'*40,'dispatch_sha':DISPATCH,'actions_run_id':RUN_ID,
+                          'actions_run_attempt':RUN_ATTEMPT,'actions_job':'build-macos'})
+        verified=self._journal(phase='verified',actions_job_id=JOB_ID)
+        self.assertEqual(self.client.actions_journal(verified,require_verified=True)['actions_job_id'],JOB_ID)
+        with self.assertRaisesRegex(ReleaseError,'journal_unverified'):
+            self.client.actions_journal(prepared,require_verified=True)
+        with self.assertRaisesRegex(ReleaseError,'journal_required'):
+            self.client.actions_journal({'phase':'bound','run_id':'run'})
+        for field in ['commit','dispatch_sha','actions_run_id','actions_run_attempt','actions_job']:
+            changed={**prepared,field:None}
+            with self.subTest(field=field),self.assertRaisesRegex(ReleaseError,'journal_invalid'):
+                self.client.actions_journal(changed)
+        with self.assertRaisesRegex(ReleaseError,'journal_invalid'):
+            self.client.actions_journal({**verified,'actions_job_id':None},require_verified=True)
+
+    def test_durable_journal_proof_is_required_for_resume(self):
+        identity=self.identity
+        run,manifest,bodies,assets=self._legacy_fixture()
+        release=self.client.ensure_draft(identity)
+        bodies[3]=json.dumps(manifest).encode();assets[2]['size']=len(bodies[3])
+        self.api.assets=assets;original=self._serve_downloads(bodies)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                verified=self.client.verify_assets(release,identity,self._producer(),Path(tmp))
+        finally:self.api.request=original
+        proof=verification_proof(verified,identity)
+        journal=self._journal(phase='verified',actions_job_id=JOB_ID,proof=proof,
+                              proof_sha256=verified['proof_sha256'])
+        self.assertEqual(require_journal_proof(journal,identity)['proof'],proof)
+        for field,value in [('actions_job_id',JOB_ID+1),('proof_sha256','0'*64),
+                            ('dispatch_sha','b'*40),('proof',{**proof,'release_id':2})]:
+            with self.subTest(field=field),self.assertRaises(ReleaseError):
+                require_journal_proof({**journal,field:value},identity)
+        self.client.write_journal(release,journal)
+        self.api.sha='b'*40
+        self.assertEqual(self.client.bound_identity('0.1.0',require_verified=True),identity)
+        with self.assertRaisesRegex(ReleaseError,'journal_unverified'):
+            require_journal_proof(self._journal(),identity)
+
+    def test_promote_rejects_a_producer_that_is_not_the_journal_binding(self):
+        release=self._bound()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ReleaseError,'journal_identity_mismatch'):
+                self.client.promote(release,self.identity,
+                                    self._producer(actions_run_id=RUN_ID+1),Path(tmp))
+
     def test_resume_identity_requires_a_bound_private_draft_on_default_ancestry(self):
         release=self.client.ensure_draft(self.identity)
         journal={'commit':'a'*40,'run_id':'00000000-0000-0000-0000-000000000001','phase':'bound'}
@@ -557,13 +695,65 @@ class GitHubTests(unittest.TestCase):
         for journal in [None,{'commit':'a'*40,'phase':'prepared','run_id':None},{'commit':'b'*40,'phase':'bound','run_id':'run'}]:
             if journal is not None:self.client.write_journal(release,journal)
             before=len(self.api.calls)
-            with self.assertRaisesRegex(ReleaseError,'bound_request_required'):self.client.bound_identity('0.1.0')
+            with self.assertRaisesRegex(ReleaseError,'release_(bound_request_required|actions_journal_invalid|journal_identity_mismatch)'):self.client.bound_identity('0.1.0')
             self.assertTrue(all(method=='GET' for method,_,_ in self.api.calls[before:]))
             # Each invalid fixture starts with an unbound marker, not a rebind.
             self.api.releases=[];self.api.tag=None;release=self.client.ensure_draft(self.identity)
         self.client.write_journal(release,{'commit':'a'*40,'phase':'bound','run_id':'run'})
         self.api.tag='b'*40
         with self.assertRaisesRegex(ReleaseError,'tag_mismatch'):self.client.bound_identity('0.1.0')
+
+    def test_asset_fingerprint_is_the_canonical_sorted_descriptor_digest(self):
+        first={'name':'b','id':2,'size':20,'sha256':'1'*64}
+        second={'name':'a','id':1,'size':10,'sha256':'2'*64}
+        expected=hashlib.sha256(json.dumps([second,first],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        self.assertEqual(asset_fingerprint([first,second]),expected)
+        self.assertEqual(asset_fingerprint([second,first]),expected)
+        for invalid in [None,{},[{'name':'a','id':1,'size':10,'sha256':'0'*64,'extra':True}],
+                        [{'name':'a','id':True,'size':10,'sha256':'0'*64}],
+                        [{'name':'a','id':1,'size':-1,'sha256':'0'*64}],
+                        [{'name':'a','id':1,'size':10,'sha256':'0'*63}],
+                        [second,{**first,'name':'a'}]]:
+            with self.subTest(invalid=invalid),self.assertRaisesRegex(ReleaseError,'release_proof_incomplete'):
+                asset_fingerprint(invalid)
+
+    def test_release_create_journal_and_publish_never_send_target_commitish(self):
+        release=self.client.ensure_draft(self.identity)
+        create=json.loads(next(args['body'] for method,url,args in self.api.calls
+                               if method=='POST' and url.endswith('/releases')))
+        self.assertNotIn('target_commitish',create)
+        self.assertEqual(self.api.tags[self.candidate],self.identity.commit)
+        self.client.write_journal(release,self._journal())
+        journal_patch=json.loads(next(args['body'] for method,url,args in reversed(self.api.calls)
+                                      if method=='PATCH' and url.endswith('/releases/1')))
+        self.assertNotIn('target_commitish',journal_patch)
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(self.client,'verify_assets',return_value={'checks':{'unit_regression':True}}):
+            self.client.promote(release,self.identity,self._producer(),Path(tmp))
+        publish=[json.loads(args['body']) for method,url,args in self.api.calls
+                 if method=='PATCH' and url.endswith('/releases/1')
+                 and json.loads(args['body']).get('draft') is False]
+        self.assertEqual(len(publish),1)
+        self.assertNotIn('target_commitish',publish[0])
+        self.assertEqual(self.api.tags[self.identity.tag],self.identity.commit)
+
+    def test_tag_creation_failure_reports_tag_sha_status_without_creating_a_release(self):
+        original=self.api.request;output=io.StringIO()
+        def request(method,url,**kwargs):
+            if method=='POST' and urlsplit(url).path.endswith('/git/refs'):
+                return HttpResponse(403,{},b'{"message":"Resource not accessible by integration"}')
+            return original(method,url,**kwargs)
+        self.api.request=request
+        with contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(ReleaseError,'release_tag_create_failed'):
+                self.client.ensure_draft(self.identity)
+        event=json.loads(output.getvalue().strip())
+        self.assertEqual((event['event'],event['tag'],event['commit'],event['code']),
+                         ('release_tag_create_failed',self.candidate,
+                          self.identity.commit,'github_http_403'))
+        self.assertNotIn(self.candidate,self.api.tags)
+        self.assertEqual(self.api.releases,[])
+        self.assertNotIn('public-fixture',output.getvalue())
 
     def test_new_candidate_draft_accepts_an_ancestor_of_the_default_head(self):
         self.api.sha='b'*40
@@ -573,8 +763,8 @@ class GitHubTests(unittest.TestCase):
         marker=json.loads(body['body'].split('<!-- model-router-release:')[1].split(' -->')[0])
         comparison=[url for method,url,_ in self.api.calls if '/compare/' in url]
         self.assertEqual(release,1)
-        self.assertEqual((self.api.tags[self.candidate],body['target_commitish']),
-                         (self.identity.commit,self.identity.commit))
+        self.assertEqual(self.api.tags[self.candidate],self.identity.commit)
+        self.assertNotIn('target_commitish',body)
         self.assertEqual((body['tag_name'],body['draft']),(self.candidate,True))
         self.assertEqual(marker['commit'],self.identity.commit)
         self.assertEqual(unquote(comparison[0]).split('/compare/')[1],
@@ -665,7 +855,7 @@ class GitHubTests(unittest.TestCase):
         from scripts.release.github import EXTERNAL_REGRESSION_CONTEXT
         api=Api();client=self._client(api)
         release=client.ensure_draft(self.identity)
-        client.write_journal(release,{'commit':self.identity.commit,'run_id':'run','phase':'bound'})
+        client.write_journal(release,self._journal())
         macos={'context':EXTERNAL_REGRESSION_CONTEXT,'state':'success','creator':{'login':'bigtomcat6'}}
         api.statuses=[self._status(),macos]
         original=client._json;reads={'status':0}
@@ -680,7 +870,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':False}}), \
              patch.object(client,'_json',side_effect=count_status):
             with self.assertRaisesRegex(ReleaseError,'external_regression_not_verified'):
-                client.promote(release,self.identity,'run',Path(tmp))
+                client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertNotIn(self.identity.tag,api.tags)
         self.assertTrue(api.releases[0]['draft'])
         self.assertGreaterEqual(reads['status'],2)
@@ -689,7 +879,7 @@ class GitHubTests(unittest.TestCase):
         from scripts.release.github import EXTERNAL_REGRESSION_CONTEXT
         api=Api();client=self._client(api)
         release=client.ensure_draft(self.identity)
-        client.write_journal(release,{'commit':self.identity.commit,'run_id':'run','phase':'bound'})
+        client.write_journal(release,self._journal())
         api.tags[self.identity.tag]=self.identity.commit
         macos={'context':EXTERNAL_REGRESSION_CONTEXT,'state':'success','creator':{'login':'bigtomcat6'}}
         api.statuses=[self._status(),macos]
@@ -703,7 +893,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':False}}), \
              patch.object(client,'_json',side_effect=flip_on_separate_tag):
             with self.assertRaisesRegex(ReleaseError,'external_regression_not_verified'):
-                client.promote(release,self.identity,'run',Path(tmp))
+                client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertTrue(api.releases[0]['draft'])
         self.assertEqual([call for call in api.calls
                           if call[0]=='PATCH' and json.loads(call[2].get('body') or b'{}').get('draft') is False],[])
@@ -713,10 +903,10 @@ class GitHubTests(unittest.TestCase):
             api,client,release,pin=self._pinned_draft(Path(tmp))
             for changed in [{**pin,'proof_sha256':'0'*64},{**pin,'release_id':2}]:
                 with self.subTest(changed=changed),self.assertRaisesRegex(ReleaseError,'release_proof_mismatch'):
-                    client.promote(release,self.identity,'run',Path(tmp),pinned_proof=changed)
+                    client.promote(release,self.identity,self._producer(),Path(tmp),pinned_proof=changed)
             self.assertNotIn(self.identity.tag,api.tags)
             self.assertTrue(api.releases[0]['draft'])
-            self.assertEqual(client.promote(release,self.identity,'run',Path(tmp),
+            self.assertEqual(client.promote(release,self.identity,self._producer(),Path(tmp),
                                             pinned_proof=pin)['status'],'published')
 
     def test_gate_failure_during_tag_creation_or_reconciliation_blocks_publication(self):
@@ -735,7 +925,7 @@ class GitHubTests(unittest.TestCase):
                         return response
                     api.request=request
                     with self.assertRaisesRegex(ReleaseError,code):
-                        client.promote(release,self.identity,'run',Path(tmp),pinned_proof=pin)
+                        client.promote(release,self.identity,self._producer(),Path(tmp),pinned_proof=pin)
                     self.assertEqual(api.tags[self.identity.tag],self.identity.commit)
                     self.assertTrue(api.releases[0]['draft'])
                     self.assertNotIn('PATCH',[method for method,_,_ in api.calls])
@@ -757,7 +947,7 @@ class GitHubTests(unittest.TestCase):
                     api.request=request
                 else:api.on_run=replace_asset
                 with self.assertRaisesRegex(ReleaseError,'^release_proof_mismatch$'):
-                    client.promote(release,self.identity,'run',Path(tmp),pinned_proof=pin)
+                    client.promote(release,self.identity,self._producer(),Path(tmp),pinned_proof=pin)
                 self.assertEqual(self.identity.tag in api.tags,stage!='before-tag')
                 self.assertTrue(api.releases[0]['draft'])
                 self.assertNotIn('PATCH',[method for method,_,_ in api.calls])
@@ -774,7 +964,7 @@ class GitHubTests(unittest.TestCase):
                 return response
             api.request=request
             with self.assertRaisesRegex(ReleaseError,'published_release_proof_mismatch'):
-                client.promote(release,self.identity,'run',Path(tmp),pinned_proof=pin)
+                client.promote(release,self.identity,self._producer(),Path(tmp),pinned_proof=pin)
             self.assertFalse(api.releases[0]['draft'])
             self.assertEqual([method for method,_,_ in api.calls].count('PATCH'),1)
 
@@ -782,7 +972,7 @@ class GitHubTests(unittest.TestCase):
         from scripts.release.github import EXTERNAL_REGRESSION_CONTEXT
         api=Api();client=self._client(api)
         release=client.ensure_draft(self.identity)
-        client.write_journal(release,{'commit':self.identity.commit,'run_id':'run','phase':'bound'})
+        client.write_journal(release,self._journal())
         macos={'context':EXTERNAL_REGRESSION_CONTEXT,'state':'success','creator':{'login':'bigtomcat6'}}
         api.statuses=[self._status(),macos]
         original=client._json;reads={'status':0}
@@ -794,7 +984,7 @@ class GitHubTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':False}}), \
              patch.object(client,'_json',side_effect=current_snapshot):
-            self.assertEqual(client.promote(release,self.identity,'run',Path(tmp))['status'],'published')
+            self.assertEqual(client.promote(release,self.identity,self._producer(),Path(tmp))['status'],'published')
         self.assertEqual(reads['status'],4)
     def _verified(self,**overrides):
         """A minimal pre-verified v1 result: no attachment bindings."""
@@ -808,10 +998,10 @@ class GitHubTests(unittest.TestCase):
     def _legacy_fixture(self):
         """The unchanged v1 emitter's three immutable assets and manifest."""
         import hashlib
-        run='00000000-0000-0000-0000-000000000001'
+        run=str(RUN_ID)
         image=b'final immutable DMG bytes';digest=hashlib.sha256(image).hexdigest()
         filename='Sluice-0.1.0-macos-arm64.dmg'
-        manifest={'schema_version':1,'version':'0.1.0','marketing_version':'0.1.0','commit':'a'*40,'cloud_run_id':run,'dmg_filename':filename,'dmg_sha256':digest,'team_id':'TESTTEAM01','app_notarization_id':'00000000-0000-0000-0000-000000000002','dmg_notarization_id':'00000000-0000-0000-0000-000000000003','checks':{name:True for name in ['unit_regression','developer_id','app_notarization','dmg_notarization','gatekeeper','readonly_mount','mount_detached','health','snapshot','normal_exit','private_state']}}
+        manifest={'schema_version':1,'version':'0.1.0','marketing_version':'0.1.0','commit':'a'*40,'actions_run_id':str(RUN_ID),'actions_run_attempt':str(RUN_ATTEMPT),'actions_job':'build-macos','dmg_filename':filename,'dmg_sha256':digest,'team_id':'TESTTEAM01','app_notarization_id':'00000000-0000-0000-0000-000000000002','dmg_notarization_id':'00000000-0000-0000-0000-000000000003','checks':{name:True for name in ['unit_regression','developer_id','app_notarization','dmg_notarization','gatekeeper','readonly_mount','mount_detached','health','snapshot','normal_exit','private_state']}}
         manifest['checks']['developer_tools_on_path']=False
         manifest['checks']['core_prepared']=True
         bodies={1:image,2:(digest+'  '+filename+'\n').encode(),3:json.dumps(manifest).encode()}
@@ -821,11 +1011,11 @@ class GitHubTests(unittest.TestCase):
         return run,manifest,bodies,assets
     def _updater_fixture(self):
         import hashlib
-        run='00000000-0000-0000-0000-000000000001'
+        run=str(RUN_ID)
         filename='Sluice-0.1.0-macos-arm64.dmg';updater_filename='Sluice-0.1.0-macos-arm64.app.tar.gz'
         dmg=b'final immutable DMG bytes';tar=b'updater artifact bytes'*256;signature=b'minisign signature fixture'
         manifest={'schema_version':2,'version':'0.1.0','marketing_version':'0.1.0','commit':'a'*40,
-                  'cloud_run_id':run,'dmg_filename':filename,'dmg_sha256':hashlib.sha256(dmg).hexdigest(),
+                  'actions_run_id':str(RUN_ID),'actions_run_attempt':str(RUN_ATTEMPT),'actions_job':'build-macos','dmg_filename':filename,'dmg_sha256':hashlib.sha256(dmg).hexdigest(),
                   'team_id':'TESTTEAM01','app_notarization_id':'00000000-0000-0000-0000-000000000002',
                   'dmg_notarization_id':'00000000-0000-0000-0000-000000000003',
                   'updater':{'filename':updater_filename,'sha256':hashlib.sha256(tar).hexdigest(),'size':len(tar),
@@ -865,7 +1055,7 @@ class GitHubTests(unittest.TestCase):
         original=self._serve_downloads(bodies)
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                return self.client.verify_assets(1,self.identity,manifest['cloud_run_id'],Path(tmp))
+                return self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
         finally:self.api.request=original
     def _legacy_fixture_downloads(self):
         self.api=Api();self.client=self._client(self.api)
@@ -874,7 +1064,7 @@ class GitHubTests(unittest.TestCase):
         original=self._serve_downloads(bodies)
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                self.client.verify_assets(1,self.identity,run,Path(tmp))
+                self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
         finally:self.api.request=original
         self.assertEqual(self.api.downloads,
                          [(3,len(bodies[3]),False),(2,len(bodies[2]),False),(1,len(bodies[1]),True)])
@@ -883,7 +1073,7 @@ class GitHubTests(unittest.TestCase):
         bodies[3]=json.dumps(manifest).encode();assets[2]['size']=len(bodies[3])
         self.api.assets=assets;original=self._serve_downloads(bodies)
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':run,'phase':'bound'})
+        self.client.write_journal(release,self._journal())
         self.api.calls.clear()
         return run,release,original,bodies
     def _published_calls(self,api=None):
@@ -914,7 +1104,7 @@ class GitHubTests(unittest.TestCase):
                 self.api.request=request
                 with tempfile.TemporaryDirectory() as tmp:
                     with self.assertRaisesRegex(ReleaseError,'release_target_mismatch'):
-                        self.client.verify_assets(release,self.identity,'run',Path(tmp))
+                        self.client.verify_assets(release,self.identity,self._producer(),Path(tmp))
     def test_published_release_requires_stable_explicit_publication(self):
         self.client.ensure_draft(self.identity)
         self.api.tags[self.identity.tag]=self.identity.commit
@@ -1001,7 +1191,7 @@ class GitHubTests(unittest.TestCase):
                      patch.object(client,'verify_assets',
                                   side_effect=[self._verified_v2(),self._verified_v2(**changes)]):
                     with self.assertRaisesRegex(ReleaseError,'release_asset_identity_changed'):
-                        client.promote(release,self.identity,'run',Path(tmp),
+                        client.promote(release,self.identity,self._producer(),Path(tmp),
                                        verify_updater=lambda *args:None)
                 self.assertFalse(api.releases[0]['draft'])
                 self.assertEqual(len([call for call in api.calls if call[0]=='PATCH'
@@ -1014,7 +1204,7 @@ class GitHubTests(unittest.TestCase):
         bodies[3]=json.dumps(manifest).encode();assets[2]['size']=len(bodies[3])
         self.api.assets=assets;original=self._serve_downloads(bodies)
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':run,'phase':'bound'})
+        self.client.write_journal(release,self._journal())
         body_before=self.api.releases[0]['body']
         downloads_before=0
         try:
@@ -1023,7 +1213,7 @@ class GitHubTests(unittest.TestCase):
                     self.api.calls.clear();downloads_before=len(self.api.downloads)
                     with tempfile.TemporaryDirectory() as tmp:
                         with self.assertRaises(ReleaseError) as caught:
-                            self.client.promote(release,self.identity,run,Path(tmp),
+                            self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                                 require_updater_ready=require_updater_ready)
                     self.assertEqual(caught.exception.code,'release_updater_promotion_unverified')
                     # Reading and checking the v2 assets still happened.
@@ -1050,7 +1240,7 @@ class GitHubTests(unittest.TestCase):
             seen.append(identity);paths.extend([path,signature_path])
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                result=self.client.promote(release,self.identity,run,Path(tmp),
+                result=self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                            verify_updater=verifier)
         finally:self.api.request=original
         self.assertEqual(result['status'],'published')
@@ -1067,7 +1257,7 @@ class GitHubTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(ReleaseError) as caught:
-                    self.client.promote(release,self.identity,run,Path(tmp),
+                    self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                         verify_updater=verifier)
         finally:self.api.request=original
         self.assertEqual(caught.exception.code,'updater_verification_failed')
@@ -1091,7 +1281,7 @@ class GitHubTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp, \
                      patch.object(client,'verify_assets',return_value=verified):
                     with self.assertRaisesRegex(ReleaseError,'release_updater_promotion_unverified'):
-                        client.promote(release,self.identity,'run',Path(tmp),require_updater_ready=True)
+                        client.promote(release,self.identity,self._producer(),Path(tmp),require_updater_ready=True)
                 self.assertEqual(self._published_calls(api),[])
                 self.assertTrue(api.releases[0]['draft'])
                 self.assertEqual(api.tags[self.identity.tag],self.identity.commit)
@@ -1104,13 +1294,13 @@ class GitHubTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(client,'verify_assets',return_value=verified):
             with self.assertRaisesRegex(ReleaseError,'release_updater_promotion_unverified'):
-                client.promote(release,self.identity,'run',Path(tmp),
+                client.promote(release,self.identity,self._producer(),Path(tmp),
                                verify_updater=lambda *args:None)
         self.assertEqual(self._published_calls(api),[])
         self.assertTrue(api.releases[0]['draft'])
         self.assertNotIn(self.identity.tag,api.tags)
     def test_v1_production_release_still_promotes_but_cannot_claim_updater_ready(self):
-        # The unchanged Cloud pipeline emits v1; ordinary promotion must keep
+        # The hosted pipeline still emits v1; ordinary promotion must keep
         # working, while an explicit updater-ready caller fails before any write.
         for require_updater_ready,code in [(False,None),(True,'release_manifest_updater_required')]:
             with self.subTest(require_updater_ready=require_updater_ready):
@@ -1118,17 +1308,17 @@ class GitHubTests(unittest.TestCase):
                 run,manifest,bodies,assets=self._legacy_fixture()
                 self.api.assets=assets;original=self._serve_downloads(bodies)
                 release=self.client.ensure_draft(self.identity)
-                self.client.write_journal(release,{'commit':'a'*40,'run_id':run,'phase':'bound'})
+                self.client.write_journal(release,self._journal())
                 self.api.calls.clear()
                 try:
                     with tempfile.TemporaryDirectory() as tmp:
                         if code:
                             with self.assertRaises(ReleaseError) as caught:
-                                self.client.promote(release,self.identity,run,Path(tmp),
+                                self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                                     require_updater_ready=True)
                             self.assertEqual(caught.exception.code,code)
                         else:
-                            result=self.client.promote(release,self.identity,run,Path(tmp))
+                            result=self.client.promote(release,self.identity,self._producer(),Path(tmp))
                             self.assertEqual((result['status'],result['schema_version']),('published',1))
                 finally:self.api.request=original
                 if code:
@@ -1145,11 +1335,11 @@ class GitHubTests(unittest.TestCase):
         run,manifest,bodies,assets=self._legacy_fixture()
         self.api.assets=assets;original=self._serve_downloads(bodies)
         release=self.client.ensure_draft(self.identity)
-        self.client.write_journal(release,{'commit':'a'*40,'run_id':run,'phase':'bound'})
+        self.client.write_journal(release,self._journal())
         def verifier(*args):raise AssertionError('native verifier ran for v1')
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                result=self.client.promote(release,self.identity,run,Path(tmp),
+                result=self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                            verify_updater=verifier)
         finally:self.api.request=original
         self.assertEqual((result['status'],result['schema_version']),('published',1))
@@ -1177,7 +1367,7 @@ class GitHubTests(unittest.TestCase):
         api=Api();client=self._client(api)
         run,manifest,bodies,assets=self._legacy_fixture()
         release=client.ensure_draft(self.identity)
-        client.write_journal(release,{'commit':'a'*40,'run_id':run,'phase':'bound'})
+        client.write_journal(release,self._journal())
         api.calls.clear()
         real=client.verify_assets;seen=[]
         def verify_assets(*args,**kwargs):
@@ -1194,7 +1384,7 @@ class GitHubTests(unittest.TestCase):
             with patch.object(client,'verify_assets',side_effect=verify_assets), \
                  contextlib.redirect_stdout(output):
                 with self.assertRaises(ReleaseError) as caught:
-                    client.promote(release,self.identity,run,Path(tmp))
+                    client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertEqual(caught.exception.code,'release_published_verification_failed')
         self.assertEqual(seen,['candidate','published'])
         self.assertIn('release publish state: release_id='+str(release)
@@ -1217,7 +1407,7 @@ class GitHubTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaisesRegex(ReleaseError,'release_asset_identity_changed'):
-                    self.client.promote(release,self.identity,run,Path(tmp),
+                    self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                         verify_updater=lambda *args:None)
         finally:self.api.request=original
         self.assertEqual(self._published_calls(),[])
@@ -1237,7 +1427,7 @@ class GitHubTests(unittest.TestCase):
             with patch.object(self.client,'_json',side_effect=json_with_drift), \
                  tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaisesRegex(ReleaseError,'release_asset_identity_changed'):
-                    self.client.promote(release,self.identity,run,Path(tmp),
+                    self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                         verify_updater=lambda *args:None)
         finally:self.api.request=original
         self.assertEqual(self._published_calls(),[])
@@ -1252,7 +1442,7 @@ class GitHubTests(unittest.TestCase):
                     bodies[3]=json.dumps(manifest).encode();assets[2]['size']=len(bodies[3])
                     self.api.assets=assets
                     release=self.client.ensure_draft(self.identity)
-                    self.client.write_journal(release,{'commit':self.identity.commit,'run_id':run,'phase':'bound'})
+                    self.client.write_journal(release,self._journal())
                     if existing_tag:self.api.tags[self.identity.tag]=self.identity.commit
                     manifest_bytes=bodies[3];reads=0
                     def download_manifest():
@@ -1266,7 +1456,7 @@ class GitHubTests(unittest.TestCase):
                     try:
                         with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
                             with self.assertRaisesRegex(ReleaseError,'linux_race_not_verified'):
-                                self.client.promote(release,self.identity,run,Path(tmp),
+                                self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                                     verify_updater=lambda *args:None)
                     finally:self.api.request=original
                     self.assertEqual(reads,snapshot_read)
@@ -1278,8 +1468,8 @@ class GitHubTests(unittest.TestCase):
         # PATCH must be caught by the pinned inventory before anything publishes.
         with tempfile.TemporaryDirectory() as tmp:
             run,release,original,bodies=self._bound_updater()
-            verified=self.client.verify_assets(1,self.identity,run,Path(tmp))
-            pin={key:verified[key] for key in ('release_id','cloud_run_id','dmg_sha256','proof_sha256')}
+            verified=self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
+            pin=_pin(verified)
             self.api.tags[self.identity.tag]=self.identity.commit
             race=self.client.require_linux_race;calls={'gate':0}
             def replace_on_final_gate(identity,*,proven=None):
@@ -1292,7 +1482,7 @@ class GitHubTests(unittest.TestCase):
             self.client.require_linux_race=replace_on_final_gate
             try:
                 with self.assertRaisesRegex(ReleaseError,'^release_proof_mismatch$'):
-                    self.client.promote(release,self.identity,run,Path(tmp),
+                    self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                         pinned_proof=pin,verify_updater=lambda *args:None)
             finally:self.api.request=original
             self.assertEqual(self._published_calls(),[])
@@ -1309,7 +1499,7 @@ class GitHubTests(unittest.TestCase):
                 return result
             client.require_promotion_gates=replace_on_gate
             with self.assertRaisesRegex(ReleaseError,'^release_proof_mismatch$'):
-                client.promote(release,self.identity,'run',Path(tmp),pinned_proof=pin)
+                client.promote(release,self.identity,self._producer(),Path(tmp),pinned_proof=pin)
             self.assertEqual(self._published_calls(api),[])
             self.assertTrue(api.releases[0]['draft'])
     def test_v1_promotion_accepts_a_newer_independently_verified_linux_success(self):
@@ -1327,7 +1517,7 @@ class GitHubTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(client,'verify_assets',return_value={'checks':{'unit_regression':True}}), \
              patch.object(client,'_json',side_effect=newer_success_after_tag):
-            self.assertEqual(client.promote(release,self.identity,'run',Path(tmp))['status'],'published')
+            self.assertEqual(client.promote(release,self.identity,self._producer(),Path(tmp))['status'],'published')
         self.assertEqual(api.tags[self.identity.tag],self.identity.commit)
         self.assertFalse(api.releases[0]['draft'])
     def test_post_publish_failures_report_the_bounded_release_id(self):
@@ -1338,7 +1528,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(self.client,'verify_assets',side_effect=[first,ReleaseError('late_proof_failed')]), \
              contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(ReleaseError,'release_published_verification_failed'):
-                self.client.promote(release,self.identity,'run',Path(tmp))
+                self.client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertEqual(output.getvalue(),
                          'release publish state: release_id=1 code=release_published_verification_failed detail=late_proof_failed\n')
         self.assertEqual(len(self._published_calls()),1)
@@ -1356,7 +1546,7 @@ class GitHubTests(unittest.TestCase):
              patch.object(self.client,'verify_assets',return_value=self._verified()), \
              contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(ReleaseError,'release_publish_not_confirmed'):
-                self.client.promote(release,self.identity,'run',Path(tmp))
+                self.client.promote(release,self.identity,self._producer(),Path(tmp))
         self.assertEqual(output.getvalue(),
                          'release publish state: release_id=1 code=release_publish_not_confirmed\n')
         self.assertEqual(len(self._published_calls()),1)
@@ -1454,7 +1644,7 @@ class GitHubTests(unittest.TestCase):
                 with patch.object(self.client.transport,'request',new=request):
                     with tempfile.TemporaryDirectory() as tmp:
                         with self.assertRaises(ReleaseError) as caught:
-                            self.client.verify_assets(1,self.identity,run,Path(tmp))
+                            self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
                 self.assertEqual(caught.exception.code,code)
                 self.assertEqual(downloads,[])
 
@@ -1471,7 +1661,7 @@ class GitHubTests(unittest.TestCase):
                          manifest['updater']['sha256'])
         self.assertEqual({record['name']:record['sha256'] for record in proof['assets']}['Sluice-0.1.0-macos-arm64.app.tar.gz.sig'],
                          manifest['updater']['signature_sha256'])
-        pin={key:verified[key] for key in ('release_id','cloud_run_id','dmg_sha256','proof_sha256')}
+        pin=_pin(verified)
         self.assertEqual(require_verification_proof(verified,self.identity,pin),verified['proof_sha256'])
 
     def test_proof_requires_exactly_the_v2_five_and_the_v1_three_assets(self):
@@ -1506,7 +1696,7 @@ class GitHubTests(unittest.TestCase):
                 try:
                     with tempfile.TemporaryDirectory() as tmp:
                         with self.assertRaises(ReleaseError) as caught:
-                            self.client.verify_assets(1,self.identity,run,Path(tmp))
+                            self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
                 finally:self.api.request=original
                 self.assertEqual(caught.exception.code,'release_assets_incomplete_or_conflicting')
 
@@ -1514,8 +1704,8 @@ class GitHubTests(unittest.TestCase):
         run,release,original,bodies=self._bound_updater()
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                verified=self.client.verify_assets(1,self.identity,run,Path(tmp))
-                pin={key:verified[key] for key in ('release_id','cloud_run_id','dmg_sha256','proof_sha256')}
+                verified=self.client.verify_assets(1,self.identity,self._producer(),Path(tmp))
+                pin=_pin(verified)
                 self.assertEqual(len(verified['assets']),5)
                 # The pinned inventory check compares all five attachments.
                 self.client._require_pinned_inventory(release,verified)
@@ -1531,7 +1721,7 @@ class GitHubTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     # A bound native verifier is the only way a v2 candidate may
                     # publish; this fixture stands in for the pinned Rust check.
-                    self.assertEqual(self.client.promote(release,self.identity,run,Path(tmp),
+                    self.assertEqual(self.client.promote(release,self.identity,self._producer(),Path(tmp),
                                                          pinned_proof=pin,
                                                          verify_updater=lambda *args:None)['status'],
                                      'published')
