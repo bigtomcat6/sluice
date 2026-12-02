@@ -31,6 +31,18 @@ it.each([
   expect(wrapper.get("img").attributes("src")).toMatch(/^\/.*\.svg(?:\?.*)?$/);
 });
 
+it.each(["jev", "jev-latest", "jev-preview", "jev-1.14", "jev-1.13", "jev-1.13-free"])(
+  "shows the bundled TypeSafe AI mark for %s in light and dark appearance", id => {
+    const wrapper = logo({ type: "model", id });
+    expect(wrapper.element.querySelector("img")?.getAttribute("src") ?? "").toMatch(/^\/(?!\/).*\/typesafeai\.svg(?:\?.*)?$/);
+    expect(wrapper.classes()).toContain("brand-logo--monochrome");
+  },
+);
+
+it("does not apply Jev branding to unrelated model IDs that start with the same letters", () => {
+  expect(logo({ type: "model", id: "jevons-custom" }).find("img").exists()).toBe(false);
+});
+
 it.each([
   ["opencode-go", "opencode"], ["commandcode", "commandcode"], ["deepseek", "deepseek"],
   ["openrouter", "openrouter"], ["opendesign", "opendesign"],
