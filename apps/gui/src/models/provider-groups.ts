@@ -25,7 +25,7 @@ const HOST_BRANDS = new Map([
   ["zro.moonmath.ai", "zro"], ["api.mistral.ai", "mistral"], ["api.cline.bot", "cline"],
   ["llm.rate-cloud.com", "ratecloud"], ["api.openscale.so", "openscale"],
 ]);
-export const MONOCHROME_BRANDS = new Set(["openai", "kimi", "opencode", "commandcode", "openrouter", "opendesign", "zai", "amdradeoncloud", "zro", "cline"]);
+export const MONOCHROME_BRANDS = new Set(["openai", "kimi", "opencode", "commandcode", "openrouter", "opendesign", "zai", "amdradeoncloud", "zro", "cline", "typesafeai"]);
 
 // BrandLogo's existing service resolver: a present but unrecognized preset must
 // stay unrecognized, even with a known hostname.

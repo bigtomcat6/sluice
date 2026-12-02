@@ -209,7 +209,9 @@ export function modelBadges(doc: ConfigDocument, route: ConfigLink | undefined, 
 // Mistral's related model families share its mark but keep their own names.
 const brands = [["deepseek", "deepseek", "DeepSeek "], ["glm", "zhipu", "GLM "], ["kimi", "kimi", "Kimi "], ["qwen", "qwen", "Qwen"], ["minimax", "minimax", "MiniMax "], ["mistral", "mistral", "Mistral "], ["devstral", "mistral", ""], ["codestral", "mistral", ""], ["magistral", "mistral", ""], ["gpt", "openai", "GPT "], ["claude", "claude", "Claude "], ["gemini", "gemini", "Gemini "]] as const;
 export function brandName(model: Pick<ConfigModel, "id" | "name">) {
-  const name = model.name ?? model.id, entry = brands.find(([prefix]) => model.id.startsWith(prefix));
+  const name = model.name ?? model.id;
+  if (/^jev(?:-|$)/.test(model.id) && name.trim()) return { brand: "typesafeai", short: name };
+  const entry = brands.find(([prefix]) => model.id.startsWith(prefix));
   const short = entry && name.startsWith(entry[2]) ? name.slice(entry[2].length) : name;
   return { brand: entry && short.trim() ? entry[1] : null, short: short.trim() ? short : name };
 }

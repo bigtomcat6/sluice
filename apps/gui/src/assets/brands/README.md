@@ -81,8 +81,15 @@ as an official brand identifier, not represented as MIT-licensed artwork. The
 mark is monochrome black; dark appearance inverts it, matching the site's
 [white variant](https://zro.moonmath.ai/zro-zero-white.svg).
 
+`typesafeai.svg` is the TypeSafe AI developer mark for [Jev](https://docs.typesafe.ai/introduction),
+matching the symbol in that documentation's favicon. It comes from
+`package/icons/typesafeai.svg` in the [pinned LobeHub 1.107.0 archive](https://registry.npmjs.org/@lobehub/icons-static-svg/-/icons-static-svg-1.107.0.tgz),
+verified against npm's SHA-512 integrity. The local copy adds a final newline;
+its SHA-256 is `ff4c3b0ea58c3a054496c3b7d48afbd42ef33ae57d3c981f5f541c144b6c9fc3`.
+The adjacent MIT notice also matches that release's upstream license.
+
 `BrandLogo.vue` inverts `openai`, `kimi`, `opencode`, `commandcode`, `openrouter`,
-`opendesign`, `zai`, `amdradeoncloud`, `zro`, and `cline` in dark appearance (including
+`opendesign`, `zai`, `amdradeoncloud`, `zro`, `cline`, and `typesafeai` in dark appearance (including
 system dark appearance). Colored DeepSeek, Zhipu, Qwen, MiniMax and Mistral artwork
 keeps its original colors. The `bigmodel` preset maps to the existing `zhipu.svg`: BigModel
 is Zhipu's open platform and shares the mark.
