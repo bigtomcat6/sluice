@@ -445,7 +445,7 @@ func parseSubscription(b []byte, r *Report) string {
 	if len(data.CurrentPeriodEnd) > 0 && !bytes.Equal(bytes.TrimSpace(data.CurrentPeriodEnd), []byte("null")) && reset == nil {
 		return "invalid_response"
 	}
-	r.Plan = &Plan{ID: data.PlanID, ResetsAt: reset}
+	r.Plan = &Plan{ID: data.PlanID, ResetsAt: reset, AutoRenew: AutoRenew(data.Status, data.CancelAtPeriodEnd)}
 	return ""
 }
 

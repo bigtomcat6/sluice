@@ -282,8 +282,9 @@ func opendesignQuotaPlan(summary *BillingSummary) *quota.Plan {
 		return nil
 	}
 	return &quota.Plan{
-		ID:       summary.MembershipTier,
-		ResetsAt: opendesignQuotaTime(summary.SubscriptionCurrentPeriodEnd),
+		ID:        summary.MembershipTier,
+		ResetsAt:  opendesignQuotaTime(summary.SubscriptionCurrentPeriodEnd),
+		AutoRenew: quota.AutoRenew(summary.SubscriptionStatus, summary.SubscriptionCancelAtPeriodEnd),
 	}
 }
 

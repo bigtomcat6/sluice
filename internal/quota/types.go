@@ -36,6 +36,10 @@ type Report struct {
 type Plan struct {
 	ID       string     `json:"id"`
 	ResetsAt *time.Time `json:"resets_at"`
+	// AutoRenew is the subscription renewal state at ResetsAt. Omitted means
+	// the vendor gave no clear evidence; it is never inferred from routing or
+	// balance data.
+	AutoRenew *bool `json:"auto_renew,omitempty"`
 }
 type Window struct {
 	ID              string        `json:"id"`

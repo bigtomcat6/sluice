@@ -1246,6 +1246,7 @@ func clone(r Report) Report {
 	if r.Plan != nil {
 		p := *r.Plan
 		p.ResetsAt = copyPtr(p.ResetsAt)
+		p.AutoRenew = copyPtr(p.AutoRenew)
 		r.Plan = &p
 	}
 	windows := make([]Window, len(r.Windows))
