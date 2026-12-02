@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sluice/internal/configured"
 	"sluice/internal/gateway"
 	"sluice/internal/privacy"
 	"sluice/internal/requestbudget"
 	"sluice/internal/session"
 	"sluice/internal/upstream"
-	"net/http"
 	"time"
 	"unicode/utf8"
 )
@@ -45,7 +45,7 @@ func (d *Dispatcher) prepareInstanceCandidate(ctx context.Context, sel *session.
 	if d.privacyService != nil {
 		started = time.Now()
 	}
-	prepared.Body, restorer, err = d.preparePrivacy(ctx, &selection, prepared.URL, id, prepared.Body)
+	prepared.Body, restorer, err = d.preparePrivacy(ctx, &selection, prepared.URL, id, prepared.Body, prepared.VibeAttribution)
 	if !started.IsZero() {
 		elapsed = time.Since(started)
 	}

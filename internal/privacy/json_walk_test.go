@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"sluice/internal/jsonstrict"
+	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
 )
 
@@ -91,5 +92,27 @@ func TestApplyUnitReplacementsCumulativePlanOverHardCap(t *testing.T) {
 	}
 	if got := hold.Representation(); got != 10 {
 		t.Fatalf("over-cap plan changed the reservation: %d", got)
+	}
+}
+
+// TestPrivacyVibeGeneratedMetadataRequiresProvenance proves the four generated
+// metadata values become opaque only when the request carries preparation
+// provenance. The metadata object's other member and the same literal in an
+// ordinary message are still collected.
+func TestPrivacyVibeGeneratedMetadataRequiresProvenance(t *testing.T) {
+	const body = `{"metadata":{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local","other":"vibe_code"},"messages":[{"role":"user","content":"vibe_code"}]}`
+	generated, err := collectProtocolTextsWithin(protocol.OpenAIChat, []byte(body), requestbudget.Limits{}, walkOptions{vibeAttribution: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(generated) != 2 || generated[0] != "vibe_code" || generated[1] != "vibe_code" {
+		t.Fatalf("generated path collected %q, want only the non-generated members", generated)
+	}
+	plain, err := collectProtocolTextsWithin(protocol.OpenAIChat, []byte(body), requestbudget.Limits{}, walkOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plain) != 6 {
+		t.Fatalf("ordinary path collected %q, want every metadata value scanned", plain)
 	}
 }

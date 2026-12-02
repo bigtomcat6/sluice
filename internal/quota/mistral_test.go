@@ -15,6 +15,7 @@ import (
 
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
+	"sluice/internal/mistralkey"
 	"sluice/internal/outbound"
 	"sluice/internal/outbound/outboundtest"
 )
@@ -966,5 +967,59 @@ func TestMistralDirectTransportBypassesProxy(t *testing.T) {
 	direct, ok := outbound.Unwrap(s.directClient.Transport).(*http.Transport)
 	if !ok || direct == base || direct.Proxy != nil {
 		t.Fatalf("direct quota client = %#v, want an independent transport with no proxy", direct)
+	}
+}
+
+func TestMistralKeyKindUsesSharedDirectClient(t *testing.T) {
+	const key = "synthetic-mistral-kind-key"
+	f := &mistralFixture{replies: map[string]mistralResponse{
+		mistralWhoamiPath: {status: 200, body: `{"plan_type":" CHAT "}`},
+	}}
+	s := serviceWith(f.roundTrip)
+	kind, err := s.MistralKeyKind(context.Background(), key)
+	if err != nil || kind != mistralkey.Chat {
+		t.Fatalf("kind=%q err=%v", kind, err)
+	}
+	want := []string{mistralWhoamiPath + " Bearer " + key}
+	if got := f.requests(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests = %q, want %q", got, want)
+	}
+	for _, header := range f.recordedHeaders() {
+		outboundtest.AssertBlankUserAgent(t, header)
+		outboundtest.AssertNoRouterIdentity(t, header)
+	}
+}
+
+func TestMistralKeyKindFailureStaysContentFree(t *testing.T) {
+	const key = "synthetic-mistral-kind-private-key"
+	f := &mistralFixture{replies: map[string]mistralResponse{
+		mistralWhoamiPath: {status: http.StatusInternalServerError, body: `{"plan_type":"CHAT"}`},
+	}}
+	s := serviceWith(f.roundTrip)
+	kind, err := s.MistralKeyKind(context.Background(), key)
+	if err == nil || kind != "" {
+		t.Fatalf("kind=%q err=%v", kind, err)
+	}
+	if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "CHAT") {
+		t.Fatalf("lookup error leaked private content: %v", err)
+	}
+}
+
+func TestMistralReadRegistersKeyKind(t *testing.T) {
+	const key = "synthetic-mistral-registered-key"
+	f := &mistralFixture{replies: map[string]mistralResponse{
+		mistralWhoamiPath:       {status: 200, body: `{"plan_type":"API"}`},
+		mistralBudgetPath:       {status: 200, body: `{"api_budget":{"usage_percentage":1,"initial_budget":10,"currency":"USD"}}`},
+		mistralSubscriptionPath: {status: 200, body: `{"plan_name":"FREE"}`},
+	}}
+	s := serviceWith(f.roundTrip)
+	p := mistralProvider(t)
+	p.Credential = credentials.Ref{Kind: credentials.KindEnv, Env: "QUOTA_MISTRAL_REGISTERED_KEY"}
+	t.Setenv("QUOTA_MISTRAL_REGISTERED_KEY", key)
+	if report := s.Get(context.Background(), p, "r1", false); report.Status != "ready" {
+		t.Fatalf("report = %+v", report)
+	}
+	if got := mistralkey.Kind(key); got != mistralkey.API {
+		t.Fatalf("registered kind = %q, want %q", got, mistralkey.API)
 	}
 }

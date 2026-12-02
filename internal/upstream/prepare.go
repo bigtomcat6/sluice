@@ -14,6 +14,11 @@ type PreparedRequest struct {
 	Body           []byte
 	ExpectedStream bool
 	ReasoningField string
+	// VibeAttribution reports that Body contains the four metadata values
+	// Sluice generated for a Mistral Vibe key. Privacy uses this provenance to
+	// skip only those generated protocol values; client and configured
+	// metadata are not covered.
+	VibeAttribution bool
 }
 
 const (
