@@ -74,7 +74,7 @@ func compileRouterDocumentWithStore(cfg config.Loaded, path string, templates []
 		if name == "" {
 			name = p.ID
 		}
-		spec := configured.ProviderSpec{ID: p.ID, Name: name, Models: map[string]configured.ModelSpec{}, CacheTTLSeconds: 300}
+		spec := configured.ProviderSpec{ID: p.ID, Name: name, Models: map[string]configured.ModelSpec{}, CacheTTLSeconds: 300, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat}
 		api, ok := configured.APIForProtocol(p.Protocol)
 		if !ok {
 			return nil, &credentials.RouterValidationError{Path: fmt.Sprintf("providers[%d].protocol", i), Reason: "unsupported protocol"}
@@ -215,7 +215,7 @@ func routerCompileError(doc credentials.RouterDocument, err error) error {
 					continue
 				}
 				path = fmt.Sprintf("providers[%d]", i)
-				for _, field := range []string{"name", "base_url", "models", "body", "openrouter_quantizations"} {
+				for _, field := range []string{"name", "base_url", "models", "body", "openrouter_quantizations", "system_one_upstream_format"} {
 					if strings.HasPrefix(strings.TrimPrefix(e.Path, prefix), field) {
 						path += "." + field
 						break

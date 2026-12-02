@@ -211,6 +211,14 @@ func TestSystemOneConfigContract(t *testing.T) {
 		{"missing_protocol", bodyFor(func(doc *credentials.RouterDocument) { doc.Providers[0].Protocol = "" }), 409},
 		{"protocol_alias", strings.Replace(bodyFor(nil), `"protocol":"system-one"`, `"protocol":"systemone"`, 1), 400},
 		{"protocol_unknown", strings.Replace(bodyFor(nil), `"protocol":"system-one"`, `"protocol":"system-two"`, 1), 400},
+		{"empty_upstream_format", strings.Replace(bodyFor(nil), `"protocol":"system-one"`, `"protocol":"system-one","system_one_upstream_format":""`, 1), 400},
+		{"null_upstream_format", strings.Replace(bodyFor(nil), `"protocol":"system-one"`, `"protocol":"system-one","system_one_upstream_format":null`, 1), 400},
+		{"unknown_upstream_format", bodyFor(func(doc *credentials.RouterDocument) {
+			doc.Providers[0].SystemOneUpstreamFormat = "some-other-envelope"
+		}), 400},
+		{"upstream_format_on_chat", bodyFor(func(doc *credentials.RouterDocument) {
+			doc.Providers[1].SystemOneUpstreamFormat = "cloudflare-workers-ai"
+		}), 400},
 		{"preset", bodyFor(func(doc *credentials.RouterDocument) {
 			preset := "deepseek"
 			doc.Providers[0].Preset = &preset

@@ -63,7 +63,7 @@ func configurationForControl(router *session.Router, runtime *session.Runtime, p
 						models[i].ThinkingLevels = levels
 					}
 				}
-				out.Providers = append(out.Providers, control.ConfigProvider{ID: p.ID, Name: p.Name, Preset: p.Preset, BaseURL: p.BaseURL, CacheTTLSeconds: ttl, Protocol: p.Protocol, Auth: auth, Models: models, Limits: p.Limits, OpenRouterQuantizations: p.OpenRouterQuantizations, AmdDailyPtsLimit: amdDailyPtsLimit(p.AmdDailyPtsLimit), ThinkingStyle: p.ThinkingStyle, FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing})
+				out.Providers = append(out.Providers, control.ConfigProvider{ID: p.ID, Name: p.Name, Preset: p.Preset, BaseURL: p.BaseURL, CacheTTLSeconds: ttl, Protocol: p.Protocol, Auth: auth, Models: models, Limits: p.Limits, OpenRouterQuantizations: p.OpenRouterQuantizations, AmdDailyPtsLimit: amdDailyPtsLimit(p.AmdDailyPtsLimit), ThinkingStyle: p.ThinkingStyle, FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat})
 			}
 			for _, tpl := range templates {
 				out.Presets = append(out.Presets, control.ConfigPreset{ID: tpl.ID, Name: tpl.Name, BaseURL: tpl.BaseURL, Verified: tpl.Verified, Models: []control.PresetModel{{ID: catalog.PublicModel, Upstream: tpl.WireModel, ContextLimit: tpl.Limit.Context, OutputLimit: tpl.Limit.Output}}})

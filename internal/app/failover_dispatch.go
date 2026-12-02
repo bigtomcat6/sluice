@@ -2091,8 +2091,15 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		// The frozen mode is checked once more on the final masked body. A seam
 		// or transformation that disagrees with the admitted mode stops here,
 		// before dispatch, without re-deriving it from the body or target.
-		limit := requestbudget.LimitsFrom(root).HardCapLimit()
+		limits := requestbudget.LimitsFrom(root)
+		limit := limits.HardCapLimit()
 		validationErr := upstream.ValidateNativeBodyWithin(upstreamProtocol, prepared.Body, lease.Stream, limit)
+		sentBody := prepared.Body
+		if validationErr == nil && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
+			// Privacy, capability and carry policy all see the native profile,
+			// not the final platform wrapper sent only to this frozen target.
+			sentBody, validationErr = upstream.WrapSystemOneCloudflareBody(prepared.Body, limits)
+		}
 		if validationErr != nil || prepared.ExpectedStream != lease.Stream {
 			status, code, message, refused := budgetRefusal(validationErr)
 			if !refused {
@@ -2103,6 +2110,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			out.DispatchStarted = ptrBool(false)
 			d.captureAttemptFailure(sel, lease, &out, result)
 			last = &out
+			finishCapacity(capTicket, capacity.Finish{})
 			lease.End()
 			abandonHealth(ticket)
 			return finish(result, nil, "failed", true, "")
@@ -2144,8 +2152,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		watchSelection := *sel
 		watchSelection.Route, watchSelection.StartedAt = lease.Route, dispatchAt
 		release := d.watchStalled(attemptCtx, &watchSelection, attemptCommit, cancel)
-		sentBody := prepared.Body
-		req, e := http.NewRequestWithContext(attemptCtx, "POST", prepared.URL, bytes.NewReader(prepared.Body))
+		req, e := http.NewRequestWithContext(attemptCtx, "POST", prepared.URL, bytes.NewReader(sentBody))
 		prepared.Body = nil
 		if e != nil {
 			release()
@@ -2265,7 +2272,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		var upstreamMessage string
 		provisional := prepared.ExpectedStream && !sel.ManagedFixed() && provisionalClient(sel.ClientProtocol) &&
 			(gate.State() == gateway.CommitProvisional || canSend() && nextCandidate())
-		options := gateway.RelayOptions{CommitGate: gate, AttemptCommit: attemptCommit, ProviderID: lease.Route.ProviderID, ReasoningField: prepared.ReasoningField, RedactError: redact, RequestID: sel.RequestID, ExpectedStream: prepared.ExpectedStream, StartedAt: started, PrivacyRestorer: restorer, FailureClassifier: classifier, OnFirstSemantic: ticket.Progress, OnUpstreamFailure: func(message string) { upstreamMessage = message }, ClientProtocol: sel.ClientProtocol, UpstreamProtocol: upstreamProtocol, Provisional: provisional, ProvisionalStream: stream, AbortBeforeSemantic: abortCh, SentBody: sentBody}
+		options := gateway.RelayOptions{CommitGate: gate, AttemptCommit: attemptCommit, ProviderID: lease.Route.ProviderID, ReasoningField: prepared.ReasoningField, RedactError: redact, RequestID: sel.RequestID, ExpectedStream: prepared.ExpectedStream, StartedAt: started, PrivacyRestorer: restorer, FailureClassifier: classifier, OnFirstSemantic: ticket.Progress, OnUpstreamFailure: func(message string) { upstreamMessage = message }, ClientProtocol: sel.ClientProtocol, UpstreamProtocol: upstreamProtocol, Provisional: provisional, ProvisionalStream: stream, AbortBeforeSemantic: abortCh, SentBody: sentBody, SystemOneUpstreamFormat: lease.Route.SystemOneUpstreamFormat}
 		options.Carry, options.SensitiveCarry = carry, sensitiveCarry
 		options.ReplayedCarry = carryRequest.Replaying()
 		options.ThinkingRequirement = lease.ThinkingRequirement
@@ -2565,9 +2572,8 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				return finishDownstream(resp.StatusCode, true)
 			}
 			// The image decision belongs to the exact final body that was sent.
-			// sentBody still references prepared.Body here (bytes.Reader does
-			// not mutate it), including when prepared.Body was cleared for
-			// cleanup; an uninspectable body proves nothing. Only an instance
+			// sentBody still references what the bytes.Reader sent, even after
+			// prepared.Body was cleared. An uninspectable body proves nothing. Only an instance
 			// link changes behavior here: legacy image routing keeps its own
 			// ordinary classification, and an already committed response never
 			// feeds this evidence.
