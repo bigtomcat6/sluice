@@ -62,6 +62,11 @@ type ProviderSpec struct {
 	// rotation can keep the reference unchanged, so target identity must also
 	// compare this non-reversible digest.
 	CredentialDigest string
+	// SystemOneUpstreamFormat selects the saved System One envelope for this
+	// provider. Empty is the ordinary System One wire; the only other
+	// supported value is protocol.SystemOneUpstreamCloudflare. It selects a
+	// different request path and body envelope, so target identity includes it.
+	SystemOneUpstreamFormat string
 }
 
 func (p ProviderSpec) ModelIDs() []string {
@@ -140,6 +145,11 @@ type Route struct {
 	ProviderBody, ModelBody, EndpointBody                                           map[string]json.RawMessage
 	Limit                                                                           Limit
 	Capabilities                                                                    *InstanceSpec // Effective frozen declaration; nil only in policy-only/structural routes.
+	// SystemOneUpstreamFormat is the saved System One envelope selector. Empty
+	// is the ordinary System One wire; the only other supported value is the
+	// Cloudflare Workers AI platform envelope. It selects a different request
+	// path and body envelope, so target identity includes it.
+	SystemOneUpstreamFormat string
 }
 
 // SameTarget reports whether two resolved routes name the same actual upstream
@@ -151,6 +161,7 @@ func SameTarget(a, b Route) bool {
 		a.API == b.API &&
 		a.BaseURL == b.BaseURL &&
 		a.UpstreamModel == b.UpstreamModel &&
+		a.SystemOneUpstreamFormat == b.SystemOneUpstreamFormat &&
 		a.Credential == b.Credential &&
 		a.CredentialDigest == b.CredentialDigest &&
 		maps.Equal(a.Headers, b.Headers)
@@ -277,6 +288,9 @@ func CompileGraph(in GraphInput) (*Graph, error) {
 		}
 		if !thinking.ValidStyle(p.ThinkingStyle) {
 			return nil, graphFieldError(path+".thinking_style", "must be a provider thinking style")
+		}
+		if p.SystemOneUpstreamFormat != "" && (p.API != "system-one" || p.SystemOneUpstreamFormat != protocol.SystemOneUpstreamCloudflare) {
+			return nil, graphFieldError(path+".system_one_upstream_format", "must be cloudflare-workers-ai on a System One provider")
 		}
 		if err := validateHeaders(p.Headers, path+".headers"); err != nil {
 			return nil, err
@@ -705,5 +719,5 @@ func (g *Graph) routeForModel(ep EndpointSpec, providerID, modelID string) (Rout
 		level = thinking.Follow
 	}
 	capabilities := g.effectiveSpec(providerID, m)
-	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities}, nil
+	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat}, nil
 }
