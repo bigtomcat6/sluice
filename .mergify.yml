@@ -11,6 +11,9 @@
 # retries, and identical queue/merge conditions. Changing any of them makes
 # Mergify test a temporary draft instead.
 #
+# The `queue` label enters a pull request through `auto_merge_conditions` at
+# the end of this file.
+#
 # The rules have no draft gate: GitHub itself refuses to merge a draft, so
 # label only a pull request that is ready for review.
 #
@@ -48,11 +51,13 @@ priority_rules:
     priority: high
     allow_checks_interruption: true
 
-pull_request_rules:
-  # Turns the label into a queue request; queue_conditions gate actual entry.
-  - name: queue pull requests marked ready
-    conditions:
-      - label = queue
-      - base = main
-    actions:
-      queue:
+# Turns the label into a queue request; queue_conditions gate actual entry.
+# This uses Merge Protections auto-merge, so the Merge Queue and Merge
+# Protections products must both be enabled for this repository in the Mergify
+# dashboard. Do not move it back to a `pull_request_rules` `queue` action: that
+# belongs to Workflow Automation, which Mergify has sunset ("Don't start using
+# it"; removed on 31 December 2027).
+merge_protections_settings:
+  auto_merge_conditions:
+    - label = queue
+    - base = main
