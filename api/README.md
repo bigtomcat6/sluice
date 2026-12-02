@@ -1138,6 +1138,59 @@ levels against the candidate document rather than trusting this projection.
   not compared. The 8-second deadline covers fetch, parsing, enrichment and
   response encoding, and a late success is never returned.
 
+## Model describe and cross-provider catalog lookup (v3 additive)
+
+- `POST /api/v3/models/describe` resolves model limits without a credential and
+  without contacting any upstream provider. Exact raw path, no query, ordinary
+  control Bearer, strict UTF-8 JSON body of at most 8 MiB with only optional
+  `base_url` (<=2048 bytes) and required `ids` (1-200 entries, each 1-4096
+  printable ASCII bytes). Unknown, duplicate, case-variant or null members are
+  rejected; `ids` is never null or empty.
+- Each id is resolved against the loaded models.dev snapshot. An exact
+  canonical `base_url` + id row wins and reports `match:"exact"`. An ambiguous
+  exact row (two providers claiming the same endpoint and id) returns null
+  limits and null match; it never falls through. A clean miss uses a normalized
+  id lookup across every models.dev provider: lowercase, strip the last `/`
+  prefix, drop a trailing `-YYYYMMDD`/`-YYYY-MM-DD` snapshot, and drop leading
+  or trailing bracket tags that stand alone as a space-separated token
+  (ASCII or full-width). Tag and date removal repeat, so `m-20250929 (WB)`
+  collapses to `m`; unknown internal text and whitespace are preserved.
+  `gpt-5` and `gpt-5-mini`, and `qwen3-coder` and `qwen3-coder-plus`, stay
+  distinct.
+- Each provider contributes at most one vote per field: its row whose raw id
+  already equals the normalized id when that value is usable, otherwise the
+  provider's alias mode with a smaller-value tie. Provider votes are then
+  combined by mode with the same tie. Context-only hits synthesize output as
+  `min(32000, context)` and set `output_defaulted:true`; output above context
+  is capped to context. A hit reports `match:"same_model"`; a miss returns
+  `{id, context_limit:null, output_limit:null, match:null}`.
+- The 200 receipt is `{items:[{id, context_limit, output_limit, match,
+  output_defaulted?}]}` in request order, bounded at 2 MiB, which fits 200
+  echoed ids of 4096 bytes plus the envelope. 400 is a strict request or
+  id-bound failure, 404 means the exact describe route is unsupported, 413 is
+  a body over 8 MiB, and 503 is an oversized response or unavailable catalog.
+  A never-downloaded models.dev snapshot is awaited for at most 10 seconds; a
+  stale-but-valid local cache answers immediately.
+- The saved provider model list and `POST /api/v3/models/preview` apply the
+  same exact-then-normalized resolution to `context_limit`/`output_limit`. On
+  `CatalogItem` the top-level `catalog_match` is always present: `"exact"` for
+  an exact base+id row, `"same_model"` for the normalized cross-provider lookup,
+  and `null` when nothing matched (including an ambiguous exact row).
+  `output_defaulted` is omitted unless a `same_model` hit synthesized output
+  from context, in which case it is `true`; it is never `false`. Older strict
+  GUI decoders ignore these top-level fields; `details` stays closed and never
+  carries either field. `source_metadata` keeps `source` = `"catalog"` for the
+  borrowed limits.
+- Core downloads `https://models.dev/api.json` in the background once the
+  lifecycle admits mutations (immediately when already active, from the
+  activation callback for `--await-activation`) when no local snapshot exists
+  or it is older than 24 hours. A genuine failure keeps the previous cache and
+  starts a one-hour cooldown; the failed-at stamp is written atomically in the
+  private catalog directory, so the cooldown survives a restart, while a write
+  failure leaves only the in-memory cooldown. Cancellation, a lifecycle lease
+  refusal and an explicit-refresh throttle do not start it. These requests
+  carry no user information or provider credential.
+
 ## Allocation groups (v3 additive, feature 5-6, instance allocation additive)
 
 - Allocation keeps the same `groups[].mode` and execution-tree contract on a

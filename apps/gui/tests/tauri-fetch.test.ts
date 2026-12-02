@@ -152,6 +152,24 @@ describe("control fetch boundary", () => {
     expect(exact.opens[0]?.route).toEqual({ kind: "models_preview", body: "x".repeat(16 * 1024) });
     exact.send({ kind: "head", status: 200 }); exact.send({ kind: "end" }); exact.resolve(); await request;
   });
+  it("maps model describe to its opaque native route with an 8 MiB body bound", async () => {
+    const body = JSON.stringify({ base_url: "https://proxy.invalid/v1", ids: ["openai/gpt-5", "GPT-5"] });
+    const h = setup(), pending = h.request("/api/v3/models/describe", "POST", body);
+    expect(h.opens).toEqual([{ route: { kind: "models_describe", body }, channel: {} }]);
+    h.send({ kind: "head", status: 200 });
+    h.send({ kind: "chunk", base64: btoa(JSON.stringify({ items: [{ id: "openai/gpt-5", context_limit: 128000, output_limit: 32000, match: "same_model" }] })) });
+    h.send({ kind: "end" }); h.resolve();
+    expect((await pending).status).toBe(200);
+
+    for (const [method, payload] of [["GET", undefined], ["POST", undefined], ["POST", "x".repeat(8 * 1024 * 1024 + 1)]] as const) {
+      const bad = setup();
+      await expect(bad.request("/api/v3/models/describe", method, payload)).rejects.toThrow(/^(invalid_request|too_large)$/);
+      expect(bad.opens).toEqual([]);
+    }
+    const exact = setup(), request = exact.request("/api/v3/models/describe", "POST", "x".repeat(8 * 1024 * 1024));
+    expect(exact.opens[0]?.route).toEqual({ kind: "models_describe", body: "x".repeat(8 * 1024 * 1024) });
+    exact.send({ kind: "head", status: 200 }); exact.send({ kind: "end" }); exact.resolve(); await request;
+  });
   it("maps the production routing clients through the same native boundary", async () => {
     const h = setup(), options = { baseUrl: CONTROL_URL, token: "rust-owned", fetch: h.transport.fetch, signal: h.aborter.signal };
     const answer = (status: number, value?: unknown) => {

@@ -10,6 +10,7 @@ import (
 	"sluice/internal/modelcatalog"
 	"sluice/internal/protocol"
 	"sluice/internal/session"
+	"time"
 )
 
 var errPreviewCredentialInvalid = errors.New("preview credential invalid")
@@ -143,8 +144,46 @@ func catalogForControl(runtime *session.Runtime, service *modelcatalog.Service, 
 			}
 			return receipt, nil
 		},
+		// Describe resolves batch model limits from the local models.dev
+		// snapshot only: no credential, no upstream request, and at most a
+		// safely bounded wait for the first background download.
+		Describe: func(ctx context.Context, in control.ModelDescribeRequest) (control.ModelDescribeResponse, error) {
+			budget := describeFirstWait
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining < budget {
+					budget = remaining
+				}
+			}
+			if budget < 0 {
+				budget = 0
+			}
+			results, e := service.Describe(ctx, in.BaseURL, in.IDs, budget)
+			if e != nil {
+				return control.ModelDescribeResponse{}, catalogFailure(e)
+			}
+			items := make([]control.ModelDescribeItem, len(results))
+			for i, r := range results {
+				var match *string
+				if r.Match != "" {
+					value := r.Match
+					match = &value
+				}
+				items[i] = control.ModelDescribeItem{
+					ID:              r.ID,
+					ContextLimit:    r.ContextLimit,
+					OutputLimit:     r.OutputLimit,
+					Match:           match,
+					OutputDefaulted: r.OutputDefaulted,
+				}
+			}
+			return control.ModelDescribeResponse{Items: items}, nil
+		},
 	}
 }
+
+// describeFirstWait bounds how long describe waits for the one-time startup
+// models.dev download when no cache was ever loaded.
+const describeFirstWait = 10 * time.Second
 
 // previewTarget applies the same preset/protocol pairing as saved
 // configuration validation and canonicalizes a custom model base. It resolves
