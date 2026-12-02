@@ -43,13 +43,16 @@
   queue condition. For a conflict, merge current `main` only to resolve it,
   push, and re-add the label.
 - Workflow exception: every job in this repository runs on GitHub-hosted
-  `ubuntu-24.04`; do not add `self-hosted`, `sluice-ci*` or `sengi-*`
-  runner labels. `verify-pr.yml` runs for fork pull requests too, executing
-  their code on those ephemeral runners with the read-only token and no
-  repository secrets, so keep GitHub workflow approval enabled for all external
-  contributors. Review the current head (including workflow changes) before
-  adding the `queue` label to an external pull request, because queueing may
-  merge it into `main`.
+  runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
+  `build-macos` producer in `.github/workflows/release-macos.yml`, which uses
+  GitHub-hosted `macos-26` (arm64). Do not add `self-hosted`, `sluice-ci*` or
+  `sengi-*` runner labels, and do not restore Xcode Cloud as a release path.
+  `verify-pr.yml` runs for fork pull requests too, executing their code on
+  those ephemeral runners with the read-only token and no repository secrets,
+  so keep GitHub workflow approval enabled for all external contributors.
+  Review the current head (including workflow changes) before adding the
+  `queue` label to an external pull request, because queueing may merge it into
+  `main`.
 
 ## Repository map and sources of truth
 
