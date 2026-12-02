@@ -56,6 +56,20 @@ func TestSystemOneNativeAdmission(t *testing.T) {
 		t.Fatalf("opaque state was rewritten: %s", req.Body)
 	}
 
+	for name, body := range map[string]string{
+		"string state": `{"model":"build","state":"plain text","questions":{"q":{"type":"noul"}}}`,
+		"array state":  `{"model":"build","state":["describe",{"image":"synthetic"}],"questions":{"q":{"type":"noul"}}}`,
+		"object instructions": `{"model":"build","state":{},"questions":{"q":{"type":"noul",
+			"instructions":{"task":"Identify unsolicited advertising."}}}}`,
+		"single choice": `{"model":"build","state":{},"questions":{"q":{"type":"choice","criteria":{"a":"only"}}}}`,
+	} {
+		t.Run("accepted/"+name, func(t *testing.T) {
+			if req := systemOneRequest(t, body); req.Model != "build" || string(req.Body) != body {
+				t.Fatalf("accepted request facts = %+v", req)
+			}
+		})
+	}
+
 	const valid = `"state":{},"questions":{"q":{"type":"noul"}}`
 	for _, tc := range []struct{ name, body, code string }{
 		{"missing model", `{` + valid + `}`, CodeInvalidRequest},
@@ -77,12 +91,14 @@ func TestSystemOneNativeAdmission(t *testing.T) {
 		{"top previous response", `{"model":"build","previous_response_id":"synthetic",` + valid + `}`, CodeUnsupportedFeature},
 		{"missing state", `{"model":"build","questions":{"q":{"type":"noul"}}}`, CodeInvalidRequest},
 		{"null state", `{"model":"build","state":null,"questions":{"q":{"type":"noul"}}}`, CodeInvalidRequest},
-		{"array state", `{"model":"build","state":[],"questions":{"q":{"type":"noul"}}}`, CodeInvalidRequest},
+		{"number state", `{"model":"build","state":1,"questions":{"q":{"type":"noul"}}}`, CodeInvalidRequest},
+		{"boolean state", `{"model":"build","state":false,"questions":{"q":{"type":"noul"}}}`, CodeInvalidRequest},
 		{"empty questions", `{"model":"build","state":{},"questions":{}}`, CodeInvalidRequest},
 		{"unknown question type", `{"model":"build","state":{},"questions":{"q":{"type":"ranking"}}}`, CodeUnsupportedFeature},
 		{"question extension", `{"model":"build","state":{},"questions":{"q":{"type":"noul","messages":[]}}}`, CodeUnsupportedFeature},
-		{"choice one option", `{"model":"build","state":{},"questions":{"q":{"type":"choice","criteria":{"a":"only"}}}}`, CodeInvalidRequest},
+		{"score empty criteria", `{"model":"build","state":{},"questions":{"q":{"type":"score","criteria":[]}}}`, CodeInvalidRequest},
 		{"score object criteria", `{"model":"build","state":{},"questions":{"q":{"type":"score","criteria":{"a":1}}}}`, CodeInvalidRequest},
+		{"choice numeric value", `{"model":"build","state":{},"questions":{"q":{"type":"choice","criteria":{"a":1}}}}`, CodeInvalidRequest},
 		{"numeric instructions", `{"model":"build","state":{},"questions":{"q":{"type":"noul","instructions":1}}}`, CodeInvalidRequest},
 		{"duplicate top key", `{"model":"build","model":"other","state":{},"questions":{"q":{"type":"noul"}}}`, CodeDuplicateField},
 		{"duplicate state key", `{"model":"build","state":{"a":1,"a":2},"questions":{"q":{"type":"noul"}}}`, CodeDuplicateField},

@@ -80,6 +80,51 @@ func decodeArray(raw json.RawMessage, what string) ([]json.RawMessage, error) {
 	return a, nil
 }
 
+// decodeArrayCount counts the entries of an array from a document already
+// validated by checkDocument. Each top-level comma proves another entry exists,
+// so the scan can stop at the limit without buffering whitespace or entries.
+func decodeArrayCount(raw json.RawMessage, max int, what string) (int, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return 0, invalidf("%s must be an array", what)
+	}
+	entries := bytes.TrimLeft(raw[1:len(raw)-1], " \t\n\r")
+	if len(entries) == 0 || max < 1 {
+		return 0, invalidf("%s must contain between 1 and %d entries", what, max)
+	}
+
+	count, depth := 1, 0
+	inString := false
+	for i := 0; i < len(entries); i++ {
+		b := entries[i]
+		if inString {
+			switch b {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				count++
+				if count > max {
+					return 0, invalidf("%s must contain between 1 and %d entries", what, max)
+				}
+			}
+		}
+	}
+	return count, nil
+}
+
 func decodeString(raw json.RawMessage, what string) (string, error) {
 	if firstByte(raw) != '"' {
 		return "", invalidf("%s must be a string", what)

@@ -61,10 +61,17 @@ def parse_candidate_tag(tag: str, commit: str) -> ReleaseIdentity:
 
 
 def build_identity(env, commit=None) -> ReleaseIdentity:
-    commit=commit or env.get('CI_COMMIT') or env.get('RELEASE_COMMIT','')
-    tag=env.get('CI_TAG','');reference=env.get('CI_GIT_REF','')
+    """Resolve the archive identity from a hosted build context.
+
+    The packaging helper and the Xcode script phase receive the candidate tag
+    and SHA explicitly. Legacy CI variables are not inferred here, so
+    a job that lacks the hosted inputs fails instead of building a different
+    commit.
+    """
+    tag=env.get('SLUICE_CANDIDATE_TAG','');reference=env.get('CI_GIT_REF','')
     if not tag and reference.startswith('refs/tags/'):tag=reference[len('refs/tags/'):]
-    if env.get('CI_XCODE_CLOUD')=='TRUE':
+    commit=commit or env.get('SLUICE_CANDIDATE_SHA') or env.get('RELEASE_COMMIT','')
+    if tag.startswith('sluice-candidate/'):
         identity=parse_candidate_tag(tag,commit)
         if reference and reference!='refs/tags/'+tag:raise ReleaseError('candidate_reference_invalid')
         if env.get('RELEASE_VERSION',identity.version)!=identity.version:raise ReleaseError('candidate_version_mismatch')

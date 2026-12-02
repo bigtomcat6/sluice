@@ -27,6 +27,20 @@ func rootKey(path []pathSegment, key string) bool {
 	return len(path) == 1 && !path[0].isIndex && path[0].key == key
 }
 
+// isGeneratedVibeMetadataField matches exactly the four top-level metadata
+// members Sluice itself writes for a Mistral Vibe request. The caller checks
+// preparation provenance first; no client or configured metadata is covered.
+func isGeneratedVibeMetadataField(path []pathSegment) bool {
+	if len(path) != 2 || path[0].isIndex || path[0].key != "metadata" || path[1].isIndex {
+		return false
+	}
+	switch path[1].key {
+	case "version", "call_type", "call_source", "host_kind":
+		return true
+	}
+	return false
+}
+
 func isMessagesMessage(path []pathSegment) bool {
 	return len(path) == 2 && !path[0].isIndex && path[0].key == "messages" && path[1].isIndex
 }

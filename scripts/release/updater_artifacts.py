@@ -23,6 +23,30 @@ TAURI_CLI = REPO/'apps/gui/node_modules/@tauri-apps/cli/tauri.js'
 # never needs the App's Tauri GUI dependency graph. The example still reuses
 # the App's checked-in sources, public-key accessor and crypto versions.
 TOOLCHAINS = Path(__file__).with_name('toolchains.json')
+
+
+def _candidate_root(env=None):
+    """Use the separately checked-out candidate, never the dispatch helper.
+
+    The hosted workflow installs Bun/Tauri and the pinned tools under the
+    candidate tree, and an older candidate may carry different toolchain and
+    updater public-key pins. Local callers without the variable keep using
+    this module's own worktree.
+    """
+    env = os.environ if env is None else env
+    reference = env.get('SLUICE_CANDIDATE_ROOT','')
+    if not reference:
+        return REPO
+    root = Path(reference)
+    if not root.is_absolute():
+        raise ReleaseError('updater_source_mismatch')
+    try:
+        resolved = root.resolve(strict=True)
+    except OSError:
+        raise ReleaseError('updater_source_mismatch') from None
+    if root.is_symlink() or not resolved.is_dir():
+        raise ReleaseError('updater_source_mismatch')
+    return resolved
 ROOT = 'Sluice.app'
 SIGNATURE_LIMIT = 1024*1024
 KEY_LIMIT = 16384
@@ -116,9 +140,11 @@ def _require_key(env=None):
     _key_value(os.environ if env is None else env)
 
 
-def _spec(name):
+def _spec(name, env=None):
+    root = _candidate_root(env)
+    toolchains = TOOLCHAINS if root==REPO else root/'scripts/release/toolchains.json'
     try:
-        entry = json.loads(TOOLCHAINS.read_text())[name]
+        entry = json.loads(toolchains.read_text())[name]
         version = entry['version']
         expected = json.dumps(entry,sort_keys=True)
     except (OSError,ValueError,KeyError,TypeError):
@@ -154,7 +180,7 @@ def _discover(root: Path, name: str):
 
 
 def _installs(env, name):
-    version,expected=_spec(name)
+    version,expected=_spec(name,env)
     install_name=name+'-'+version
     explicit=env.get('RELEASE_TOOLS_DIR','')
     if explicit:
@@ -226,13 +252,15 @@ def _cargo(env=None):
 def _signer(env=None):
     """The CLI is a Node script; run the pinned Node on the installed entry."""
     env = os.environ if env is None else env
+    root = _candidate_root(env)
+    cli = TAURI_CLI if root==REPO else root/'apps/gui/node_modules/@tauri-apps/cli/tauri.js'
     try:
-        info=os.lstat(TAURI_CLI)
+        info=os.lstat(cli)
     except OSError:
         raise ReleaseError('updater_signer_missing') from None
-    if not stat.S_ISREG(info.st_mode) or not os.access(TAURI_CLI,os.R_OK):
+    if not stat.S_ISREG(info.st_mode) or not os.access(cli,os.R_OK):
         raise ReleaseError('updater_signer_missing')
-    return _node(env),TAURI_CLI
+    return _node(env),cli
 
 
 def require_ready(env=None):
@@ -276,7 +304,7 @@ def _git(env, args):
     child.update(GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL=os.devnull,
                  GIT_NO_REPLACE_OBJECTS='1',GIT_TERMINAL_PROMPT='0')
     try:
-        response=signing.command(['git','-C',str(REPO),*args],timeout=60,
+        response=signing.command(['git','-C',str(_candidate_root(env)),*args],timeout=60,
                                  max_output=SOURCE_LIMIT,env=child)
     except ReleaseError:
         raise ReleaseError('updater_source_mismatch') from None
@@ -308,12 +336,13 @@ def _source_entries(commit, env):
     return entries
 
 
-def _worktree_sources():
+def _worktree_sources(env):
     """Read the packaging worktree's same fixed inputs without following links."""
     sources={}
+    root=_candidate_root(env)
     for name in VERIFIER_SOURCES:
         _source_name(name)
-        current=REPO;parts=name.split('/')
+        current=root;parts=name.split('/')
         try:
             for index,part in enumerate(parts):
                 current=current/part
@@ -349,7 +378,7 @@ def _materialize(tree, env, commit):
     """Write the verifier's exact inputs under a fresh private tree."""
     tree.mkdir(mode=0o700)
     if commit is None:
-        sources=_worktree_sources()
+        sources=_worktree_sources(env)
     else:
         entries=_source_entries(commit,env);sources={}
         for name in VERIFIER_SOURCES:
@@ -426,8 +455,9 @@ def _run_verifier(args, env, cargo, rustc, commit=None):
 
     Promotion reads every input from the candidate commit itself, so an
     untracked, symlinked or absent helper-worktree file can never be compiled
-    in place of the checked-in verifier. Packaging passes no commit and uses
-    the worktree that is producing the package, still copied out of it.
+    in place of the checked-in verifier. Packaging passes no commit and reads
+    the verified candidate worktree that is producing the package, still
+    copied out of it.
     """
     try:
         root=Path(tempfile.mkdtemp(prefix='updater-verifier-')).resolve()

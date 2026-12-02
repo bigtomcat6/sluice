@@ -15,6 +15,9 @@ import (
 type Scope struct {
 	SessionHMAC string
 	LinkID      string
+	// VibeAttribution carries the preparation provenance into the JSON
+	// walker. It never changes token identity.
+	VibeAttribution bool
 }
 
 const (

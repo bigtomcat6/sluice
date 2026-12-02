@@ -1,5 +1,4 @@
-"""Manual Linux release entry: durable reconciliation, never a blind build retry."""
-import datetime
+"""Linux release orchestration: prepare, verify and guarded promotion only."""
 import json
 import os
 import re
@@ -9,14 +8,27 @@ import subprocess
 import tempfile
 import time
 import uuid
-from .apple import AppleClient,BuildOutcomeUnknown,relation
 from .contract import ReleaseError,parse_identity,require_distribution_version,candidate_tag,parse_candidate_tag
-from .github import GitHubClient,LinuxRacePending,canonical_id,retryable_gate_read,require_verification_proof
+from .github import (GitHubClient,LinuxRacePending,PIN_FIELDS,RELEASE_PRODUCER_JOB,
+                     proof_sha256,require_journal_proof,
+                     require_verification_proof,retryable_gate_read,verification_proof)
 from .http import CurlTransport
 from . import updater_artifacts
 
 sleep=time.sleep
 TARGET_REPOSITORY='bigtomcat6/sluice'
+GATE_POLL_SECONDS=60
+MAX_ACTIONS_ID=10**20-1
+PIN_ENV={
+    'RELEASE_PINNED_RELEASE_ID':'release_id',
+    'RELEASE_PINNED_DISPATCH_SHA':'dispatch_sha',
+    'RELEASE_PINNED_ACTIONS_RUN_ID':'actions_run_id',
+    'RELEASE_PINNED_ACTIONS_RUN_ATTEMPT':'actions_run_attempt',
+    'RELEASE_PINNED_ACTIONS_JOB':'actions_job',
+    'RELEASE_PINNED_ACTIONS_JOB_ID':'actions_job_id',
+    'RELEASE_PINNED_DMG_SHA256':'dmg_sha256',
+    'RELEASE_PINNED_PROOF_SHA256':'proof_sha256'}
+PHASES=frozenset(['prepare','verify','promote'])
 
 
 def _check_time(clock,deadline):
@@ -25,16 +37,15 @@ def _check_time(clock,deadline):
     return remaining
 
 
-GATE_POLL_SECONDS=60
-PIN_KEYS=('RELEASE_PINNED_RELEASE_ID','RELEASE_PINNED_CLOUD_RUN_ID',
-          'RELEASE_PINNED_DMG_SHA256','RELEASE_PINNED_PROOF_SHA256')
+def _number(value,maximum=MAX_ACTIONS_ID):
+    return isinstance(value,str) and re.fullmatch('[1-9][0-9]*',value,flags=re.ASCII) is not None and int(value)<=maximum
 
 
 def _new_candidate_attempt(env):
     """Return the attempt that may mint a candidate, or None for recovery.
 
     A full workflow re-run keeps the run id and increments GITHUB_RUN_ATTEMPT.
-    It must never mint another candidate (new draft tag plus Cloud build); the
+    It must never mint another candidate (new draft tag plus hosted build); the
     supported recovery is a manual resume/promote dispatch of the original tag.
     """
     if env.get('RELEASE_RESUME','false')=='true' or env.get('RELEASE_PROMOTE','false')=='true':
@@ -44,20 +55,32 @@ def _new_candidate_attempt(env):
     return attempt
 
 
+def _pin_from_proof(proof,digest):
+    values={field:proof[field] for field in PIN_FIELDS if field!='proof_sha256'}
+    values['proof_sha256']=digest
+    return values
+
+
 def _pinned_proof(env):
-    """Parse the build job's verification fingerprint; all-or-nothing."""
-    values=[env.get(key,'') for key in PIN_KEYS]
-    if not any(values):return None
-    if not all(values):raise ReleaseError('release_proof_pin_incomplete')
-    release_id,cloud_run_id,dmg_sha256,digest=values
-    if not re.fullmatch(r'[1-9][0-9]{0,18}',release_id,flags=re.ASCII):
+    """Parse the release job's verification fingerprint; all-or-nothing."""
+    values={field:env.get(name,'') for name,field in PIN_ENV.items()}
+    if not any(values.values()):return None
+    if not all(values.values()):raise ReleaseError('release_proof_pin_incomplete')
+    for name,field in [('release_id','release_id'),('dmg_sha256','dmg_sha256'),('proof_sha256','proof_sha256')]:
+        if field=='dmg_sha256' or field=='proof_sha256':
+            if not re.fullmatch('[0-9a-f]{64}',values[field]):raise ReleaseError('release_proof_pin_invalid')
+        elif not re.fullmatch('[1-9][0-9]{0,18}',values[field],flags=re.ASCII):
+            raise ReleaseError('release_proof_pin_invalid')
+    if (not _number(values['actions_run_id']) or not _number(values['actions_run_attempt'])
+            or not _number(values['actions_job_id'])
+            or not re.fullmatch('[0-9a-f]{40}',values['dispatch_sha'])
+            or values['actions_job']!=RELEASE_PRODUCER_JOB):
         raise ReleaseError('release_proof_pin_invalid')
-    if not isinstance(cloud_run_id,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,127}',cloud_run_id,flags=re.ASCII):
-        raise ReleaseError('release_proof_pin_invalid')
-    if not re.fullmatch('[0-9a-f]{64}',dmg_sha256) or not re.fullmatch('[0-9a-f]{64}',digest):
-        raise ReleaseError('release_proof_pin_invalid')
-    return {'release_id':int(release_id),'cloud_run_id':cloud_run_id,
-            'dmg_sha256':dmg_sha256,'proof_sha256':digest}
+    return {'release_id':int(values['release_id']),'dispatch_sha':values['dispatch_sha'],
+            'actions_run_id':int(values['actions_run_id']),
+            'actions_run_attempt':int(values['actions_run_attempt']),
+            'actions_job':values['actions_job'],'actions_job_id':int(values['actions_job_id']),
+            'dmg_sha256':values['dmg_sha256'],'proof_sha256':values['proof_sha256']}
 
 
 def wait_for_promotion_gates(identity,github,clock,deadline):
@@ -93,23 +116,11 @@ def wait_for_promotion_gates(identity,github,clock,deadline):
         sleep(min(GATE_POLL_SECONDS,_check_time(clock,deadline)))
 
 
-def _date(value):
-    # Apple emits 1..6 fractional digits; Python 3.9 accepts only 3 or 6.
-    # Normalize precision without changing the instant or accepting naive dates.
-    try:
-        match=re.fullmatch(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})',value)
-        if match is None:raise ValueError()
-        date,fraction,zone=match.groups()
-        normalized=date+('.'+fraction.ljust(6,'0') if fraction else '')+zone.replace('Z','+00:00')
-        return datetime.datetime.fromisoformat(normalized).timestamp()
-    except (ValueError,TypeError,AttributeError):raise ReleaseError('cloud_date_invalid') from None
-
-
 def resolve_requested_commit(helper_commit,requested):
     """Select the optional candidate commit from the dispatch commit's history.
 
     The helper commit stays the one checked out and run; only the immutable
-    source identity for the candidate tag, draft and Cloud build is selected.
+    source identity for the candidate tag, draft and hosted build is selected.
     """
     if not requested:return helper_commit
     if not isinstance(requested,str) or not re.fullmatch('[0-9a-fA-F]{40}',requested,flags=re.ASCII):
@@ -126,127 +137,155 @@ def resolve_requested_commit(helper_commit,requested):
     return commit
 
 
-def validate_build(build,identity,workflow,product,reference,*,allow_pending=False):
-    owner=relation(build,'product')
-    if owner is None:owner=build.get('_verified_product_id')
-    if canonical_id(relation(build,'workflow'))!=canonical_id(workflow) or canonical_id(owner)!=canonical_id(product) or relation(build,'sourceBranchOrTag')!=reference:
-        raise ReleaseError('cloud_build_resource_mismatch')
-    attributes=build.get('attributes',{})
-    if attributes.get('isPullRequestBuild') is not False:raise ReleaseError('cloud_pull_request_build_refused')
-    commit=(attributes.get('sourceCommit') or {}).get('commitSha')
-    if commit in [None,''] and allow_pending and attributes.get('executionProgress')!='COMPLETE':return False
-    if commit!=identity.commit:
-        observed=commit if isinstance(commit,str) and re.fullmatch('[0-9a-fA-F]{40}',commit) else 'unavailable'
-        progress=attributes.get('executionProgress')
-        print(json.dumps({'event':'cloud_source_check','expected':identity.commit,'observed':observed,
-                          'progress':progress if progress in ['PENDING','RUNNING','COMPLETE'] else 'unknown'}),flush=True)
-        raise ReleaseError('cloud_build_source_mismatch')
-    return True
+def _summary(identity,*,release_id,proved,proof,digest,status,candidate):
+    return {'status':status,'version':identity.version,'commit':identity.commit,
+            'release_id':release_id,'candidate_tag':candidate,
+            'dispatch_sha':proved['dispatch_sha'],
+            'actions_run_id':proved['actions_run_id'],
+            'actions_run_attempt':proved['actions_run_attempt'],
+            'actions_job':proved['actions_job'],
+            'actions_job_id':proved['actions_job_id'],
+            'dmg_sha256':proof['dmg_sha256'],'proof_sha256':digest}
 
 
-def run(identity,apple,github,clock,deadline,work:Path,*,resume_only=False,promote=False,wait_for_gates=False,pinned_proof=None):
-    if wait_for_gates and not promote:raise ReleaseError('gate_wait_requires_promotion')
-    if pinned_proof is not None and (not resume_only or not github.candidate_tag):
-        raise ReleaseError('release_proof_pin_requires_candidate_resume')
+def prepare(identity,github,clock,deadline,work:Path,*,dispatch_sha,run_id,run_attempt):
+    """Create the draft and its prepared journal before the macOS build."""
     require_distribution_version(identity)
-    if promote and (not resume_only or not github.candidate_tag):raise ReleaseError('promotion_requires_candidate_resume')
-    tag=github.candidate_tag or identity.tag
-    if github.candidate_tag and parse_candidate_tag(tag,identity.commit)!=identity:raise ReleaseError('release_candidate_mismatch')
-    for client in [apple,github]:
-        transport=getattr(client,'transport',None)
-        if isinstance(transport,CurlTransport):transport.set_deadline(clock,deadline)
+    if not isinstance(dispatch_sha,str) or not re.fullmatch('[0-9a-f]{40}',dispatch_sha,flags=re.ASCII):
+        raise ReleaseError('dispatch_sha_invalid')
+    if not _number(run_id) or not _number(run_attempt):
+        raise ReleaseError('actions_run_identity_invalid')
     _check_time(clock,deadline);work.mkdir(parents=True,exist_ok=True,mode=0o700)
-    known=[] if resume_only else apple.list_builds(apple.workflow_id)
-    if any(build.get('attributes',{}).get('executionProgress')!='COMPLETE' for build in known):raise ReleaseError('cloud_build_already_active')
-    release=github.existing_draft(identity)['id'] if resume_only else github.ensure_draft(identity)
-    reference_deadline=min(deadline,clock()+300)
-    while True:
-        try:
-            reference=apple.resolve_reference('refs/tags/'+tag,identity.commit);break
-        except ReleaseError as error:
-            if error.code!='cloud_tag_reference_missing':raise
-            sleep(min(5,_check_time(clock,reference_deadline)))
+    release=github.ensure_draft(identity)
     journal=github.read_journal(release)
-    if resume_only and (not isinstance(journal,dict) or journal.get('phase')!='bound' or not journal.get('run_id')):
-        raise ReleaseError('release_bound_request_required')
-    if journal:
-        fields={'commit':identity.commit,'reference_id':reference,'workflow_id':apple.workflow_id,'product_id':apple.product_id}
-        if any(journal.get(k)!=v for k,v in fields.items()):raise ReleaseError('release_journal_identity_mismatch')
+    request={'request_id':str(uuid.uuid4()),'phase':'prepared','commit':identity.commit,
+             'dispatch_sha':dispatch_sha,'candidate_tag':github.candidate_tag,
+             'actions_run_id':int(run_id),'actions_run_attempt':int(run_attempt),
+             'actions_job':RELEASE_PRODUCER_JOB,'release_id':release}
+    if journal is not None:
+        # Only an interrupted prepare for this exact request may be retried.
+        # Any verified build is immutable and must go through resume/promote.
+        if (not isinstance(journal,dict) or journal.get('phase')!='prepared'
+                or journal.get('actions_job_id') is not None or journal.get('proof') is not None
+                or journal.get('proof_sha256') is not None
+                or any(journal.get(key)!=request[key] for key in
+                       ['commit','dispatch_sha','candidate_tag','actions_run_id',
+                        'actions_run_attempt','actions_job','release_id'])):
+            raise ReleaseError('release_journal_conflict')
+        request['request_id']=journal.get('request_id')
     else:
-        journal={'request_id':str(uuid.uuid4()),'commit':identity.commit,'reference_id':reference,'canonical_reference':'refs/tags/'+tag,'workflow_id':apple.workflow_id,'product_id':apple.product_id,'known_run_ids':[b['id'] for b in known],'requested_at':apple.clock(),'run_id':None,'phase':'prepared'}
-        github.write_journal(release,journal)
-        _check_time(clock,deadline)
-        try:journal['run_id']=apple.start_build(apple.workflow_id,reference)
-        except BuildOutcomeUnknown:pass
-        except ReleaseError:
-            journal['phase']='create_rejected';github.write_journal(release,journal);raise
-    if journal.get('phase')=='create_rejected':raise ReleaseError('previous_cloud_create_rejected')
-    if not journal.get('run_id'):
-        reconcile_end=deadline
-        while True:
-            candidates=[]
-            for build in apple.list_builds(apple.workflow_id):
-                if build['id'] in journal['known_run_ids']:continue
-                created=_date(build.get('attributes',{}).get('createdDate'))
-                if not journal['requested_at']-30<=created<=journal['requested_at']+300:continue
-                try:matched=validate_build(build,identity,apple.workflow_id,apple.product_id,reference)
-                except ReleaseError:continue
-                if matched:candidates.append(build['id'])
-            if len(candidates)>1:raise ReleaseError('cloud_create_ambiguous')
-            if candidates:journal['run_id']=candidates[0];break
-            sleep(min(5,_check_time(clock,reconcile_end)))
-    if journal.get('phase')!='bound':
-        journal['phase']='bound';github.write_journal(release,journal)
-    (work/'request.json').write_text(json.dumps(journal,indent=2)+'\n')
-    run_id=journal['run_id']
-    print(json.dumps({'event':'cloud_run_bound','version':identity.version,'commit':identity.commit,'cloud_run_id':run_id}),flush=True)
-    previous_progress=None
+        github.write_journal(release,request)
+    _check_time(clock,deadline)
+    return {'status':'prepared_candidate','version':identity.version,'commit':identity.commit,
+            'release_id':release,'candidate_tag':github.candidate_tag,
+            'dispatch_sha':dispatch_sha,'actions_run_id':int(run_id),
+            'actions_run_attempt':int(run_attempt),'actions_job':RELEASE_PRODUCER_JOB}
+
+
+def _journal_coordinates(github,journal,identity,*,tag,dispatch_sha=None,verified=False,release_id=None):
+    expected=github.actions_journal(journal,require_verified=verified)
+    if expected['commit']!=identity.commit:raise ReleaseError('release_journal_identity_mismatch')
+    if release_id is not None and journal.get('release_id') not in (None,release_id):
+        raise ReleaseError('release_journal_identity_mismatch')
+    if tag is not None:
+        if journal.get('candidate_tag') not in (None,tag):raise ReleaseError('release_journal_identity_mismatch')
+        try:derived=candidate_tag(identity,str(expected['actions_run_id'])+'-'+str(expected['actions_run_attempt']))
+        except ReleaseError:raise ReleaseError('release_journal_identity_mismatch') from None
+        if derived!=tag:raise ReleaseError('release_journal_identity_mismatch')
+    if dispatch_sha is not None and expected['dispatch_sha']!=dispatch_sha:
+        raise ReleaseError('release_journal_identity_mismatch')
+    return expected
+
+
+def _verify_assets(github,identity,release_id,journal,expected,work,pinned_proof=None,producer_fingerprint=None):
+    proved=github.require_actions_job(expected)
+    verified=github.verify_assets(release_id,identity,proved,work)
+    if producer_fingerprint is not None and verified.get('asset_fingerprint')!=producer_fingerprint:
+        raise ReleaseError('release_producer_fingerprint_mismatch')
+    proof=verification_proof(verified,identity);digest=proof_sha256(proof)
+    if verified.get('proof_sha256')!=digest:raise ReleaseError('release_proof_mismatch')
+    if pinned_proof is not None:require_verification_proof(verified,identity,pinned_proof)
+    if journal.get('phase')=='verified':
+        bound=require_journal_proof(journal,identity)
+        if (bound['proof']!=proof or bound['proof_sha256']!=digest
+                or bound['job_id']!=proved['actions_job_id']):
+            raise ReleaseError('release_proof_mismatch')
+    return proved,proof,digest
+
+
+def verify_new(identity,github,clock,deadline,work:Path,*,candidate,dispatch_sha,producer_fingerprint):
+    """Verify the hosted build and bind its durable proof into the journal."""
+    if not isinstance(producer_fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',producer_fingerprint):
+        raise ReleaseError('release_producer_fingerprint_invalid')
+    parse_candidate_tag(candidate,identity.commit)
+    _check_time(clock,deadline);work.mkdir(parents=True,exist_ok=True,mode=0o700)
+    release=github.existing_draft(identity)
+    journal=github.read_journal(release['id'])
+    expected=_journal_coordinates(github,journal,identity,tag=candidate,dispatch_sha=dispatch_sha,release_id=release['id'])
+    proved,proof,digest=_verify_assets(github,identity,release['id'],journal,expected,work/'assets',
+                                       producer_fingerprint=producer_fingerprint)
+    if journal.get('phase')!='verified':
+        journal.update({'phase':'verified','actions_job_id':proved['actions_job_id'],
+                        'proof':proof,'proof_sha256':digest})
+        github.write_journal(release['id'],journal)
+    _check_time(clock,deadline)
+    return _summary(identity,release_id=release['id'],proved=proved,proof=proof,
+                    digest=digest,status='verified_candidate',candidate=candidate)
+
+
+def verify_resume(identity,github,clock,deadline,work:Path,*,candidate):
+    """Re-prove the original prepared build, never the mutable draft alone."""
+    parse_candidate_tag(candidate,identity.commit)
+    _check_time(clock,deadline);work.mkdir(parents=True,exist_ok=True,mode=0o700)
+    release=github.existing_draft(identity)
+    journal=github.read_journal(release['id'])
+    expected=_journal_coordinates(github,journal,identity,tag=candidate,verified=True,release_id=release['id'])
+    require_journal_proof(journal,identity)
+    proved,proof,digest=_verify_assets(github,identity,release['id'],journal,expected,work/'assets')
+    _check_time(clock,deadline)
+    return _summary(identity,release_id=release['id'],proved=proved,proof=proof,
+                    digest=digest,status='verified_candidate',candidate=candidate)
+
+
+def promote(identity,github,clock,deadline,work:Path,*,candidate,pinned_proof=None,wait_for_gates=False):
+    """Promote the originally verified candidate after the trusted gates."""
+    if wait_for_gates and pinned_proof is None:raise ReleaseError('release_proof_pin_incomplete')
+    parse_candidate_tag(candidate,identity.commit)
+    _check_time(clock,deadline);work.mkdir(parents=True,exist_ok=True,mode=0o700)
+    release=github.existing_draft(identity)
+    journal=github.read_journal(release['id'])
+    expected=_journal_coordinates(github,journal,identity,tag=candidate,verified=True,release_id=release['id'])
+    bound=require_journal_proof(journal,identity)
+    if pinned_proof is None:pinned_proof=_pin_from_proof(bound['proof'],bound['proof_sha256'])
+    proved,proof,digest=_verify_assets(github,identity,release['id'],journal,expected,work/'assets',pinned_proof)
     while True:
-        _check_time(clock,deadline);build=apple.read_build(run_id)
-        if canonical_id(build.get('id'))!=canonical_id(run_id):raise ReleaseError('cloud_run_id_mismatch')
-        valid=validate_build(build,identity,apple.workflow_id,apple.product_id,reference,allow_pending=True)
-        attrs=build['attributes'];progress=attrs.get('executionProgress')
-        if progress!=previous_progress:
-            print(json.dumps({'event':'cloud_progress','cloud_run_id':run_id,'progress':progress,'completion':attrs.get('completionStatus')}),flush=True)
-            previous_progress=progress
-        if progress=='COMPLETE':
-            if attrs.get('completionStatus')!='SUCCEEDED':raise ReleaseError('cloud_build_'+str(attrs.get('completionStatus','unknown')).lower())
-            if not valid:raise ReleaseError('cloud_build_source_unavailable')
-            _check_time(clock,deadline)
-            result=github.verify_assets(release,identity,run_id,work)
-            _check_time(clock,deadline)
-            if pinned_proof is not None:
-                require_verification_proof(result,identity,pinned_proof)
-            if promote:
-                while True:
-                    if wait_for_gates:wait_for_promotion_gates(identity,github,clock,deadline)
-                    _check_time(clock,deadline)
-                    try:
-                        result=github.promote(release,identity,run_id,work/'promotion',
-                                              pinned_proof=pinned_proof,
-                                              verify_updater=updater_artifacts.verify_promoted)
-                        break
-                    except LinuxRacePending:
-                        if not wait_for_gates:raise
-                        print(json.dumps({'event':'promotion_gates_wait','pending':{'linux_race':'pending'}}),flush=True)
-                        sleep(min(GATE_POLL_SECONDS,_check_time(clock,deadline)))
-            _check_time(clock,deadline)
-            result={**result,'candidate_tag':github.candidate_tag}
-            (work/'verified-release.json').write_text(json.dumps(result,indent=2)+'\n')
-            return result
-        if progress not in ['PENDING','RUNNING']:raise ReleaseError('cloud_progress_invalid')
-        sleep(min(15,_check_time(clock,deadline)))
+        if wait_for_gates:wait_for_promotion_gates(identity,github,clock,deadline)
+        _check_time(clock,deadline)
+        try:
+            result=github.promote(release['id'],identity,proved,work/'promotion',
+                                  pinned_proof=pinned_proof,
+                                  verify_updater=updater_artifacts.verify_promoted)
+            break
+        except LinuxRacePending:
+            if not wait_for_gates:raise
+            print(json.dumps({'event':'promotion_gates_wait','pending':{'linux_race':'pending'}}),flush=True)
+            sleep(min(GATE_POLL_SECONDS,_check_time(clock,deadline)))
+    _check_time(clock,deadline)
+    summary=_summary(identity,release_id=release['id'],proved=proved,proof=proof,
+                     digest=digest,status='published',candidate=candidate)
+    return {**result,**summary}
 
 
 def _cancel(*_):raise ReleaseError('cancelled')
 
 
 def main():
+    phase=os.environ.get('RELEASE_PHASE','')
+    if phase not in PHASES:raise ReleaseError('release_phase_invalid')
     resume=os.environ.get('RELEASE_RESUME','false')
     if resume not in ['false','true']:raise ReleaseError('invalid_resume_mode')
-    promote=os.environ.get('RELEASE_PROMOTE','false')
-    if promote not in ['false','true']:raise ReleaseError('invalid_promote_mode')
-    if promote=='true' and resume!='true':raise ReleaseError('promotion_requires_candidate_resume')
+    promote_mode=os.environ.get('RELEASE_PROMOTE','false')
+    if promote_mode not in ['false','true']:raise ReleaseError('invalid_promote_mode')
     requested=os.environ.get('RELEASE_REQUESTED_SHA','')
     if resume=='true' and requested:raise ReleaseError('requested_sha_resume_conflict')
     wait_for_gates=os.environ.get('RELEASE_WAIT_FOR_GATES','false')
@@ -254,41 +293,78 @@ def main():
     deadline_minutes=os.environ.get('RELEASE_DEADLINE_MINUTES','120')
     if not re.fullmatch(r'[1-9][0-9]{0,2}',deadline_minutes,flags=re.ASCII) or int(deadline_minutes)>350:
         raise ReleaseError('release_deadline_invalid')
-    if wait_for_gates=='true' and promote!='true':raise ReleaseError('gate_wait_requires_promotion')
-    attempt=_new_candidate_attempt(os.environ)
+    if phase=='prepare':
+        if resume!='false' or promote_mode!='false':raise ReleaseError('prepare_requires_new_attempt')
+        attempt=_new_candidate_attempt(os.environ)
+    elif phase=='verify':
+        if promote_mode!='false':raise ReleaseError('promotion_requires_promotion_phase')
+    else:
+        if resume!='true' or promote_mode!='true':raise ReleaseError('promotion_requires_candidate_resume')
+    if wait_for_gates=='true' and phase!='promote':raise ReleaseError('gate_wait_requires_promotion')
     pinned_proof=_pinned_proof(os.environ)
-    if pinned_proof is not None and (resume!='true' or promote!='true'):
+    if pinned_proof is not None and phase!='promote':
         raise ReleaseError('release_proof_pin_requires_candidate_resume')
-    if wait_for_gates=='true' and pinned_proof is None:
+    if phase=='promote' and wait_for_gates=='true' and pinned_proof is None:
         raise ReleaseError('release_proof_pin_incomplete')
+    if os.environ.get('GITHUB_EVENT_NAME','')!='workflow_dispatch':
+        raise ReleaseError('workflow_dispatch_required')
     identity=require_distribution_version(parse_identity(os.environ.get('RELEASE_VERSION',''),os.environ.get('RELEASE_COMMIT','')))
     if os.environ.get('GITHUB_REPOSITORY')!=TARGET_REPOSITORY:raise ReleaseError('repository_context_mismatch')
+    helper_commit=identity.commit
     # The checked-out helper remains the dispatch commit; only the release
     # identity may move to an older commit that the helper can prove in history.
-    if subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()!=identity.commit:raise ReleaseError('checkout_source_mismatch')
-    source=resolve_requested_commit(identity.commit,requested)
-    if source!=identity.commit:identity=parse_identity(identity.version,source)
+    if subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()!=helper_commit:raise ReleaseError('host_source_mismatch')
+    if phase=='prepare':
+        source=resolve_requested_commit(identity.commit,requested)
+        if source!=identity.commit:identity=parse_identity(identity.version,source)
     signal.signal(signal.SIGTERM,_cancel);signal.signal(signal.SIGINT,_cancel)
     deadline=time.monotonic()+int(deadline_minutes)*60
     with tempfile.TemporaryDirectory(prefix='sluice-release-') as temporary:
         root=Path(temporary);transport=CurlTransport(root/'http',deadline=deadline)
-        candidate=os.environ.get('RELEASE_CANDIDATE','')
-        if resume!='true':
-            if candidate:raise ReleaseError('new_attempt_candidate_is_generated')
+        supplied=os.environ.get('RELEASE_CANDIDATE','')
+        if phase=='prepare':
+            if supplied:raise ReleaseError('new_attempt_candidate_is_generated')
             candidate=candidate_tag(identity,os.environ.get('GITHUB_RUN_ID','')+'-'+attempt)
-        github=GitHubClient(transport,TARGET_REPOSITORY,'GITHUB_TOKEN',expected_team_id=os.environ.get('APPLE_DEVELOPER_TEAM_ID'),candidate_tag=candidate or None)
+        else:
+            if not supplied:raise ReleaseError('candidate_reference_required')
+            candidate=supplied
+        producer_fingerprint=None
+        if phase=='verify' and resume!='true':
+            producer_fingerprint=os.environ.get('RELEASE_PRODUCER_ASSET_FINGERPRINT','')
+            if not re.fullmatch('[0-9a-f]{64}',producer_fingerprint):
+                raise ReleaseError('release_producer_fingerprint_invalid')
+        github=GitHubClient(transport,TARGET_REPOSITORY,'GITHUB_TOKEN',expected_team_id=os.environ.get('APPLE_DEVELOPER_TEAM_ID'),candidate_tag=candidate)
         metadata=github._json('GET',github.base)
         if os.environ.get('GITHUB_REF')!='refs/heads/'+metadata['default_branch']:raise ReleaseError('default_branch_context_required')
-        if resume=='true':
-            helper_commit=identity.commit;identity=github.bound_identity(identity.version)
-            print(json.dumps({'event':'resume_bound_request','helper_commit':helper_commit,'commit':identity.commit,'version':identity.version}),flush=True)
-        key=root/'AuthKey.p8'
-        raw=os.environ.get('ASC_PRIVATE_KEY_P8','')
-        if not raw or len(raw)>16384:raise ReleaseError('asc_private_key_missing_or_invalid')
-        key.write_text(raw);key.chmod(0o600)
-        apple=AppleClient(transport,os.environ['ASC_ISSUER_ID'],os.environ['ASC_KEY_ID'],key,os.environ['XCODE_CLOUD_PRODUCT_ID'],TARGET_REPOSITORY,time.time,workflow_id=os.environ['XCODE_CLOUD_WORKFLOW_ID'])
-        result=run(identity,apple,github,time.monotonic,deadline,root/'result',resume_only=resume=='true',promote=promote=='true',wait_for_gates=wait_for_gates=='true',pinned_proof=pinned_proof)
-        summary={'status':result.get('status','verified_candidate'),'version':result['version'],'commit':result['commit'],'cloud_run_id':result['cloud_run_id'],'dmg_sha256':result['dmg_sha256'],'release_id':result['release_id'],'candidate_tag':result.get('candidate_tag'),'proof_sha256':result.get('proof_sha256')}
+        if phase=='prepare':
+            result=prepare(identity,github,time.monotonic,deadline,root/'result',
+                           dispatch_sha=helper_commit,
+                           run_id=os.environ.get('GITHUB_RUN_ID',''),
+                           run_attempt=attempt)
+        else:
+            if resume=='true':
+                identity=github.bound_identity(identity.version,require_verified=True)
+                print(json.dumps({'event':'resume_bound_request','helper_commit':helper_commit,
+                                  'commit':identity.commit,'version':identity.version}),flush=True)
+            elif phase=='verify':
+                source=resolve_requested_commit(helper_commit,requested)
+                if source!=identity.commit:identity=parse_identity(identity.version,source)
+            if parse_candidate_tag(candidate,identity.commit)!=identity:raise ReleaseError('release_candidate_mismatch')
+            if phase=='verify':
+                runner=verify_resume if resume=='true' else verify_new
+                args={'candidate':candidate}
+                if resume!='true':
+                    args['dispatch_sha']=helper_commit
+                    args['producer_fingerprint']=producer_fingerprint
+                result=runner(identity,github,time.monotonic,deadline,root/'result',**args)
+            else:
+                result=promote(identity,github,time.monotonic,deadline,root/'result',
+                               candidate=candidate,pinned_proof=pinned_proof,
+                               wait_for_gates=wait_for_gates=='true')
+        summary={key:result.get(key) for key in
+                 ['status','version','commit','release_id','candidate_tag','dispatch_sha',
+                  'actions_run_id','actions_run_attempt','actions_job','actions_job_id',
+                  'dmg_sha256','proof_sha256']}
         result_path=os.environ.get('RELEASE_RESULT_PATH','')
         if result_path:
             path=Path(result_path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)

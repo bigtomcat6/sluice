@@ -416,6 +416,50 @@ class UpdaterArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError,'updater_request_invalid'):
             updater_artifacts.configured({'MODELROUTER_RELEASE_UPDATER':'true'})
 
+    def _candidate_worktree(self):
+        candidate=self.fixture.root/'candidate-worktree'
+        for name in updater_artifacts.VERIFIER_SOURCES:
+            target=candidate/name;target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes((updater_artifacts.REPO/name).read_bytes())
+        pin=b'fixture candidate updater public pin\n'
+        (candidate/updater_artifacts.PUBLIC_KEY_SOURCE).write_bytes(pin)
+        node={**NODE_SPEC,'url':'https://fixture.invalid/node'}
+        rust={**RUST_SPEC,'url':'https://fixture.invalid/rust'}
+        (candidate/'scripts/release/toolchains.json').write_text(
+            json.dumps({'node':node,'rust':rust},sort_keys=True))
+        cli=candidate/'apps/gui/node_modules/@tauri-apps/cli/tauri.js'
+        cli.parent.mkdir(parents=True,exist_ok=True);cli.write_text('#!/bin/sh\nexit 0\n');cli.chmod(0o755)
+        tools=self.fixture.root/'candidate-tools'
+        for name,spec,relative,observed in [
+                ('node',node,'bin/node','v'+node['version']),
+                ('rust',rust,'bin/cargo','cargo '+rust['version']+' (fixture)')]:
+            install=tools/(name+'-'+spec['version']);binary=install/relative
+            binary.parent.mkdir(parents=True);(install/'.ready').write_text(json.dumps(spec,sort_keys=True))
+            binary.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo '+observed+'; exit 0; fi\nexit 0\n')
+            binary.chmod(0o755)
+        rustc=tools/('rust-'+rust['version'])/'bin/rustc';rustc.write_text('#!/bin/sh\nexit 0\n');rustc.chmod(0o755)
+        return candidate,cli,tools,pin
+
+    def test_candidate_worktree_binds_signer_toolchains_and_native_pin(self):
+        candidate,cli,tools,pin=self._candidate_worktree()
+        self.tauri=cli.resolve()
+        self.env={**self.env,'SLUICE_CANDIDATE_ROOT':str(candidate),'RELEASE_TOOLS_DIR':str(tools)}
+        self.make()
+        self.assertEqual(self.built_files[updater_artifacts.PUBLIC_KEY_SOURCE],pin)
+        self.assertNotEqual(pin,(updater_artifacts.REPO/updater_artifacts.PUBLIC_KEY_SOURCE).read_bytes())
+        signer=[args for args,_ in self.fake.calls if args[1:2]==[str(self.tauri)]]
+        self.assertEqual(len(signer),1)
+        self.assertEqual(signer[0][0],str(tools/('node-'+NODE_VERSION)/'bin/node'))
+
+    def test_verify_staged_reads_exact_blobs_from_the_candidate_worktree(self):
+        candidate,_,tools,_=self._candidate_worktree()
+        calls=self._verify_staged(env={'RELEASE_TOOLS_DIR':str(tools),
+                                       'SLUICE_CANDIDATE_ROOT':str(candidate)})
+        ls=[args for args in calls if args[3:4]==['ls-tree']]
+        self.assertEqual(len(ls),1)
+        self.assertEqual(ls[0][2],str(candidate.resolve()))
+        self.assertEqual(self.built_files,self.source_data)
+
     def test_verifier_failure_never_publishes_signer_output(self):
         filename=f'Sluice-{self.fixture.identity.version}-macos-arm64.app.tar.gz'
         for index,mode in enumerate(['command-failed','no-key','garbage']):
