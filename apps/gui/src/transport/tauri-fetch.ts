@@ -281,6 +281,13 @@ function routeFor(url: string, init: Parameters<FetchLike>[1]) {
     if (utf8Bytes(init.body) > 16 * 1024) throw new Error("too_large");
     return { kind: "models_preview", body: init.body };
   }
+  // Model describe carries only model ids and an optional base URL; no
+  // credential crosses IPC and Core answers from its local metadata snapshot.
+  if (init.method === "POST" && url === `${CONTROL_URL}/api/v3/models/describe`) {
+    if (typeof init.body !== "string") throw new Error("invalid_request");
+    if (utf8Bytes(init.body) > 8 * 1024 * 1024) throw new Error("too_large");
+    return { kind: "models_describe", body: init.body };
+  }
   const quota = /^tauri-control:\/\/core\/api\/v3\/providers\/([a-z0-9][a-z0-9._-]{0,63})\/quota(\/refresh)?$/.exec(url);
   if (quota && init.body === undefined && init.method === (quota[2] ? "POST" : "GET")) {
     return { kind: "quota", provider: quota[1], refresh: !!quota[2] };
