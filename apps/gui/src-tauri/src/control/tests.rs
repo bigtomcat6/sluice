@@ -4312,3 +4312,82 @@ fn quota_expiring_route_rejects_invalid_hours_before_io() {
     }
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
+
+#[test]
+fn models_describe_native_allowlist_and_body_bound() {
+    let body = r#"{"base_url":"https://proxy.invalid/v1","ids":["openai/gpt-5"]}"#;
+    let route: Route =
+        serde_json::from_value(serde_json::json!({"kind":"models_describe","body":body})).unwrap();
+    assert!(route.validate().is_ok());
+    for raw in [
+        r#"{"kind":"models_describe","body":{},"url":"https://evil.invalid"}"#,
+        r#"{"kind":"models_describe","body":{},"path":"/api/v3/models/preview"}"#,
+        r#"{"kind":"models_describe","body":{},"method":"GET"}"#,
+        r#"{"kind":"models_describe"}"#,
+        r#"{"kind":"models_describe","body":"{}","token":"SECRET"}"#,
+    ] {
+        assert!(serde_json::from_str::<Route>(raw).is_err(), "{raw}");
+    }
+    // 200 x 4096 ids under maximal legal JSON escaping fit this ceiling.
+    let exact = "x".repeat(8 * 1024 * 1024);
+    let route: Route =
+        serde_json::from_value(serde_json::json!({"kind":"models_describe","body":exact})).unwrap();
+    assert!(route.validate().is_ok());
+    let over = "x".repeat(8 * 1024 * 1024 + 1);
+    let route: Route =
+        serde_json::from_value(serde_json::json!({"kind":"models_describe","body":over})).unwrap();
+    assert_eq!(route.validate(), Err(Code::TooLarge));
+}
+
+#[tokio::test]
+async fn models_describe_transport_path_method_body_and_response_bound() {
+    let body = r#"{"base_url":"https://proxy.invalid/v1","ids":["openai/gpt-5"]}"#;
+    let expected = body.to_string();
+    let (addr, server) = fake(move |mut stream, request| {
+        assert!(
+            request.starts_with("POST /api/v3/models/describe HTTP/1.1\r\n"),
+            "request was {request}"
+        );
+        let header = request.to_ascii_lowercase();
+        assert!(header.contains("\r\nauthorization: bearer "));
+        assert!(header.contains("\r\ncontent-type: application/json"));
+        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, expected);
+        let served = r#"{"items":[{"id":"openai/gpt-5","context_limit":128000,"output_limit":32000,"match":"same_model"}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+            served.len()
+        )
+        .unwrap();
+    });
+    let fixture = Fixture::new(&addr);
+    let route: Route =
+        serde_json::from_value(serde_json::json!({"kind":"models_describe","body":body})).unwrap();
+    let (_, mut rx) = fixture.open(route);
+    let events = collect(&mut rx).await;
+    assert_eq!(events.first(), Some(&ControlEvent::Head { status: 200 }));
+    assert_eq!(events.last(), Some(&ControlEvent::End));
+    assert!(String::from_utf8(bytes(&events))
+        .unwrap()
+        .contains(r#""match":"same_model""#));
+    server.join().unwrap();
+
+    let (addr, server) = fake(move |mut stream, _| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let fixture = Fixture::new(&addr);
+    let route: Route =
+        serde_json::from_value(serde_json::json!({"kind":"models_describe","body":body})).unwrap();
+    let (_, mut rx) = fixture.open(route);
+    let events = collect(&mut rx).await;
+    assert_eq!(events.first(), Some(&ControlEvent::Head { status: 200 }));
+    assert_eq!(
+        events.last(),
+        Some(&ControlEvent::Error {
+            code: Code::TooLarge
+        })
+    );
+    server.join().unwrap();
+}

@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"sluice/internal/jsonstrict"
-	"sluice/internal/modelcatalog"
 	"net/http"
 	"net/url"
 	"regexp"
+	"sluice/internal/jsonstrict"
+	"sluice/internal/modelcatalog"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +23,103 @@ const (
 	ModelPreviewPath         = "/api/v3/models/preview"
 	MaxModelPreviewBodyBytes = 16 << 10
 	MaxModelPreviewBytes     = modelcatalog.PreviewMaxBytes
+
+	// ModelDescribePath resolves batch model limits from the local models.dev
+	// snapshot. It needs no credential and never contacts an upstream provider.
+	ModelDescribePath = "/api/v3/models/describe"
+	// MaxModelDescribeBodyBytes allows 200 IDs of 4096 printable ASCII bytes
+	// under maximal legal JSON escaping (\" and \\ double a byte; \uXXXX is
+	// six times), plus the small envelope.
+	MaxModelDescribeBodyBytes = 8 << 20
+	MaxModelDescribeIDs       = 200
+	MaxModelDescribeIDBytes   = 4096
+	MaxModelDescribeURLBytes  = 2048
+	MaxModelDescribeBytes     = 2 << 20
 )
+
+// ErrModelDescribeInvalid is the fixed describe decoder failure. It never
+// carries the request body.
+var ErrModelDescribeInvalid = errors.New("invalid model describe request")
+
+type ModelDescribeRequest struct {
+	BaseURL string   `json:"base_url,omitempty"`
+	IDs     []string `json:"ids"`
+}
+
+func (r ModelDescribeRequest) String() string   { return "control.ModelDescribeRequest{ids}" }
+func (r ModelDescribeRequest) GoString() string { return r.String() }
+
+type ModelDescribeItem struct {
+	ID              string  `json:"id"`
+	ContextLimit    *int64  `json:"context_limit"`
+	OutputLimit     *int64  `json:"output_limit"`
+	Match           *string `json:"match"`
+	OutputDefaulted bool    `json:"output_defaulted,omitempty"`
+}
+
+type ModelDescribeResponse struct {
+	Items []ModelDescribeItem `json:"items"`
+}
+
+// DecodeModelDescribe strictly parses one describe request. Unknown, duplicate,
+// case-variant and null fields are refused. IDs are 1-4096 printable ASCII
+// bytes, at most 200 of them.
+func DecodeModelDescribe(raw []byte) (ModelDescribeRequest, error) {
+	var out ModelDescribeRequest
+	invalid := func() (ModelDescribeRequest, error) { return ModelDescribeRequest{}, ErrModelDescribeInvalid }
+	if len(raw) == 0 || !utf8.Valid(raw) || jsonstrict.CheckNoDuplicateKeys(raw) != nil {
+		return invalid()
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(raw, &top) != nil || top == nil {
+		return invalid()
+	}
+	for key, value := range top {
+		switch key {
+		case "base_url", "ids":
+		default:
+			return invalid()
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return invalid()
+		}
+	}
+	ids, ok := top["ids"]
+	if !ok {
+		return invalid()
+	}
+	if value, ok := top["base_url"]; ok {
+		if json.Unmarshal(value, &out.BaseURL) != nil || len(out.BaseURL) > MaxModelDescribeURLBytes {
+			return invalid()
+		}
+	}
+	var rawIDs []json.RawMessage
+	if json.Unmarshal(ids, &rawIDs) != nil || len(rawIDs) < 1 || len(rawIDs) > MaxModelDescribeIDs {
+		return invalid()
+	}
+	out.IDs = make([]string, 0, len(rawIDs))
+	for _, rawID := range rawIDs {
+		var id string
+		if json.Unmarshal(rawID, &id) != nil || !describeID(id) {
+			return invalid()
+		}
+		out.IDs = append(out.IDs, id)
+	}
+	return out, nil
+}
+
+// describeID accepts 1-4096 printable ASCII bytes with no control characters.
+func describeID(id string) bool {
+	if len(id) < 1 || len(id) > MaxModelDescribeIDBytes {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 // ErrModelPreviewInvalid is the fixed decoder failure. It never carries the
 // request body or a credential fragment.
@@ -185,6 +281,7 @@ type ModelCatalogAPI struct {
 	RefreshProvider func(context.Context, string) (ModelCatalogReceipt, error)
 	RefreshMetadata func(context.Context) (modelcatalog.MetadataReceipt, error)
 	Preview         func(context.Context, ModelPreviewRequest) (ModelPreviewReceipt, error)
+	Describe        func(context.Context, ModelDescribeRequest) (ModelDescribeResponse, error)
 }
 
 func WithModelCatalog(h http.Handler, api ModelCatalogAPI) http.Handler {
@@ -192,7 +289,7 @@ func WithModelCatalog(h http.Handler, api ModelCatalogAPI) http.Handler {
 	return h
 }
 func catalogMethod(raw string) string {
-	if raw == CatalogRefreshPath || raw == ModelPreviewPath {
+	if raw == CatalogRefreshPath || raw == ModelPreviewPath || raw == ModelDescribePath {
 		return "POST"
 	}
 	path, _, _ := strings.Cut(raw, "?")
@@ -216,6 +313,7 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	bound := 8 << 10
 	var result any
 	var preview ModelPreviewReceipt
+	var describe ModelDescribeResponse
 	var err error
 	if r.RequestURI == ModelPreviewPath {
 		if h.modelCatalog.Preview == nil {
@@ -237,6 +335,27 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		preview, err = h.modelCatalog.Preview(r.Context(), in)
+	} else if r.RequestURI == ModelDescribePath {
+		if h.modelCatalog.Describe == nil {
+			h.writeError(w, 404, "catalog_unsupported")
+			return
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(r.Body, MaxModelDescribeBodyBytes+1))
+		if readErr != nil {
+			h.writeError(w, 400, "invalid_request")
+			return
+		}
+		if len(raw) > MaxModelDescribeBodyBytes {
+			h.writeError(w, 413, "request_too_large")
+			return
+		}
+		in, decodeErr := DecodeModelDescribe(raw)
+		if decodeErr != nil {
+			h.writeError(w, 400, "invalid_request")
+			return
+		}
+		describe, err = h.modelCatalog.Describe(r.Context(), in)
+		bound = MaxModelDescribeBytes
 	} else {
 		b, e := io.ReadAll(io.LimitReader(r.Body, 1))
 		if e != nil || len(b) != 0 {
@@ -338,6 +457,27 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(preview.Encoded)
+		return
+	}
+	if r.RequestURI == ModelDescribePath {
+		// IDs are echoed verbatim and may be 4096 bytes each, so avoid the
+		// default HTML escaping that would multiply <, > and & and overflow the
+		// fixed response bound for a legal request.
+		var buf bytes.Buffer
+		encoder := json.NewEncoder(&buf)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(describe); err != nil {
+			h.writeError(w, 503, "catalog_unavailable")
+			return
+		}
+		raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if len(raw) > MaxModelDescribeBytes {
+			h.writeError(w, 503, "catalog_unavailable")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(raw)
 		return
 	}
 	raw, e := json.Marshal(result)

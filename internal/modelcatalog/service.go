@@ -13,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"sluice/internal/configured"
-	"sluice/internal/outbound"
 	"net/http"
 	neturl "net/url"
 	"os"
+	"path/filepath"
 	"slices"
+	"sluice/internal/configured"
+	"sluice/internal/outbound"
+	"sluice/internal/platform"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,9 +149,31 @@ type flight struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
+	auto    bool
 	result  any
 	err     error
 }
+
+// metadataSnapshot pins one immutable parsed catalog generation (including its
+// prebuilt normalized index) so callers can enrich outside Service.mu without
+// observing a later publication or blocking on one.
+type metadataSnapshot struct {
+	metadata    Metadata
+	stamp       string
+	stale       bool
+	publishedAt time.Time
+}
+
+func (s *Service) metadataSnapshot() metadataSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.metadataSnapshotLocked()
+}
+
+func (s *Service) metadataSnapshotLocked() metadataSnapshot {
+	return metadataSnapshot{metadata: s.metadata, stamp: s.metadataStamp, stale: s.metadataStale, publishedAt: s.metadataPublishedAt}
+}
+
 type Service struct {
 	acquireMutation func() (func(), error)
 	closed          bool
@@ -170,8 +194,17 @@ type Service struct {
 	metadata                        Metadata
 	metadataStale                   bool
 	metadataStamp, metadataRevision string
+	metadataPublishedAt             time.Time
 	priceSnapshots                  []listPriceSnapshot
 	sequence                        uint64
+
+	// AutoRefresh metadata lifecycle state.
+	firstReady       chan struct{}
+	firstOnce        sync.Once
+	firstStarted     bool
+	autoStarted      bool
+	autoFailedAt     time.Time
+	metadataLoadedAt time.Time
 }
 
 func NewService(d Dependencies) *Service {
@@ -192,6 +225,7 @@ func NewService(d Dependencies) *Service {
 		providerNames:     map[string]string{},
 		endpointProviders: map[string]map[string]struct{}{},
 		aliasEndpoints:    map[string]string{},
+		normalized:        map[string][]normalizedRef{},
 		official:          map[string][]*metadataRow{},
 	}}
 	previewClient := *s.client
@@ -210,6 +244,8 @@ func NewService(d Dependencies) *Service {
 		panic("catalog random source unavailable")
 	}
 	s.loadMetadata()
+	s.loadAutoFailure()
+	s.firstReady = make(chan struct{})
 	return s
 }
 
@@ -255,7 +291,7 @@ func (s *Service) digest(parts ...string) string {
 func (s *Service) cacheKey(p ProviderInput) string {
 	return s.digest(p.Identity, p.BaseURL, p.Credential)
 }
-func (s *Service) run(ctx context.Context, key string, interval, timeout time.Duration, work func(context.Context) (any, error)) (any, error) {
+func (s *Service) run(ctx context.Context, key string, interval, timeout time.Duration, auto bool, work func(context.Context) (any, error)) (any, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -300,10 +336,18 @@ func (s *Service) run(ctx context.Context, key string, interval, timeout time.Du
 		s.flights[key] = f
 		go func() {
 			result, err := work(root)
-			cancel()
 			s.mu.Lock()
 			f.result, f.err = result, err
+			var failedAt time.Time
+			if f.auto && err != nil && !errors.Is(err, context.Canceled) {
+				failedAt = s.now()
+				s.autoFailedAt = failedAt
+			}
 			s.mu.Unlock()
+			cancel()
+			if !failedAt.IsZero() {
+				s.persistAutoFailure(failedAt)
+			}
 			// A canceled last waiter may have returned during durable work.
 			// Keep the flight visible to shutdown until work/publication and its
 			// one lifecycle release are complete. Never release under mu.
@@ -317,6 +361,7 @@ func (s *Service) run(ctx context.Context, key string, interval, timeout time.Du
 		}()
 	}
 	f.waiters++
+	f.auto = f.auto || auto
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
@@ -817,7 +862,7 @@ func (s *Service) RefreshProvider(ctx context.Context, p ProviderInput) (Refresh
 		old.official = p.OfficialProvider
 	}
 	s.mu.Unlock()
-	result, e := s.run(ctx, key, 5*time.Second, 8*time.Second, func(ctx context.Context) (any, error) {
+	result, e := s.run(ctx, key, 5*time.Second, 8*time.Second, false, func(ctx context.Context) (any, error) {
 		raw, e := s.fetchModelList(ctx, base, p.Credential)
 		var items []CatalogItem
 		if e == nil {
@@ -908,38 +953,84 @@ func (s *Service) PreviewProvider(ctx context.Context, p PreviewInput) (PreviewR
 	}
 	postCtx, cancel := previewPostContext(ctx, fetched.deadline)
 	defer cancel()
-	if err := postCtx.Err(); err != nil {
+	return s.completePreview(postCtx, p, fetched)
+}
+
+func (s *Service) completePreview(ctx context.Context, p PreviewInput, fetched previewFetched) (PreviewResult, error) {
+	if err := ctx.Err(); err != nil {
 		return PreviewResult{}, normalizePreviewError(err)
 	}
+	deadline, _ := ctx.Deadline()
+	remaining := time.Until(deadline)
+	softDeadline := deadline.Add(-min(250*time.Millisecond, remaining/4))
+	optional, cancel := context.WithDeadline(ctx, softDeadline)
+	defer cancel()
+	cutoff := time.Now().Add(previewMetadataMaxWait)
+	if softDeadline.Before(cutoff) {
+		cutoff = softDeadline
+	}
+	type enrichment struct {
+		result PreviewResult
+		err    error
+	}
+	enriched := make(chan enrichment, 1)
+	entry := &cacheEntry{base: p.BaseURL, official: p.OfficialProvider}
+	// Prepare the bounded fallback while metadata waits, so optional work cannot
+	// leave encoding the fallback until just before the hard deadline.
+	go func() {
+		defer close(enriched)
+		snap := s.awaitInitialMetadata(optional, cutoff)
+		if snap.stamp != "" && optional.Err() == nil {
+			result, err := s.encodePreview(optional, fetched, p.Credential, entry, snap)
+			enriched <- enrichment{result, err}
+		}
+	}()
+	result, err := s.encodePreview(ctx, fetched, p.Credential, entry, metadataSnapshot{})
+	if err != nil {
+		return PreviewResult{}, normalizePreviewError(err)
+	}
+	select {
+	case candidate, ok := <-enriched:
+		if ok && optional.Err() == nil && time.Now().Before(softDeadline) {
+			result, err = candidate.result, candidate.err
+		}
+	case <-optional.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		return PreviewResult{}, normalizePreviewError(err)
+	}
+	if !time.Now().Before(deadline) {
+		return PreviewResult{}, normalizePreviewError(context.DeadlineExceeded)
+	}
+	return result, normalizePreviewError(err)
+}
+
+func (s *Service) encodePreview(ctx context.Context, fetched previewFetched, credential string, entry *cacheEntry, snap metadataSnapshot) (PreviewResult, error) {
 	total := len(fetched.items)
 	items := slices.Clone(fetched.items[:min(total, PreviewMaxItems)])
 	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return PreviewResult{}, err
+		}
 		items[i].Sources = maps.Clone(items[i].Sources)
 		items[i].Details = cloneValue(items[i].Details)
 	}
 	stampProviderSources(items, fetched.stamp)
-	// Metadata is read-only here: the preview is enriched from whatever
-	// snapshot is already loaded and never triggers a public refresh. Callers
-	// mutate only their own clone, so caller-specific preset/protocol values
-	// cannot alter the shared fetch.
-	s.mu.Lock()
-	entry := &cacheEntry{base: base, official: p.OfficialProvider}
 	for i := range items {
-		s.enrichProviderItem(&items[i], entry)
-	}
-	s.mu.Unlock()
-	if err := postCtx.Err(); err != nil {
-		return PreviewResult{}, normalizePreviewError(err)
-	}
-	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return PreviewResult{}, err
+		}
+		if snap.stamp != "" {
+			s.enrichProviderItem(&items[i], entry, snap)
+		}
 		detachPreviewValues(&items[i])
 	}
-	if previewLeaksCredential(items, p.Credential) {
+	if previewLeaksCredential(items, credential) {
 		return PreviewResult{}, &DetailError{Err: ErrInvalid, Detail: "invalid model list"}
 	}
-	bounded, e := boundPreviewResult(postCtx, items, total)
+	bounded, e := boundPreviewResult(ctx, items, total)
 	if e != nil {
-		return PreviewResult{}, normalizePreviewError(e)
+		return PreviewResult{}, e
 	}
 	bounded.Deadline = fetched.deadline
 	return bounded, nil
@@ -956,6 +1047,10 @@ func previewPostContext(ctx context.Context, deadline time.Time) (context.Contex
 	}
 	return context.WithDeadline(ctx, deadline)
 }
+
+// previewMetadataMaxWait caps the wait, independently of the time needed to
+// enrich and encode the chosen snapshot.
+const previewMetadataMaxWait = 2 * time.Second
 
 // Detach values after enrichment: the top-level pointers may come from the
 // metadata snapshot, and the details values come from the shared parsed result.
@@ -1189,8 +1284,8 @@ func (s *Service) referenceSource(in ReadInput, q PageQuery) *referenceSource {
 	return nil
 }
 
-func (s *Service) enrichProviderItem(item *CatalogItem, entry *cacheEntry) {
-	match := MatchMetadata(entry.base, item.UpstreamID, s.metadata)
+func (s *Service) enrichProviderItem(item *CatalogItem, entry *cacheEntry, snap metadataSnapshot) {
+	match := MatchMetadata(entry.base, item.UpstreamID, snap.metadata)
 	item.Ambiguous = match.Ambiguous
 	if match.Item != nil {
 		m := match.Item
@@ -1202,19 +1297,51 @@ func (s *Service) enrichProviderItem(item *CatalogItem, entry *cacheEntry) {
 			if field == "name" && item.Sources["name"].Source == "provider" {
 				continue
 			}
-			source.FetchedAt = s.metadataStamp
+			source.FetchedAt = snap.stamp
 			source.Status = "fresh"
-			if s.metadataStale {
+			if snap.stale {
 				source.Status = "stale"
 			}
 			item.Sources[field] = source
+		}
+		value := "exact"
+		item.CatalogMatch = &value
+	} else if !match.Ambiguous {
+		// No exact base+id row: fall back to the normalized cross-provider
+		// lookup. An ambiguous exact row suppresses this fallback entirely.
+		// Provider details are never merged with metadata, and details keep no
+		// catalog_match field.
+		describe := snap.metadata.Describe(entry.base, item.UpstreamID)
+		if describe.ContextLimit != nil {
+			item.ContextLimit = describe.ContextLimit
+		}
+		if describe.OutputLimit != nil {
+			item.OutputLimit = describe.OutputLimit
+		}
+		if describe.ContextLimit != nil || describe.OutputLimit != nil {
+			value := describe.Match
+			item.CatalogMatch = &value
+			if item.Sources == nil {
+				item.Sources = map[string]FieldSource{}
+			}
+			status := "fresh"
+			if snap.stale {
+				status = "stale"
+			}
+			if describe.ContextLimit != nil {
+				item.Sources["context_limit"] = FieldSource{Source: "catalog", Status: status, FetchedAt: snap.stamp}
+			}
+			if describe.OutputLimit != nil {
+				item.Sources["output_limit"] = FieldSource{Source: "catalog", Status: status, FetchedAt: snap.stamp}
+			}
+			item.OutputDefaulted = describe.OutputDefaulted
 		}
 	}
 	// Provider details are never merged with metadata. Recompute only the
 	// labelled comparison so a later metadata refresh is reflected while the
 	// cached provider profile keeps its own fetch timestamp.
 	if item.Details != nil {
-		item.Details.Comparison = compareCatalogDetails(item.Details, matchOfficialReference(entry.official, item.UpstreamID, s.metadata))
+		item.Details.Comparison = compareCatalogDetails(item.Details, matchOfficialReference(entry.official, item.UpstreamID, snap.metadata))
 	}
 }
 
@@ -1446,7 +1573,8 @@ func (s *Service) ReadCatalog(in ReadInput) (Page, error) {
 		}
 		entry.used = s.now()
 		out.Total = len(providerItems)
-		return s.fillPage(out, providerItems, off, q.Limit, scope, entry.generation, func(item *CatalogItem) { s.enrichProviderItem(item, entry) })
+		snap := s.metadataSnapshotLocked()
+		return s.fillPage(out, providerItems, off, q.Limit, scope, entry.generation, func(item *CatalogItem) { s.enrichProviderItem(item, entry, snap) })
 	}
 	ref := s.referenceSource(in, q)
 	if ref == nil {
@@ -1476,7 +1604,11 @@ func (s *Service) ReadCatalog(in ReadInput) (Page, error) {
 	return s.fillPage(out, ref.items, off, q.Limit, scope, "", nil)
 }
 func (s *Service) RefreshMetadata(ctx context.Context) (MetadataReceipt, error) {
-	result, e := s.run(ctx, "public-metadata", 60*time.Second, 10*time.Second, func(ctx context.Context) (any, error) {
+	return s.refreshMetadata(ctx, false)
+}
+
+func (s *Service) refreshMetadata(ctx context.Context, auto bool) (MetadataReceipt, error) {
+	result, e := s.run(ctx, "public-metadata", 60*time.Second, 10*time.Second, auto, func(ctx context.Context) (any, error) {
 		raw, e := s.fetch(ctx, MetadataURL, "", MetadataMaxBytes)
 		var m Metadata
 		if e == nil {
@@ -1491,7 +1623,12 @@ func (s *Service) RefreshMetadata(ctx context.Context) (MetadataReceipt, error) 
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if e != nil {
-			s.metadataStale = true
+			if ctx.Err() == context.Canceled {
+				return nil, context.Canceled
+			}
+			if !auto {
+				s.metadataStale = true
+			}
 			return nil, e
 		}
 		stamp := s.now().UTC().Format(time.RFC3339Nano)
@@ -1501,13 +1638,29 @@ func (s *Service) RefreshMetadata(ctx context.Context) (MetadataReceipt, error) 
 		s.metadataStamp = stamp
 		s.metadataRevision = revision
 		s.metadataStale = false
+		s.metadataLoadedAt = s.now()
 		s.rememberPriceSnapshot(m, stamp)
+		// Use the same monotonic clock as the preview wait cutoff.
+		s.metadataPublishedAt = time.Now()
 		return MetadataReceipt{Status: "loaded", UpdatedAt: &stamp, Revision: &revision}, nil
 	})
 	if e != nil {
 		return MetadataReceipt{}, e
 	}
 	return result.(MetadataReceipt), nil
+}
+
+// Describe resolves a batch of model ids against the loaded metadata. It waits
+// up to budget for the first metadata download when none was ever loaded; a
+// stale-but-valid cache returns immediately. The call never contacts an upstream
+// provider and never requires credentials.
+func (s *Service) Describe(ctx context.Context, baseURL string, ids []string, budget time.Duration) ([]DescribeResult, error) {
+	m := s.awaitInitialMetadata(ctx, time.Now().Add(budget)).metadata
+	out := make([]DescribeResult, len(ids))
+	for i, id := range ids {
+		out[i] = m.Describe(baseURL, id)
+	}
+	return out, nil
 }
 
 // Close refuses new flights and cancels existing work without waiting. Call
@@ -1522,6 +1675,116 @@ func (s *Service) Close() {
 	for _, f := range s.previewFlights {
 		f.cancel()
 	}
+}
+
+// AutoRefreshAsync starts the one-time startup metadata download when there is
+// no usable local cache or it is older than 24 hours. A genuine failed attempt
+// keeps the old cache and is not retried automatically within one hour, even
+// across a restart through the atomically written failed-at sidecar. firstReady
+// closes once the attempt completes (or is unnecessary), so Describe/Preview
+// waiters never block past the result. It runs at most once per process.
+func (s *Service) AutoRefreshAsync() {
+	s.mu.Lock()
+	if s.closed || s.autoStarted {
+		s.mu.Unlock()
+		s.firstOnce.Do(func() { close(s.firstReady) })
+		return
+	}
+	needed := s.metadataStamp == "" || !s.metadataLoadedAt.IsZero() && s.now().Sub(s.metadataLoadedAt) >= autoRefreshStaleAge
+	recentFailure := !s.autoFailedAt.IsZero() && s.now().Sub(s.autoFailedAt) < autoRefreshRetryInterval
+	if !needed || recentFailure {
+		s.mu.Unlock()
+		s.firstOnce.Do(func() { close(s.firstReady) })
+		return
+	}
+	s.autoStarted = true
+	s.firstStarted = true
+	s.mu.Unlock()
+	go func() {
+		defer s.firstOnce.Do(func() { close(s.firstReady) })
+		ctx, cancel := context.WithTimeout(context.Background(), autoRefreshTimeout)
+		defer cancel()
+		_, _ = s.refreshMetadata(ctx, true)
+	}()
+}
+
+const (
+	autoRefreshStaleAge      = 24 * time.Hour
+	autoRefreshRetryInterval = time.Hour
+	autoRefreshTimeout       = 30 * time.Second
+	autoFailureFile          = "metadata-failed-at"
+)
+
+// persistAutoFailure runs under the original flight's lease, including during
+// drain. A failed write leaves the in-memory cooldown intact.
+func (s *Service) persistAutoFailure(at time.Time) {
+	if s.cacheDir == "" {
+		return
+	}
+	if platform.EnsurePrivateDir(s.cacheDir) != nil {
+		return
+	}
+	f, err := platform.CreatePrivateTemp(s.cacheDir, ".metadata-failed-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(at.UTC().Format(time.RFC3339Nano))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return
+	}
+	_ = s.commitMetadata(f.Name(), filepath.Join(s.cacheDir, autoFailureFile))
+}
+
+// loadAutoFailure restores the persisted automatic cooldown. A malformed,
+// unreadable or future-dated stamp is ignored rather than suppressing refresh.
+func (s *Service) loadAutoFailure() {
+	if s.cacheDir == "" {
+		return
+	}
+	raw, err := platform.ReadPrivateFile(filepath.Join(s.cacheDir, autoFailureFile), 128)
+	if err != nil {
+		return
+	}
+	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw)))
+	if err != nil || at.After(s.now()) {
+		return
+	}
+	s.autoFailedAt = at
+}
+
+// awaitInitialMetadata pins a loaded snapshot immediately, or waits until
+// cutoff for the first download. The publication time decides eligibility even
+// when the timer and publication race or the service lock delays the reader.
+func (s *Service) awaitInitialMetadata(ctx context.Context, cutoff time.Time) metadataSnapshot {
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(cutoff) {
+		cutoff = deadline
+	}
+	s.mu.Lock()
+	snap := s.metadataSnapshotLocked()
+	wait := snap.stamp == "" && s.firstStarted && s.firstReady != nil
+	ch := s.firstReady
+	s.mu.Unlock()
+	if budget := time.Until(cutoff); wait && budget > 0 {
+		timer := time.NewTimer(budget)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		snap = s.metadataSnapshot()
+	}
+	if snap.publishedAt.After(cutoff) {
+		return metadataSnapshot{}
+	}
+	return snap
 }
 
 // Shutdown joins every admitted flight after closing admission. Context expiry

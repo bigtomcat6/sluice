@@ -3,9 +3,9 @@ package modelcatalog
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"sluice/internal/platform"
 	"os"
 	"path/filepath"
+	"sluice/internal/platform"
 	"strings"
 	"time"
 )
@@ -29,6 +29,7 @@ func (s *Service) loadMetadata() {
 	s.metadataStale = true
 	if info, e := os.Stat(filepath.Join(s.cacheDir, "metadata.json")); e == nil {
 		s.metadataStamp = info.ModTime().UTC().Format(time.RFC3339Nano)
+		s.metadataLoadedAt = info.ModTime().UTC()
 	}
 	hash := sha256.Sum256(raw)
 	s.metadataRevision = hex.EncodeToString(hash[:])
