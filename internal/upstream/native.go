@@ -102,6 +102,13 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 	if err != nil {
 		return PreparedRequest{}, err
 	}
+	if route.SystemOneUpstreamFormat != "" {
+		if id != protocol.SystemOne || route.SystemOneUpstreamFormat != protocol.SystemOneUpstreamCloudflare {
+			return PreparedRequest{}, errf(CodeInvalidTarget, "configured route is invalid")
+		}
+		// Keep the ordinary body until the dispatcher's final policy checks.
+		path = "/ai/run"
+	}
 	return PreparedRequest{
 		URL: base + path, Header: header,
 		Body: append([]byte(nil), assembled...), ExpectedStream: stream,

@@ -48,6 +48,7 @@ type routerProviderJSON struct {
 	FirstTokenTimeoutExempt *bool                 `json:"first_token_timeout_exempt,omitempty"`
 	UpstreamStream          string                `json:"upstream_stream,omitempty"`
 	Billing                 *RouterBilling        `json:"billing,omitempty"`
+	SystemOneUpstreamFormat string                `json:"system_one_upstream_format,omitempty"`
 }
 
 type routerDocumentJSON struct {
@@ -92,6 +93,7 @@ func marshalRouterProviders(version int, providers []RouterProvider) []routerPro
 			FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt,
 			UpstreamStream:          p.UpstreamStream,
 			Billing:                 p.Billing,
+			SystemOneUpstreamFormat: p.SystemOneUpstreamFormat,
 		}
 		if version >= RouterVersionCurrent && p.Protocol != "" {
 			id := p.Protocol
@@ -189,6 +191,7 @@ func (d *RouterDocument) UnmarshalJSON(raw []byte) error {
 				FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt,
 				UpstreamStream:          p.UpstreamStream,
 				Billing:                 p.Billing,
+				SystemOneUpstreamFormat: p.SystemOneUpstreamFormat,
 			}
 		}
 	}

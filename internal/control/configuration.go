@@ -104,6 +104,7 @@ type configProviderUpdate struct {
 	FirstTokenTimeoutExempt *bool                      `json:"first_token_timeout_exempt,omitempty"`
 	UpstreamStream          string                     `json:"upstream_stream,omitempty"`
 	Billing                 *credentials.RouterBilling `json:"billing,omitempty"`
+	SystemOneUpstreamFormat string                     `json:"system_one_upstream_format,omitempty"`
 }
 
 func (w configUpdateWire) update() ConfigUpdate {
@@ -121,7 +122,7 @@ func (w configUpdateWire) update() ConfigUpdate {
 		providers[i] = credentials.RouterProvider{ID: p.ID, Name: p.Name, Preset: p.Preset, BaseURL: p.BaseURL,
 			CacheTTLSeconds: p.CacheTTLSeconds, Auth: p.Auth, Models: p.Models, Protocol: p.Protocol, Limits: p.Limits,
 			OpenRouterQuantizations: p.OpenRouterQuantizations, AmdDailyPtsLimit: p.AmdDailyPtsLimit, ThinkingStyle: p.ThinkingStyle,
-			FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing}
+			FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat}
 	}
 	return ConfigUpdate{RouterVersion: w.RouterVersion, BaseRevision: w.BaseRevision, Models: models, ClearModelPrices: clearModelPrices, Providers: providers, Links: w.Links, Schedules: w.Schedules, Groups: w.Groups, MaxConcurrentRequests: w.MaxConcurrentRequests, UpstreamAccountExclusive: w.UpstreamAccountExclusive,
 		FirstTokenTimeout: w.FirstTokenTimeout, FailoverPatienceSeconds: w.FailoverPatienceSeconds, ImageFallback: w.ImageFallback, Pricing: w.Pricing}
@@ -215,6 +216,7 @@ type ConfigProvider struct {
 	FirstTokenTimeoutExempt *bool                      `json:"first_token_timeout_exempt,omitempty"`
 	UpstreamStream          string                     `json:"upstream_stream,omitempty"`
 	Billing                 *credentials.RouterBilling `json:"billing,omitempty"`
+	SystemOneUpstreamFormat string                     `json:"system_one_upstream_format,omitempty"`
 }
 type ConfigPreset struct {
 	ID       string        `json:"id"`
@@ -386,9 +388,13 @@ func configShape(raw json.RawMessage, typ reflect.Type, path string) error {
 				}
 			}
 		}
-		if (typ == reflect.TypeFor[credentials.RouterProvider]() || typ == reflect.TypeFor[configProviderUpdate]()) &&
-			!bytes.Equal(bytes.TrimSpace(obj["preset"]), []byte("null")) && obj["base_url"] != nil {
-			return invalidConfig(path+".base_url", "must be absent for presets")
+		if typ == reflect.TypeFor[credentials.RouterProvider]() || typ == reflect.TypeFor[configProviderUpdate]() {
+			if !bytes.Equal(bytes.TrimSpace(obj["preset"]), []byte("null")) && obj["base_url"] != nil {
+				return invalidConfig(path+".base_url", "must be absent for presets")
+			}
+			if bytes.Equal(bytes.TrimSpace(obj["system_one_upstream_format"]), []byte(`""`)) {
+				return invalidConfig(path+".system_one_upstream_format", "must be "+protocol.SystemOneUpstreamCloudflare)
+			}
 		}
 		if (typ == reflect.TypeFor[credentials.RouterModel]() || typ == reflect.TypeFor[configModelUpdate]()) &&
 			bytes.Equal(bytes.TrimSpace(obj["thinking"]), []byte(`""`)) {

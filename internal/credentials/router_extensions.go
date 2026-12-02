@@ -1,6 +1,10 @@
 package credentials
 
-import "fmt"
+import (
+	"fmt"
+
+	"sluice/internal/protocol"
+)
 
 // Routing-extension defaults are the confirmed product defaults. They are read
 // only through the Effective methods until the owning feature enables them.
@@ -193,11 +197,21 @@ func validateRouterProviderRoutingExtensions(version int, path string, p RouterP
 			return routerError(path+".upstream_stream", "requires router version 6")
 		case p.Billing != nil:
 			return routerError(path+".billing", "requires router version 6")
+		case p.SystemOneUpstreamFormat != "":
+			return routerError(path+".system_one_upstream_format", "requires router version 6")
 		}
 		return nil
 	}
 	if p.UpstreamStream != "" && p.UpstreamStream != "follow" && p.UpstreamStream != "whole" {
 		return routerError(path+".upstream_stream", "must be follow or whole")
+	}
+	if p.SystemOneUpstreamFormat != "" {
+		if p.Protocol != protocol.SystemOne {
+			return routerError(path+".system_one_upstream_format", "only system-one providers may set a System One upstream format")
+		}
+		if p.SystemOneUpstreamFormat != protocol.SystemOneUpstreamCloudflare {
+			return routerError(path+".system_one_upstream_format", "must be "+protocol.SystemOneUpstreamCloudflare)
+		}
 	}
 	if p.Billing != nil {
 		if p.Billing.Kind != "auto" && p.Billing.Kind != "metered" && p.Billing.Kind != "subscription" {
