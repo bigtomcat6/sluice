@@ -237,6 +237,9 @@ func openCodeRoutingFragmentJSON(cfg config.Loaded, dataTokenPath, version strin
 		p.Options.Include = &empty
 	}
 	for _, ep := range cfg.Graph.Endpoints() {
+		if !cfg.Graph.ServesConversation(ep.ID) {
+			continue
+		}
 		spec, ok := cfg.Graph.AdvertisedSpec(ep.ID)
 		if !ok {
 			return nil, fmt.Errorf("endpoint %s could not be advertised", ep.ID)

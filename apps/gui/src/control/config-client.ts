@@ -655,6 +655,24 @@ function validDraftCapabilities(caps: CapabilityValues | undefined): boolean {
   if (caps === undefined) return true;
   try { capabilityValue(caps); return true } catch { return false }
 }
+// A model belongs to the decision plane only when at least one provider serves
+// it and every provider serving it is System One. A model shared with Chat
+// keeps its Chat output budget.
+export function systemOneOnlyModel(doc: Pick<ConfigDocument, "providers">, id: string): boolean {
+  const referencing = doc.providers.filter(provider => provider.models.some(mapping => mapping.model === id));
+  return referencing.length > 0 && referencing.every(provider => provider.protocol === "system-one");
+}
+// Apply only to the provider being saved in a private document. Imports narrow
+// the scope further to the selected mappings; shared global models keep their limit.
+export function normalizeSystemOneProviderOutputs(doc: ConfigDocument, provider: ConfigProvider, selected?: ReadonlySet<string>): void {
+  if (provider.protocol !== "system-one") return;
+  for (const mapping of provider.models) {
+    if (selected && !selected.has(mapping.model)) continue;
+    if (mapping.spec) mapping.spec.output_limit = mapping.spec.context_limit;
+    const model = doc.models.find(item => item.id === mapping.model);
+    if (model && systemOneOnlyModel(doc, model.id)) model.output_limit = model.context_limit;
+  }
+}
 export function configIssues(doc: ConfigDocument, loading = false): string[] {
   const issues: string[] = [], unique = (xs: string[]) => new Set(xs).size === xs.length;
   if (doc.max_concurrent_requests !== undefined && !integer(doc.max_concurrent_requests, 1, MAX_CONCURRENT_REQUESTS)) issues.push("同时处理的请求上限必须是 1–128 的整数");
@@ -677,6 +695,9 @@ export function configIssues(doc: ConfigDocument, loading = false): string[] {
     if (p.first_token_timeout_exempt !== undefined && typeof p.first_token_timeout_exempt !== "boolean") issues.push("首字超时排除必须是布尔值");
     if (p.upstream_stream !== undefined && p.upstream_stream !== "follow" && p.upstream_stream !== "whole") issues.push("向上游的请求方式只能是跟随客户端或整段请求");
     if (!validBilling(p.billing)) issues.push("计费方式或价格倍率无效（倍率 0.01–10）");
+    // A Bailian workspace quick-fill is a template until the user substitutes
+    // their workspace ID. Reject it before any config PUT, regardless of casing.
+    if (p.preset === null && /<workspaceid>/i.test(p.base_url ?? "")) issues.push("提供商地址还包含未替换的 <WorkspaceId> 占位符；请替换为实际工作空间 ID 后再保存");
     if (p.preset === null ? !validBaseURL(p.base_url ?? "") : p.base_url !== undefined || !doc.presets.some(t => t.id === p.preset)) issues.push("提供商地址或预设无效（仅 HTTPS 或本机 HTTP）");
     // A draft may carry 0 only as the explicit clear request; any other
     // non-empty value must be the accepted integer range, never coerced.

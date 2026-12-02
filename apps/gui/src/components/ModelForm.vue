@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { CapabilityValues, ConfigModel } from "../control/config-client";
 import { routingExtensions } from "../control/routing-extensions";
-const props = defineProps<{ model: ConfigModel; existing: boolean }>();
+import { SYSTEM_ONE_OUTPUT_HINT } from "../models/system-one";
+const props = defineProps<{ model: ConfigModel; existing: boolean; systemOneOnly?: boolean }>();
 const capabilities = [
   { key: "tools", label: "工具调用", hint: "全局开启不能覆盖实例的明确不支持；全局关闭会关闭所有实例。" },
   { key: "images", label: "图片输入", hint: "只保存上游图片声明；能力声明受实际路由支持限制，严格实例暂不支持图片。" },
@@ -42,8 +43,9 @@ function setChoice(key: CapabilityKey, event: Event) {
   <label>模型 id<input v-model="model.id" name="id" :disabled="existing" maxlength="64" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
   <label>名称<input v-model="model.name" name="name" maxlength="256"></label>
   <label>上下文上限<input v-model.number="model.context_limit" name="context_limit" type="number" min="1" step="1"></label>
-  <label>输出上限<input v-model.number="model.output_limit" name="output_limit" type="number" min="1" step="1"></label>
-  <p>两项都须为正整数，输出上限不能超过上下文上限。</p>
+  <label v-if="!systemOneOnly">输出上限<input v-model.number="model.output_limit" name="output_limit" type="number" min="1" step="1"></label>
+  <p v-if="systemOneOnly" data-system-one-output>{{ SYSTEM_ONE_OUTPUT_HINT }}</p>
+  <p v-else>两项都须为正整数，输出上限不能超过上下文上限。</p>
   <fieldset class="model-capabilities" data-model-capabilities>
     <legend>能力覆盖</legend>
     <p class="supporting" data-text-capability>文本输入始终开启，没有开关。这里只覆盖工具、图片、推理：全局关闭会关闭所有实例；实例明确值优先，其次全局开启，再看提供商目录声明；都没有时工具默认开启，图片和推理默认关闭。能力声明受实际路由支持限制；严格实例暂不支持图片。</p>

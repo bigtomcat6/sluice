@@ -12,6 +12,7 @@ import { CONTROL_URL } from "../transport/tauri-fetch";
 import { exactTokens, shortTokens } from "../models/display";
 import { isFreeListPrice } from "../models/model-price";
 import { canonicalProviderBase, providerSlug } from "../models/provider-setup";
+import { hasUnreplacedWorkspaceID, SYSTEM_ONE_OUTPUT_NOTE, SYSTEM_ONE_VENDORS, type SystemOneSuggestedModel } from "../models/system-one";
 import ModelFeatureIcons from "./ModelFeatureIcons.vue";
 import ModelPicker, { type PickerGroup, type PickerRow } from "./ModelPicker.vue";
 import LimitsEditor from "./LimitsEditor.vue";
@@ -62,6 +63,23 @@ const passwordMissing = "先填 key 再读取模型列表。";
 const unsupported = "当前 Core 版本不支持保存前读取。可以先保存，之后在编辑里读取模型。";
 const savedProvider = computed(() => props.existing ? props.base.providers.find(provider => provider.id === props.provider.id) : undefined);
 const systemOne = computed(() => props.provider.protocol === "system-one");
+const systemOneVendorKey = ref("");
+const systemOneVendor = computed(() => systemOne.value ? SYSTEM_ONE_VENDORS.find(vendor => vendor.key === systemOneVendorKey.value) : undefined);
+function chooseSystemOneVendor(event: Event) {
+  const key = (event.target as HTMLSelectElement).value;
+  systemOneVendorKey.value = key;
+  const vendor = SYSTEM_ONE_VENDORS.find(item => item.key === key);
+  // Quick fill is address + suggestions only. It never becomes a preset, adds
+  // models, reads a catalog, or changes routing.
+  if (vendor) props.provider.base_url = vendor.base_url;
+}
+function systemOneSuggestionAdded(upstream: string): boolean {
+  return rows.value.some(row => wireUpstream(row) === upstream);
+}
+function addSystemOneSuggestion(model: SystemOneSuggestedModel) {
+  if (!addModel(model.upstream, model.context_limit)) return;
+  query.value = "";
+}
 
 function globalModel(id: string): ConfigModel | undefined { return props.document.models.find(model => model.id === id); }
 function customLimits(limits?: RouterLimits): boolean { return !!limits && (limits.concurrency !== undefined || !!limits.rates?.length); }
@@ -183,7 +201,7 @@ function sync() {
   }
   // Reuse the import contract for every new catalog model: it adds the global
   // model and records the provider's declared capability snapshot exactly once.
-  const imports = selected.flatMap(row => {
+  const imports = systemOne.value ? [] : selected.flatMap(row => {
     const local = row.local.trim(), upstream = wireUpstream(row), context = row.context, output = row.output;
     if (!row.item || !row.item.importable || !local || globalModel(local) || !context || !output || !Number.isSafeInteger(context) || !Number.isSafeInteger(output) || output > context) return [];
     if (upstream !== row.item.upstream_id || !upstreamOK(upstream, 256)) return [];
@@ -202,19 +220,21 @@ function sync() {
     } catch { /* the row-level issue below explains what still needs a fix */ }
   }
   for (const row of selected) {
-    const local = row.local.trim(), context = row.context, output = row.output;
-    const valid = !!context && !!output && Number.isSafeInteger(context) && Number.isSafeInteger(output) && context > 0 && output > 0 && output <= context;
-    const global = globalModel(local);
-    if (validID(local) && valid) complete.add(local);
+    const local = row.local.trim(), context = row.context, output = systemOne.value ? context : row.output;
+    if (!validID(local) || !context || !output || !Number.isSafeInteger(context) || !Number.isSafeInteger(output) || context < 1 || output < 1 || output > context) continue;
+    complete.add(local);
     if (row.item && !row.item.importable) continue;
-    if (validID(local) && valid && !global) {
-      props.document.models.push({ id: local, ...(row.name ? { name: sanitize(row.name).slice(0, 256) } : {}), context_limit: context, output_limit: output });
+    const global = globalModel(local);
+    // Only rows with no independent output need a placeholder in the live document.
+    const draftOutput = row.output ?? output;
+    if (!global) {
+      props.document.models.push({ id: local, ...(row.name ? { name: sanitize(row.name).slice(0, 256) } : {}), context_limit: context, output_limit: draftOutput });
       created.add(local);
-    } else if (validID(local) && valid && global && created.has(local)) {
+    } else if (created.has(local)) {
       // Keep a model this editor created in step with its row while the user
       // adjusts limits before saving.
       global.context_limit = context;
-      global.output_limit = output;
+      global.output_limit = draftOutput;
     }
   }
   // A draft-only global model needs both required limits. Keep incomplete
@@ -231,7 +251,7 @@ function sync() {
   count.value = selected.length;
   valid.value = issues.value.length === 0;
 }
-watch(rows, sync, { deep: true, flush: "sync" });
+watch([rows, systemOne], sync, { deep: true, flush: "sync" });
 
 const issues = computed(() => {
   const out: string[] = [], seen = new Set<string>();
@@ -244,9 +264,14 @@ const issues = computed(() => {
     if (upstream && (row.source !== "saved" || row.upstreamEdited) && !upstreamOK(upstream, upstreamBound)) out.push(`「${local}」的上游模型 ID 必须是 1–${upstreamBound} 个可打印 ASCII 字符`);
     if (row.item && !row.item.importable && row.source !== "saved") out.push(`「${row.item.upstream_id}」超出可导入范围`);
     if (editableLimits(row)) {
-      const context = row.context, output = row.output;
-      if (!context || !output || !Number.isSafeInteger(context) || !Number.isSafeInteger(output) || context < 1 || output < 1 || output > context) out.push(`先为「${local}」填写有效的上下文和输出上限`);
-    } else if (!globalModel(local)) out.push(`先为「${local}」填写有效的上下文和输出上限`);
+      const context = row.context;
+      if (systemOne.value) {
+        if (!context || !Number.isSafeInteger(context) || context < 1) out.push(`先为「${local}」填写有效的上下文上限（${SYSTEM_ONE_OUTPUT_NOTE}）`);
+      } else {
+        const output = row.output;
+        if (!context || !output || !Number.isSafeInteger(context) || !Number.isSafeInteger(output) || context < 1 || output < 1 || output > context) out.push(`先为「${local}」填写有效的上下文和输出上限`);
+      }
+    } else if (!globalModel(local)) out.push(systemOne.value ? `先为「${local}」填写有效的上下文上限（${SYSTEM_ONE_OUTPUT_NOTE}）` : `先为「${local}」填写有效的上下文和输出上限`);
   }
   return [...new Set(out)];
 });
@@ -288,15 +313,19 @@ function setLimit(row: SetupRow, field: LimitField, event: Event) {
   row[field] = raw.trim() ? Number(raw) : null;
 }
 
+function addModel(upstream: string, context: number | null): boolean {
+  if (rows.value.some(row => wireUpstream(row) === upstream)) return false;
+  const suggested = providerSlug(upstream.split("/").pop() || upstream, "model");
+  const item: CatalogItem = { upstream_id: upstream, suggested_id: suggested, importable: true, conflict: false, ambiguous: false, name: null, context_limit: context, output_limit: context, declared_capabilities: { tools: null, vision: null, reasoning: null }, source_metadata: {}, list_price: null };
+  const local = availableImportID(props.document, props.provider.id, item, new Set(rows.value.map(row => row.local)));
+  rows.value.push({ key: `manual:${upstream}`, source: "manual", local, upstream, context, output: null, selected: true, mapping: { model: local, upstream } });
+  return true;
+}
 function addManual() {
   manualError.value = "";
   const upstream = manual.value.trim();
   if (!upstreamOK(upstream, 4096)) { manualError.value = "上游模型 ID 必须是 1–4096 个可打印 ASCII 字符"; return; }
-  if (rows.value.some(row => wireUpstream(row) === upstream)) { manualError.value = "这个上游模型 ID 已在列表里"; return; }
-  const suggested = providerSlug(upstream.split("/").pop() || upstream, "model");
-  const item: CatalogItem = { upstream_id: upstream, suggested_id: suggested, importable: true, conflict: false, ambiguous: false, name: null, context_limit: null, output_limit: null, declared_capabilities: { tools: null, vision: null, reasoning: null }, source_metadata: {}, list_price: null };
-  const local = availableImportID(props.document, props.provider.id, item, new Set(rows.value.map(row => row.local)));
-  rows.value.push({ key: `manual:${upstream}`, source: "manual", local, upstream, context: null, output: null, selected: true, mapping: { model: local, upstream } });
+  if (!addModel(upstream, null)) { manualError.value = "这个上游模型 ID 已在列表里"; return; }
   manual.value = "";
   query.value = "";
 }
@@ -466,7 +495,28 @@ onUnmounted(cancelRead);
     <div class="setup-models-heading"><h3>模型</h3><span class="setup-muted" data-model-selected-count>已选 {{ selectedRows.length }} 个</span></div>
     <p v-if="!systemOne" class="supporting">读取服务商的模型目录再勾选要添加的模型。不读也能保存，之后在详情里添加。</p>
     <p v-if="systemOne" class="setup-model-note" data-system-one-models>System One 不支持模型目录</p>
-    <template v-else>
+    <p v-if="systemOne" class="supporting" data-system-one-output-note>{{ SYSTEM_ONE_OUTPUT_NOTE }}</p>
+    <div v-if="systemOne && !existing" class="setup-system-one" data-system-one-vendors>
+      <label>厂商快捷填入
+        <select :value="systemOneVendorKey" name="system-one-vendor" data-system-one-vendor @change="chooseSystemOneVendor">
+          <option value="">选择厂商</option>
+          <option v-for="item in SYSTEM_ONE_VENDORS" :key="item.key" :value="item.key">{{ item.name }}{{ item.verified ? "" : "（未核实）" }}</option>
+        </select>
+      </label>
+      <p class="supporting">只填入地址并列出建议模型；不会读取模型目录，也不会自动添加。</p>
+      <p v-if="hasUnreplacedWorkspaceID(provider.base_url)" class="warning" data-system-one-workspace>请把地址中的 <code>&lt;WorkspaceId&gt;</code> 替换为实际工作空间 ID；未替换时不能保存。</p>
+      <template v-if="systemOneVendor">
+        <p class="supporting">地址：<code>{{ systemOneVendor.base_url }}</code></p>
+        <p v-if="!systemOneVendor.verified" class="warning" data-system-one-unverified>{{ systemOneVendor.name }} 的地址和模型尚未核实。</p>
+        <div class="setup-system-one-models">
+          <span class="setup-muted">建议模型（{{ systemOneVendor.verified ? "已核实" : "未核实" }}）</span>
+          <button v-for="model in systemOneVendor.models" :key="model.upstream" type="button" class="setup-system-one-suggestion" :data-system-one-suggestion="model.upstream" :disabled="systemOneSuggestionAdded(model.upstream)" @click="addSystemOneSuggestion(model)">
+            <code>{{ model.upstream }}</code><span v-if="model.context_limit">{{ shortTokens(model.context_limit) }}</span>
+          </button>
+        </div>
+      </template>
+    </div>
+    <template v-if="!systemOne">
       <div v-if="!loaded" class="setup-model-empty" data-model-empty>
         <p>填好 key 后，从服务商读取可用模型来勾选。不读也能保存，之后在详情里添加。</p>
         <button type="button" data-read-models :disabled="reading" @click="readModels">{{ reading ? "正在读取…" : "读取模型列表" }}</button>
@@ -511,9 +561,10 @@ onUnmounted(cancelRead);
             <label>上游模型名<input :value="rowOf(row)!.upstream" :name="`upstream-${rowOf(row)!.local}`" maxlength="4096" autocapitalize="off" autocorrect="off" spellcheck="false" @input="setUpstream(rowOf(row)!, $event)"></label>
             <template v-if="editableLimits(rowOf(row)!)">
               <label>上下文<input type="number" min="1" step="1" :value="rowOf(row)!.context ?? ''" data-row-context @input="setLimit(rowOf(row)!, 'context', $event)"></label>
-              <label>输出<input type="number" min="1" step="1" :value="rowOf(row)!.output ?? ''" data-row-output @input="setLimit(rowOf(row)!, 'output', $event)"></label>
+              <label v-if="!systemOne">输出<input type="number" min="1" step="1" :value="rowOf(row)!.output ?? ''" data-row-output @input="setLimit(rowOf(row)!, 'output', $event)"></label>
             </template>
-            <p v-else-if="globalModel(rowOf(row)!.local)" class="supporting">上下文 {{ exactTokens(globalModel(rowOf(row)!.local)!.context_limit) }} · 输出 {{ exactTokens(globalModel(rowOf(row)!.local)!.output_limit) }}（修改请到模型页）</p>
+            <p v-else-if="globalModel(rowOf(row)!.local)" class="supporting">上下文 {{ exactTokens(globalModel(rowOf(row)!.local)!.context_limit) }}<template v-if="!systemOne"> · 输出 {{ exactTokens(globalModel(rowOf(row)!.local)!.output_limit) }}</template>（修改请到模型页）</p>
+            <p v-if="systemOne" class="supporting" data-row-system-one-output>{{ SYSTEM_ONE_OUTPUT_NOTE }}</p>
             <details :data-model-limits="rowOf(row)!.local" class="setup-row-sub">
               <summary>单独限额 <StatusTag v-if="customLimits(settingsFor(rowOf(row)!).limits)" class="provider-model-limits-state">已设置</StatusTag></summary>
               <LimitsEditor v-model="settingsFor(rowOf(row)!).limits" title="单独限额" />
@@ -566,6 +617,14 @@ onUnmounted(cancelRead);
 .setup-row-sub { min-width: 0; margin-top: 2px; }
 .setup-row-sub > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--muted-text); font-size: 12px; }
 .setup-row-sub[open] > summary { margin-bottom: 8px; }
+.setup-system-one { display: grid; gap: 6px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: 10px; background: var(--surface); }
+.setup-system-one > label { display: grid; gap: 4px; font-size: 12px; color: var(--muted-text); }
+.setup-system-one select { box-sizing: border-box; width: 100%; }
+.setup-system-one-models { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.setup-system-one-suggestion { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; font-size: 11.5px; }
+.setup-system-one-suggestion code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; }
+.setup-system-one-suggestion span { color: var(--muted-text); }
+.setup-system-one-suggestion:disabled { opacity: .6; }
 .setup-manual { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .setup-manual label { display: grid; gap: 4px; flex: 1 1 240px; font-size: 12px; color: var(--muted-text); min-width: 0; }
 .setup-manual input { box-sizing: border-box; width: 100%; }

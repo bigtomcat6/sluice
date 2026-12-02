@@ -1,5 +1,5 @@
 import {authHeaders,HttpError,readSnapshotJSON,type FetchSnapshotOptions,type HttpResponse} from './api/client';
-import {buildConfigPut,isProtocol,resolveCapabilities,validBaseURL,validID,type ConfigDocument,type ConfigPut,type Credential,type Protocol} from './config-client';
+import {buildConfigPut,isProtocol,normalizeSystemOneProviderOutputs,resolveCapabilities,validBaseURL,validID,type ConfigDocument,type ConfigPut,type Credential,type Protocol} from './config-client';
 export interface FieldSource {source:'provider'|'catalog'|'user';fetched_at:string;status:'fresh'|'stale'}
 export interface CatalogItemComparison {status:'different'|'same'|'unknown';official_provider:string|null;official_id:string|null;differing_fields:string[];reference_source:'models.dev'}
 export interface CatalogItemDetails {source:'provider';context_window:number|null;max_input_tokens:number|null;max_output_tokens:number|null;input_modalities:string[]|null;output_modalities:string[]|null;tools:boolean|null;vision:boolean|null;reasoning:boolean|null;comparison:CatalogItemComparison}
@@ -144,7 +144,8 @@ export function importDocument(base:ConfigDocument,provider:string,selection:Imp
  // nulls) keeps it, because that snapshot may back a user decision.
  const snapshot=(c:CatalogItem['declared_capabilities'])=>({tools:c.tools,images:c.vision,reasoning:c.reasoning});
  for(const s of selection){if(!s.item.importable||!/[\x20-\x7e]/.test(s.item.upstream_id)||s.item.upstream_id.length>256||/[^\x20-\x7e]/.test(s.item.upstream_id)||!validID(s.id)||seen.has(s.id))return fail();seen.add(s.id);
- const existing=draft.models.find(m=>m.id===s.id);if(!existing){if(!s.context||!s.output||!Number.isSafeInteger(s.context)||!Number.isSafeInteger(s.output)||s.context<1||s.output<1||s.output>s.context)return fail();draft.models.push({id:s.id,...(s.name?{name:s.name}:{}),context_limit:s.context,output_limit:s.output})}
+ const output=p.protocol==='system-one'?s.context:s.output;
+ const existing=draft.models.find(m=>m.id===s.id);if(!existing){if(!s.context||!output||!Number.isSafeInteger(s.context)||!Number.isSafeInteger(output)||s.context<1||output<1||output>s.context)return fail();draft.models.push({id:s.id,...(s.name?{name:s.name}:{}),context_limit:s.context,output_limit:output})}
  const model=draft.models.find(m=>m.id===s.id)!;
  let mapping=p.models.find(m=>m.model===s.id);if(mapping){if((mapping.upstream??mapping.model)!==s.item.upstream_id)return fail()}else{mapping={model:s.id,upstream:s.item.upstream_id,declared_capabilities:snapshot(s.item.declared_capabilities)};p.models.push(mapping)}
  if(mapping.declared_capabilities===undefined)mapping.declared_capabilities=snapshot(s.item.declared_capabilities)
@@ -162,7 +163,9 @@ export function importDocument(base:ConfigDocument,provider:string,selection:Imp
    mapping.spec={context_limit:model.context_limit,output_limit:model.output_limit,tools:caps.tools,input_limit:s.input};
   }
  }
- };return draft;
+ }
+ normalizeSystemOneProviderOutputs(draft,p,seen);
+ return draft;
 }
 export function buildImportDraft(base:ConfigDocument,provider:string,selection:ImportSelection[]):ConfigPut{return buildConfigPut(base,importDocument(base,provider,selection))}
 export function availableImportID(base:ConfigDocument,provider:string,item:CatalogItem,reserved:Set<string>):string{

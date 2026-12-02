@@ -7,6 +7,7 @@ import {displayModelName,exactTokens,shortTokens,splitId} from '../models/displa
 import {useModelCatalog} from '../composables/useModelCatalog';
 import type {FetchLike} from '../control/api/client';
 import {sanitize} from '../control/display';
+import {SYSTEM_ONE_OUTPUT_NOTE} from '../models/system-one';
 import BrandLogo from './BrandLogo.vue';
 import ModelPicker,{type PickerGroup,type PickerRow} from './ModelPicker.vue';
 
@@ -25,6 +26,9 @@ const group=computed(()=>groups.value.find(item=>item.key===groupKey.value)??gro
 const account=computed(()=>group.value?.providers.find(item=>item.id===accountID.value)??group.value?.providers[0]??null);
 const selectedItem=computed(()=>items.value.find(item=>item.upstream_id===selected.value)??null);
 const listStale=computed(()=>status.value==='expired'||status.value==='stale');
+// A decision account has no output budget. The wire still requires a positive
+// output_limit, so imports write the context as the output limit.
+const systemOne=computed(()=>account.value?.protocol==='system-one');
 const entry=computed(()=>selectedItem.value?entries.value['$'+selectedItem.value.upstream_id]:undefined);
 const selection=computed(()=>Object.values(entries.value).filter(item=>item.selected));
 const stale=computed(()=>!props.identity.endsWith('/'+props.base.revision));
@@ -145,7 +149,7 @@ const limitNotes=computed<LimitNote[]>(()=>{
    notes.push({field:'context',text:`上下文：服务商只声明了最大输入（不是完整上下文窗口）；${contextReferenceValue?'请选择完整上下文窗口或改用 models.dev 参考。':'请手动填写完整上下文窗口。'}`});
   }else{const text=limitNote('context',acquiredNow.context);if(text)notes.push({field:'context',text})}
  }
- if(!current.output){const text=limitNote('output',acquiredNow.output);if(text)notes.push({field:'output',text})}
+ if(!current.output&&!systemOne.value){const text=limitNote('output',acquiredNow.output);if(text)notes.push({field:'output',text})}
  if(!current.input&&providerInput){
   notes.push({field:'input',text:providerInput.value===null?'最大输入：服务商声明了 0，不能作为最大输入上限；不会自动填入，请手动填写有效值。':`最大输入：服务商声明的最大输入（不是完整上下文窗口）；不会自动填入，可点“${fillLabel('input',providerInput)}”或手动填写。`});
  }
@@ -157,12 +161,12 @@ const limitNotes=computed<LimitNote[]>(()=>{
 const limitPairNote=computed(()=>{
  const current=entry.value;if(!current)return '';
  const notes:string[]=[];
- if(current.context&&current.output&&current.output>current.context)notes.push('输出上限不能大于上下文上限');
+ if(!systemOne.value&&current.context&&current.output&&current.output>current.context)notes.push('输出上限不能大于上下文上限');
  if(current.input!==undefined&&current.input!==null&&(!Number.isSafeInteger(current.input)||current.input<1))notes.push('最大输入必须是正整数');
  else if(current.context&&current.input&&current.input>current.context)notes.push('输入上限不能大于上下文上限');
  return notes.length?`${notes.join('；')}；请调整后导入。`:'';
 });
-function apply(){if(!canApply.value||!account.value)return;localError.value='';try{emit('save',importDocument(props.base,account.value.id,selection.value),{})}catch{localError.value='检查 ID、映射冲突和上下文 / 输入 / 输出上限'}}
+function apply(){if(!canApply.value||!account.value)return;localError.value='';try{emit('save',importDocument(props.base,account.value.id,selection.value),{})}catch{localError.value=systemOne.value?'检查 ID、映射冲突和上下文上限':'检查 ID、映射冲突和上下文 / 输入 / 输出上限'}}
 
 const sourceLabels:Record<string,string>={upstream_id:'上游 ID',name:'名称',context_limit:'上下文',output_limit:'输出',tools:'工具',vision:'视觉',reasoning:'推理',list_price:'标价',details:'服务商声明'};
 const fieldLabels:Record<string,string>={context_window:'上下文窗口',max_input_tokens:'最大输入',max_output_tokens:'最大输出',input_modalities:'输入模态',output_modalities:'输出模态',tools:'工具',vision:'视觉',reasoning:'推理'};
@@ -271,20 +275,21 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
          <p v-if="selectedItem.conflict" class="acq-line warning" data-limit-conflict-note>上游 ID 有重复声明；不会自动填入，请手动核对或显式填入。</p>
          <p v-if="referenceIsList" class="acq-line warning" data-reference-import-warning>参考目录建议；当前账号可用性未验证，请确认覆盖范围与上限。</p>
          <div class="acq-field"><label>显示名称<input v-model="entry.name" maxlength="256"></label><button v-if="canFillName" type="button" class="acq-chip" data-fill="name" :title="sanitize(selectedItem.name ?? '')" @click="acceptName">填入</button></div>
-         <div class="acq-field"><label>公共 ID<input v-model="entry.id" class="mono" maxlength="64"></label></div>
+         <div class="acq-field"><label>公共 ID<input v-model="entry.id" data-import-id class="mono" maxlength="64"></label></div>
          <p v-if="idTaken()" class="acq-line warning">已有模型「{{existingName()}}」，不会覆盖其名称、上限和思考配置。</p>
          <div v-if="limitNotes.length||limitPairNote" class="acq-limit-help" data-limit-help>
           <p v-for="note in limitNotes" :key="note.field" class="acq-line acq-muted" :data-limit-note="note.field">{{note.text}}</p>
           <p v-if="limitPairNote" class="acq-line warning" data-limit-note="range">{{limitPairNote}}</p>
          </div>
-         <div class="acq-two">
-          <div class="acq-field"><label>上下文<input v-model.number="entry.context" type="number" min="1" step="1" placeholder="必填" @input="markManual('context')"></label><button v-if="canFillContext" type="button" class="acq-chip" data-fill="context" :title="fillTitle(acquired?.context)" :aria-label="fillTitle(acquired?.context)" @click="acceptContext">{{fillLabel('context',acquired?.context)}}</button></div>
-          <div class="acq-field"><label>输出<input v-model.number="entry.output" type="number" min="1" step="1" placeholder="必填" @input="markManual('output')"></label><button v-if="canFillOutput" type="button" class="acq-chip" data-fill="output" :title="fillTitle(acquired?.output)" :aria-label="fillTitle(acquired?.output)" @click="acceptOutput">{{fillLabel('output',acquired?.output)}}</button></div>
+         <div class="acq-two" :class="{ 'acq-one': systemOne }">
+          <div class="acq-field"><label>上下文<input v-model.number="entry.context" data-limit="context" type="number" min="1" step="1" placeholder="必填" @input="markManual('context')"></label><button v-if="canFillContext" type="button" class="acq-chip" data-fill="context" :title="fillTitle(acquired?.context)" :aria-label="fillTitle(acquired?.context)" @click="acceptContext">{{fillLabel('context',acquired?.context)}}</button></div>
+          <div v-if="!systemOne" class="acq-field"><label>输出<input v-model.number="entry.output" data-limit="output" type="number" min="1" step="1" placeholder="必填" @input="markManual('output')"></label><button v-if="canFillOutput" type="button" class="acq-chip" data-fill="output" :title="fillTitle(acquired?.output)" :aria-label="fillTitle(acquired?.output)" @click="acceptOutput">{{fillLabel('output',acquired?.output)}}</button></div>
          </div>
+         <p v-if="systemOne" class="acq-line acq-muted" data-system-one-output>{{SYSTEM_ONE_OUTPUT_NOTE}}</p>
          <div class="acq-field"><label>最大输入（可选）<input :value="entry.input ?? ''" data-limit="input" type="number" min="1" step="1" placeholder="未声明" @input="setInput"></label><button v-if="canFillInput" type="button" class="acq-chip" data-fill="input" :title="fillTitle(acquired?.input)" :aria-label="fillTitle(acquired?.input)" @click="acceptInput">{{fillLabel('input',acquired?.input)}}</button></div>
-         <div v-if="contextReference||outputReference" class="acq-alts" data-limit-alts>
+         <div v-if="contextReference||(!systemOne&&outputReference)" class="acq-alts" data-limit-alts>
           <button v-if="contextReference" type="button" class="acq-alt" data-fill="context-reference" :title="referenceTitle('context',contextReference)" :aria-label="referenceTitle('context',contextReference)" @click="acceptReference('context')">{{referenceLabel('context',contextReference)}}</button>
-          <button v-if="outputReference" type="button" class="acq-alt" data-fill="output-reference" :title="referenceTitle('output',outputReference)" :aria-label="referenceTitle('output',outputReference)" @click="acceptReference('output')">{{referenceLabel('output',outputReference)}}</button>
+          <button v-if="!systemOne&&outputReference" type="button" class="acq-alt" data-fill="output-reference" :title="referenceTitle('output',outputReference)" :aria-label="referenceTitle('output',outputReference)" @click="acceptReference('output')">{{referenceLabel('output',outputReference)}}</button>
          </div>
         </section>
         <details class="acq-source"><summary>来源与价格</summary><p v-for="(source,field) in selectedItem.source_metadata" :key="field">{{sourceLabel(String(field))}}：{{source.source}} · {{source.fetched_at}} · {{source.status}}</p><p v-if="!Object.keys(selectedItem.source_metadata).length">没有字段来源记录。</p><p>{{price(selectedItem)}}</p></details>
@@ -364,6 +369,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
 .acq-chip{position:absolute;right:4px;bottom:4px;height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--accent-surface);color:var(--accent-ink);font:inherit;font-size:11.5px;white-space:nowrap}
 .acq-limit-help{display:grid;gap:3px}
 .acq-two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.acq-two.acq-one{grid-template-columns:1fr}
 .acq-alts{display:flex;flex-wrap:wrap;gap:6px}
 .acq-alt{height:24px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--muted-text);font:inherit;font-size:11.5px;white-space:nowrap}
 .acq-alt:hover{color:var(--ink);border-color:var(--accent-ink)}

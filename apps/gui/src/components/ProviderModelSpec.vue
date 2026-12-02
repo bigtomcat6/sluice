@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { MAX_INSTANCE_LIMIT, resolveCapabilities, type ConfigDocument, type ConfigProvider, type ConfigProviderModel, type RouterInstanceSpec } from "../control/config-client";
 import type { Snapshot } from "../control/api/schema";
+import { SYSTEM_ONE_OUTPUT_NOTE } from "../models/system-one";
 import CheckRow from "./CheckRow.vue";
 import StatusTag from "./StatusTag.vue";
 
 const props = defineProps<{ wire: ConfigProviderModel; provider: ConfigProvider; document: ConfigDocument; snapshot?: Snapshot | null }>();
+const systemOne = computed(() => props.provider.protocol === "system-one");
 
 // Instance specs default to the global model only as an editing starting point.
 // Typing a value materializes an independent spec; there is no wire "clear"
@@ -24,10 +26,14 @@ const specDraft = (wire: ConfigProviderModel): RouterInstanceSpec => {
 };
 function writeSpec(wire: ConfigProviderModel, patch: Partial<RouterInstanceSpec>) {
   const next = { ...specDraft(wire), ...patch }, input = next.input_limit;
+  // Keep the independent draft output for switching back to Chat. It only
+  // needs validation here if it will be used as-is.
   if (!Number.isSafeInteger(next.context_limit) || next.context_limit < 1 || next.context_limit > MAX_INSTANCE_LIMIT ||
-    !Number.isSafeInteger(next.output_limit) || next.output_limit < 1 || next.output_limit > MAX_INSTANCE_LIMIT || next.output_limit > next.context_limit ||
+    !systemOne.value && (!Number.isSafeInteger(next.output_limit) || next.output_limit < 1 || next.output_limit > MAX_INSTANCE_LIMIT || next.output_limit > next.context_limit) ||
     input !== undefined && (!Number.isSafeInteger(input) || input < 1 || input > MAX_INSTANCE_LIMIT || input > next.context_limit)) {
-    specErrors.value = { ...specErrors.value, [wire.model]: "上下文、输入和输出必须是 1–9007199254740991 的整数，且输入不能超过上下文，输出不能超过上下文" };
+    specErrors.value = { ...specErrors.value, [wire.model]: systemOne.value
+      ? "上下文和输入必须是 1–9007199254740991 的整数，且输入不能超过上下文"
+      : "上下文、输入和输出必须是 1–9007199254740991 的整数，且输入不能超过上下文，输出不能超过上下文" };
     return;
   }
   const rest = { ...specErrors.value }; delete rest[wire.model];
@@ -107,9 +113,10 @@ const specConfigured = (wire: ConfigProviderModel) => wire.spec !== undefined;
     <p class="supporting">独立于「模型」页的全局规格。保存后这个提供商端点按此规格参与路由，之后修改全局模型不再影响它。数值和工具/图片/推理能力分开声明；已实体化后不能清空，未填写会保留已保存的规格。</p>
     <div class="provider-spec-grid">
       <label>上下文上限<input type="number" :value="specDraft(wire).context_limit" min="1" :max="MAX_INSTANCE_LIMIT" step="1" :aria-invalid="!!specErrors[wire.model]" :name="`spec-context-${wire.model}`" data-spec-context @input="setSpecNumber(wire, 'context_limit', $event)"></label>
-      <label>输出上限<input type="number" :value="specDraft(wire).output_limit" min="1" :max="MAX_INSTANCE_LIMIT" step="1" :aria-invalid="!!specErrors[wire.model]" :name="`spec-output-${wire.model}`" data-spec-output @input="setSpecNumber(wire, 'output_limit', $event)"></label>
+      <label v-if="!systemOne">输出上限<input type="number" :value="specDraft(wire).output_limit" min="1" :max="MAX_INSTANCE_LIMIT" step="1" :aria-invalid="!!specErrors[wire.model]" :name="`spec-output-${wire.model}`" data-spec-output @input="setSpecNumber(wire, 'output_limit', $event)"></label>
       <label>最大输入（可选）<input type="number" :value="specDraft(wire).input_limit ?? ''" min="1" :max="MAX_INSTANCE_LIMIT" step="1" :aria-invalid="!!specErrors[wire.model]" :name="`spec-input-${wire.model}`" placeholder="未声明（不从上下文推断）" data-spec-input @input="setSpecInput(wire, $event)"></label>
     </div>
+    <p v-if="systemOne" class="supporting" data-spec-system-one-output>{{ SYSTEM_ONE_OUTPUT_NOTE }}</p>
     <CheckRow :name="`spec-tools-${wire.model}`" :model-value="specDraft(wire).tools === true" data-spec-tools title="支持工具调用" @change="setSpecFlag(wire, 'tools', $event)" />
     <label>图片输入<select :name="`spec-images-${wire.model}`" data-spec-images :value="specImages(wire)" @change="setSpecImages(wire, $event)"><option value="inherit">跟随上游（未验证时按默认不支持）</option><option value="on">支持</option><option value="off">不支持</option></select></label>
     <label>推理能力<select :name="`spec-reasoning-${wire.model}`" data-spec-reasoning :value="specReasoning(wire)" @change="setSpecReasoning(wire, $event)"><option value="inherit">继承（全局 / 目录 / 默认）</option><option value="on">开启</option><option value="off">关闭</option></select></label>

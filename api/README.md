@@ -169,7 +169,9 @@ attempt memory, never control output or durable metadata.
   One decision target is rejected.
 - `/v1/models` keeps the route ID and the existing `limit.context`/`limit.output`
   keys. For an instance-mode route those values come from the static aggregate
-  above. Request fit is checked per candidate with a decoded-content estimate:
+  above. An endpoint whose every statically reachable provider is System One is
+  decision-only and is omitted; `POST /v1/systemone` still routes and forwards it.
+  Request fit is checked per candidate with a decoded-content estimate:
   UTF-8 bytes of conversation text, tool arguments and tool definitions divided
   by four, plus a fixed framing allowance, plus a fixed 4096 input tokens per
   image. The router never decodes pixels or image dimensions. It is a heuristic,

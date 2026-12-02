@@ -87,6 +87,84 @@ func (g *Graph) InstanceLeaves(id string) ([]InstanceLeaf, error) {
 	return out, nil
 }
 
+// ServesConversation reports whether an endpoint has at least one statically
+// selectable conversation leaf. Decision-only endpoints are omitted from
+// client-facing model lists, but an endpoint with no resolvable leaf, an
+// unknown ID, or a missing provider reference stays visible: absent information
+// is not proof that every reachable target is a System One decision endpoint.
+//
+// Instance routes select their leaves directly. A legacy route can also bind a
+// continuation to any of its declared models on a RouteModel-compatible
+// provider, including the schema-4 provider wildcard, so that mapping is
+// inspected as well. Dispatch itself is unchanged.
+func (g *Graph) ServesConversation(id string) bool {
+	ep, ok := g.endpoints[id]
+	if !ok {
+		return true
+	}
+	if ep.SpecMode.Instance() {
+		leaves := g.instanceLeaves(ep)
+		if len(leaves) == 0 {
+			return true
+		}
+		for _, leaf := range leaves {
+			if p, ok := g.providers[leaf.Upstream.Provider]; !ok || p.API != "system-one" {
+				return true
+			}
+		}
+		return false
+	}
+	models := append([]string(nil), ep.Models...)
+	for _, model := range []string{ep.Model} {
+		if model != "" && !slices.Contains(models, model) {
+			models = append(models, model)
+		}
+	}
+	for _, upstream := range ep.Upstreams {
+		if upstream.Model != "" && !slices.Contains(models, upstream.Model) {
+			models = append(models, upstream.Model)
+		}
+	}
+	if len(models) == 0 {
+		return true
+	}
+	providers := map[string]bool{}
+	for _, upstream := range ep.Upstreams {
+		providers[upstream.Provider] = true
+	}
+	if len(ep.Route) > 0 {
+		reachable, _ := g.policy.Reachable(ep.Route)
+		for _, provider := range reachable {
+			providers[provider] = true
+		}
+	}
+	for _, provider := range g.routeModelProviders(ep) {
+		providers[provider] = true
+	}
+	if len(providers) == 0 {
+		return true
+	}
+	resolved := false
+	for providerID := range providers {
+		p, ok := g.providers[providerID]
+		if !ok {
+			return true
+		}
+		for _, model := range models {
+			if _, ok := p.Models[model]; !ok {
+				continue
+			}
+			resolved = true
+			if p.API != "system-one" {
+				return true
+			}
+		}
+	}
+	// No declared provider/model pair resolves: this is missing information,
+	// not evidence that the route is decision-only.
+	return !resolved
+}
+
 // AdvertisedSpec returns the declaration an endpoint publishes to clients. The
 // numeric bound is the existing endpoint limit. Capabilities follow the route
 // mode over real leaves: instance min intersects, instance max unions, and a
