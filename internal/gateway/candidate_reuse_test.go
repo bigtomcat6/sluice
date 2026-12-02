@@ -253,6 +253,31 @@ func TestCandidateSourceNeedsToolsReuseMatchesLegacy(t *testing.T) {
 	}
 }
 
+func TestCandidateSourceNeedsToolsReuseMistralMetadataIsolation(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	mistral := reuseEvaluationRoute("same-wire-model")
+	mistral.BaseURL = "https://api.mistral.ai/v1"
+	mistral.ProviderBody = map[string]json.RawMessage{"metadata": json.RawMessage(`{"scope":"provider"}`)}
+	mistral.ModelBody = map[string]json.RawMessage{"metadata": json.RawMessage(`{"scope":"model"}`)}
+	mistral.EndpointBody = map[string]json.RawMessage{"metadata": json.RawMessage(`{"scope":"endpoint"}`)}
+	proxy := mistral
+	proxy.BaseURL = "https://api.mistral.ai/proxy/v1"
+	for _, order := range [][]configured.Route{{mistral, proxy}, {proxy, mistral}} {
+		cache := NewRequestEvaluationCache()
+		for _, route := range order {
+			needs, err := CandidateSourceNeedsToolsReuse(cache, req, route)
+			if route.BaseURL == mistral.BaseURL {
+				if err != nil || needs {
+					t.Fatalf("direct Mistral source preflight: tools=%v err=%v", needs, err)
+				}
+			} else if err == nil {
+				t.Fatal("proxy source preflight accepted metadata the Anthropic codec does not support")
+			}
+		}
+	}
+}
+
 // TestRequestEvaluationCacheReusesIdenticalInputs proves that candidates that
 // differ only in identity fields the evaluation never reads share one computed
 // result, while the source-tools preflight is also computed once per input.

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -66,18 +67,39 @@ func TestSystemOneDescriptorContract(t *testing.T) {
 
 func TestSystemOneNativeProfile(t *testing.T) {
 	for name, body := range map[string]string{
-		"all_questions": systemOneRequestFixture,
-		"empty_state":   `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul"}}}`,
+		"all_questions":                systemOneRequestFixture,
+		"empty_state":                  `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul"}}}`,
+		"official_noul_string_state":   `{"model":"jev-latest","state":"I was charged twice for my subscription this month. Please refund the extra charge.","questions":{"billing":{"type":"noul","instructions":"Is this message about billing?"}}}`,
+		"official_choice_string_state": `{"model":"jev-latest","state":"I was charged twice for my subscription this month. Please refund the extra charge.","questions":{"tone":{"type":"choice","instructions":"What is the tone of this message?","criteria":{"angry":"An upset or hostile message","calm":"A neutral or polite message","excited":"An enthusiastic or eager message"}}}}`,
+		"official_score_string_state":  `{"model":"jev-latest","state":"I was charged twice for my subscription this month. Please refund the extra charge.","questions":{"urgency":{"type":"score","instructions":"How urgent is this message?","criteria":["Can wait","Needs attention this week","Needs attention today"]}}}`,
+		"state_string":                 `{"model":"synthetic-decision-model","state":"plain text","questions":{"q":{"type":"noul"}}}`,
+		"state_empty_string":           `{"model":"synthetic-decision-model","state":"","questions":{"q":{"type":"noul"}}}`,
+		"state_array":                  `{"model":"synthetic-decision-model","state":["describe",{"image":"synthetic"}],"questions":{"q":{"type":"noul"}}}`,
+		"state_empty_array":            `{"model":"synthetic-decision-model","state":[],"questions":{"q":{"type":"noul"}}}`,
 		"noul_object_criteria": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
 			"criteria":{"a":"first","b":"second"}}}}`,
-		"noul_array_criteria": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
-			"criteria":["first","second"]}}}`,
+		"noul_criteria_null": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
+			"criteria":null}}}`,
 		"instructions_null": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
 			"instructions":null}}}`,
+		"instructions_object": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
+			"instructions":{"task":"Identify unsolicited advertising."}}}}`,
+		"instructions_array": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{"type":"noul",
+			"instructions":["Compare the message.","Answer yes or no."]}}}`,
+		"choice_single_option": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"choice","criteria":{"a":"only"}}}}`,
 		"choice_null_descriptions": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
 			"type":"choice","criteria":{"a":null,"b":null}}}}`,
-		"score_empty_array": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
-			"type":"score","criteria":[]}}}`,
+		"choice_option_value_kinds": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"choice","criteria":{"a":"text","b":{"nested":true},"c":["first"],"d":null}}}}`,
+		"choice_255_options": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"choice","criteria":{` + systemOneChoiceOptions(255) + `}}}}`,
+		"score_single_level": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"score","criteria":["only"]}}}`,
+		"score_ten_levels": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"score","criteria":` + systemOneScoreLevels(10) + `}}}`,
+		"score_nested_entries": `{"model":"synthetic-decision-model","state":{},"questions":{"q":{
+			"type":"score","criteria":[{"rubric":[1,2]},["nested"],"text"]}}}`,
 		"unicode_state": `{"model":"synthetic-decision-model","state":{"text":"你好","escaped":"\u4f60\u597d"},
 			"questions":{"q":{"type":"noul"}}}`,
 		"state_keeps_protocol_names": `{"model":"synthetic-decision-model","state":{"model":"inside-state",
@@ -109,7 +131,8 @@ func TestSystemOneNativeProfile(t *testing.T) {
 		{"model_not_string", []byte(`{"model":1,"state":{},"questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
 		{"missing_state", []byte(`{"model":"m","questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
 		{"null_state", []byte(`{"model":"m","state":null,"questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
-		{"state_scalar", []byte(`{"model":"m","state":3,"questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
+		{"state_number", []byte(`{"model":"m","state":3,"questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
+		{"state_boolean", []byte(`{"model":"m","state":true,"questions":{"q":{"type":"noul"}}}`), CodeInvalidBody},
 		{"missing_questions", []byte(`{"model":"m","state":{}}`), CodeInvalidBody},
 		{"null_questions", []byte(`{"model":"m","state":{},"questions":null}`), CodeInvalidBody},
 		{"questions_array", []byte(`{"model":"m","state":{},"questions":[]}`), CodeInvalidBody},
@@ -120,14 +143,23 @@ func TestSystemOneNativeProfile(t *testing.T) {
 		{"question_empty_type", []byte(`{"model":"m","state":{},"questions":{"q":{"type":""}}}`), CodeInvalidBody},
 		{"question_type_not_string", []byte(`{"model":"m","state":{},"questions":{"q":{"type":1}}}`), CodeInvalidBody},
 		{"question_type_unknown", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"ranking"}}}`), CodeUnsupported},
+		{"question_type_box", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"box","instructions":"Locate."}}}`), CodeUnsupported},
 		{"question_unknown_field", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","extra":true}}}`), CodeUnsupported},
-		{"instructions_not_string", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","instructions":1}}}`), CodeInvalidBody},
+		{"top_assets", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul"}},"assets":{"photo":{"type":"image"}}}`), CodeUnsupported},
+		{"instructions_number", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","instructions":1}}}`), CodeInvalidBody},
+		{"instructions_boolean", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","instructions":false}}}`), CodeInvalidBody},
 		{"criteria_scalar", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","criteria":true}}}`), CodeInvalidBody},
+		{"noul_array_criteria", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul","criteria":["first","second"]}}}`), CodeInvalidBody},
 		{"choice_missing_criteria", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice"}}}`), CodeInvalidBody},
 		{"choice_array_criteria", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":["a","b"]}}}`), CodeInvalidBody},
-		{"choice_one_option", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":{"a":"only"}}}}`), CodeInvalidBody},
 		{"choice_empty_options", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":{}}}}`), CodeInvalidBody},
+		{"choice_option_number", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":{"a":1}}}}`), CodeInvalidBody},
+		{"choice_option_boolean", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":{"a":true}}}}`), CodeInvalidBody},
+		{"choice_256_options", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"choice","criteria":{` + systemOneChoiceOptions(256) + `}}}}`), CodeInvalidBody},
 		{"score_missing_criteria", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score"}}}`), CodeInvalidBody},
+		{"score_empty_array", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score","criteria":[ ]}}}`), CodeInvalidBody},
+		{"score_malformed_array", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score","criteria":["one",]}}}`), CodeInvalidJSON},
+		{"score_eleven_levels", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score","criteria":` + systemOneScoreLevels(11) + `}}}`), CodeInvalidBody},
 		{"score_object_criteria", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score","criteria":{"a":"b"}}}}`), CodeInvalidBody},
 		{"unknown_top_field", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul"}},"extra":true}`), CodeUnsupported},
 		{"stream_true", []byte(`{"model":"m","state":{},"questions":{"q":{"type":"noul"}},"stream":true}`), CodeUnsupported},
@@ -215,6 +247,43 @@ func TestSystemOneNativeProfile(t *testing.T) {
 	})
 }
 
+func TestSystemOneScoreCriteriaScanDoesNotAllocate(t *testing.T) {
+	raw := []byte(`[
+		{"rubric": [1, 2]}, ["nested", {"label": "quote: \", brackets: [ ], { }, slash: \\"}],
+		"text, ]", null, true, 1e1000
+	]`)
+	if count, err := decodeArrayCount(raw, 10, "score criteria"); err != nil || count != 6 {
+		t.Fatalf("score criteria count = %d, err = %v; want 6 entries", count, err)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_, _ = decodeArrayCount(raw, 10, "score criteria")
+	}); allocs != 0 {
+		t.Fatalf("counting score criteria allocated %.1f times; want zero", allocs)
+	}
+}
+
+// Score criteria rejection must not allocate once per array entry.
+func TestSystemOneScoreCriteriaScanIsBounded(t *testing.T) {
+	body := func(entries int) []byte {
+		return []byte(`{"model":"m","state":{},"questions":{"q":{"type":"score","criteria":` +
+			systemOneScoreLevels(entries) + `}}}`)
+	}
+	small, large := body(11), body(256)
+	allocs := func(raw []byte) float64 {
+		var err error
+		n := testing.AllocsPerRun(20, func() { err = ValidateSystemOneRequest(raw) })
+		if err == nil {
+			t.Fatal("oversized score criteria were accepted")
+		}
+		assertProtocolCode(t, err, CodeInvalidBody)
+		return n
+	}
+	smallAllocs, largeAllocs := allocs(small), allocs(large)
+	if largeAllocs > smallAllocs+16 {
+		t.Fatalf("256-entry rejection allocated %.1f times vs %.1f at 11 entries; want a bounded scan", largeAllocs, smallAllocs)
+	}
+}
+
 // TestSystemOneRawNumberValidation keeps raw tokens untouched. The validator
 // reports only an error; comparing the caller's buffer proves it did not
 // decode and re-encode state, criteria, answers or extra members.
@@ -223,7 +292,7 @@ func TestSystemOneRawNumberValidation(t *testing.T) {
 		"big":123456789012345678901234567890,"tiny":1e-1000,"negzero":-0.0,
 		"model":"inside-state","signature":"inside-state"},
 		"questions":{
-		 "kind":{"type":"choice","criteria":{"a":123456789012345678901234567890,"b":1e-1000}},
+		 "kind":{"type":"choice","criteria":{"a":{"big":123456789012345678901234567890},"b":["1e-1000"]}},
 		 "quality":{"type":"score","criteria":[123456789012345678901234567890,1e-1000]}}}`)
 	before := append([]byte(nil), request...)
 	if err := ValidateSystemOneRequest(request); err != nil {
@@ -334,6 +403,33 @@ func decodeResponseError(id ID, body []byte) error {
 func encodeResponseError(id ID) error {
 	_, _, err := EncodeResponse(id, &Response{}, ResponseOptions{})
 	return err
+}
+
+// systemOneChoiceOptions builds a synthetic choice criteria object with n
+// distinct members; callers use it to probe the schema's member bound.
+func systemOneChoiceOptions(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"k%d":"level %d"`, i, i)
+	}
+	return b.String()
+}
+
+// systemOneScoreLevels builds a synthetic score criteria array with n entries.
+func systemOneScoreLevels(n int) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"level %d"`, i)
+	}
+	b.WriteByte(']')
+	return b.String()
 }
 
 func TestSystemOneEncodeErrorShape(t *testing.T) {

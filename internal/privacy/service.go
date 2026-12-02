@@ -616,7 +616,7 @@ func (s *Service) PrepareProtocol(ctx context.Context, p Policy, meta RequestMet
 		}
 	}
 	out, err := engine.MaskProtocolJSON(
-		phase, p, Scope{SessionHMAC: meta.SessionHMAC, LinkID: meta.LinkID}, id, body, RequestPriority)
+		phase, p, Scope{SessionHMAC: meta.SessionHMAC, LinkID: meta.LinkID, VibeAttribution: meta.VibeAttribution}, id, body, RequestPriority)
 	if out == nil {
 		return fail(unavailableError())
 	}

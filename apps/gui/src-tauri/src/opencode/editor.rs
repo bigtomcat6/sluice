@@ -3078,9 +3078,9 @@ pub(super) fn check_capabilities(
 ) -> Result<(), Code> {
     let candidate = candidate_capabilities(provider, version)?;
     let live = live_capabilities(snapshot)?;
-    if candidate.len() != live.len() {
-        return Err(Code::ConfigInvalid);
-    }
+    // The snapshot also carries decision-only endpoints that are not
+    // conversation models. Only the candidate's visible IDs are compared; an
+    // extra snapshot endpoint is not a missing generated model.
     for (id, candidate) in &candidate {
         let live = live.get(id).ok_or(Code::ConfigInvalid)?;
         if candidate.tools != live.tools
@@ -3094,8 +3094,13 @@ pub(super) fn check_capabilities(
 }
 
 pub(super) fn check_limits(provider: &Value, snapshot: &Value) -> Result<(), Code> {
-    if route_limits(provider)? != endpoint_limits(snapshot)? {
-        return Err(Code::ConfigInvalid);
+    let candidate = route_limits(provider)?;
+    let live = endpoint_limits(snapshot)?;
+    for (id, candidate) in &candidate {
+        let live = live.get(id).ok_or(Code::ConfigInvalid)?;
+        if candidate != live {
+            return Err(Code::ConfigInvalid);
+        }
     }
     Ok(())
 }
@@ -3587,18 +3592,28 @@ fn stale() -> Code {
     Code::OpencodeConflict
 }
 
-async fn load_core_routes(store: &SettingsStore) -> Option<BTreeSet<String>> {
-    let paths = store.core_paths().ok()?;
-    let snapshot = services::json(&paths, "/api/v3/snapshot").await.ok()?;
-    let endpoints = snapshot.get("endpoints")?.as_array()?;
+pub(super) fn routes_from_fragment(fragment: &str) -> Option<BTreeSet<String>> {
+    let value: Value = serde_json::from_str(fragment).ok()?;
+    let provider = value.get("providers").or_else(|| value.get("provider"))?;
+    let models = provider.get(ROUTER_PROVIDER)?.get("models")?.as_object()?;
     let mut routes = BTreeSet::new();
-    for endpoint in endpoints {
-        let id = endpoint.get("id")?.as_str()?;
-        if !crate::control::slug(id) || !routes.insert(id.to_owned()) {
+    for id in models.keys() {
+        if !crate::control::slug(id) || !routes.insert(id.clone()) {
             return None;
         }
     }
     Some(routes)
+}
+
+async fn load_core_routes(
+    app: &tauri::AppHandle,
+    store: &SettingsStore,
+) -> Option<BTreeSet<String>> {
+    let fragment = app
+        .state::<Arc<CoreManager>>()
+        .integrate_reserved(store, Version::V2)
+        .ok()?;
+    routes_from_fragment(&fragment)
 }
 
 #[tauri::command]
@@ -3625,7 +3640,7 @@ pub async fn opencode_config_read(
         let id = plans.editor.next_id()?;
         read_selected_baseline(&store, &mut plans, target, id)?
     };
-    baseline.core_routes = load_core_routes(&store).await;
+    baseline.core_routes = load_core_routes(&app, &store).await;
     let undo_id = undo::reconcile(
         &store,
         &baseline.target.path,
@@ -3817,7 +3832,7 @@ pub async fn opencode_config_write(
     };
     let baseline = match baseline {
         Ok(mut baseline) => {
-            baseline.core_routes = load_core_routes(&store).await;
+            baseline.core_routes = load_core_routes(&app, &store).await;
             baseline
         }
         Err(_) => {
@@ -9417,5 +9432,63 @@ mod tests {
         assert!(record.get("router_model").is_none());
         assert_eq!(record["arming"]["router"], quota_proof().model);
         assert_eq!(fixture.baseline("3").value, baseline.value);
+    }
+
+    #[test]
+    fn core_routes_use_the_filtered_integrate_fragment_models() {
+        let v2 = json!({
+            "providers": {"sluice": {"models": {"build": {}, "chat": {}}}}
+        });
+        assert_eq!(
+            routes_from_fragment(&v2.to_string()).unwrap(),
+            BTreeSet::from(["build".into(), "chat".into()])
+        );
+        let v1 = json!({
+            "provider": {"sluice": {"models": {"build": {}}}}
+        });
+        assert_eq!(
+            routes_from_fragment(&v1.to_string()).unwrap(),
+            BTreeSet::from(["build".into()])
+        );
+        assert_eq!(
+            routes_from_fragment(r#"{"providers":{"sluice":{"models":{"bad route":{}}}}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn visible_snapshot_checks_ignore_extra_endpoints() {
+        let live = json!({
+            "endpoints": [
+                {
+                    "id": "build",
+                    "context_limit": 200000,
+                    "output_limit": 100000,
+                    "capabilities": {"tools": true, "images": true, "reasoning": true}
+                },
+                {
+                    "id": "decide",
+                    "context_limit": 1000,
+                    "output_limit": 100,
+                    "capabilities": {"tools": false, "images": false, "reasoning": false}
+                }
+            ]
+        });
+        assert_eq!(check_limits(&provider(), &live), Ok(()));
+        assert_eq!(check_capabilities(&provider(), Version::V2, &live), Ok(()));
+        let missing = json!({"endpoints": [{
+            "id": "other",
+            "context_limit": 200000,
+            "output_limit": 100000,
+            "capabilities": {"tools": true, "images": true, "reasoning": true}
+        }]});
+        assert_eq!(
+            check_limits(&provider(), &missing),
+            Err(Code::ConfigInvalid)
+        );
+        assert_eq!(
+            check_capabilities(&provider(), Version::V2, &missing),
+            Err(Code::ConfigInvalid)
+        );
     }
 }

@@ -270,8 +270,8 @@ the shared message representation, and has no stream variant.
 | Item | Current behavior |
 | --- | --- |
 | Local entry | `POST /v1/systemone` only; no alias, query, trailing slash, stream entry or wrong method |
-| Request | `{"model":"<route>","state":{...},"questions":{name:question}}`, strict JSON; `state` must be an object (empty allowed) and `questions` non-empty |
-| Question types | `choice` (object criteria with at least two members), `score` (array criteria), `noul`; optional string `instructions`; unknown types and fields rejected |
+| Request | `{"model":"<route>","state":...,"questions":{name:question}}`, strict JSON; `state` is a string, object or array (number, boolean and null rejected) and `questions` non-empty |
+| Question types | `choice` (object criteria with 1–255 members; values string/object/array/null), `score` (array criteria with 1–10 entries), `noul` (optional object criteria); optional `instructions` (string/object/array/null); unknown types and fields rejected |
 | Answer | native `{"answers":{name:answer},"model":?,...,"usage":?}` ordinary JSON; each answer needs at least one non-empty `choice`, numeric `score` or numeric `noul`; extra members and raw numbers are preserved |
 | Upstream | saved API base plus exactly `/systemone`, standard `Authorization: Bearer` with the provider key, `Content-Type`/`Accept: application/json` |
 | Attempts | route numeric `attempts` 1–4, or `-1` for every distinct frozen candidate; only a complete status-only HTTP rejection may fall back |
@@ -287,6 +287,8 @@ finish reason, answer, `type`, confidence or usage.
 The fixed profile rejects every stream field (`stream` present at all, including
 `false`/`null`), unknown request or question members and conversation parameters
 (`messages`, `max_tokens`, `thinking`, `stream_options`, …) before any send.
+`assets`, `box` questions, multipart content, compressed request bodies and
+`TypeSafe-Danger-Zone-*` headers are rejected as unsupported.
 Cross-family configurations are rejected at admission: if the frozen start point
 or any later deduplicated candidate for the frozen public model belongs to the
 other family, the whole request is 400 `unsupported_feature` with zero upstream
@@ -533,7 +535,9 @@ does not qualify this source, its state schema, or a newly built package.
   automatically; do not treat a copy or save as proof that OpenCode loaded it.
   V1 chats use `POST /v1/chat/completions`; the v2 Responses runtime uses
   `POST /v1/responses`. Both use `"model":"<link>"`; authenticated
-  `GET /v1/models` lists all links in configuration order.
+  `GET /v1/models` lists every conversation link in configuration order, and a
+  link whose statically reachable providers are all System One is omitted. The
+  same conversation set feeds the OpenCode fragment.
   Old `/<link>/v1/...` paths return 404 without reading the body. The old model
   `router` works only if a link is actually named `router`. Link names still match
   `^[a-z][a-z0-9_-]{0,31}$`, but `api`, `v1`, `healthz`, `control` are no longer reserved.

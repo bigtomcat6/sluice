@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"sluice/internal/app"
 	_ "modernc.org/sqlite"
+	"sluice/internal/app"
 
 	"sluice/internal/control"
 	"sluice/internal/credentials"
@@ -412,6 +412,33 @@ func TestSystemOneCoreNativeRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSystemOneCoreStringStateExactBytes relays the official string-state shape
+// through the real Core. The saved wire name equals the local route id and the
+// request members are already in assembly order, so exact equality also proves
+// state, instructions and criteria keep their original bytes.
+func TestSystemOneCoreStringStateExactBytes(t *testing.T) {
+	f := systemOneNewCore(t)
+	f.Configure(t, func(doc *credentials.RouterDocument) {
+		doc.Providers[0].Models = []credentials.RouterProviderModel{{Model: protocolPublicModel, Upstream: protocolRouteID}}
+	})
+	setSystemOneReply(t, f, http.StatusOK, systemOneAnswers(protocolRouteID, true))
+	request := []byte(`{"model":"` + protocolRouteID + `","questions":{` +
+		`"billing":{"type":"noul","instructions":"Is this message about billing?"}},` +
+		`"state":"I was charged twice for my subscription this month. Please refund the extra charge."}`)
+	status, _, raw := f.systemOneNativeSend(t, request)
+	requireClientSuccess(t, status, raw)
+	sends := f.Upstream.Sends()
+	if len(sends) != 1 {
+		t.Fatalf("upstream sends=%d want 1", len(sends))
+	}
+	if sends[0].URL != "/decision/systemone" {
+		t.Fatalf("upstream URL=%q want /decision/systemone", sends[0].URL)
+	}
+	if !bytes.Equal(sends[0].Body, request) {
+		t.Fatalf("upstream request bytes changed:\n got %s\nwant %s", sends[0].Body, request)
+	}
+}
+
 // TestSystemOneCoreCrossFamilyZeroSend fixes the two-way family boundary: every
 // conversation request against a decision target, every decision request against
 // a conversation target, stream probes, and mixed-family plans are rejected
@@ -496,6 +523,15 @@ func TestSystemOneCoreCrossFamilyZeroSend(t *testing.T) {
 			}, http.StatusUnauthorized},
 			{"query_key", http.MethodPost, systemOneNativeEntry + "?api_key=" + protocolProviderKey, nil, http.StatusBadRequest},
 			{"alias_entry", http.MethodPost, "/v1/system-one", nil, http.StatusNotFound},
+			{"danger_zone_header", http.MethodPost, systemOneNativeEntry, func(r *http.Request) {
+				r.Header.Set("TypeSafe-Danger-Zone-Images", "true")
+			}, http.StatusBadRequest},
+			{"compressed_body", http.MethodPost, systemOneNativeEntry, func(r *http.Request) {
+				r.Header.Set("Content-Encoding", "gzip")
+			}, http.StatusBadRequest},
+			{"multipart_body", http.MethodPost, systemOneNativeEntry, func(r *http.Request) {
+				r.Header.Set("Content-Type", "multipart/form-data; boundary=synthetic")
+			}, http.StatusUnsupportedMediaType},
 		} {
 			tc := tc
 			t.Run(tc.name, func(t *testing.T) {
