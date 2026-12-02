@@ -3,13 +3,14 @@ import {buildConfigPut,isProtocol,normalizeSystemOneProviderOutputs,resolveCapab
 export interface FieldSource {source:'provider'|'catalog'|'user';fetched_at:string;status:'fresh'|'stale'}
 export interface CatalogItemComparison {status:'different'|'same'|'unknown';official_provider:string|null;official_id:string|null;differing_fields:string[];reference_source:'models.dev'}
 export interface CatalogItemDetails {source:'provider';context_window:number|null;max_input_tokens:number|null;max_output_tokens:number|null;input_modalities:string[]|null;output_modalities:string[]|null;tools:boolean|null;vision:boolean|null;reasoning:boolean|null;comparison:CatalogItemComparison}
-export interface CatalogItem {upstream_id:string;suggested_id:string;importable:boolean;conflict:boolean;ambiguous:boolean;name:string|null;context_limit:number|null;output_limit:number|null;declared_capabilities:{tools:boolean|null;vision:boolean|null;reasoning:boolean|null};source_metadata:Record<string,FieldSource>;list_price:{currency:'USD';per_tokens:1000000;input:string|null;output:string|null;cache_read:string|null;cache_write:string|null}|null;details?:CatalogItemDetails}
+export type CatalogMatch = 'exact' | 'same_model' | null;
+export interface CatalogItem {upstream_id:string;suggested_id:string;importable:boolean;conflict:boolean;ambiguous:boolean;name:string|null;context_limit:number|null;output_limit:number|null;declared_capabilities:{tools:boolean|null;vision:boolean|null;reasoning:boolean|null};source_metadata:Record<string,FieldSource>;list_price:{currency:'USD';per_tokens:1000000;input:string|null;output:string|null;cache_read:string|null;cache_write:string|null}|null;details?:CatalogItemDetails;catalog_match?:CatalogMatch;output_defaulted?:boolean}
 export type CatalogListSource='provider'|'models.dev'|'opendesign-plugin';
 export type AcquiredLimitDetail='context_window'|'max_input_tokens'|'max_output_tokens';
 export interface AcquiredLimit {value:number|null;source:'provider'|'catalog'|null;detail:AcquiredLimitDetail|null;reason:'missing'|'zero'|null;stale:boolean}
 export interface AcquiredLimits {context:AcquiredLimit;input:AcquiredLimit;output:AcquiredLimit}
 export interface CatalogReferenceProvider {id:string;name:string}
-export interface CatalogPage {provider:string;config_revision:string;status:'not_loaded'|'loaded'|'expired'|'stale';updated_at:string|null;list_source:CatalogListSource|null;reference_provider:string|null;reference_updated_at:string|null;reference_version:string|null;reference_providers:CatalogReferenceProvider[];items:CatalogItem[];next_cursor:string|null;total:number;truncated:boolean}
+export interface CatalogPage {provider:string;config_revision:string;status:'not_loaded'|'loaded'|'expired'|'stale';updated_at:string|null;list_source:CatalogListSource|null;reference_provider:string|null;reference_updated_at:string|null;reference_version:string|null;reference_providers:CatalogReferenceProvider[];items:CatalogItem[];next_cursor:string|null;total:number;truncated:boolean;output_defaulted?:boolean}
 export interface ImportSelection {item:CatalogItem;id:string;context:number|null;output:number|null;input?:number|null;name?:string}
 const fail=():never=>{throw new Error('catalog_invalid')};
 const obj=(v:unknown):Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:fail();
@@ -43,6 +44,7 @@ function decodeDetails(v:unknown):CatalogItemDetails {
  if(d.source!=='provider')return fail();
  return {source:'provider',context_window:nonnegative(d.context_window),max_input_tokens:nonnegative(d.max_input_tokens),max_output_tokens:nonnegative(d.max_output_tokens),input_modalities:modalities(d.input_modalities),output_modalities:modalities(d.output_modalities),tools:bool(d.tools),vision:bool(d.vision),reasoning:bool(d.reasoning),comparison:decodeComparison(d.comparison)};
 }
+function optionalBool(v:unknown):boolean|undefined {return v===undefined||v===null?undefined:typeof v==='boolean'?v:fail()}
 function decodeCatalogItem(v:unknown):CatalogItem {
  const i=obj(v),c=obj(i.declared_capabilities),upstream=text(i.upstream_id,4096),id=text(i.suggested_id,64);
  if(!upstream||!validID(id)||typeof i.importable!=='boolean'||typeof i.conflict!=='boolean'||typeof i.ambiguous!=='boolean')return fail();
@@ -50,6 +52,13 @@ function decodeCatalogItem(v:unknown):CatalogItem {
  for(const [k,value]of Object.entries(obj(i.source_metadata))){if(!['upstream_id','name','context_limit','output_limit','tools','vision','reasoning','list_price','details'].includes(k))continue;const s=obj(value);if(!['provider','catalog','user'].includes(String(s.source))||!['fresh','stale'].includes(String(s.status)))return fail();sources[k]={source:s.source as FieldSource['source'],fetched_at:stamp(s.fetched_at)??fail(),status:s.status as FieldSource['status']}}
  let price:CatalogItem['list_price']=null;if(i.list_price!==null){const p=obj(i.list_price);if(p.currency!=='USD'||p.per_tokens!==1000000)return fail();const decimal=(v:unknown)=>{if(v===null)return null;const s=text(v,64);return /^(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(s)?s:fail()};price={currency:'USD',per_tokens:1000000,input:decimal(p.input),output:decimal(p.output),cache_read:decimal(p.cache_read),cache_write:decimal(p.cache_write)}}
  const decoded:CatalogItem={upstream_id:upstream,suggested_id:id,importable:i.importable,conflict:i.conflict,ambiguous:i.ambiguous,name:i.name===null?null:text(i.name),context_limit:positive(i.context_limit),output_limit:positive(i.output_limit),declared_capabilities:{tools:bool(c.tools),vision:bool(c.vision),reasoning:bool(c.reasoning)},source_metadata:sources,list_price:price};
+ // `catalog_match` is a top-level addition from the newer Core. An older Core
+ // omits it entirely, so absence stays distinguishable from an explicit null
+ // (the newer Core's "no match") and the caller falls back to source metadata.
+ if(i.catalog_match!==undefined)decoded.catalog_match=i.catalog_match===null?null:i.catalog_match==='exact'||i.catalog_match==='same_model'?i.catalog_match:fail();
+ // Task A marks a synthesized output with output_defaulted. It may appear on
+ // the item or once on the page; false/absent both mean a real catalog value.
+ const itemDefaulted=optionalBool(i.output_defaulted);if(itemDefaulted!==undefined)decoded.output_defaulted=itemDefaulted;
  if(i.details!==undefined)decoded.details=decodeDetails(i.details);
  return decoded;
 }
@@ -57,9 +66,10 @@ export function decodeCatalogPage(raw:unknown):CatalogPage {
  const r=obj(raw),provider=text(r.provider,64),revision=text(r.config_revision,64),status=text(r.status,32);
  if(!validID(provider)||!/^[a-f0-9]{64}$/.test(revision)||!['not_loaded','loaded','expired','stale'].includes(status)||!Array.isArray(r.items)||r.items.length>100||typeof r.total!=='number'||!Number.isSafeInteger(r.total)||r.total<0||r.total>2000||typeof r.truncated!=='boolean')return fail();
  const source=referenceSource(r.list_source),referenceProvider=referenceProviderID(r.reference_provider),referenceUpdatedAt=referenceStamp(r.reference_updated_at),refVersion=referenceVersion(r.reference_version),refProviders=referenceProviders(r.reference_providers),reference=source==='models.dev'||source==='opendesign-plugin';
- const items=r.items.map(decodeCatalogItem);
+ const pageDefaulted=optionalBool(r.output_defaulted);
+ const items=r.items.map(decodeCatalogItem).map(item=>pageDefaulted!==undefined&&item.output_defaulted===undefined?{...item,output_defaulted:pageDefaulted}:item);
  if(reference&&items.some(i=>i.details!==undefined||i.context_limit!==null||i.output_limit!==null||i.list_price!==null||i.declared_capabilities.tools!==null||i.declared_capabilities.vision!==null||i.declared_capabilities.reasoning!==null||i.source_metadata.upstream_id?.source!=='catalog'))return fail();
- return {provider,config_revision:revision,status:status as CatalogPage['status'],updated_at:stamp(r.updated_at),list_source:source,reference_provider:referenceProvider,reference_updated_at:referenceUpdatedAt,reference_version:refVersion,reference_providers:refProviders,items,next_cursor:r.next_cursor===null?null:text(r.next_cursor,2048),total:r.total,truncated:r.truncated};
+ return {provider,config_revision:revision,status:status as CatalogPage['status'],updated_at:stamp(r.updated_at),list_source:source,reference_provider:referenceProvider,reference_updated_at:referenceUpdatedAt,reference_version:refVersion,reference_providers:refProviders,items,next_cursor:r.next_cursor===null?null:text(r.next_cursor,2048),total:r.total,truncated:r.truncated,...(pageDefaulted!==undefined?{output_defaulted:pageDefaulted}:{})};
 }
 // errorFields reads the bounded machine code and sanitized server reason from
 // a failed response independently: an unusable code never hides a safe reason
@@ -114,14 +124,25 @@ function acquiredLimit(item:CatalogItem,field:'context'|'input'|'output',provide
 export function acquiredLimits(item:CatalogItem,providerStale=false):AcquiredLimits{return {context:acquiredLimit(item,'context',providerStale),input:acquiredLimit(item,'input',providerStale),output:acquiredLimit(item,'output',providerStale)}}
 // Canonical models.dev values for the same exact row, kept apart from the
 // provider declaration. They are an explicit third-party reference only and
-// never prefill a new entry.
+// never prefill a new entry. A Task-A synthesized default output is excluded:
+// its source is default and its value is min(DEFAULT_OUTPUT_LIMIT, context).
 function catalogLimit(item:CatalogItem,field:'context'|'input'|'output'):AcquiredLimit{
  if(field==='input')return {value:null,source:null,detail:null,reason:'missing',stale:false};
+ if(field==='output' && item.output_defaulted===true)return {value:null,source:null,detail:null,reason:'missing',stale:false};
  const [value,metadata]=(field==='context'?[item.context_limit,item.source_metadata.context_limit]:[item.output_limit,item.source_metadata.output_limit]);
  if(value!==null&&value>0)return {value,source:'catalog',detail:null,reason:null,stale:metadata?.status==='stale'};
  return {value:null,source:null,detail:null,reason:'missing',stale:false};
 }
 export function catalogLimits(item:CatalogItem):AcquiredLimits{return {context:catalogLimit(item,'context'),input:catalogLimit(item,'input'),output:catalogLimit(item,'output')}}
+// Default limits used when neither the provider nor models.dev supplies a
+// usable value. 128K context / 32K output are the user-chosen fallbacks; they
+// let a transit-only `/models` response be saved without manual entry.
+export const DEFAULT_CONTEXT_LIMIT = 128000;
+export const DEFAULT_OUTPUT_LIMIT = 32000;
+export type LimitSource = 'provider' | 'catalog' | 'default';
+export interface PrefilledLimit { value: number | null; source: LimitSource }
+export interface PrefilledLimits { context: PrefilledLimit; output: PrefilledLimit }
+
 // A fresh provider declaration for this exact row can prefill a new entry
 // without further confirmation. A catalog value is only a reference, an input
 // cap is not a total window, and stale or zero declarations stay a deliberate
@@ -129,13 +150,145 @@ export function catalogLimits(item:CatalogItem):AcquiredLimits{return {context:c
 export function prefilledLimit(limit:AcquiredLimit|undefined):number|null{
  return limit?.source==='provider'&&!limit.stale&&limit.value!==null&&(limit.detail==='context_window'||limit.detail==='max_output_tokens')?limit.value:null
 }
-// The retained first row of a duplicate upstream ID is not safe to apply
-// silently: Core cannot tell which declaration the provider meant. Everything
-// else may prefill only a fresh total window or output declaration.
+// The numeric prefill used by callers that do not need provenance. It includes
+// the task-B defaults, so every editable new row can be saved without manual
+// entry even when both sources are unavailable. resolveDefaultLimits caps only
+// a synthesized output at min(32000, effective context); an explicit pair is
+// left alone for the existing mismatch guidance.
 export function prefillLimits(item:CatalogItem,providerStale=false):{context:number|null;output:number|null}{
- if(item.conflict)return {context:null,output:null};
- const acquired=acquiredLimits(item,providerStale);
- return {context:prefilledLimit(acquired.context),output:prefilledLimit(acquired.output)};
+ const detailed=prefillLimitSources(item,providerStale);
+ const resolved=resolveDefaultLimits(detailed.context.value,detailed.output.value);
+ return {context:resolved.context,output:resolved.output};
+}
+
+// catalogEligibleForPrefill returns true when the catalog row represents a
+// real match (exact or same_model) rather than an unrelated reference. An old
+// Core that omits catalog_match falls back to that field's legacy
+// source-metadata check so existing behaviour is preserved until the new field
+// ships.
+function catalogEligibleForPrefill(item: CatalogItem, field: 'context' | 'output'): boolean {
+ if (item.catalog_match === 'exact' || item.catalog_match === 'same_model') return true;
+ if (item.catalog_match === null) return false;
+ return item.source_metadata[field === 'context' ? 'context_limit' : 'output_limit']?.source === 'catalog';
+}
+
+// prefillLimitSources extends prefillLimits with per-field provenance so the
+// UI can label each auto-filled value. Stale catalog values remain eligible
+// because the spec says "models.dev 的值过期也照样填". Provider-stale or zero
+// declarations are unusable for prefill and fall through to catalog or
+// defaults. Task-A `output_defaulted` suppresses a synthesized catalog output
+// so it is treated as a default (min(DEFAULT_OUTPUT_LIMIT, chosen context)).
+export function prefillLimitSources(item: CatalogItem, providerStale = false): PrefilledLimits {
+ if (item.conflict) {
+   return {
+     context: { value: null, source: 'default' },
+     output: { value: null, source: 'default' },
+   };
+ }
+ const acquired = acquiredLimits(item, providerStale);
+ const ctx = prefilledLimit(acquired.context);
+ const out = prefilledLimit(acquired.output);
+ // An explicit provider zero or stale declaration is intentionally ignored:
+ // downstream UI keeps asking the user to review it instead of hiding it
+ // behind defaults, while catalog/default fills remain possible per field.
+ const defaultedOutput = item.output_defaulted === true;
+ const catalogOk = catalogEligibleForPrefill(item, 'context');
+ const catalogOutOk = catalogEligibleForPrefill(item, 'output');
+ const ctxValue = ctx ?? (catalogOk ? item.context_limit : null);
+ const outValue = out ?? (catalogOutOk && !defaultedOutput ? item.output_limit : null);
+ const ctxSource: LimitSource = ctx !== null ? 'provider' : catalogOk && item.context_limit !== null ? 'catalog' : 'default';
+ const outSource: LimitSource = out !== null ? 'provider' : catalogOutOk && !defaultedOutput && item.output_limit !== null ? 'catalog' : 'default';
+ return {
+   context: ctxValue !== null && ctxValue > 0 ? { value: ctxValue, source: ctxSource } : { value: null, source: 'default' },
+   output: outValue !== null && outValue > 0 ? { value: outValue, source: outSource } : { value: null, source: 'default' },
+ };
+}
+
+export function resolveDefaultLimits(context: number | null, output: number | null): { context: number | null; output: number | null; outputDefaulted: boolean } {
+ const safeCtx = context !== null && Number.isSafeInteger(context) && context > 0 ? context : DEFAULT_CONTEXT_LIMIT;
+ const safeOut = output !== null && Number.isSafeInteger(output) && output > 0 ? output : null;
+ if (safeOut !== null) {
+   // A provided output is not silently clamped: an explicit provider/catalog
+   // pair that exceeds its context stays visible so the existing UI can explain
+   // the mismatch. Core clamps catalogue lookup results before they reach here.
+   return { context: safeCtx, output: safeOut, outputDefaulted: false };
+ }
+ const synthesized = safeCtx !== null ? Math.min(DEFAULT_OUTPUT_LIMIT, safeCtx) : null;
+ return { context: safeCtx, output: synthesized, outputDefaulted: true };
+}
+
+// parseLimitInput accepts plain integers or k/m suffixes (decimal multiples,
+// case-insensitive). Returns null for blank, invalid, zero, negative or
+// non-safe-integer inputs so callers can distinguish "cleared" from "bad".
+export function parseLimitInput(raw: string): number | null {
+ const trimmed = raw.trim();
+ if (!trimmed) return null;
+ const match = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(trimmed);
+ if (!match) return null;
+ const num = Number(match[1]);
+ if (!Number.isFinite(num) || num <= 0) return null;
+ const suffix = match[2];
+ let multiplier = 1;
+ if (suffix) {
+   const s = suffix.toLowerCase();
+   multiplier = s === 'k' ? 1000 : 1000000;
+ }
+ const result = num * multiplier;
+ if (!Number.isSafeInteger(result)) return null;
+ // Reject fractional token counts: "1.5k" → 1500 is fine, but "1.5" alone is not.
+ if (!suffix && !Number.isInteger(num)) return null;
+ return result;
+}
+
+// POST /api/v3/models/describe contract. Task A owns the server side; this
+// client only validates the wire shape and exposes typed results to the GUI.
+export interface DescribeRequest { base_url?: string; ids: string[] }
+export interface DescribeItem { id: string; context_limit: number | null; output_limit: number | null; match: CatalogMatch; outputDefaulted?: boolean }
+export interface DescribeResponse { items: DescribeItem[]; outputDefaulted?: boolean }
+
+function decodeDescribeItem(v: unknown): DescribeItem {
+ const o = obj(v);
+ const id = text(o.id, 4096);
+ if (!id) return fail();
+ if (!/^[\x20-\x7e]+$/.test(id)) return fail();
+ const ctx = positive(o.context_limit);
+ const out = positive(o.output_limit);
+ const m = o.match;
+ const match: CatalogMatch = m === null ? null : m === 'exact' || m === 'same_model' ? m : fail();
+ const defaulted = optionalBool(o.output_defaulted);
+ // Only the declared keys are allowed; extra fields mean a newer Core changed
+ // the contract and this client must be updated explicitly.
+ const keys = Object.keys(o);
+ if (keys.some(k => !['id', 'context_limit', 'output_limit', 'match', 'output_defaulted'].includes(k))) return fail();
+ return { id, context_limit: ctx, output_limit: out, match, ...(defaulted !== undefined ? { outputDefaulted: defaulted } : {}) };
+}
+
+export function decodeDescribeResponse(raw: unknown): DescribeResponse {
+ const r = obj(raw);
+ if (!Array.isArray(r.items) || r.items.length > 200) return fail();
+ const items = r.items.map(decodeDescribeItem);
+ const od = r.output_defaulted;
+ const outputDefaulted = od === undefined ? undefined : typeof od === 'boolean' ? od : fail();
+ const keys = Object.keys(r);
+ if (keys.some(k => !['items', 'output_defaulted'].includes(k))) return fail();
+ return { items, ...(outputDefaulted !== undefined ? { outputDefaulted } : {}) };
+}
+
+function validateDescribeRequest(req: DescribeRequest): void {
+ if (!Array.isArray(req.ids) || req.ids.length < 1 || req.ids.length > 200) throw new Error('invalid_request');
+ for (const id of req.ids) {
+   if (typeof id !== 'string' || id.length < 1 || id.length > 4096) throw new Error('invalid_request');
+   if (!/^[\x20-\x7e]+$/.test(id)) throw new Error('invalid_request');
+ }
+ if (req.base_url !== undefined) {
+   if (typeof req.base_url !== 'string' || !validBaseURL(req.base_url)) throw new Error('invalid_request');
+ }
+}
+
+export async function describeModels(o: FetchSnapshotOptions, req: DescribeRequest): Promise<DescribeResponse> {
+ validateDescribeRequest(req);
+ const body = JSON.stringify(req);
+ return decodeDescribeResponse(await request(o, '/api/v3/models/describe', 'POST', 256 * 1024, body));
 }
 export function importDocument(base:ConfigDocument,provider:string,selection:ImportSelection[]):ConfigDocument {
  if(!selection.length||selection.length>2000)return fail();const draft=JSON.parse(JSON.stringify(base)) as ConfigDocument,p=draft.providers.find(p=>p.id===provider);if(!p)return fail();const seen=new Set<string>();
@@ -177,7 +330,7 @@ export function availableImportID(base:ConfigDocument,provider:string,item:Catal
 // CatalogItem shape as a saved page, capped at 1000 items and 4 MiB. This
 // client never logs, stores or retries the key.
 export interface PreviewInput { protocol:Protocol; preset:string|null; base_url?:string; credential:Credential }
-export interface PreviewPage { status:'loaded'; items:CatalogItem[]; total:number; truncated:boolean }
+export interface PreviewPage { status:'loaded'; items:CatalogItem[]; total:number; truncated:boolean; output_defaulted?:boolean }
 function previewBody(input:PreviewInput):string {
  if(!isProtocol(input.protocol))throw new Error('invalid_request');
  if(input.protocol==='system-one')throw new HttpError(400,'unsupported_protocol','unsupported_protocol');
@@ -197,7 +350,9 @@ function textOKPreview(value:string,max:number):boolean{return typeof value==='s
 export function decodePreviewPage(raw:unknown):PreviewPage {
  const r=obj(raw),status=text(r.status,16);
  if(status!=='loaded'||!Array.isArray(r.items)||r.items.length>1000||typeof r.total!=='number'||!Number.isSafeInteger(r.total)||r.total<0||typeof r.truncated!=='boolean')return fail();
- return {status:'loaded',items:r.items.map(decodeCatalogItem),total:r.total,truncated:r.truncated};
+ const pageDefaulted=optionalBool(r.output_defaulted);
+ const items=r.items.map(decodeCatalogItem).map(item=>pageDefaulted!==undefined&&item.output_defaulted===undefined?{...item,output_defaulted:pageDefaulted}:item);
+ return {status:'loaded',items,total:r.total,truncated:r.truncated,...(pageDefaulted!==undefined?{output_defaulted:pageDefaulted}:{})};
 }
 export async function previewModels(o:FetchSnapshotOptions,input:PreviewInput):Promise<PreviewPage>{
  return decodePreviewPage(await request(o,'/api/v3/models/preview','POST',4*1024*1024,previewBody(input)));
