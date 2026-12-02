@@ -69,6 +69,39 @@ func TestProtocolDataCredentialCarriers(t *testing.T) {
 	}
 }
 
+// TestProtocolRequestHeadersSystemOneCapabilities keeps the decision profile
+// explicit about the two wire capabilities it cannot represent: danger-zone
+// headers and compressed bodies. Identity encoding is not compression and is
+// left to the JSON boundary like any other body.
+func TestProtocolRequestHeadersSystemOneCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers map[string][]string
+		status  int
+		code    string
+	}{
+		{"plain", nil, 0, ""},
+		{"unrelated header", map[string][]string{"X-Trace": {"synthetic"}}, 0, ""},
+		{"danger images", map[string][]string{"TypeSafe-Danger-Zone-Images": {"true"}}, http.StatusBadRequest, "unsupported_feature"},
+		{"danger long context lower", map[string][]string{"typesafe-danger-zone-long-context": {"true"}}, http.StatusBadRequest, "unsupported_feature"},
+		{"danger zone other value", map[string][]string{"TYPESAFE-DANGER-ZONE-IMAGES": {"false"}}, http.StatusBadRequest, "unsupported_feature"},
+		{"content encoding gzip", map[string][]string{"Content-Encoding": {"gzip"}}, http.StatusBadRequest, "unsupported_feature"},
+		{"content encoding br", map[string][]string{"content-encoding": {"Br"}}, http.StatusBadRequest, "unsupported_feature"},
+		{"content encoding identity", map[string][]string{"Content-Encoding": {"identity"}}, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			for name, values := range tc.headers {
+				header[name] = append([]string(nil), values...)
+			}
+			status, code, _ := protocolRequestHeaders(&http.Request{Header: header}, protocol.SystemOne)
+			if status != tc.status || code != tc.code {
+				t.Fatalf("status=%d code=%q want status=%d code=%q", status, code, tc.status, tc.code)
+			}
+		})
+	}
+}
+
 // TestDataTokenAbsentClassification pins the message-only distinction between
 // "nothing was sent" and "something wrong was sent". It does not change
 // dataCredential acceptance: every case below is rejected either way.
