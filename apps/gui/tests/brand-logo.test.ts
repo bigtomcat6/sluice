@@ -9,6 +9,7 @@ import openaiSource from "../src/assets/brands/openai.svg?url&no-inline";
 import deepseekSource from "../src/assets/brands/deepseek.svg?url&no-inline";
 import ratecloudSource from "../src/assets/brands/ratecloud.png?url&no-inline";
 import openscaleSource from "../src/assets/brands/openscale.svg?url&no-inline";
+import openkodoSource from "../src/assets/brands/openkodo.svg?url&no-inline";
 import zroSource from "../src/assets/brands/zro.svg?url&no-inline";
 
 const wrappers: ReturnType<typeof mount>[] = [];
@@ -47,7 +48,7 @@ it.each([
   ["opencode-go", "opencode"], ["commandcode", "commandcode"], ["deepseek", "deepseek"],
   ["openrouter", "openrouter"], ["opendesign", "opendesign"],
   ["bigmodel", "zhipu"], ["zai", "zai"], ["amd-radeon-cloud", "amdradeoncloud"],
-  ["zro", "zro"], ["ratecloud", "ratecloud"], ["openscale", "openscale"],
+  ["zro", "zro"], ["ratecloud", "ratecloud"], ["openscale", "openscale"], ["openkodo", "openkodo"],
 ])("uses the %s preset before the hostname", (preset, brand) => {
   expect(logo({ type: "service", id: "account-2", preset, baseUrl: "https://api.deepseek.com/v1" }).attributes("data-brand")).toBe(brand);
 });
@@ -63,12 +64,19 @@ it("bundles the Rate Cloud raster mark and the OpenScale favicon locally without
   }
 });
 
+it("bundles the OpenKodo favicon locally in its original colors", () => {
+  const openkodo = logo({ type: "service", id: "account", preset: "openkodo" });
+  expect(openkodo.get("img").attributes("src")).toBe(openkodoSource);
+  expect(openkodo.get("img").attributes("src")).toMatch(/^\/(?!\/)/);
+  expect(openkodo.classes()).not.toContain("brand-logo--monochrome");
+});
+
 it.each([
   ["opencode.ai", "opencode"], ["api.commandcode.ai", "commandcode"], ["api.deepseek.com", "deepseek"],
   ["openrouter.ai", "openrouter"], ["amr-link.open-design.ai", "opendesign"],
   ["open.bigmodel.cn", "zhipu"], ["api.z.ai", "zai"], ["developer.amd.com.cn", "amdradeoncloud"],
   ["zro.moonmath.ai", "zro"], ["api.mistral.ai", "mistral"], ["api.cline.bot", "cline"],
-  ["llm.rate-cloud.com", "ratecloud"], ["api.openscale.so", "openscale"],
+  ["llm.rate-cloud.com", "ratecloud"], ["api.openscale.so", "openscale"], ["api.openkodo.dev", "openkodo"],
 ])("recognizes the exact %s hostname when the preset is absent", (host, brand) => {
   expect(logo({ type: "service", id: "custom", preset: null, baseUrl: `https://${host.toUpperCase()}:443/v1` }).attributes("data-brand")).toBe(brand);
   expect(logo({ type: "service", id: "custom", baseUrl: `https://${host}/v1` }).attributes("data-brand")).toBe(brand);
@@ -89,6 +97,7 @@ it.each([
   "https://zro.moonmath.ai.evil.test/v1", "https://proxy.zro.moonmath.ai/v1",
   "https://llm.rate-cloud.com.evil.test/v1", "https://proxy.llm.rate-cloud.com/v1",
   "https://api.openscale.so.evil.test/v1", "https://proxy.api.openscale.so/v1",
+  "https://api.openkodo.dev.evil.test/v1", "https://proxy.api.openkodo.dev/v1",
   "api.deepseek.com/v1", "not a URL", "https://api.deepseek.com./v1",
 ])("does not recognize a spoofed or nonexact hostname: %s", baseUrl => {
   const wrapper = logo({ type: "service", id: "custom", baseUrl });
