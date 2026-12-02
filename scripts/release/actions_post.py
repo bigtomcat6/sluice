@@ -30,7 +30,7 @@ from .contract import ReleaseError,parse_candidate_tag
 from .dmg import mounted_readonly,release_dmg
 from .github import GitHubClient,REQUIRED_CHECKS,EXTERNAL_REGRESSION,asset_fingerprint
 from .http import CurlTransport
-from .signing import SigningConfig,command as signing_command,verify_signature
+from .signing import SigningConfig,command_operation,run_operation as signing_operation,verify_signature
 from .smoke import smoke_app
 from . import updater_artifacts
 
@@ -430,14 +430,15 @@ def package(env:Mapping[str,str],deps:ActionsDeps)->dict:
     if updater_requested:
         if not env.get('RELEASE_TOOLS_DIR'):
             env['RELEASE_TOOLS_DIR']=str(_runner_temp(env)/TOOLS_DIRECTORY)
-        updater_artifacts.require_ready(env)
+        with command_operation('updater_preflight_failed'):updater_artifacts.require_ready(env)
     check_budget()
     if deps.prepare_signing is not None:deps.prepare_signing()
     check_budget()
     updater_hook=None
     if updater_requested:
         def updater_hook(app,identity_,out,*,same_as):
-            return updater_artifacts.make_updater_artifacts(app,identity_,out,env=env,same_as=same_as)
+            with command_operation('updater_packaging_failed'):
+                return updater_artifacts.make_updater_artifacts(app,identity_,out,env=env,same_as=same_as)
     report=release_dmg(archive,identity,deps.signing,package_root,deadline,
                        updater=updater_hook,smoke=False,work_parent=deps.work)
     if deps.teardown_credentials is not None:deps.teardown_credentials()
@@ -496,8 +497,8 @@ def smoke(env:Mapping[str,str],*,clock:Callable=time.monotonic)->dict:
             mounted=mount/'Sluice.app'
             inspect_app(mounted,identity,require_guard=True)
             verify_signature(mounted,config,app=True)
-            signing_command(['xcrun','stapler','validate',mounted])
-            signing_command(['/usr/sbin/spctl','--assess','--type','execute',mounted])
+            signing_operation('notary_app_validate_failed',['xcrun','stapler','validate',mounted])
+            signing_operation('app_gatekeeper_failed',['/usr/sbin/spctl','--assess','--type','execute',mounted])
             checks=smoke_app(mounted,identity,root/'smoke',host_container=True)
         if not all(checks.get(name) is True for name in SMOKE_CHECKS):
             raise ReleaseError('smoke_checks_incomplete')
@@ -684,7 +685,7 @@ def _print(result):
     print(json.dumps(result,separators=(',',':')),flush=True)
 
 
-def main(argv=None):
+def _main(argv=None):
     argv=sys.argv[1:] if argv is None else argv
     mode=argv[0] if argv else 'package'
     if mode not in ('receipt','package','smoke','upload'):
@@ -724,8 +725,8 @@ def main(argv=None):
 def _cancel(*_):raise ReleaseError('cancelled')
 
 
-if __name__=='__main__':
-    try:main()
+def main(argv=None):
+    try:_main(argv)
     except ReleaseError as error:
         print(json.dumps({'status':'failed','code':error.code}));raise SystemExit(1)
     except KeyboardInterrupt:
@@ -733,3 +734,6 @@ if __name__=='__main__':
     except BaseException:
         # Never emit an uncaught traceback that could include paths or secrets.
         print(json.dumps({'status':'failed','code':'internal_error'}));raise SystemExit(1)
+
+
+if __name__=='__main__':main()
