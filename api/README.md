@@ -66,6 +66,11 @@ attempt memory, never control output or durable metadata.
   renumbered. Router JSON v6/v7, server TOML schema 4, control API v3 and the
   current SQLite schema 015 are separate version namespaces; this protocol
   configuration feature adds no SQLite migration of its own.
+- `system_one_upstream_format` is optional in a saved System One provider and
+  in control config GET/PUT. The only value is `cloudflare-workers-ai`, which
+  opts the provider into Cloudflare's `/ai/run` request and response envelope.
+  Omission on PUT selects the ordinary `/systemone` upstream format. The field
+  is not valid for other protocols and requires no version or migration change.
 - Startup upgrades `router.json` from v1–4 through v5 to v6 and from v5 to v6;
   a version 5 document only gains explicit Chat protocols and the version 6
   stamp, and the version upgrade leaves a valid v6 or v7 document untouched.
