@@ -53,14 +53,17 @@ def mounted_readonly(image:Path,parent:Path):
             print(json.dumps({'status':'failed','cleanup_code':cleanup.code if isinstance(cleanup,ReleaseError) else 'cancelled'}),file=sys.stderr,flush=True)
 
 
-def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,deadline:float,*,prepare=None,updater=None)->dict:
+def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,deadline:float,*,prepare=None,updater=None,smoke=True,work_parent=None)->dict:
     """Sign and staple once; both the DMG and updater archive use that App.
 
     prepare(app) runs before the outer signature for release-time metadata that
     must itself be signed. updater(app, identity, out, *, same_as) runs only
     after every DMG gate while the image is still mounted; same_as is the App
     read back from that DMG, so the updater archive can prove it ships the same
-    bytes. Its description enters the report only after cleanup succeeds.
+    bytes. Its description enters the report only after cleanup succeeds. With
+    smoke=False the report omits candidate execution checks; a separate
+    credential-free step must mount and smoke the final image. work_parent keeps
+    transient keychains and mounts under the caller's private cleanup root.
     """
     report=inspect_archive(archive,identity,require_guard=True)
     out.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -68,7 +71,7 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
     package_report=out/'package-report.json'
     if image.exists() or package_report.exists():raise ReleaseError('release_output_exists')
     complete=False
-    work=Path(tempfile.mkdtemp(prefix='release-package-',dir=out))
+    work=Path(tempfile.mkdtemp(prefix='release-package-',dir=work_parent or out))
     failure=None
     try:
         app=work/'Sluice.app'
@@ -93,8 +96,10 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
                 signing.verify_signature(mounted_app,config,app=True)
                 signing.command(['xcrun','stapler','validate',mounted_app],timeout=signing._remaining(deadline))
                 signing.command(['/usr/sbin/spctl','--assess','--type','execute',mounted_app],timeout=signing._remaining(deadline))
-                smoke=smoke_app(mounted_app,identity,work/'smoke',host_container=True)
-                if not all(smoke.get(k) is True for k in ['core_prepared','health','snapshot','normal_exit']):raise ReleaseError('smoke_checks_incomplete')
+                smoke_checks={}
+                if smoke:
+                    smoke_checks=smoke_app(mounted_app,identity,work/'smoke',host_container=True)
+                    if not all(smoke_checks.get(k) is True for k in ['core_prepared','health','snapshot','normal_exit']):raise ReleaseError('smoke_checks_incomplete')
                 if updater is not None:
                     artifacts=updater(app,identity,out,same_as=mounted_app)
                     signing._remaining(deadline)
@@ -102,7 +107,7 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
             result={'schema_version':1,'version':identity.version,'marketing_version':identity.marketing_version,'commit':identity.commit,
                     'dmg_path':str(image),'dmg_filename':image.name,'dmg_sha256':sha256(image),'team_id':signed['team_id'],
                     'app_notarization_id':app_notary['submission_id'],'dmg_notarization_id':dmg_notary['submission_id'],
-                    'checks':{'developer_id':True,'app_notarization':True,'dmg_notarization':True,'gatekeeper':True,'readonly_mount':True,'mount_detached':True,**smoke}}
+                    'checks':{'developer_id':True,'app_notarization':True,'dmg_notarization':True,'gatekeeper':True,'readonly_mount':True,'mount_detached':True,**smoke_checks}}
             if artifacts is not None:result['updater']=artifacts
             complete=True
         except BaseException as error:

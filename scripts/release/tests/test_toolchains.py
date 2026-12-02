@@ -74,7 +74,20 @@ class ToolchainTests(unittest.TestCase):
             with self.assertRaisesRegex(ReleaseError,'build_source_mismatch'):
                 build_app(Path(tmp),parse_identity('0.1.0','b'*40),Path(tmp)/'out','1')
 
-    def test_tauri_cli_normalizes_ci_without_changing_cloud_context(self):
+    def test_hosted_build_refuses_dirty_tracked_source_before_downloading_tools(self):
+        import os
+        from unittest.mock import patch
+        from scripts.release.build_macos import build_app
+        from scripts.release.contract import parse_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            parent={'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','SLUICE_CANDIDATE_SHA':'a'*40}
+            with patch.dict(os.environ,parent,clear=True), \
+                 patch('scripts.release.build_macos.subprocess.check_output',side_effect=['a'*40,' M tracked\n']), \
+                 patch('scripts.release.build_macos.ensure_toolchains',side_effect=AssertionError('tools contacted')):
+                with self.assertRaisesRegex(ReleaseError,'dirty'):
+                    build_app(Path(tmp),parse_identity('0.1.0','a'*40),Path(tmp)/'out','1')
+
+    def test_tauri_cli_normalizes_ci_without_changing_hosted_context(self):
         import os
         from unittest.mock import patch
         from scripts.release.build_macos import build_app
@@ -86,21 +99,21 @@ class ToolchainTests(unittest.TestCase):
             def execute(args,**kwargs):
                 seen.append((args,dict(kwargs['env'])))
                 if args[1:4]==['run','tauri','build']:raise ReachedTauri()
-            parent={'CI':'TRUE','CI_XCODE_CLOUD':'TRUE','CI_COMMIT':'a'*40,'PATH':'/usr/bin:/bin',
+            parent={'CI':'TRUE','GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','SLUICE_CANDIDATE_SHA':'a'*40,'PATH':'/usr/bin:/bin',
                     'APPLE_SIGNING_IDENTITY':'A'*40,'APPLE_CERTIFICATE_PASSWORD':'private-password',
                     'APPLE_CERTIFICATE_P12_BASE64':'private-container','ASC_PRIVATE_KEY_P8':'private-pem',
-                    'RELEASE_UPLOAD_TOKEN':'private-upload'}
-            with patch.dict(os.environ,parent,clear=True),patch('scripts.release.build_macos.subprocess.check_output',side_effect=['a'*40,'','27.0']),patch('scripts.release.build_macos.ensure_toolchains',return_value=tools),patch('scripts.release.build_macos.verify_release',side_effect=AssertionError('Cloud ran regression tests')),patch('scripts.release.build_macos.subprocess.run',side_effect=execute):
+                    'GITHUB_TOKEN':'private-upload'}
+            with patch.dict(os.environ,parent,clear=True),patch('scripts.release.build_macos.subprocess.check_output',side_effect=['a'*40,'','27.0']),patch('scripts.release.build_macos.ensure_toolchains',return_value=tools),patch('scripts.release.build_macos.verify_release',side_effect=AssertionError('hosted build ran regression tests')),patch('scripts.release.build_macos.subprocess.run',side_effect=execute):
                 with self.assertRaises(ReachedTauri):
                     build_app(root,parse_identity('0.1.0','a'*40),root/'out','1')
                 self.assertEqual(os.environ['CI'],'TRUE')
-                self.assertEqual(os.environ['CI_XCODE_CLOUD'],'TRUE')
+                self.assertEqual(os.environ['GITHUB_ACTIONS'],'true')
                 self.assertEqual(os.environ['APPLE_SIGNING_IDENTITY'],'A'*40)
-                self.assertEqual(os.environ['RELEASE_UPLOAD_TOKEN'],'private-upload')
+                self.assertEqual(os.environ['GITHUB_TOKEN'],'private-upload')
             tauri=next(env for args,env in seen if args[1:4]==['run','tauri','build'])
             self.assertEqual(tauri['CI'],'true')
-            self.assertEqual(tauri['CI_XCODE_CLOUD'],'TRUE')
-            for name in ['APPLE_SIGNING_IDENTITY','APPLE_CERTIFICATE_PASSWORD','APPLE_CERTIFICATE_P12_BASE64','ASC_PRIVATE_KEY_P8','RELEASE_UPLOAD_TOKEN']:
+            self.assertEqual(tauri['GITHUB_ACTIONS'],'true')
+            for name in ['APPLE_SIGNING_IDENTITY','APPLE_CERTIFICATE_PASSWORD','APPLE_CERTIFICATE_P12_BASE64','ASC_PRIVATE_KEY_P8','GITHUB_TOKEN']:
                 self.assertNotIn(name,tauri)
             self.assertTrue(all(env['CI']=='TRUE' for args,env in seen if args[1:4]!=['run','tauri','build']))
 
@@ -129,7 +142,7 @@ class ToolchainTests(unittest.TestCase):
                 elif args[0]==str(tools['go']) and args[1]=='build':
                     raise ReachedCoreBuild()
                 return subprocess.CompletedProcess(args,0)
-            parent={'CI':'TRUE','CI_XCODE_CLOUD':'TRUE','CI_COMMIT':'a'*40,'PATH':'/usr/bin:/bin',
+            parent={'CI':'TRUE','GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','SLUICE_CANDIDATE_SHA':'a'*40,'PATH':'/usr/bin:/bin',
                     'HTTPS_PROXY':'http://proxy.invalid:8080',**secrets}
             with patch.dict(os.environ,parent,clear=True), \
                  patch('scripts.release.build_macos.subprocess.check_output',side_effect=check_output), \
@@ -149,7 +162,7 @@ class ToolchainTests(unittest.TestCase):
             for env in contexts:
                 for key in secrets:self.assertNotIn(key,env)
                 self.assertEqual(env['HTTPS_PROXY'],parent['HTTPS_PROXY'])
-                self.assertEqual(env['CI_XCODE_CLOUD'],'TRUE')
+                self.assertEqual(env['GITHUB_ACTIONS'],'true')
             self.assertEqual(sum('install' in args for args in commands),2)
             self.assertTrue(any(args[0]==str(tools['go']) and 'build' in args for args in commands))
             self.assertTrue(any(args[1:4]==['run','tauri','build'] for args in commands))
@@ -426,8 +439,8 @@ class ToolchainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);tools={k:root/k for k in ['go','rust','cargo','bun_root','bun_gui']};seen=[]
             env={'ASC_PRIVATE_KEY_P8':'private-pem','APPLE_CERTIFICATE_P12_BASE64':'container',
-                 'APPLE_CERTIFICATE_PASSWORD':'password','RELEASE_UPLOAD_TOKEN':'upload',
-                 'GITHUB_TOKEN':'github','HTTPS_PROXY':'http://proxy.example:8080','PATH':'/usr/bin:/bin'}
+                 'APPLE_CERTIFICATE_PASSWORD':'password','GITHUB_TOKEN':'github',
+                 'HTTPS_PROXY':'http://proxy.example:8080','PATH':'/usr/bin:/bin'}
             def execute(args,**kwargs):
                 kwargs['stdout'].write('fixture gate output\n')
                 seen.append(kwargs['env']);return subprocess.CompletedProcess(args,0)
@@ -468,7 +481,7 @@ class ToolchainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);tools={k:root/k for k in ['go','rust','cargo','bun_root','bun_gui']}
             token='github_pat_'+'S'*80
-            env={'RELEASE_UPLOAD_TOKEN':token,'APPLE_CERTIFICATE_PASSWORD':'private-password-value',
+            env={'GITHUB_TOKEN':token,'APPLE_CERTIFICATE_PASSWORD':'private-password-value',
                  'ASC_PRIVATE_KEY_P8':'-----BEGIN PRIVATE KEY-----\nprivate-pem-line\n-----END PRIVATE KEY-----'}
             def execute(args,**kwargs):
                 kwargs['stdout'].write('unstructured private diagnostic sentinel\n')

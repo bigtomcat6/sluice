@@ -232,7 +232,7 @@ GATE_HEARTBEAT_SECONDS = 60
 
 
 def _gate_heartbeat(name,done):
-    # Cloud stops an archive after 30 minutes without console activity.
+    # Keep long regression logs active within a hosted job timeout.
     while not done.wait(GATE_HEARTBEAT_SECONDS):
         print('release_gate '+name+' RUNNING',flush=True)
 
@@ -268,10 +268,11 @@ def _run_logged(args, *, cwd=None, env=None, stdout=None, stderr=subprocess.STDO
     return subprocess.CompletedProcess(args,code)
 
 
-# Updater signing inputs belong only to the post-build updater signer. A
-# dependency install, compilation or toolchain probe must never inherit them.
+# Updater signing inputs and the explicit updater request belong only to the
+# post-build updater signer. A dependency install, compilation or toolchain
+# probe must never inherit them.
 UPDATER_SIGNING_INPUTS = ('TAURI_SIGNING_PRIVATE_KEY','TAURI_SIGNING_PRIVATE_KEY_PATH',
-                          'TAURI_SIGNING_PRIVATE_KEY_PASSWORD')
+                          'TAURI_SIGNING_PRIVATE_KEY_PASSWORD','MODELROUTER_RELEASE_UPDATER')
 
 
 def _without_updater_secrets(env):
@@ -415,10 +416,15 @@ def build_app(repo: Path, identity, output: Path, build_number: str) -> Path:
     pre_sign_env = _without_updater_secrets(os.environ)
     head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=repo,text=True,env=pre_sign_env).strip()
     if head!=identity.commit:raise ReleaseError('build_source_mismatch')
-    cloud=pre_sign_env.get('CI_XCODE_CLOUD')=='TRUE'
-    if cloud and subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=repo,text=True,env=pre_sign_env).strip():
+    hosted=(pre_sign_env.get('GITHUB_ACTIONS')=='true'
+            and pre_sign_env.get('RUNNER_ENVIRONMENT')=='github-hosted')
+    if hosted and subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=repo,text=True,env=pre_sign_env).strip():
         raise ReleaseError('build_checkout_dirty')
-    if cloud and pre_sign_env.get('CI_COMMIT')!=identity.commit:raise ReleaseError('build_source_mismatch')
+    if hosted:
+        # The dispatch helper may differ from an older candidate commit; the
+        # workflow must pin the exact candidate it asked this archive to build.
+        pinned=pre_sign_env.get('SLUICE_CANDIDATE_SHA') or pre_sign_env.get('RELEASE_COMMIT')
+        if pinned!=identity.commit:raise ReleaseError('build_source_mismatch')
     output.mkdir(parents=True,exist_ok=True)
     validate_sdk_version(subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-version'],text=True,env=pre_sign_env).strip())
     tools = ensure_toolchains(Path(__file__).with_name('toolchains.json'), Path(pre_sign_env.get('RELEASE_TOOLS_DIR',str(output/'tools'))),env=pre_sign_env)
@@ -432,8 +438,8 @@ def build_app(repo: Path, identity, output: Path, build_number: str) -> Path:
     subprocess.run([str(tools['bun_root']),'install','--frozen-lockfile'],cwd=repo,env=env,check=True)
     gui = repo/'apps/gui'
     subprocess.run([str(tools['bun_gui']),'install','--frozen-lockfile'],cwd=gui,env=env,check=True)
-    # Cloud builds distribution bytes; full regression runs independently on the same commit.
-    verification={'status':'not_run','scope':'external','commit':identity.commit,'source_clean':True,'gates':[]} if cloud else None
+    # Hosted Actions builds distribution bytes; full regression runs independently on the same commit.
+    verification={'status':'not_run','scope':'external','commit':identity.commit,'source_clean':True,'gates':[]} if hosted else None
     overlay = output/'tauri-release.json'
     overlay.write_text(json.dumps({'version':identity.version,'bundle':{'macOS':{'minimumSystemVersion':'26.0','signingIdentity':'-'}}}))
     tauri_env=dict(env)
@@ -441,8 +447,8 @@ def build_app(repo: Path, identity, output: Path, build_number: str) -> Path:
     # Tauri gives this variable precedence over the ad-hoc overlay. Formal
     # signing credentials belong exclusively to the bound post-build hook.
     tauri_env.pop('APPLE_SIGNING_IDENTITY',None)
-    # Xcode Cloud uses CI=TRUE; Tauri's CLI accepts lowercase boolean values.
-    # Keep the original Cloud context for gates and the post-build hook.
+    # GitHub Actions sets CI=true; Tauri's CLI accepts lowercase boolean values.
+    # Keep the original hosted context for gates and the post-build hook.
     if tauri_env.get('CI','').lower() in ['true','false']:
         tauri_env['CI']=tauri_env['CI'].lower()
     subprocess.run([str(tools['bun_gui']),'run','tauri','build','--target','aarch64-apple-darwin',

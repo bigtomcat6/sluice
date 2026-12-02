@@ -80,9 +80,16 @@ type jsonWalker struct {
 	// edited output grows.
 	limits  requestbudget.Limits
 	id      protocol.ID
+	opts    walkOptions
 	out     bytes.Buffer
 	last    int
 	changed bool
+}
+
+// walkOptions carries preparation provenance into the semantic walk. It is
+// empty for every ordinary privacy caller.
+type walkOptions struct {
+	vibeAttribution bool
 }
 
 // walkerDocumentLimit is the decoded bound for one walked document.
@@ -142,13 +149,13 @@ func collectJSONTexts(raw []byte) ([]string, error) {
 // rules byte for byte. It allocates no edited output, only the collected text
 // list.
 func collectProtocolTexts(id protocol.ID, raw []byte) ([]string, error) {
-	return collectProtocolTextsWithin(id, raw, requestbudget.Limits{})
+	return collectProtocolTextsWithin(id, raw, requestbudget.Limits{}, walkOptions{})
 }
 
 // collectProtocolTextsWithin is collectProtocolTexts with the admitted decoded
 // bound for the document. Collection does not edit bytes, so the bound only
 // gates the input size.
-func collectProtocolTextsWithin(id protocol.ID, raw []byte, limits requestbudget.Limits) ([]string, error) {
+func collectProtocolTextsWithin(id protocol.ID, raw []byte, limits requestbudget.Limits, opts walkOptions) ([]string, error) {
 	if _, ok := protocol.Lookup(id); !ok {
 		return nil, errInvalidJSON
 	}
@@ -156,7 +163,7 @@ func collectProtocolTextsWithin(id protocol.ID, raw []byte, limits requestbudget
 		return nil, err
 	}
 	pass := &collectPass{}
-	if _, _, err := walkJSONWithin(raw, pass, false, id, limits); err != nil {
+	if _, _, err := walkJSONWithin(raw, pass, false, id, limits, opts); err != nil {
 		return nil, err
 	}
 	return pass.texts, nil
@@ -172,13 +179,13 @@ func transformJSONTexts(raw []byte, plans []string) ([]byte, error) {
 // consumes exactly the collection's plan list, so a changed semantic profile
 // fails instead of silently shifting plans onto different slots.
 func transformProtocolTexts(id protocol.ID, raw []byte, plans []string) ([]byte, error) {
-	return transformProtocolTextsWithin(id, raw, plans, requestbudget.Limits{})
+	return transformProtocolTextsWithin(id, raw, plans, requestbudget.Limits{}, walkOptions{})
 }
 
 // transformProtocolTextsWithin is transformProtocolTexts with the admitted
 // decoded bound. Every written slice is admitted before it is appended, so the
 // edited output is never built past the bound.
-func transformProtocolTextsWithin(id protocol.ID, raw []byte, plans []string, limits requestbudget.Limits) ([]byte, error) {
+func transformProtocolTextsWithin(id protocol.ID, raw []byte, plans []string, limits requestbudget.Limits, opts walkOptions) ([]byte, error) {
 	if _, ok := protocol.Lookup(id); !ok {
 		return nil, errInvalidJSON
 	}
@@ -186,7 +193,7 @@ func transformProtocolTextsWithin(id protocol.ID, raw []byte, plans []string, li
 		return nil, err
 	}
 	pass := &transformPass{plans: plans}
-	out, _, err := walkJSONWithin(raw, pass, false, id, limits)
+	out, _, err := walkJSONWithin(raw, pass, false, id, limits, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -197,11 +204,11 @@ func transformProtocolTextsWithin(id protocol.ID, raw []byte, plans []string, li
 }
 
 func walkJSON(raw []byte, pass jsonTextPass, inner bool, id protocol.ID) ([]byte, bool, error) {
-	return walkJSONWithin(raw, pass, inner, id, requestbudget.Limits{})
+	return walkJSONWithin(raw, pass, inner, id, requestbudget.Limits{}, walkOptions{})
 }
 
-func walkJSONWithin(raw []byte, pass jsonTextPass, inner bool, id protocol.ID, limits requestbudget.Limits) ([]byte, bool, error) {
-	w := &jsonWalker{in: raw, limits: limits, id: id}
+func walkJSONWithin(raw []byte, pass jsonTextPass, inner bool, id protocol.ID, limits requestbudget.Limits, opts walkOptions) ([]byte, bool, error) {
+	w := &jsonWalker{in: raw, limits: limits, id: id, opts: opts}
 	i := w.skipWS(0)
 	end, _, err := w.value(i, nil, 1, objectMeta{}, pass, inner)
 	if err != nil {
@@ -380,7 +387,11 @@ func (w *jsonWalker) stringValue(i int, path []pathSegment, meta objectMeta, pas
 	}
 	mode := jsonStringScan
 	if !inner {
-		mode = jsonStringModeFor(w.id, path, key, meta)
+		if w.opts.vibeAttribution && w.id == protocol.OpenAIChat && isGeneratedVibeMetadataField(path) {
+			mode = jsonStringOpaque
+		} else {
+			mode = jsonStringModeFor(w.id, path, key, meta)
+		}
 	}
 	switch mode {
 	case jsonStringOpaque:
@@ -401,7 +412,7 @@ func (w *jsonWalker) stringValue(i int, path []pathSegment, meta objectMeta, pas
 
 func (w *jsonWalker) argumentsValue(start, end int, s string, pass jsonTextPass) (int, bool, error) {
 	mark := pass.Mark()
-	innerOut, innerChanged, err := walkJSONWithin([]byte(s), pass, true, w.id, w.limits)
+	innerOut, innerChanged, err := walkJSONWithin([]byte(s), pass, true, w.id, w.limits, w.opts)
 	if err != nil {
 		if !errors.Is(err, errInvalidJSON) {
 			return start, false, err

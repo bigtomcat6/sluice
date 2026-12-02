@@ -109,7 +109,7 @@ func (c *RequestEvaluationCache) analysis(req ValidatedRequest) *upstream.Candid
 }
 
 // CandidateSourceNeedsToolsReuse memoizes the ordinary preflight for the exact
-// assembly overlays. Chat tool inspection ignores the wire model; native
+// source assembly overlays. Chat tool inspection ignores the wire model; native
 // decoders can consume it. Reservations still run at the original stage.
 func CandidateSourceNeedsToolsReuse(cache *RequestEvaluationCache, req ValidatedRequest, route configured.Route) (bool, error) {
 	if cache == nil || req.Carry.Replaying() {
@@ -141,7 +141,8 @@ func CandidateSourceNeedsToolsComplete(cache *RequestEvaluationCache, req Valida
 // candidateSourceNeedsToolsReserved is the original assembly preflight after
 // the caller has already reserved the candidate source envelope.
 func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req ValidatedRequest, route configured.Route) (bool, error) {
-	overlays := overlaysFor(route)
+	sourceRoute := upstream.NativeSourceOverlayRoute(route)
+	overlays := overlaysFor(sourceRoute)
 	model := route.UpstreamModel
 	if sourceProtocol(req) == protocol.OpenAIChat {
 		model = ""
@@ -154,7 +155,7 @@ func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req Valida
 	var body json.RawMessage
 	var err error
 	if source := cache.analysis(req); source != nil {
-		body, err = source.AssembleNativeWithin(route, req.bodyLimits().HardCapLimit())
+		body, err = source.AssembleNativeWithin(sourceRoute, req.bodyLimits().HardCapLimit())
 	} else {
 		err = cache.sourceErr
 	}

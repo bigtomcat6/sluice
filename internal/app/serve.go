@@ -31,6 +31,7 @@ import (
 	"sluice/internal/imagecapability"
 	"sluice/internal/lifecycle"
 	"sluice/internal/managedselection"
+	"sluice/internal/mistralkey"
 	"sluice/internal/modelcatalog"
 	"sluice/internal/opendesign"
 	"sluice/internal/platform"
@@ -732,6 +733,10 @@ func (r *serveRuntime) run(ctx context.Context) int {
 	// An unsafe or corrupt document disables only this feature with one fixed
 	// diagnostic; inference, configuration and the legacy readers keep working.
 	legacyQuota := quota.New()
+	// The request attribution registry shares that same quota service's direct
+	// whoami client for the lifetime of this Core.
+	restoreMistralLookup := mistralkey.SetLookup(legacyQuota.MistralKeyKind)
+	defer func() { mistralkey.SetLookup(restoreMistralLookup) }()
 	// quotaSampler is installed after the shared query exists. The manager's
 	// invalidation callback may fire only after composition, so a nil sampler
 	// here simply means the feature is unavailable.

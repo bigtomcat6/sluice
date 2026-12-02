@@ -430,3 +430,59 @@ func TestSelectedNativeExactness(t *testing.T) {
 		t.Fatalf("Chat-only settings leaked into a native target: %v %s", err, body)
 	}
 }
+
+// TestSelectedMistralChatConfiguredMetadataAfterConversion proves a configured
+// target-only metadata member survives an Anthropic Messages to Chat
+// conversion. It must not enter the source decoder, which rejects unknown
+// fields, and it must keep normal Provider < Model < Endpoint precedence,
+// including an empty object opt-out and non-object values allowed by config.
+func TestSelectedMistralChatConfiguredMetadataAfterConversion(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	base := func() configured.Route {
+		return configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", UpstreamModel: "wire", Limit: configured.Limit{Output: 1000}}
+	}
+	for _, tc := range []struct {
+		name         string
+		provider     string
+		model        string
+		endpoint     string
+		wantMetadata string
+	}{
+		{"provider", `{"configured":"provider"}`, "", "", `{"configured":"provider"}`},
+		{"model", "", `{"configured":"model"}`, "", `{"configured":"model"}`},
+		{"endpoint", "", "", `{"configured":"endpoint"}`, `{"configured":"endpoint"}`},
+		{"endpoint precedence", `{"configured":"provider"}`, `{"configured":"model"}`, `{"configured":"endpoint"}`, `{"configured":"endpoint"}`},
+		{"empty endpoint wins", `{"configured":"provider"}`, "", `{}`, `{}`},
+		{"null allowed", "", "", `null`, `null`},
+		{"non-object allowed", "", "", `"configured"`, `"configured"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := base()
+			if tc.provider != "" {
+				route.ProviderBody = map[string]json.RawMessage{"metadata": json.RawMessage(tc.provider)}
+			}
+			if tc.model != "" {
+				route.ModelBody = map[string]json.RawMessage{"metadata": json.RawMessage(tc.model)}
+			}
+			if tc.endpoint != "" {
+				route.EndpointBody = map[string]json.RawMessage{"metadata": json.RawMessage(tc.endpoint)}
+			}
+			body, err := ValidateSelectedRequest(req, route)
+			if err != nil {
+				t.Fatalf("conversion refused configured metadata: %v", err)
+			}
+			if got := string(selectedBodyTop(t, body)["metadata"]); got != tc.wantMetadata {
+				t.Fatalf("metadata = %s, want %s; body=%s", got, tc.wantMetadata, body)
+			}
+		})
+	}
+
+	// Only the router's configured member is moved past the source decoder. A
+	// client-supplied metadata field remains an unsupported Anthropic field.
+	clientMetadata := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"metadata":{"configured":true},"messages":[{"role":"user","content":"hi"}]}`)
+	if _, err := ValidateSelectedRequest(clientMetadata, base()); err == nil {
+		t.Fatal("client Anthropic metadata bypassed the source decoder")
+	}
+}

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef } from "vue";
 import type { ConfigEditorSession } from "../composables/useConfiguration";
-import { configIssues, declaredLimits, modelReferences, providerImpact, removeUncoveredModels, type ConfigDocument, type ConfigModel, type ConfigProvider, type Credential } from "../control/config-client";
+import { configIssues, declaredLimits, modelReferences, normalizeSystemOneProviderOutputs, providerImpact, removeUncoveredModels, systemOneOnlyModel, type ConfigDocument, type ConfigModel, type ConfigProvider, type Credential } from "../control/config-client";
 import type { FetchLike } from "../control/api/client";
 import type { Snapshot } from "../control/api/schema";
 import ModelForm from "./ModelForm.vue";
@@ -15,6 +15,9 @@ const base = props.session.base, kind = props.session.kind, existing = !!props.s
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const documentDraft = ref<ConfigDocument>(clone(base));
 const model = ref<ConfigModel>(clone(base.models.find(m => m.id === props.session.id) ?? { id: "", context_limit: 200000, output_limit: 20000 }));
+// Only a model no conversation provider references may drop the output editor:
+// a shared model's Chat users still need that limit.
+const modelSystemOneOnly = computed(() => kind === "model" && !!props.session.id && systemOneOnlyModel(base, props.session.id));
 const initialProvider = base.providers.find(p => p.id === props.session.id);
 const password = ref(""), authType = ref<"api" | "opencode" | "env">(initialProvider?.auth.type ?? "api"), reference = ref(initialProvider?.auth.ref ?? ""), authChanged = ref(false), error = ref("");
 const stage = ref<"edit" | "impact" | "review">("edit");
@@ -26,10 +29,20 @@ const provider = computed(() => {
   return newProvider.value;
 });
 const proposed = computed<ConfigDocument>(() => {
-  const doc = kind === "provider" ? clone(documentDraft.value) : JSON.parse(JSON.stringify(base)) as ConfigDocument;
+  const doc = clone(kind === "provider" ? documentDraft.value : base);
   function replace<T extends { id: string }>(xs: T[], value: T): T[] { return props.session.deleting ? xs.filter(x => x.id !== props.session.id) : existing ? xs.map(x => x.id === props.session.id ? value : x) : [...xs, value]; }
-  if (kind === "provider") { if (props.session.deleting) doc.providers = replace(doc.providers, provider.value!); }
-  if (kind === "model") doc.models = replace(doc.models, model.value);
+  if (kind === "provider") {
+    if (props.session.deleting) doc.providers = replace(doc.providers, provider.value!);
+    else {
+      const target = doc.providers.find(p => p.id === provider.value?.id);
+      if (target) normalizeSystemOneProviderOutputs(doc, target);
+    }
+  }
+  if (kind === "model") {
+    const next = clone(model.value);
+    if (modelSystemOneOnly.value) next.output_limit = next.context_limit;
+    doc.models = replace(doc.models, next);
+  }
   // Empty optional text means omission, not a change to private fields.
   for (const m of doc.models) if (!m.name) delete m.name;
   for (const p of doc.providers) { if (!p.name) delete p.name; for (const m of p.models) if (!m.upstream) delete m.upstream; }
@@ -80,7 +93,7 @@ onUnmounted(() => { password.value = ""; });
         <p v-if="affectedLinks.length">影响路由：{{ affectedLinks.join('、') }}；将检查是否仍有提供商覆盖每个模型。</p>
         <template v-if="!session.deleting">
           <ProviderSetup v-if="kind === 'provider'" v-model:password="password" v-model:auth-type="authType" v-model:reference="reference" v-model:auth-changed="authChanged" :document="documentDraft" :base="base" :provider-id="session.id" :existing="existing" :busy="busy" :available="available" :snapshot="snapshot" :fetch="fetch" @provider="newProvider = $event" @close="emit('close')" />
-          <ModelForm v-else :model="model" :existing="existing" />
+          <ModelForm v-else :model="model" :existing="existing" :system-one-only="modelSystemOneOnly" />
           <p v-for="issue in issues" :key="issue" class="warning" role="status">{{ issue }}</p>
         </template>
         <template v-else><p>确定删除 {{ session.id }}？</p><p v-if="kind === 'provider'">提供商 id 删除后不能复用。会检查所有受影响的路由。</p></template>
