@@ -184,6 +184,8 @@ type failureRule struct {
 type FailureClassifier struct {
 	protocol protocol.ID
 	rules    []failureRule
+	// Cloudflare platform error bodies are opaque even on HTTP rejections.
+	cloudflareSystemOne bool
 	// commandCode is set only for the verified official Command Code upstream.
 	// It gates one vendor-owned denial shape; no other provider inherits it.
 	commandCode bool
@@ -210,7 +212,7 @@ func newFailureClassifier(p configured.ProviderSpec, rules []failureRule) Failur
 		// and the ProviderSpec it inspected are not part of the classifier.
 		selected = append(selected, failureRule{failure: rule.failure, recovery: rule.recovery})
 	}
-	return FailureClassifier{protocol: nativeProtocolForAPI(p.API), rules: selected, commandCode: isCommandCodeUpstream(p.BaseURL)}
+	return FailureClassifier{protocol: nativeProtocolForAPI(p.API), rules: selected, commandCode: isCommandCodeUpstream(p.BaseURL), cloudflareSystemOne: p.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare}
 }
 
 // ReadHTTPFailure observes one non-2xx response body within the fixed bound. A
@@ -245,6 +247,9 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (
 	}
 	if len(raw) > maxFailureObservationBytes {
 		return statusOnly, "", errFailureBodyTooLarge
+	}
+	if classifier.cloudflareSystemOne {
+		return FailureObservation{Failure: classifier.classify(EnvelopeHTTP, status, nil, nil, false)}, "", nil
 	}
 
 	top, legacyRawText := strictFailureObject(raw)

@@ -34,21 +34,24 @@ it("resolves a bundled brand mark for every built-in Core preset", () => {
   }
 });
 
-it("names the Rate Cloud and OpenScale catalog presets officially", () => {
+it("names the Rate Cloud, OpenScale and OpenKodo catalog presets officially", () => {
   const groups = providerDisplayGroups([
     provider("ratecloud-main", "ratecloud", undefined, "账号一"),
     provider("ratecloud-second", "ratecloud", undefined, "账号二"),
     provider("openscale-main", "openscale", undefined, "账号三"),
+    provider("openkodo-main", "openkodo", undefined, "账号四"),
   ], [
     { id: "ratecloud", name: "Rate Cloud" },
     { id: "openscale", name: "OpenScale" },
+    { id: "openkodo", name: "OpenKodo" },
   ]);
   expect(groups.map(group => [group.key, group.name, group.official, group.providers.map(p => p.id)]))
     .toEqual([
       ["preset:ratecloud", "Rate Cloud", true, ["ratecloud-main", "ratecloud-second"]],
       ["preset:openscale", "OpenScale", true, ["openscale-main"]],
+      ["preset:openkodo", "OpenKodo", true, ["openkodo-main"]],
     ]);
-  expect(groups.map(group => group.logo.preset)).toEqual(["ratecloud", "openscale"]);
+  expect(groups.map(group => group.logo.preset)).toEqual(["ratecloud", "openscale", "openkodo"]);
 });
 
 it("keeps custom endpoints separate by full endpoint identity even on one hostname", () => {

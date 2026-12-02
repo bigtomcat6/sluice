@@ -2,10 +2,10 @@ import type { ConfigModel, ConfigProvider } from "../control/config-client";
 import type { ProviderRecency } from "../control/routing-decode";
 import { brandName } from "../routepure";
 
-// Vendors come from brandName()'s prefix map; anything unmapped is "其他" (spec §8.3).
+// Vendors come from brandName(); anything unmapped is "其他" (spec §8.3).
 export const OTHER = "other";
-const NAMES: Record<string, string> = { deepseek: "DeepSeek", zhipu: "智谱 GLM", kimi: "Kimi", qwen: "通义千问", minimax: "MiniMax", mistral: "Mistral", openai: "OpenAI", claude: "Anthropic", gemini: "Google", [OTHER]: "其他" };
-const ORDER = ["deepseek", "zhipu", "kimi", "qwen", "minimax", "mistral", "openai", "claude", "gemini", OTHER];
+const NAMES: Record<string, string> = { deepseek: "DeepSeek", zhipu: "智谱 GLM", kimi: "Kimi", qwen: "通义千问", minimax: "MiniMax", mistral: "Mistral", openai: "OpenAI", claude: "Anthropic", gemini: "Google", typesafeai: "TypeSafe AI", [OTHER]: "其他" };
+const ORDER = ["deepseek", "zhipu", "kimi", "qwen", "minimax", "mistral", "openai", "claude", "gemini", "typesafeai", OTHER];
 export const vendorOf = (m: Pick<ConfigModel, "id" | "name">) => brandName(m).brand ?? OTHER;
 export const vendorName = (vendor: string) => NAMES[vendor] ?? vendor;
 

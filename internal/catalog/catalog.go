@@ -190,6 +190,29 @@ var builtinTemplates = []Template{
 		ReasoningField: "reasoning_content",
 		Verified:       false,
 	},
+	{
+		ID:        "openkodo",
+		Name:      "OpenKodo",
+		BaseURL:   "https://api.openkodo.dev/v1",
+		WireModel: "deepseek-v4.1-flash-1017",
+		// Docs evidence 2026-12-02, no live key or probe:
+		// https://openkodo.dev/docs/api — OpenAI Chat Completions and Responses
+		// share the https://api.openkodo.dev/v1 base; Anthropic Messages uses
+		// https://api.openkodo.dev. Bearer auth; GET /v1/models is documented
+		// with context_length and max_output_tokens. The same page shows
+		// deepseek-v4.1-flash-1017 with context_length 1000000 and
+		// max_output_tokens 65536. https://openkodo.dev/docs/models states every
+		// catalog model supports up to 1,000,000 context tokens.
+		// https://openkodo.dev/docs/getting-started documents the Chat
+		// Completions curl and model switch by the model field. Thinking is
+		// upstream-specific (thinking/reasoning_effort passthrough), so no
+		// provider-specific body or thinking style is set; the common
+		// reasoning_content field remains the opaque passthrough. Unverified
+		// until a live key confirms the exact response shape and plan errors.
+		Limit:          configured.Limit{Context: 1_000_000, Output: 65_536},
+		ReasoningField: "reasoning_content",
+		Verified:       false,
+	},
 }
 
 // Builtins returns a deep copy of the frozen catalog so a caller can never mutate

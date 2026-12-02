@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { reactive, ref } from "vue";
 import ProviderSetup from "../src/components/ProviderSetup.vue";
-import { buildConfigPut, decodeConfig, type ConfigDocument } from "../src/control/config-client";
+import { buildConfigPut, configIssues, decodeConfig, type ConfigDocument } from "../src/control/config-client";
 import type { FetchLike } from "../src/control/api/client";
 import { configFixture } from "./config-fixture";
 import { mountProviderSetup } from "./provider-setup-host";
@@ -82,6 +82,26 @@ it("shows the approved three sections and starts a provider from a tile", async 
   expect(x.document.models.find(model => model.id === "unsaved")).toMatchObject({ context_limit: 10, output_limit: 1 });
   expect(x.wrapper.get('[data-provider-save]').text()).toBe("添加提供商和 2 个模型");
   expect(x.wrapper.get('[name="id"]').element).toMatchObject({ value: "openrouter", disabled: false });
+});
+
+it("starts OpenKodo from its documented preset and saves the preset identity with its model", async () => {
+  const x = setup({ mutate: raw => {
+    raw.presets.push({
+      id: "openkodo", name: "OpenKodo", base_url: "https://api.openkodo.dev/v1", verified: false,
+      models: [{ id: "deepseek-v4.1-flash", upstream: "deepseek-v4.1-flash-1017", context_limit: 1000000, output_limit: 65536 }],
+    });
+  } });
+  await x.wrapper.get('[data-provider-tile="openkodo"]').trigger("click");
+  await flushPromises();
+  const provider = x.document.providers.at(-1)!;
+  expect(provider).toMatchObject({ preset: "openkodo", protocol: "openai-chat", name: "OpenKodo", id: "openkodo", cache_ttl_seconds: 300 });
+  expect(provider).not.toHaveProperty("base_url");
+  expect(provider.models).toEqual([{ model: "deepseek-v4.1-flash", upstream: "deepseek-v4.1-flash-1017" }]);
+  expect(x.document.models.find(model => model.id === "deepseek-v4.1-flash")).toMatchObject({ context_limit: 1000000, output_limit: 65536 });
+  expect(configIssues(x.document)).toEqual([]);
+  const saved = buildConfigPut(x.base, x.document, { openkodo: { type: "api", key: "SYNTHETIC_OPENKODO_KEY" } }).providers.at(-1)!;
+  expect(saved).toMatchObject({ preset: "openkodo", protocol: "openai-chat", models: [{ model: "deepseek-v4.1-flash", upstream: "deepseek-v4.1-flash-1017" }] });
+  expect(saved).not.toHaveProperty("base_url");
 });
 
 it("renders custom protocol tiles without an icon or fallback initial", () => {

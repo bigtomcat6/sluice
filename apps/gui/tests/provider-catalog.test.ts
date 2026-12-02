@@ -20,12 +20,13 @@ it("groups known presets into the approved subscription and metered sections", (
       { id: "bigmodel", name: "智谱 BigModel", base_url: "https://open.bigmodel.cn/api/coding/paas/v4", verified: true, models: [] },
       { id: "deepseek", name: "DeepSeek", base_url: "https://api.deepseek.com", verified: true, models: [] },
       { id: "zai", name: "Z.ai", base_url: "https://api.z.ai/api/paas/v4", verified: false, models: [] },
+      { id: "openkodo", name: "OpenKodo", base_url: "https://api.openkodo.dev/v1", verified: false, models: [] },
     );
   });
   const sections = providerCatalog(document);
   expect(sections.map(section => section.id)).toEqual(PROVIDER_SECTIONS.map(section => section.id));
   expect(sections[0]!.tiles.map(tile => tile.key)).toEqual([
-    "opencode-go", "commandcode", "clinepass", "zro", "amd-radeon-cloud", "opendesign", "mistral", "bigmodel",
+    "opencode-go", "commandcode", "clinepass", "zro", "amd-radeon-cloud", "opendesign", "mistral", "bigmodel", "openkodo",
   ]);
   expect(sections[1]!.tiles.map(tile => tile.key)).toEqual(["deepseek", "zai", "openrouter"]);
   expect(sections[2]!.tiles.map(tile => tile.key)).toEqual([

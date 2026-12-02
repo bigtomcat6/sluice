@@ -20,7 +20,7 @@ def build_dmg(app:Path,out:Path)->Path:
     with tempfile.TemporaryDirectory(prefix='dmg-stage-',dir=out.parent) as temporary:
         stage=Path(temporary);shutil.copytree(app,stage/'Sluice.app',symlinks=True)
         (stage/'Applications').symlink_to('/Applications',target_is_directory=True)
-        signing.command(['/usr/bin/hdiutil','create','-volname','Sluice','-srcfolder',stage,'-format','UDZO',out],timeout=300)
+        signing.run_operation('dmg_create_failed',['/usr/bin/hdiutil','create','-volname','Sluice','-srcfolder',stage,'-format','UDZO',out],timeout=300)
     return out
 
 
@@ -30,7 +30,7 @@ def mounted_readonly(image:Path,parent:Path):
     failure=None
     try:
         attempted=True
-        response=signing.command(['/usr/bin/hdiutil','attach','-readonly','-nobrowse','-noautoopen','-mountpoint',mount,'-plist',image],timeout=60)
+        response=signing.run_operation('dmg_attach_failed',['/usr/bin/hdiutil','attach','-readonly','-nobrowse','-noautoopen','-mountpoint',mount,'-plist',image],timeout=60)
         try:entities=plistlib.loads(response.stdout)['system-entities']
         except Exception:raise ReleaseError('mount_response_invalid') from None
         if not any(e.get('mount-point')==str(mount) for e in entities):raise ReleaseError('mount_identity_mismatch')
@@ -85,17 +85,17 @@ def release_dmg(archive:Path,identity,config:signing.SigningConfig,out:Path,dead
             inspect_app(app,identity,require_guard=True)
             build_dmg(app,image)
             with signing.temporary_identity(config,work) as keychain:
-                signing.command(['/usr/bin/codesign','--force','--sign',config.identity,'--keychain',keychain,'--timestamp',image],timeout=signing._remaining(deadline))
+                signing.run_operation('codesign_dmg_failed',['/usr/bin/codesign','--force','--sign',config.identity,'--keychain',keychain,'--timestamp',image],timeout=signing._remaining(deadline))
                 signing.verify_signature(image,config,runtime=False)
             dmg_notary=signing.notarize_and_staple(image,config,deadline,identity=identity)
-            signing.command(['/usr/sbin/spctl','--assess','--type','open','--context','context:primary-signature',image],timeout=signing._remaining(deadline))
+            signing.run_operation('dmg_gatekeeper_failed',['/usr/sbin/spctl','--assess','--type','open','--context','context:primary-signature',image],timeout=signing._remaining(deadline))
             artifacts=None
             with mounted_readonly(image,work) as mount:
                 mounted_app=mount/'Sluice.app'
                 inspect_app(mounted_app,identity,require_guard=True)
                 signing.verify_signature(mounted_app,config,app=True)
-                signing.command(['xcrun','stapler','validate',mounted_app],timeout=signing._remaining(deadline))
-                signing.command(['/usr/sbin/spctl','--assess','--type','execute',mounted_app],timeout=signing._remaining(deadline))
+                signing.run_operation('notary_app_validate_failed',['xcrun','stapler','validate',mounted_app],timeout=signing._remaining(deadline))
+                signing.run_operation('app_gatekeeper_failed',['/usr/sbin/spctl','--assess','--type','execute',mounted_app],timeout=signing._remaining(deadline))
                 smoke_checks={}
                 if smoke:
                     smoke_checks=smoke_app(mounted_app,identity,work/'smoke',host_container=True)
