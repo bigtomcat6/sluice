@@ -535,7 +535,9 @@ does not qualify this source, its state schema, or a newly built package.
   automatically; do not treat a copy or save as proof that OpenCode loaded it.
   V1 chats use `POST /v1/chat/completions`; the v2 Responses runtime uses
   `POST /v1/responses`. Both use `"model":"<link>"`; authenticated
-  `GET /v1/models` lists all links in configuration order.
+  `GET /v1/models` lists every conversation link in configuration order, and a
+  link whose statically reachable providers are all System One is omitted. The
+  same conversation set feeds the OpenCode fragment.
   Old `/<link>/v1/...` paths return 404 without reading the body. The old model
   `router` works only if a link is actually named `router`. Link names still match
   `^[a-z][a-z0-9_-]{0,31}$`, but `api`, `v1`, `healthz`, `control` are no longer reserved.

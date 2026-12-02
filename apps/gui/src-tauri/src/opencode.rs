@@ -638,7 +638,9 @@ fn check_projection(tree: Value, version: Version) -> Result<Value, Code> {
 }
 struct CheckCore<'a> {
     addr: &'a str,
-    routes: &'a [String],
+    // Filtered conversation models from Core's integrate fragment. None means
+    // discovery failed, so route membership is unknown rather than empty.
+    routes: Option<BTreeSet<String>>,
     snapshot: Option<&'a Value>,
 }
 #[cfg(test)]
@@ -648,6 +650,10 @@ fn legacy_check_snapshot(routes: &[String]) -> Value {
         .map(|id| serde_json::json!({"id": id, "context_limit": 200000, "output_limit": 100000}))
         .collect();
     serde_json::json!({"endpoints": endpoints})
+}
+#[cfg(test)]
+fn check_routes(routes: &[String]) -> Option<BTreeSet<String>> {
+    Some(routes.iter().cloned().collect())
 }
 #[cfg(test)]
 fn inspect_dir(
@@ -660,7 +666,7 @@ fn inspect_dir(
     let snapshot = legacy_check_snapshot(routes);
     let core = addr.map(|addr| CheckCore {
         addr,
-        routes,
+        routes: check_routes(routes),
         snapshot: Some(&snapshot),
     });
     inspect_sources(dir, None, core, state, None, version, "1")
@@ -753,7 +759,9 @@ fn inspect_sources(
     let addr = core.as_ref().map(|core| core.addr);
     let mut target_routes = core
         .as_ref()
-        .map_or_else(Vec::new, |core| core.routes.to_vec());
+        .and_then(|core| core.routes.as_ref())
+        .map(|routes| routes.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
     target_routes.sort();
     c.evidence = Some(CheckEvidence {
         version: if version == Version::V1 { "1" } else { "2" },
@@ -787,42 +795,49 @@ fn inspect_sources(
             continue;
         }
         if let Some(core) = &core {
-            let expected: BTreeSet<_> = core.routes.iter().cloned().collect();
-            let models: BTreeSet<_> = local["models"]
-                .as_object()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-            for route in expected.difference(&models) {
-                hard.push(format!("{prefix}缺少路由 {route}"))
-            }
-            for route in models.difference(&expected) {
-                hard.push(format!("{prefix}多出路由 {route}"))
-            }
-            if local["options"]["baseURL"].as_str() != Some(&format!("http://{}/v1", core.addr)) {
-                hard.push(format!("{prefix}地址和当前 Core 不一致"))
-            }
-            let api_key = local["options"]["apiKey"].as_str();
-            if api_key != Some(format!("{{file:{}/data-token}}", state.display()).as_str()) {
-                if legacy_token.is_some() && api_key == legacy_token {
-                    hard.push(format!(
-                        "{prefix}token 文件引用仍指向迁移前的旧默认目录；预览接入会写入 sluice 并保留旧条目，确认写入后再核对"
-                    ))
-                } else {
-                    hard.push(format!(
-                        "{prefix}token 文件引用和当前 Core 不一致；自选路径请确认它指向当前 Core 的 data-token"
-                    ))
+            if let Some(expected) = core.routes.as_ref() {
+                let models: BTreeSet<_> = local["models"]
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                for route in expected.difference(&models) {
+                    hard.push(format!("{prefix}缺少路由 {route}"))
                 }
-            }
-            match core.snapshot {
-                Some(snapshot)
-                    if expected == models && editor::check_limits(local, snapshot).is_err() =>
+                for route in models.difference(expected) {
+                    hard.push(format!("{prefix}多出路由 {route}"))
+                }
+                if local["options"]["baseURL"].as_str() != Some(&format!("http://{}/v1", core.addr))
                 {
-                    hard.push(format!(
-                        "{prefix}模型限额和当前 Core 不一致；请重新预览接入配置"
-                    ));
+                    hard.push(format!("{prefix}地址和当前 Core 不一致"))
                 }
-                None => hard.push(format!("{prefix}无法核对当前 Core 的模型限额")),
-                _ => {}
+                let api_key = local["options"]["apiKey"].as_str();
+                if api_key != Some(format!("{{file:{}/data-token}}", state.display()).as_str()) {
+                    if legacy_token.is_some() && api_key == legacy_token {
+                        hard.push(format!(
+                            "{prefix}token 文件引用仍指向迁移前的旧默认目录；预览接入会写入 sluice 并保留旧条目，确认写入后再核对"
+                        ))
+                    } else {
+                        hard.push(format!(
+                            "{prefix}token 文件引用和当前 Core 不一致；自选路径请确认它指向当前 Core 的 data-token"
+                        ))
+                    }
+                }
+                match core.snapshot {
+                    Some(snapshot)
+                        if *expected == models
+                            && editor::check_limits(local, snapshot).is_err() =>
+                    {
+                        hard.push(format!(
+                            "{prefix}模型限额和当前 Core 不一致；请重新预览接入配置"
+                        ));
+                    }
+                    None => hard.push(format!("{prefix}无法核对当前 Core 的模型限额")),
+                    _ => {}
+                }
+            } else {
+                notes.push(format!(
+                    "{prefix}无法核对当前 Core 的接入模型；请确认 Core 正在运行后重新检查"
+                ));
             }
         }
         let headers = router_headers(local, version);
@@ -1272,14 +1287,13 @@ pub async fn opencode_target(
 pub async fn opencode_check(
     settings: tauri::State<'_, Arc<SettingsStore>>,
     plans: tauri::State<'_, Plans>,
+    core: tauri::State<'_, Arc<CoreManager>>,
     data_addr: Option<String>,
-    routes: Vec<String>,
     version: Option<Version>,
 ) -> Result<Check, Code> {
     if data_addr
         .as_ref()
         .is_some_and(|a| !a.starts_with("127.0.0.1:"))
-        || routes.iter().any(|r| !crate::control::slug(r))
     {
         return Err(Code::ConfigInvalid);
     }
@@ -1292,6 +1306,12 @@ pub async fn opencode_check(
         return Ok(unselected_check(target));
     }
     let paths = settings.core_paths()?;
+    let version = version.unwrap_or_default();
+    let routes = data_addr.as_deref().and_then(|_| {
+        core.integrate_reserved(&settings, version)
+            .ok()
+            .and_then(|fragment| editor::routes_from_fragment(&fragment))
+    });
     let snapshot = match data_addr.as_deref() {
         Some(addr) => services::json(&paths, "/api/v3/snapshot")
             .await
@@ -1304,7 +1324,7 @@ pub async fn opencode_check(
     };
     let core = data_addr.as_deref().map(|addr| CheckCore {
         addr,
-        routes: &routes,
+        routes,
         snapshot: snapshot.as_ref(),
     });
     let legacy_token = legacy_default_token(&settings);
@@ -1313,7 +1333,7 @@ pub async fn opencode_check(
         core,
         &paths.state,
         legacy_token.as_deref(),
-        version.unwrap_or_default(),
+        version,
     )
 }
 
@@ -1860,6 +1880,35 @@ mod tests {
         }
     }
     #[test]
+    fn check_ignores_snapshot_endpoints_outside_the_filtered_fragment_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = generated(Version::V2);
+        let tree = json!({"providers": {ROUTER_PROVIDER: provider}});
+        fs::write(dir.path().join("opencode.json"), tree.to_string()).unwrap();
+        let mut snapshot = legacy_check_snapshot(&["build".into()]);
+        snapshot["endpoints"].as_array_mut().unwrap().push(json!({
+            "id": "decide",
+            "context_limit": 1000,
+            "output_limit": 100
+        }));
+        let c = inspect_sources(
+            dir.path(),
+            None,
+            Some(CheckCore {
+                addr: "127.0.0.1:19002",
+                routes: check_routes(&["build".into()]),
+                snapshot: Some(&snapshot),
+            }),
+            Path::new("/fixture/state"),
+            None,
+            Version::V2,
+            "1",
+        );
+        assert_eq!(c.state, "good", "{:?}", c.details);
+        assert!(c.evidence.unwrap().configuration_matches);
+    }
+
+    #[test]
     fn check_refuses_input_only_limit_drift() {
         let routes = ["build".into()];
         let legacy = legacy_check_snapshot(&routes);
@@ -1894,7 +1943,7 @@ mod tests {
                     None,
                     Some(CheckCore {
                         addr: "127.0.0.1:19002",
-                        routes: &routes,
+                        routes: check_routes(&routes),
                         snapshot,
                     }),
                     Path::new("/fixture/state"),
@@ -2574,7 +2623,7 @@ mod tests {
         let core = || {
             Some(CheckCore {
                 addr: "127.0.0.1:19001",
-                routes: &routes,
+                routes: check_routes(&routes),
                 snapshot: Some(&snapshot),
             })
         };
@@ -3396,7 +3445,7 @@ mod tests {
                 None,
                 Some(CheckCore {
                     addr: "127.0.0.1:19002",
-                    routes: &["build".into()],
+                    routes: check_routes(&["build".into()]),
                     snapshot: None,
                 }),
                 Path::new("/fixture/state"),
@@ -3425,7 +3474,7 @@ mod tests {
                 None,
                 Some(CheckCore {
                     addr: "127.0.0.1:19002",
-                    routes: &["build".into()],
+                    routes: check_routes(&["build".into()]),
                     snapshot: None,
                 }),
                 Path::new("/fixture/state"),
