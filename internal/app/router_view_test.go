@@ -128,14 +128,14 @@ func TestRouterViewResolvesZroPreset(t *testing.T) {
 	}
 }
 
-// TestRouterViewResolvesRateCloudAndOpenScalePresets proves the two customer
-// presets compile through the same template path as Zro: the account inherits
-// the template base URL, wire model, headers and reasoning field, while the
-// route limit still comes from the saved global model, never from the
-// advertisement-only preset limit. Rate Cloud docs publish no per-model
-// context/output ceiling, so its preset keeps the catalog minimum; OpenScale's
-// documented plan limits are exact.
-func TestRouterViewResolvesRateCloudAndOpenScalePresets(t *testing.T) {
+// TestRouterViewResolvesDocsOnlyPresets proves the customer presets compile
+// through the same template path as Zro: the account inherits the template base
+// URL, wire model, headers and reasoning field, while the route limit still
+// comes from the saved global model, never from the advertisement-only preset
+// limit. Rate Cloud docs publish no per-model context/output ceiling, so its
+// preset keeps the catalog minimum; OpenScale's and OpenKodo's documented
+// limits are exact.
+func TestRouterViewResolvesDocsOnlyPresets(t *testing.T) {
 	for _, tc := range []struct {
 		preset     string
 		providerID string
@@ -146,6 +146,7 @@ func TestRouterViewResolvesRateCloudAndOpenScalePresets(t *testing.T) {
 	}{
 		{"ratecloud", "ratecloud-account", "Rate Cloud", "https://llm.rate-cloud.com/v1", "deepseek-v4.1-flash", nil},
 		{"openscale", "openscale-account", "OpenScale", "https://api.openscale.so/v1", "deepseek/deepseek-v4.1-flash", map[string]string{"X-Wait-For-Slot": "false"}},
+		{"openkodo", "openkodo-account", "OpenKodo", "https://api.openkodo.dev/v1", "deepseek-v4.1-flash-1017", nil},
 	} {
 		t.Run(tc.preset, func(t *testing.T) {
 			root := t.TempDir()
