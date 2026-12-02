@@ -35,6 +35,17 @@ class SigningTests(unittest.TestCase):
         self.assertTrue(all('fixture-only-unique-password' not in ' '.join(a) for a,_ in self.fake.calls))
         self.assertTrue(any('delete-keychain' in a for a,_ in self.fake.calls))
 
+    def test_config_password_never_requires_ambient_environment(self):
+        config=signing.SigningConfig('A'*40,'TESTTEAM01',self.config.certificate_ref,
+                                     'UNUSED_PASSWORD_REFERENCE',self.config.notary_key_ref,
+                                     self.config.issuer_id,self.config.key_id,
+                                     password='fixture-only-unique-password')
+        with patch.dict(os.environ,{},clear=True):
+            signing.sign_app(self.fixture.app,config)
+            self.assertNotIn('UNUSED_PASSWORD_REFERENCE',os.environ)
+        self.assertTrue(any(b'fixture-only-unique-password' in data for _,data in self.fake.calls if data))
+        self.assertTrue(all('fixture-only-unique-password' not in ' '.join(a) for a,_ in self.fake.calls))
+
     def test_measured_pair_signs_only_outer_and_preserves_core(self):
         # Isolate signing policy; this mock is not formal measurement evidence.
         from scripts.release.build_macos import sha256

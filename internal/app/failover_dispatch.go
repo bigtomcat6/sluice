@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/url"
+	"slices"
 	"sluice/internal/capacity"
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
@@ -19,9 +22,6 @@ import (
 	"sluice/internal/store"
 	"sluice/internal/upstream"
 	"sluice/internal/usage"
-	"net/http"
-	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2055,7 +2055,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			if d.privacyService != nil {
 				privacyStarted = time.Now()
 			}
-			masked, privacyRestorer, privacyErr := d.preparePrivacy(root, &privacySelection, prepared.URL, upstreamProtocol, prepared.Body)
+			masked, privacyRestorer, privacyErr := d.preparePrivacy(root, &privacySelection, prepared.URL, upstreamProtocol, prepared.Body, prepared.VibeAttribution)
 			if !privacyStarted.IsZero() {
 				privacyPreparation += time.Since(privacyStarted)
 			}

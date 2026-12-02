@@ -9,6 +9,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/jsonstrict"
+	"sluice/internal/mistralkey"
 	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
 )
@@ -62,10 +63,17 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 	if err := ValidateNativeBodyWithin(id, assembled, stream, limit); err != nil {
 		return PreparedRequest{}, err
 	}
+	vibeAttribution := false
 	if id == protocol.OpenAIChat && base == mistralChatBase {
 		assembled, err = normalizeMistralChat(assembled, limit, reserve)
 		if err != nil {
 			return PreparedRequest{}, err
+		}
+		if mistralkey.Kind(credential) == mistralkey.Chat && !mistralMetadataOverridden(route) {
+			assembled, vibeAttribution, err = withVibeAttribution(assembled, limit)
+			if err != nil {
+				return PreparedRequest{}, err
+			}
 		}
 	}
 	descriptor, ok := protocol.Lookup(id)
@@ -97,7 +105,7 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 	return PreparedRequest{
 		URL: base + path, Header: header,
 		Body: append([]byte(nil), assembled...), ExpectedStream: stream,
-		ReasoningField: reasoningField,
+		ReasoningField: reasoningField, VibeAttribution: vibeAttribution,
 	}, nil
 }
 

@@ -241,7 +241,7 @@ func assembleCandidateSource(req ValidatedRequest, route configured.Route) (json
 	if err := reserveCandidateSource(req, route); err != nil {
 		return nil, err
 	}
-	body, err := upstream.AssembleNativeBodyWithin(route, req.Body, limits.HardCapLimit())
+	body, err := upstream.AssembleNativeSourceBodyWithin(route, req.Body, limits.HardCapLimit())
 	return stripCandidateSource(req, body, err)
 }
 

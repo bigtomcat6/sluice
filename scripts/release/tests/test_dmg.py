@@ -52,6 +52,18 @@ class DmgTests(unittest.TestCase):
         with self.assertRaises(ReleaseError):dmg.build_dmg(self.fixture.app,path)
         self.assertEqual(path.read_bytes(),b'OLD')
 
+    def test_smoke_false_defers_candidate_execution_and_package_checks(self):
+        out=self.fixture.root/'deferred-smoke';out.mkdir()
+        with patch.object(dmg,'smoke_app',side_effect=AssertionError('candidate executed')):
+            result=dmg.release_dmg(self.fixture.archive,self.fixture.identity,self.config,out,time.monotonic()+60,smoke=False)
+        self.assertNotIn('core_prepared',result['checks'])
+        self.assertNotIn('health',result['checks'])
+        self.assertTrue(all(result['checks'][name] is True for name in
+                            ['developer_id','app_notarization','dmg_notarization','gatekeeper',
+                             'readonly_mount','mount_detached']))
+        self.assertEqual(json.loads((out/'package-report.json').read_text())['dmg_sha256'],
+                         result['dmg_sha256'])
+
     def test_prepare_precedes_signature_and_updater_uses_the_mounted_final_app(self):
         out=self.fixture.root/'hooks';out.mkdir();events=[]
         description={'filename':'Sluice-0.1.0-beta.1-macos-arm64.app.tar.gz',
