@@ -25,6 +25,22 @@ it("全部 shows vendor heads; a vendor shows only its models", async () => {
   expect(texts("[data-vendor-head]")).toEqual(["DeepSeek", "其他"]);
 });
 
+it("shows TypeSafe AI as the developer of Jev served by OpenCode Zen", async () => {
+  const x = routeHarness({ change: w => {
+    w.models.push({ id: "jev-1.14", name: "Jev 1.14", context_limit: 64000, output_limit: 64000, thinking_levels: ["follow"], thinking_known: false });
+    w.providers.push({ protocol: "system-one", id: "zen", name: "OpenCode Zen", preset: null,
+      base_url: "https://opencode.ai/inference/systemone/v1", cache_ttl_seconds: 0,
+      auth: { type: "api", has_key: false, key_hint: "" }, models: [{ model: "jev-1.14" }] });
+  } });
+  mounted.push(x); await flushPromises();
+  q('[data-row="build"] .region [data-card="model"]')!.click(); await flushPromises();
+  q('[data-model-row="jev-1.14"]')!.dispatchEvent(new MouseEvent("mouseenter")); await flushPromises();
+  expect(texts('[data-panel="hover"] .ma-dl dd')[0]).toBe("TypeSafe AI");
+  expect(texts('[data-panel="hover"] .ma-nm b')).toEqual(["Jev 1.14"]);
+  expect(texts('[data-panel="hover"] .ma-pn')).toEqual(["OpenCode Zen"]);
+  expect(texts("[data-vendor-head]")).toEqual(["TypeSafe AI", "其他"]);
+});
+
 it("hovering another model swaps the panel and leaving returns after 80ms", async () => {
   await open();
   vi.useFakeTimers();
