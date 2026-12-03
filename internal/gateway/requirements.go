@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"math"
 	"sluice/internal/config"
@@ -199,7 +200,7 @@ func FrozenImageRefusedError() *Error {
 // image. Instance overlays cannot introduce media, so this one bounded
 // inspection is enough to decide whether image capability filtering applies.
 func RequestHasImages(req ValidatedRequest) (bool, error) {
-	return RequestHasImagesCached(nil, req)
+	return RequestHasImagesCached(req.audit, req)
 }
 
 // RequestHasImagesCached is RequestHasImages with an optional request-local
@@ -235,7 +236,7 @@ func evaluateCandidate(req ValidatedRequest, route configured.Route, budget Requ
 }
 
 func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
-	return evaluateSelectedCandidateCache(nil, req, route, budget, selected, err)
+	return evaluateSelectedCandidateCache(req.audit, req, route, budget, selected, err)
 }
 
 func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
@@ -335,7 +336,7 @@ func candidateSourceCapabilities(req ValidatedRequest, route configured.Route, p
 	if err != nil {
 		return false, false, err
 	}
-	media, err := protocol.InspectRequestMediaWithin(id, body, req.bodyLimits().HardCapLimit())
+	media, err := req.audit.InspectMedia(id, body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return false, false, gatewayMediaError(err)
 	}
@@ -358,7 +359,7 @@ func CandidateSourceNeedsTools(req ValidatedRequest, route configured.Route) (bo
 }
 
 func checkCandidateSourceTools(req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
-	return checkCandidateSourceToolsCached(nil, req, route, body, err)
+	return checkCandidateSourceToolsCached(req.audit, req, route, body, err)
 }
 
 func checkCandidateSourceToolsCached(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
@@ -374,14 +375,14 @@ func checkCandidateSourceToolsCached(cache *protocol.RequestAuditCache, req Vali
 
 var errCandidateTools = errf(CodeUnsupportedFeature, "the selected instance does not support tools")
 
-func checkSelectedSource(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage, strict bool) error {
+func checkSelectedSource(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage, strict bool, preflight *candidateSourceScratch) error {
 	limit := req.bodyLimits().HardCapLimit()
 	if strict {
-		if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+		if err := AuditInstanceBodyWithinCache(req.audit, id, body, limit); err != nil {
 			return err
 		}
 	} else if route.Capabilities != nil {
-		media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+		media, err := req.audit.InspectMedia(id, body, limit)
 		if err != nil {
 			return gatewayMediaError(err)
 		}
@@ -390,9 +391,15 @@ func checkSelectedSource(req ValidatedRequest, route configured.Route, id protoc
 		}
 	}
 	if route.Capabilities != nil {
-		tools, err := selectedSourceNeedsTools(req, route, id, body)
-		if err != nil {
-			return err
+		var tools bool
+		if preflight != nil && preflight.strippedLen == len(body) && preflight.strippedHash == sha256.Sum256(body) {
+			tools = preflight.needs
+		} else {
+			var err error
+			tools, err = selectedSourceNeedsTools(req, route, id, body)
+			if err != nil {
+				return err
+			}
 		}
 		if tools && !route.Capabilities.Tools {
 			return errCandidateTools

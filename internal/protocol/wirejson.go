@@ -54,6 +54,18 @@ func checkUnicode(raw []byte) error {
 	return nil
 }
 
+// CheckDocumentWithin applies the complete strict document boundary to bytes a
+// validator has not proven at this bound: size, UTF-8 and paired escapes,
+// duplicate keys at every depth, and the fixed structural budgets. It is the
+// exported form of the scan NewRequestSnapshot performs, for a caller that
+// already decoded the top-level object and must not decode it again.
+func CheckDocumentWithin(body []byte, limit int64) error {
+	if limit <= 0 {
+		limit = maxRequestBytes
+	}
+	return checkDocument(body, limit)
+}
+
 // object is one decoded JSON object whose values stay raw until a codec asks
 // for them with an explicit type. A JSON null is treated as absent by get.
 type object map[string]json.RawMessage

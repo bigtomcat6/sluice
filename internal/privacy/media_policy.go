@@ -63,3 +63,10 @@ func (p Policy) AuthorizeRequestMedia(id protocol.ID, body []byte) (bool, error)
 func (p Policy) AuthorizeRequestMediaWithin(id protocol.ID, body []byte, limit int64) (bool, error) {
 	return authorizeRequestMediaWithin(p, id, body, limit)
 }
+
+// AuthorizeRequestMediaWithinCache rechecks the frozen policy while reusing an
+// exact-body structural inspection, if present.
+func (p Policy) AuthorizeRequestMediaWithinCache(cache *protocol.RequestAuditCache, id protocol.ID, body []byte, limit int64) (bool, error) {
+	media, _, err := inspectRequestPrivacyCached(cache, p, id, body, limit)
+	return media, err
+}

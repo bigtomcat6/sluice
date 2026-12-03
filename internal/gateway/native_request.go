@@ -180,6 +180,7 @@ func newValidatedNative(id protocol.ID, model string, stream bool, raw []byte, t
 		Protocol: id,
 		Limits:   limits,
 		snapshot: snapshot,
+		audit:    snapshot.NewAuditCache(),
 	}
 }
 

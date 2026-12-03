@@ -94,6 +94,18 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 	// The shared inspector owns the exact Chat media slots and wire source
 	// forms, including data URL unwrapping. It cannot be bypassed by a raw
 	// content part that the text whitelist alone would accept.
+	//
+	// The document scan at the top of this function covered the client bytes.
+	// Tool-image relocation changes the bytes, so the strict scan runs once
+	// again at this original media point for the changed document; unchanged
+	// bytes keep the same earlier proof. This preserves the old inspector's
+	// error category for a normalized body that crosses the fixed structural
+	// budgets.
+	if !bytes.Equal(normalized, raw) {
+		if err := protocol.CheckDocumentWithin(normalized, limits.HardCapLimit()); err != nil {
+			return ValidatedRequest{}, gatewayMediaError(err)
+		}
+	}
 	snapshot, err := protocol.NewValidatedRequestSnapshot(protocol.OpenAIChat, normalized, limits.HardCapLimit(), top, messages)
 	if err != nil {
 		return ValidatedRequest{}, gatewayMediaError(err)
@@ -117,7 +129,7 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 	if !appended && (role == "user" || role == "system") {
 		turn = "new_turn"
 	}
-	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits, snapshot: snapshot}, nil
+	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits, snapshot: snapshot, audit: snapshot.NewAuditCache()}, nil
 }
 
 // SelectedRequest is one effective target body together with the thinking send
@@ -213,7 +225,7 @@ func validateSelectedWithin(req ValidatedRequest, route configured.Route, checkO
 	if err := limits.ReserveConservative(assemblyEnvelope(req, route)); err != nil {
 		return SelectedRequest{}, sizeRefusal(err)
 	}
-	return validateSelectedRequest(req, route, checkOutputBound, output)
+	return validateSelectedRequest(req, route, checkOutputBound, output, nil)
 }
 
 // assemblyEnvelope is the conservative peak bound for one selected candidate.
@@ -251,24 +263,24 @@ func RouteOverlayBytes(route configured.Route) int64 {
 // validateSelectedRequest keeps Chat-to-Chat on the raw assembled body and
 // converts every other source/target pair through the audited protocol codecs,
 // using the stream mode already frozen on the validated request.
-func validateSelectedRequest(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
+func validateSelectedRequest(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, source *candidateSourceScratch) (SelectedRequest, error) {
 	if checkOutputBound || output != nil {
 		if err := req.Carry.checkTarget(route); err != nil {
 			return SelectedRequest{}, err
 		}
 	}
-	source := req.Protocol
-	if source == "" {
-		source = protocol.OpenAIChat
-	}
-	if source == protocol.OpenAIChat && (route.API == "" || route.API == "openai-compatible") {
+	if rawChatCandidate(req, route) {
 		return validateSelectedChat(req, route, checkOutputBound, output)
 	}
-	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output)
+	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source)
 	if err == nil {
-		err = CheckRouteBodyCapabilitiesWithin(route, body, req.bodyLimits().HardCapLimit())
+		err = CheckRouteBodyCapabilitiesWithinCache(req.audit, route, body, req.bodyLimits().HardCapLimit())
 	}
 	return SelectedRequest{Body: body, Thinking: requirement}, err
+}
+
+func rawChatCandidate(req ValidatedRequest, route configured.Route) bool {
+	return sourceProtocol(req) == protocol.OpenAIChat && (route.API == "" || route.API == "openai-compatible")
 }
 
 func validateSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
@@ -293,7 +305,7 @@ func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutpu
 		}
 		return SelectedRequest{}, errf(CodeInvalidRequest, "selected request could not be assembled")
 	}
-	if err := checkSelectedSource(req, route, protocol.OpenAIChat, body, output != nil); err != nil {
+	if err := checkSelectedSource(req, route, protocol.OpenAIChat, body, output != nil, nil); err != nil {
 		return SelectedRequest{}, err
 	}
 	top, err := decodeTopLevel(body)
@@ -325,7 +337,7 @@ func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutpu
 	}
 	// AssembleBody already checked effective stream_options/include_usage without
 	// rejecting vendor options or looking back at the pre-overlay client value.
-	if err := auditSelectedBodyWithin(protocol.OpenAIChat, body, req.bodyLimits().HardCapLimit()); err != nil {
+	if _, err := selectedMediaCached(req.audit, protocol.OpenAIChat, body, req.bodyLimits().HardCapLimit()); err != nil {
 		return SelectedRequest{}, err
 	}
 	return SelectedRequest{Body: body, Thinking: requirement}, nil

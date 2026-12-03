@@ -2115,7 +2115,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			abandonHealth(ticket)
 			return finish(result, nil, "failed", true, "")
 		}
-		if err := gateway.CheckRouteBodyCapabilitiesWithin(lease.Route, prepared.Body, limit); err != nil {
+		if err := gateway.CheckRouteBodyCapabilitiesWithinCache(protocol.RequestAuditCacheFrom(root), lease.Route, prepared.Body, limit); err != nil {
 			status, code := classifyBeginError(err)
 			result := gateway.RelayResult{CommitState: gateway.CommitNo, TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code}
 			out := attemptOutcome(sel, lease, result, d.now())

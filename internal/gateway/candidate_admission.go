@@ -55,14 +55,8 @@ func (c *RequestEvaluationCache) requestAnalysis(req ValidatedRequest) *candidat
 	if !ok {
 		return analysis
 	}
-	// StripSourceThinking is the exact body estimateInputWithin decodes:
-	// governed thinking controls are removed before the codec sees the body.
-	stripped, err := source.StripThinkingWithin(protocol.OpenAIChat)
-	if err != nil {
-		return analysis
-	}
-	decoded, _, err := protocol.DecodeRequestValidatedWithin(protocol.OpenAIChat, stripped, protocol.RequestOptions{}, limits.HardCapLimit())
-	if err != nil {
+	decoded, ok := estimateSourceRequest(snapshot, source, limits.HardCapLimit())
+	if !ok {
 		return analysis
 	}
 	analysis.source = source
@@ -71,6 +65,28 @@ func (c *RequestEvaluationCache) requestAnalysis(req ValidatedRequest) *candidat
 	analysis.estimate = estimateDecodedInput(decoded)
 	analysis.ok = true
 	return analysis
+}
+
+// estimateSourceRequest decodes the source once for the admission estimate.
+// With a matching snapshot it strips thinking on the already-parsed top and
+// decodes that top directly, avoiding a re-marshal and a second source parse.
+func estimateSourceRequest(snapshot *protocol.RequestSnapshot, source *upstream.CandidateSourceBody, limit int64) (*protocol.Request, bool) {
+	if snapshot != nil && snapshot.Chat() {
+		strippedTop, err := upstream.StripThinkingTop(protocol.OpenAIChat, snapshot.Top())
+		if err != nil {
+			return nil, false
+		}
+		decoded, err := snapshot.DecodeChatEstimate(strippedTop)
+		return decoded, err == nil
+	}
+	// StripSourceThinking is the exact body estimateInputWithin decodes:
+	// governed thinking controls are removed before the codec sees the body.
+	stripped, err := source.StripThinkingWithin(protocol.OpenAIChat)
+	if err != nil {
+		return nil, false
+	}
+	decoded, _, err := protocol.DecodeRequestValidatedWithin(protocol.OpenAIChat, stripped, protocol.RequestOptions{}, limit)
+	return decoded, err == nil
 }
 
 // requestMediaFacts returns the request-level media count from the validator's

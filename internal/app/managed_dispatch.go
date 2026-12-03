@@ -130,6 +130,7 @@ func (d *Dispatcher) DispatchManaged(ctx context.Context, w http.ResponseWriter,
 	if request.Protocol == "" {
 		request.Protocol = edgeRC.Protocol
 	}
+	ctx = protocol.WithRequestAuditCache(ctx, request.AuditCache())
 	facts.turn = request.TurnKind
 	// The client may name either the link selector (target.endpoint) or the
 	// public model id (target.model). The frozen endpoint/model still decides

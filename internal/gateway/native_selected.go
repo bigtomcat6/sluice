@@ -16,7 +16,7 @@ import (
 // protocols never enter that conversion: a cross-family pair is unsupported
 // before any target assembly, and a same-family decision target keeps its raw
 // request profile.
-func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (json.RawMessage, upstream.ThinkingSendRequirement, error) {
+func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, preflight *candidateSourceScratch) (json.RawMessage, upstream.ThinkingSendRequirement, error) {
 	source := req.Protocol
 	if source == "" {
 		source = protocol.OpenAIChat
@@ -43,7 +43,13 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		body, err := validateSelectedSystemOne(req, route)
 		return body, upstream.ThinkingSendUnset, err
 	}
-	body, err := upstream.AssembleNativeSourceBodyWithin(route, req.Body, req.bodyLimits().HardCapLimit())
+	var body json.RawMessage
+	var err error
+	if preflight != nil {
+		body = preflight.body
+	} else {
+		body, err = upstream.AssembleNativeSourceBodyWithin(route, req.Body, req.bodyLimits().HardCapLimit())
+	}
 	if err != nil {
 		if sizeError(err) != nil {
 			return nil, upstream.ThinkingSendUnset, sizeError(err)
@@ -93,7 +99,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			top["store"] = json.RawMessage("false")
 		}
 		body = encodeRawObject(top)
-		if _, err := protocol.InspectRequestMediaWithin(target, body, req.bodyLimits().HardCapLimit()); err != nil {
+		if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
 			return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
 		}
 		if err := upstream.ValidateNativeBodyWithin(target, body, req.Stream, req.bodyLimits().HardCapLimit()); err != nil {
@@ -102,12 +108,12 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			}
 			return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
-		if err := auditSelectedBodyWithin(target, body, req.bodyLimits().HardCapLimit()); err != nil {
+		if _, err := selectedMediaCached(req.audit, target, body, req.bodyLimits().HardCapLimit()); err != nil {
 			return nil, upstream.ThinkingSendUnset, err
 		}
 		return append(json.RawMessage(nil), body...), requirement, nil
 	}
-	if err := checkSelectedSource(req, route, source, body, output != nil); err != nil {
+	if err := checkSelectedSource(req, route, source, body, output != nil, preflight); err != nil {
 		return nil, upstream.ThinkingSendUnset, err
 	}
 	defaultMaxTokens := route.Limit.Output
@@ -213,7 +219,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		}
 		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
 	}
-	if err := auditSelectedBodyWithin(target, out, req.bodyLimits().HardCapLimit()); err != nil {
+	if _, err := selectedMediaCached(req.audit, target, out, req.bodyLimits().HardCapLimit()); err != nil {
 		return nil, upstream.ThinkingSendUnset, err
 	}
 	return append(json.RawMessage(nil), out...), requirement, nil

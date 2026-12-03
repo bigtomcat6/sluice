@@ -107,41 +107,28 @@ func TestRequestSnapshotNeedsToolsError(t *testing.T) {
 }
 
 func TestRequestAuditCacheExactKey(t *testing.T) {
-	text := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
 	image := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.example.test/a.png"}}]}]}`)
 	bigLimit := int64(maxRequestBytes)
 
-	// Digest key: two different bodies do not share a result.
 	cache := NewRequestAuditCache()
-	if _, _, _, ok := cache.lookup(text, OpenAIChat, bigLimit); ok {
-		t.Fatal("fresh cache reports a hit")
+	for _, bound := range []int64{bigLimit, 0} {
+		if media, sealed, err := cache.InspectPrivacy(OpenAIChat, image, bound); err != nil || sealed || media.Images != 1 {
+			t.Fatalf("inspect image: media=%+v sealed=%v err=%v", media, sealed, err)
+		}
 	}
-	if _, _, _, ok := cache.lookup(image, OpenAIChat, bigLimit); ok {
-		t.Fatal("empty cache reports a hit")
+	if cache.next != 1 {
+		t.Fatal("equivalent bounds caused a second inspection")
 	}
-	if _, sealed, err := cache.InspectPrivacy(OpenAIChat, image, bigLimit); err != nil || sealed {
-		t.Fatalf("inspect image: sealed=%v err=%v", sealed, err)
+	if _, err := cache.InspectMedia(OpenAIChat, image, int64(len(image)-1)); err == nil || err.(*Error).Code != CodeTooLarge {
+		t.Fatalf("different bound should refuse the image: %v", err)
 	}
-	// Hit for identical bytes and bound.
-	if _, _, _, ok := cache.lookup(image, OpenAIChat, bigLimit); !ok {
-		t.Fatal("exact body should hit")
+	if media, err := cache.InspectMedia(OpenAIResponses, image, bigLimit); err != nil || media.Images != 0 {
+		t.Fatalf("Responses inherited Chat media: %+v %v", media, err)
 	}
-	// Different bound misses even for identical bytes.
-	if _, _, _, ok := cache.lookup(image, OpenAIChat, bigLimit+1); ok {
-		t.Fatal("different bound must not hit")
-	}
-	// Different protocol misses even for identical bytes.
-	if _, _, _, ok := cache.lookup(image, OpenAIResponses, bigLimit); ok {
-		t.Fatal("different protocol must not hit")
-	}
-	// Same length does not matter: the digest decides.
-	rewritten := append([]byte(nil), image...)
-	for i := range rewritten {
-		rewritten[i] = 'x'
-	}
-	rewritten[0] = '{'
-	if _, _, _, ok := cache.lookup(rewritten, OpenAIChat, bigLimit); ok {
-		t.Fatal("same-length different body must not hit")
+	// Same-length rewrite: a tool image must fail its own audit.
+	rewritten := bytes.Replace(image, []byte(`"role":"user"`), []byte(`"role":"tool"`), 1)
+	if _, err := cache.InspectMedia(OpenAIChat, rewritten, bigLimit); err == nil {
+		t.Fatal("changed body borrowed the valid user's media proof")
 	}
 
 	// Cached errors are returned again for exactly these bytes.
@@ -153,10 +140,35 @@ func TestRequestAuditCacheExactKey(t *testing.T) {
 		t.Fatal("expected cached inspect error")
 	}
 
-	// An invalid media body still reports media facts and repeats them on hit.
-	unsupported := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}}]}]`)
+	// An unsupported Responses media slot is rejected and the error is cached.
+	// Responses reads `input`, so the fixture must use that member (a Chat-shaped
+	// `messages` body would be ignored and prove nothing).
+	unsupported := []byte(`{"model":"m","input":[{"type":"message","role":"assistant","content":[{"type":"input_image","image_url":"https://media.example.test/a.png"}]}]}`)
 	if _, err := cache.InspectMedia(OpenAIResponses, unsupported, bigLimit); err == nil {
 		t.Fatal("expected responses unsupported media error")
+	}
+	if _, err := cache.InspectMedia(OpenAIResponses, unsupported, bigLimit); err == nil {
+		t.Fatal("expected cached responses unsupported media error")
+	}
+}
+
+func TestRequestSnapshotAuditMemoRejectsChangedBytes(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"type":"reasoning","encrypted_content":"opaque"}]}`)
+	snapshot, err := NewRequestSnapshot(OpenAIResponses, body, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := snapshot.NewAuditCache()
+	if media, sealed, err := cache.InspectPrivacy(OpenAIResponses, bytes.Clone(body), 0); err != nil || !sealed || media.Images != 0 {
+		t.Fatalf("snapshot audit: %+v, sealed=%t, error=%v", media, sealed, err)
+	}
+	if cache.next != 0 {
+		t.Fatal("exact admitted bytes required a new structural audit")
+	}
+	// Same size but invalid Unicode: the source snapshot cannot bless the rewrite.
+	changed := bytes.Replace(body, []byte(`opaque`), []byte(`\ud800`), 1)
+	if _, _, err := cache.InspectPrivacy(OpenAIResponses, changed, 0); err == nil {
+		t.Fatal("changed body skipped its strict Unicode check")
 	}
 }
 
@@ -167,12 +179,9 @@ func TestRequestAuditCacheNil(t *testing.T) {
 	if _, err := cache.InspectMedia(OpenAIChat, text, maxRequestBytes); err != nil {
 		t.Fatalf("nil cache must still inspect: %v", err)
 	}
-	if _, _, _, ok := cache.lookup(text, OpenAIChat, maxRequestBytes); ok {
-		t.Fatal("nil cache must not report hits")
-	}
 }
 
-// Metadata accessors.
+// Metadata accessors and immutability.
 func TestRequestSnapshotMetadata(t *testing.T) {
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
 	snapshot, err := NewRequestSnapshot(OpenAIChat, body, maxRequestBytes)
@@ -185,13 +194,106 @@ func TestRequestSnapshotMetadata(t *testing.T) {
 	if !snapshot.Chat() {
 		t.Fatal("chat flag")
 	}
-	if !bytes.Equal(snapshot.Body(), body) {
-		t.Fatal("body")
+	if snapshot.Length() != len(body) {
+		t.Fatalf("length: %d", snapshot.Length())
+	}
+	if snapshot.Limit() != maxRequestBytes {
+		t.Fatalf("limit: %d", snapshot.Limit())
 	}
 	if len(snapshot.Top()) != 2 {
 		t.Fatalf("top members: %d", len(snapshot.Top()))
 	}
 	if got := len(snapshot.Messages()); got != 1 {
 		t.Fatalf("messages: %d", got)
+	}
+
+	// Accessors return owned copies: a consumer cannot corrupt the snapshot or
+	// make Matches claim the original bytes after changing its own view.
+	top := snapshot.Top()
+	top["model"] = []byte(`"tampered"`)
+	top["messages"] = []byte(`[]`)
+	messages := snapshot.Messages()
+	messages[0] = []byte(`{"role":"user","content":"changed"}`)
+	if got := snapshot.Top()["model"]; string(got) != `"m"` {
+		t.Fatalf("Top alias escaped: %s", got)
+	}
+	if got := snapshot.Messages()[0]; string(got) == `{"role":"user","content":"changed"}` {
+		t.Fatal("Messages alias escaped")
+	}
+	if !snapshot.Matches(OpenAIChat, body, maxRequestBytes) {
+		t.Fatal("snapshot stopped matching its admitted bytes")
+	}
+	// A changed caller body no longer matches even at the same length.
+	changed := append([]byte(nil), body...)
+	changed[len(changed)-2] = 'X'
+	if snapshot.Matches(OpenAIChat, changed, maxRequestBytes) {
+		t.Fatal("snapshot matched a changed body")
+	}
+
+	// The validated decode path produces the same IR as the byte path.
+	decodedTop, decodeErr := snapshot.DecodeChatEstimate(snapshot.Top())
+	if decodeErr != nil || decodedTop == nil {
+		t.Fatalf("DecodeChatEstimate: %v", decodeErr)
+	}
+	fromBytes, _, err := DecodeRequestValidatedWithin(OpenAIChat, body, RequestOptions{}, maxRequestBytes)
+	if err != nil {
+		t.Fatalf("byte decode: %v", err)
+	}
+	assertSameSnapshotIR(t, fromBytes, decodedTop)
+	changedTop := snapshot.Top()
+	changedTop["messages"] = []byte(`[{"role":"user","content":"bye"}]`)
+	if _, err := snapshot.DecodeChatEstimate(changedTop); err == nil {
+		t.Fatal("estimate borrowed messages for a changed payload")
+	}
+}
+
+func assertSameSnapshotIR(t *testing.T, want, got *Request) {
+	t.Helper()
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal want: %v", err)
+	}
+	gotJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal got: %v", err)
+	}
+	if !bytes.Equal(wantJSON, gotJSON) {
+		t.Fatalf("decoded request differs:\n want=%s\n  got=%s", wantJSON, gotJSON)
+	}
+}
+
+func TestValidatedSnapshotOwnsRawMembers(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}`)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatal(err)
+	}
+	var messages []json.RawMessage
+	if err := json.Unmarshal(top["messages"], &messages); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := NewValidatedRequestSnapshot(OpenAIChat, body, 0, top, messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top["model"][1] = 'x'
+	messages[0][0] = '['
+	snapshot.Top()["model"][1] = 'y'
+	snapshot.Messages()[0][0] = '['
+	tools := snapshot.Tools()
+	if len(tools) != 1 {
+		t.Fatalf("got %d tools", len(tools))
+	}
+	tools[0][0] = '['
+	if snapshot.Tools()[0][0] != '{' {
+		t.Fatal("tool bytes alias the snapshot")
+	}
+	if got := string(snapshot.Top()["model"]); got != `"m"` || snapshot.Messages()[0][0] != '{' {
+		t.Fatalf("source or accessor mutation changed snapshot: model %s", got)
+	}
+	original := append([]byte(nil), body...)
+	body[10] = 'z'
+	if snapshot.Matches(OpenAIChat, body, 0) || !snapshot.Matches(OpenAIChat, original, 0) {
+		t.Fatal("snapshot identity changed with the caller's bytes")
 	}
 }

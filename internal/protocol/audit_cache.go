@@ -3,20 +3,23 @@ package protocol
 import (
 	"context"
 	"crypto/sha256"
+	"sync"
 )
 
 // RequestAuditCache memoizes protocol-level media/privacy inspections for one
 // request. A hit requires the exact body bytes, protocol and effective decoded
 // size limit; a rewritten failover body or a different bound always recomputes.
-// It retains only structural facts (a content digest, the small MediaSummary and
-// the typed error), never the body itself, and is not safe for concurrent use.
+// It retains only structural results for rewritten bodies, never their bytes,
+// and is safe for concurrent use.
 //
 // The cache stores no policy. Authorization is always recomputed from the
 // caller's frozen policy over the shared structural summary, so two policy
 // handles can safely share one request-local memo.
 type RequestAuditCache struct {
+	mu      sync.Mutex
 	entries [8]requestAuditEntry
 	next    int
+	source  *RequestSnapshot
 }
 
 type requestAuditEntry struct {
@@ -35,47 +38,59 @@ func NewRequestAuditCache() *RequestAuditCache {
 	return &RequestAuditCache{}
 }
 
-func auditKey(body []byte) (int, [32]byte) {
-	return len(body), sha256.Sum256(body)
+// NewAuditCache seeds a request memo with the admitted source's lazy facts.
+// The memo uses them only at the snapshot's exact byte identity and bound.
+func (s *RequestSnapshot) NewAuditCache() *RequestAuditCache {
+	return &RequestAuditCache{source: s}
 }
 
-// lookup returns a hit only for the exact bytes, protocol and effective bound.
-func (c *RequestAuditCache) lookup(body []byte, id ID, limit int64) (MediaSummary, bool, error, bool) {
-	if c == nil {
-		return MediaSummary{}, false, nil, false
+// auditLimit normalizes a zero bound the same way the protocol inspectors do,
+// so a memo key always names the effective computation.
+func auditLimit(limit int64) int64 {
+	if limit <= 0 {
+		return maxRequestBytes
 	}
-	length, digest := auditKey(body)
+	return limit
+}
+
+// InspectPrivacy is InspectRequestPrivacyWithin with request-local memoization.
+func (c *RequestAuditCache) InspectPrivacy(id ID, body []byte, limit int64) (MediaSummary, bool, error) {
+	if c == nil {
+		return InspectRequestPrivacyWithin(id, body, limit)
+	}
+	limit = auditLimit(limit)
+	length, digest := len(body), sha256.Sum256(body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.source; s != nil && s.id == id && s.limit == limit && s.length == length && s.digest == digest {
+		media, err := s.Media()
+		if err != nil {
+			return MediaSummary{}, false, err
+		}
+		return media, s.sealed, nil
+	}
 	for _, entry := range &c.entries {
 		// Exact digest, length, protocol and effective bound. A cryptographic
 		// collision over the same length is the only theoretical false hit.
 		if entry.valid && entry.id == id && entry.limit == limit && entry.length == length && entry.digest == digest {
-			return entry.summary, entry.sealed, entry.err, true
+			return entry.summary, entry.sealed, copyInspectionError(entry.err)
 		}
 	}
-	return MediaSummary{}, false, nil, false
-}
-
-func (c *RequestAuditCache) store(body []byte, id ID, limit int64, summary MediaSummary, sealed bool, err error) {
-	if c == nil {
-		return
-	}
-	length, digest := auditKey(body)
+	summary, sealed, err := InspectRequestPrivacyWithin(id, body, limit)
 	c.entries[c.next] = requestAuditEntry{
 		id: id, limit: limit, length: length, digest: digest,
 		summary: summary, sealed: sealed, err: err, valid: true,
 	}
 	c.next = (c.next + 1) % len(c.entries)
+	return summary, sealed, copyInspectionError(err)
 }
 
-// InspectPrivacy is InspectRequestPrivacyWithin with request-local memoization.
-// The returned summary is shared read-only; callers must not mutate it.
-func (c *RequestAuditCache) InspectPrivacy(id ID, body []byte, limit int64) (MediaSummary, bool, error) {
-	if summary, sealed, err, ok := c.lookup(body, id, limit); ok {
-		return summary, sealed, err
+func copyInspectionError(err error) error {
+	if typed, ok := err.(*Error); ok && typed != nil {
+		cloned := *typed
+		return &cloned
 	}
-	summary, sealed, err := InspectRequestPrivacyWithin(id, body, limit)
-	c.store(body, id, limit, summary, sealed, err)
-	return summary, sealed, err
+	return err
 }
 
 // InspectMedia is InspectRequestMediaWithin with request-local memoization.
@@ -87,9 +102,7 @@ func (c *RequestAuditCache) InspectMedia(id ID, body []byte, limit int64) (Media
 type requestAuditCacheKey struct{}
 
 // WithRequestAuditCache attaches one request-local audit memo to its context.
-// It is used only by the privacy pipeline and the final dispatch checks, so
-// every stage audits the exact outbound bytes it sees rather than a stored
-// source verdict.
+// Every stage audits the exact bytes it sees rather than a stored source verdict.
 func WithRequestAuditCache(ctx context.Context, cache *RequestAuditCache) context.Context {
 	if ctx == nil || cache == nil {
 		return ctx

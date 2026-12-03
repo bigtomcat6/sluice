@@ -117,12 +117,20 @@ type ValidatedRequest struct {
 	Protocol protocol.ID
 	Limits   requestbudget.Limits
 
+	// audit is the single request-local memo shared by admission, selected
+	// audits, privacy preparation and the final failover gates. It is keyed by
+	// exact bytes, protocol and effective limit; it stores no policy verdicts.
+	audit *protocol.RequestAuditCache
 	// snapshot is the protocol-owned read-only structural view of Body at the
 	// admission bound. It is built once by the original validator and shared by
 	// admission, audits and candidate evaluation; it is never rebuilt from a
 	// rewritten body.
 	snapshot *protocol.RequestSnapshot
 }
+
+// AuditCache returns the request-local exact-body memo attached by the original
+// validator. It is nil only for a directly constructed internal request.
+func (r ValidatedRequest) AuditCache() *protocol.RequestAuditCache { return r.audit }
 
 // RequestSnapshot returns the immutable source snapshot when it describes the
 // request's current exact bytes and bound; otherwise nil.

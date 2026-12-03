@@ -253,6 +253,34 @@ func TestCandidateSourceNeedsToolsReuseMatchesLegacy(t *testing.T) {
 	}
 }
 
+func TestNativeAdmissionConsumesOnePreflightAssembly(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	a := reuseEvaluationRoute("same-wire-model")
+	a.ProviderBody = map[string]json.RawMessage{"temperature": json.RawMessage(`0.2`)}
+	b := a
+	b.ProviderBody = map[string]json.RawMessage{"temperature": json.RawMessage(`0.8`)}
+	budget := RequestBudget{Output: 1024}
+	for _, route := range []configured.Route{a, b} {
+		cache := NewRequestEvaluationCache()
+		if _, err := CandidateSourceNeedsToolsReuse(cache, req, a); err != nil {
+			t.Fatal(err)
+		}
+		if !cache.nativeSource.valid {
+			t.Fatal("native preflight did not retain its assembly for evaluation")
+		}
+		got, deferred, fast, err := EvaluateCandidateAdmission(cache, req, route, budget)
+		if cache.nativeSource.valid || len(cache.nativeSource.body) != 0 {
+			t.Fatal("evaluation retained preflight bytes after hit or mismatch")
+		}
+		if deferred || fast {
+			t.Fatal("native conversion bypassed complete evaluation")
+		}
+		want, wantErr := legacyEvaluateCandidate(req, route, budget)
+		assertSameCandidateEvaluation(t, route, want, wantErr, got, err)
+	}
+}
+
 func TestCandidateSourceNeedsToolsReuseMistralMetadataIsolation(t *testing.T) {
 	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
 		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
