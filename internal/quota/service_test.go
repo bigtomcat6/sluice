@@ -132,10 +132,18 @@ func TestQuotaRequestsCarryNoRouterIdentity(t *testing.T) {
 }
 
 func TestCommandCodeNoPlanPartialAndUnknown(t *testing.T) {
-	for _, tc := range []struct{ name, sub, status string }{
-		{"no plan", `{"success":true,"data":null}`, "ready"},
-		{"partial", `{"success":false,"error":"synthetic-key-private-account"}`, "partial"},
-		{"plan", `{"data":{"planId":"individual-test","status":"active","currentPeriodEnd":1793102400000}}`, "ready"},
+	for _, tc := range []struct {
+		name      string
+		sub       string
+		status    string
+		plan      bool
+		autoRenew *bool
+	}{
+		{"no plan", `{"success":true,"data":null}`, "ready", false, nil},
+		{"partial", `{"success":false,"error":"synthetic-key-private-account"}`, "partial", false, nil},
+		{"plan without renewal evidence", `{"data":{"planId":"individual-test","status":"active","currentPeriodEnd":1793102400000}}`, "ready", true, nil},
+		{"plan ending at period end", `{"data":{"planId":"individual-test","status":"active","currentPeriodEnd":1793102400000,"cancelAtPeriodEnd":true}}`, "ready", true, ptr(false)},
+		{"plan renewing", `{"data":{"planId":"individual-test","status":"active","currentPeriodEnd":1793102400000,"cancelAtPeriodEnd":false}}`, "ready", true, ptr(true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := provider(t, "https://api.commandcode.ai/provider/v1")
@@ -152,8 +160,19 @@ func TestCommandCodeNoPlanPartialAndUnknown(t *testing.T) {
 			if r.Status != tc.status || len(r.Balances) != 2 || r.Balances[0].Remaining == nil || *r.Balances[0].Remaining != 0 || r.Balances[1].Remaining == nil || *r.Balances[1].Remaining != 4.5 || len(r.Windows) != 2 || *r.Windows[0].Used != 0 || r.Windows[1].Used != nil || r.Windows[1].UsedPercent != nil {
 				t.Fatalf("%+v", r)
 			}
-			if tc.name == "plan" && (r.Plan == nil || r.Plan.ID != "individual-test" || r.Plan.ResetsAt == nil) {
-				t.Fatal("missing plan")
+			switch {
+			case !tc.plan:
+				if r.Plan != nil {
+					t.Fatalf("unexpected plan: %+v", r.Plan)
+				}
+			case r.Plan == nil || r.Plan.ID != "individual-test" || r.Plan.ResetsAt == nil:
+				t.Fatalf("missing plan: %+v", r.Plan)
+			case tc.autoRenew == nil:
+				if r.Plan.AutoRenew != nil {
+					t.Fatalf("auto_renew = %v, want unknown", *r.Plan.AutoRenew)
+				}
+			case r.Plan.AutoRenew == nil || *r.Plan.AutoRenew != *tc.autoRenew:
+				t.Fatalf("auto_renew = %v, want %v", r.Plan.AutoRenew, *tc.autoRenew)
 			}
 			encoded, _ := json.Marshal(r)
 			if strings.Contains(string(encoded), "synthetic-key") {

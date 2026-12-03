@@ -157,6 +157,75 @@ func TestOpenDesignQuotaPercentClamp(t *testing.T) {
 	}
 }
 
+func TestOpenDesignQuotaAutoRenew(t *testing.T) {
+	boolPtr := func(value bool) *bool { return &value }
+	preflight := quotaPreflight(t)
+	wallet := quotaWallet("1.25")
+	renewing := summaryBody()
+	ending := strings.Replace(renewing, `"subscriptionCancelAtPeriodEnd":false`, `"subscriptionCancelAtPeriodEnd":true`, 1)
+	missing := strings.Replace(renewing, `,"subscriptionCancelAtPeriodEnd":false`, "", 1)
+	spaceStatus := strings.Replace(renewing, `"subscriptionStatus":"active"`, `"subscriptionStatus":"  ACTIVE  "`, 1)
+	unicodeSpaceStatus := strings.Replace(renewing, `"subscriptionStatus":"active"`, `"subscriptionStatus":"\u00a0TRIALING\u2003"`, 1)
+	if ending == renewing || missing == renewing || spaceStatus == renewing || unicodeSpaceStatus == renewing {
+		t.Fatal("summary fixture did not contain the expected field")
+	}
+	for _, tc := range []struct {
+		name    string
+		summary string
+		want    *bool
+	}{
+		{"renewing", renewing, boolPtr(true)},
+		{"ending at period end", ending, boolPtr(false)},
+		{"missing cancellation flag", missing, nil},
+		{"status with surrounding spaces", spaceStatus, boolPtr(true)},
+		{"status with surrounding Unicode spaces", unicodeSpaceStatus, boolPtr(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := readQuotaFrom(t, quotaOK(preflight), quotaOK(wallet), quotaOK(tc.summary))
+			if report.Status != "ready" || report.Plan == nil || report.Plan.ID != "go" {
+				t.Fatalf("report plan = %+v", report.Plan)
+			}
+			switch {
+			case tc.want == nil:
+				if report.Plan.AutoRenew != nil {
+					t.Fatalf("auto_renew = %v, want unknown", *report.Plan.AutoRenew)
+				}
+			case report.Plan.AutoRenew == nil || *report.Plan.AutoRenew != *tc.want:
+				t.Fatalf("auto_renew = %v, want %v", report.Plan.AutoRenew, *tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenDesignQuotaSubscriptionStatusValidation(t *testing.T) {
+	preflight := quotaPreflight(t)
+	wallet := quotaWallet("1.25")
+	base := summaryBody()
+	for _, tc := range []struct {
+		name    string
+		summary string
+	}{
+		{"surrounding controls in status", strings.Replace(base, `"subscriptionStatus":"active"`, `"subscriptionStatus":"\tACTIVE\n"`, 1)},
+		{"interior control in status", strings.Replace(base, `"subscriptionStatus":"active"`, `"subscriptionStatus":"act\tive"`, 1)},
+		{"raw status over 128 bytes", strings.Replace(base, `"subscriptionStatus":"active"`, `"subscriptionStatus":"`+strings.Repeat(" ", 123)+`active"`, 1)},
+		{"other text field still rejects controls", strings.Replace(base, `"membershipTier":"go"`, `"membershipTier":"\tgo\n"`, 1)},
+	} {
+		if tc.summary == base {
+			t.Fatalf("%s: fixture was not replaced", tc.name)
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			report := readQuotaFrom(t, quotaOK(preflight), quotaOK(wallet), quotaOK(tc.summary))
+			if report.Status != "partial" || report.ErrorCode != "invalid_response" || report.Plan != nil {
+				t.Errorf("invalid summary must leave a partial report with no plan: %+v", report)
+			}
+			if len(report.Windows) != 0 || len(report.Balances) != 1 ||
+				report.Balances[0].ID != "wallet" || report.Balances[0].Unit != "USD" || report.Balances[0].ExactDecimal != "1.25" {
+				t.Errorf("invalid summary changed workspace evidence: %+v", report)
+			}
+		})
+	}
+}
+
 func TestOpenDesignQuotaWindows(t *testing.T) {
 	five := quotaWindow("five-hour", 18000, `"1"`, `"2"`, `"1"`, `null`)
 	week := quotaWindow("seven-day", 604800, `"3"`, `"4"`, `"1"`, `"2026-11-01T12:00:00Z"`)
