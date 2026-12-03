@@ -124,7 +124,7 @@ fi
 
 `gh variable list --env release --repo bigtomcat6/sluice --json name --jq '.[].name'` 和 `gh secret list --env release --repo bigtomcat6/sluice --json name --jq '.[].name'` 只输出名称，不输出值。上述命令不要加 `set -x`、`GH_DEBUG`、`ACTIONS_STEP_DEBUG`；secret 只通过 stdin 或隐藏提示输入，不写入命令行参数、脚本、shell history 或提交。公开仓库的日志对所有人可见，构建、签名和公证步骤也不得打印环境变量或凭据值。
 
-workflow 只在最终打包、签名、公证和更新包签名步骤注入相应 secret；归档、Tauri ad-hoc 构建、Linux `release` 校验和第三方 action 不继承这些值。`build-macos` 把正式签名/公证、无凭据的包内 smoke 和上传拆开：签名/公证只在实际打包步骤接触 Apple 凭据；包内 smoke 只得到最小的 HOME/PATH/TMPDIR，不继承 release secret；上传步骤只使用 `GITHUB_TOKEN`，此时 Apple 凭据已清理。这缩小直接暴露面，但不是沙箱：所有代码仍来自经审查的默认分支提交，runner 是 GitHub-hosted 的临时环境。P12 导入临时 keychain，`.p8` 和 P12 只落地为 0600 临时文件；`if: always()` 的清理步骤删除 keychain 和凭据文件。Xcode Cloud product/workflow、`XCODE_CLOUD_*` 和 `RELEASE_UPLOAD_TOKEN` 已不再是发行配置；不要创建或恢复它们。
+workflow 只在最终打包、签名、公证和更新包签名步骤注入相应 secret；归档、Tauri ad-hoc 构建、Linux `release` 校验和第三方 action 不继承这些值。`build-macos` 把正式签名/公证、无凭据的包内 smoke 和上传拆开：签名/公证只在实际打包步骤接触 Apple 凭据；包内 smoke 只得到最小的 HOME/PATH/TMPDIR，不继承 release secret；上传步骤只使用 `GITHUB_TOKEN`，此时 Apple 凭据已清理。这缩小直接暴露面，但不是沙箱：所有代码仍来自经审查的默认分支提交，runner 是 GitHub-hosted 的临时环境。P12 导入临时 keychain，`.p8` 和 P12 只落地为 0600 临时文件；签名前通过 Security.framework 把该 keychain 加入当前用户的钥匙串搜索列表并读回核对顺序（`codesign --keychain` 不能替代）；清理时从当前列表移除本项，保留其余条目和顺序。`if: always()` 的清理步骤删除 keychain 和凭据文件。Xcode Cloud product/workflow、`XCODE_CLOUD_*` 和 `RELEASE_UPLOAD_TOKEN` 已不再是发行配置；不要创建或恢复它们。
 
 启用仓库 Actions 前快照权限和 workflow 状态；启用 `macOS DMG Release`，确认入口 active、旧入口 disabled，并确认作业运行在 GitHub-hosted runner。
 

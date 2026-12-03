@@ -8,7 +8,6 @@ import plistlib
 import re
 import secrets
 import selectors
-import shlex
 import signal
 import stat
 import shutil
@@ -147,13 +146,12 @@ def _security_input(parts):
     return line
 
 
-def _remove_search_entry(keychain:Path):
+def _edit_search_list(helper,operation,keychain):
     with command_operation('keychain_search_list_failed'):
-        try:
-            paths=shlex.split(command(['/usr/bin/security','list-keychains','-d','user']).stdout.decode())
-            retained=[p for p in paths if Path(p).resolve()!=keychain.resolve()]
-        except ValueError:raise ReleaseError('keychain_search_list_failed') from None
-        if retained!=paths:command(['/usr/bin/security','list-keychains','-d','user','-s',*retained])
+        try:command([helper,operation,keychain],env={})
+        except CommandFailed as error:
+            if error.returncode==2:raise ReleaseError('keychain_search_list_unverified') from None
+            raise
 
 
 @contextmanager
@@ -164,16 +162,21 @@ def temporary_identity(config:SigningConfig,parent:Path):
             or any(c in password for c in '\r\n\0')):
         raise ReleaseError('certificate_password_missing_or_invalid')
     with command_operation('keychain_staging_failed'):
-        root=Path(tempfile.mkdtemp(prefix='release-keychain-',dir=parent))
+        root=Path(tempfile.mkdtemp(prefix='release-keychain-',dir=parent.resolve()))
     keychain=root/'signing.keychain-db';created=False;failure=None
+    helper=root/'keychain-search-list'
     try:
         with command_operation('keychain_staging_failed'):root.chmod(0o700)
+        tool_env={k:os.environ[k] for k in ('DEVELOPER_DIR',) if k in os.environ}
+        run_operation('keychain_search_list_helper_build_failed',
+                      ['/usr/bin/xcrun','--sdk','macosx','swiftc',Path(__file__).with_name('keychain-search-list.swift'),'-o',helper],
+                      env=tool_env)
         key_password=secrets.token_urlsafe(32)
         run_operation('keychain_create_failed',['/usr/bin/security','-i'],input=_security_input(['create-keychain','-p',key_password,keychain]))
         created=True
-        # The CLI adds new keychains to the search list. Remove only our entry,
-        # preserving every existing keychain; codesign uses --keychain explicitly.
-        _remove_search_entry(keychain)
+        # Signing needs this keychain on the user search list; keep every
+        # existing entry so the system can still resolve the certificate chain.
+        _edit_search_list(helper,'add',keychain)
         for code,parts in [
             ('keychain_settings_failed',['set-keychain-settings','-lut','7200',keychain]),
             ('keychain_unlock_failed',['unlock-keychain','-p',key_password,keychain]),
@@ -198,11 +201,9 @@ def temporary_identity(config:SigningConfig,parent:Path):
         raise
     finally:
         try:
-            try:
-                if created or keychain.exists():command(['/usr/bin/security','delete-keychain',keychain])
-            finally:
-                # A failed delete must not leave our entry in the user's search list.
-                _remove_search_entry(keychain)
+            if created or keychain.exists():
+                try:_edit_search_list(helper,'remove',keychain)
+                finally:command(['/usr/bin/security','delete-keychain',keychain])
             shutil.rmtree(root)
         except BaseException:
             if failure is None:raise ReleaseError('keychain_cleanup_failed') from None

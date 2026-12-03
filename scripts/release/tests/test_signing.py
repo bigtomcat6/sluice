@@ -3,7 +3,7 @@ import io
 import json
 import signal
 import subprocess
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr,redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
@@ -34,6 +34,77 @@ class SigningTests(unittest.TestCase):
         self.assertTrue(any(b'fixture-only-unique-password' in data for _,data in self.fake.calls if data))
         self.assertTrue(all('fixture-only-unique-password' not in ' '.join(a) for a,_ in self.fake.calls))
         self.assertTrue(any('delete-keychain' in a for a,_ in self.fake.calls))
+
+    def test_signing_keychain_is_on_the_user_search_list_and_restored(self):
+        # codesign finds a signing identity only in a keychain on the calling
+        # user's search list; --keychain alone is not enough. macOS 26
+        # create-keychain does not add the new keychain to that list.
+        original=list(self.fake.search_list)
+        signing.sign_app(self.fixture.app,self.config)
+        # The fake's delete-keychain now correctly clears the entry; keychain
+        # should be None after cleanup.
+        self.assertIsNone(self.fake.keychain)
+        self.assertTrue(self.fake.search_states)
+        # The temporary keychain was present during signing; after cleanup the
+        # search list is fully restored to the original order.
+        self.assertEqual(self.fake.search_list,original)
+        # Verify each recorded pre-signing state placed the temp keychain first
+        # and preserved every original entry verbatim, in order.
+        for target,state in self.fake.search_states:
+            self.assertTrue(state[0].endswith('/signing.keychain-db'),state)
+            self.assertTrue(state[0].startswith(str(self.fixture.app.parent.resolve())+'/release-keychain-'),state)
+            self.assertEqual(state[1:],original,state)
+
+    def test_signing_preserves_paths_that_look_like_two_records_and_duplicates(self):
+        # The first path prints as two apparently valid security CLI records.
+        original=['/fixture/left"\n    "/fixture/right.keychain-db',
+                  '/fixture/back\\slash.keychain-db','/fixture/with space.keychain-db',
+                  '/fixture/back\\slash.keychain-db']
+        self.fake.search_list=list(original)
+        signing.sign_app(self.fixture.app,self.config)
+        self.assertEqual(self.fake.search_list,original)
+        self.assertTrue(self.fake.search_states)
+        for target,state in self.fake.search_states:
+            self.assertTrue(state[0].endswith('/signing.keychain-db'),state)
+            self.assertTrue(state[0].startswith(str(self.fixture.app.parent.resolve())+'/release-keychain-'),state)
+            self.assertEqual(state[1:],original,target)
+
+    def test_signing_refuses_when_the_keychain_cannot_join_the_search_list(self):
+        self.fake.ignore_search_list_update=True
+        with self.assertRaisesRegex(ReleaseError,'keychain_search_list_unverified'):
+            signing.sign_app(self.fixture.app,self.config)
+        self.assertFalse(any(a[0]=='/usr/bin/codesign' and '--force' in a for a,_ in self.fake.calls))
+        self.assertTrue(any('delete-keychain' in a for a,_ in self.fake.calls))
+        self.assertEqual(self.fake.search_list,['/fixture/login.keychain-db'])
+
+    def test_failed_search_list_removal_still_deletes_and_keeps_original_error(self):
+        errors=io.StringIO();cleanup=[]
+        def commands(args,**kwargs):
+            if Path(args[0]).name=='keychain-search-list' and args[1]=='remove':
+                cleanup.append('remove')
+                raise signing.CommandFailed(1,b'PRIVATE PATH')
+            if args[1]=='delete-keychain':cleanup.append('delete')
+            return self.fake(args,**kwargs)
+        with patch.object(signing,'command',side_effect=commands),redirect_stderr(errors):
+            with self.assertRaisesRegex(ReleaseError,'fixture_signing_failed'):
+                with signing.temporary_identity(self.config,self.fixture.app.parent):
+                    raise ReleaseError('fixture_signing_failed')
+        self.assertEqual(cleanup,['remove','delete'])
+        self.assertEqual(json.loads(errors.getvalue()),{'status':'failed','cleanup_code':'keychain_cleanup_failed'})
+
+    def test_cleanup_uses_current_search_list_and_helpers_receive_no_credentials(self):
+        def commands(args,**kwargs):
+            if args[0]=='/usr/bin/xcrun' or Path(args[0]).name=='keychain-search-list':
+                self.assertNotIn('TEST_P12_PASSWORD',kwargs['env'])
+                self.assertNotIn('ASC_PRIVATE_KEY_P8',kwargs['env'])
+                self.assertNotIn('GITHUB_TOKEN',kwargs['env'])
+                self.assertIsNone(kwargs.get('input'))
+            return self.fake(args,**kwargs)
+        with patch.dict(os.environ,{'ASC_PRIVATE_KEY_P8':'synthetic','GITHUB_TOKEN':'synthetic'}), \
+                patch.object(signing,'command',side_effect=commands):
+            with signing.temporary_identity(self.config,self.fixture.app.parent):
+                self.fake.search_list.append('/fixture/added-during-signing.keychain-db')
+        self.assertEqual(self.fake.search_list,['/fixture/login.keychain-db','/fixture/added-during-signing.keychain-db'])
 
     def test_config_password_never_requires_ambient_environment(self):
         config=signing.SigningConfig('A'*40,'TESTTEAM01',self.config.certificate_ref,

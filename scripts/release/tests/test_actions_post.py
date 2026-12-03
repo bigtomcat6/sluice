@@ -233,7 +233,8 @@ class ActionsPostTests(unittest.TestCase):
         cases=[
             ('preflight', 'updater_preflight_failed'),
             ('create-keychain', 'keychain_create_failed'),
-            ('list-keychains', 'keychain_search_list_failed'),
+            ('swiftc', 'keychain_search_list_helper_build_failed'),
+            ('search-list-add', 'keychain_search_list_failed'),
             ('set-keychain-settings', 'keychain_settings_failed'),
             ('unlock-keychain', 'keychain_unlock_failed'),
             ('import', 'keychain_import_failed'),
@@ -264,7 +265,7 @@ class ActionsPostTests(unittest.TestCase):
                            SLUICE_ARCHIVE_PATH=str(fixture.archive),
                            MODELROUTER_RELEASE_UPDATER='1' if target=='preflight' else '')
                 archive_receipt(values,module._archive_digest(fixture.archive))
-                fake=FakeCommands();calls=[];keychain=None;listed=False
+                fake=FakeCommands();calls=[];keychain=None
 
                 def child_failure():
                     if target=='codesign.app':
@@ -275,7 +276,7 @@ class ActionsPostTests(unittest.TestCase):
                                          'SYNTHETIC-ARGV'])
 
                 def commands(args,**kwargs):
-                    nonlocal keychain,listed
+                    nonlocal keychain
                     args=[str(a) for a in args]
                     self.assertFalse(set(module.CREDENTIAL_NAMES).intersection(os.environ))
                     self.assertNotIn('GITHUB_TOKEN',os.environ)
@@ -283,7 +284,7 @@ class ActionsPostTests(unittest.TestCase):
                     if args[:2]==['/usr/bin/security','-i']:
                         parts=shlex.split(kwargs['input'].decode());operation=parts[0]
                         if operation=='create-keychain':
-                            keychain=Path(parts[-1]);keychain.touch();listed=True
+                            keychain=Path(parts[-1]);keychain.touch()
                         if operation=='import':
                             self.assertEqual(Path(parts[1]).read_bytes(),b'FIXTURE')
                             self.assertEqual(parts[parts.index('-P')+1],'SYNTHETIC-PASSWORD')
@@ -295,19 +296,15 @@ class ActionsPostTests(unittest.TestCase):
                         operation=args[2]
                         if operation=='submit':operation+=('.dmg' if args[3].endswith('.dmg') else '.app')
                         if operation=='validate' and args[-1].endswith('.dmg'):operation+='.dmg'
-                    elif args[:2]==['/usr/bin/security','list-keychains'] and '-s' in args:
-                        operation='set-search-list'
+                    elif args[0]=='/usr/bin/xcrun':operation='swiftc'
+                    elif Path(args[0]).name=='keychain-search-list':operation='search-list-'+args[1]
                     calls.append(operation)
                     if (operation==target and calls.count(operation)==1
                             or target=='import-and-delete' and operation in ('import','delete-keychain')):
-                        if operation=='delete-keychain':listed=True
                         # A command can change state before reporting failure.
                         if operation in ('create','attach'):fake(args,**kwargs)
                         return child_failure()
                     if operation=='delete-keychain':Path(args[-1]).unlink()
-                    if operation=='set-search-list':listed=False
-                    if operation=='list-keychains' and listed:
-                        return subprocess.CompletedProcess(args,0,f'"/fixture/login.keychain-db"\n"{keychain}"\n'.encode(),b'')
                     return fake(args,**kwargs)
 
                 output=io.StringIO();errors=io.StringIO()
@@ -334,9 +331,10 @@ class ActionsPostTests(unittest.TestCase):
                 self.assertFalse((root/'github-output').exists())
                 self.assertEqual(list((root/module.PACKAGE_DIRECTORY).iterdir()),[])
                 if target=='preflight':self.assertEqual(calls,[])
+                elif target=='swiftc':self.assertNotIn('create-keychain',calls)
                 else:self.assertIn('delete-keychain',calls)
                 if target=='attach':self.assertIn('detach',calls)
-                self.assertFalse(listed)
+                self.assertEqual(fake.search_list,['/fixture/login.keychain-db'])
                 if target in ('import-and-delete','delete-keychain'):
                     self.assertIn('keychain_cleanup_failed',errors.getvalue())
                     self.assertTrue(keychain.exists())  # retain for the workflow fallback
