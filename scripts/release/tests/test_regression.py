@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import call,patch
 from scripts.release import build_macos
 from scripts.release.contract import ReleaseError
-from scripts.release.regression import Evidence,_work_lock,clean_commit
+from scripts.release.regression import Evidence,_work_lock,clean_commit,darwin_device_width_supported
 
 TOOLS=['go','rust','cargo','bun_root','bun_gui']
 
@@ -82,9 +82,30 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(runner.calls),9)
 
     def test_legacy_archive_gate_list_stays_separate_from_execution(self):
+        env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull}
+        def git(*args):
+            return subprocess.run(['git',*args],cwd=self.repo,env=env,check=True,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        git('init');(self.repo/'test.txt').write_text('baseline');git('add','test.txt')
+        git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+            'commit','-m','fixture')
+        commit=clean_commit(self.repo);self.assertEqual(len(commit),40)
+        (self.repo/'extra_test.py').write_text('changed')
+        with self.assertRaisesRegex(ReleaseError,'checkout_dirty'):clean_commit(self.repo)
+        (self.repo/'extra_test.py').unlink();(self.repo/'test.txt').write_text('changed')
+        with self.assertRaisesRegex(ReleaseError,'checkout_dirty'):clean_commit(self.repo)
         self.assertIn('go-race',build_macos.REGRESSION_GATES)
         self.assertNotIn('go-race',build_macos.MACOS_REGRESSION_GATES)
         self.assertEqual(len(build_macos.MACOS_REGRESSION_GATES),8)
+
+    def test_device_width_guard(self):
+        # st_dev within the signed 32-bit range that the fixed-descriptor facts expect
+        self.assertTrue(darwin_device_width_supported(0))
+        self.assertTrue(darwin_device_width_supported(-1))
+        self.assertTrue(darwin_device_width_supported(2**31-1))
+        # outside the signed 32-bit range (e.g. CPython 3.12 sign-extended value)
+        self.assertFalse(darwin_device_width_supported(2**32))
+        self.assertFalse(darwin_device_width_supported(-2**31-1))
 
     def test_changed_identity_or_log_requires_a_new_run(self):
         evidence=make_evidence(self.repo,self.work,self.tools)

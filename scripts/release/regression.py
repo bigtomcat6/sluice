@@ -104,6 +104,19 @@ def record_status(commit,state):
                     '--input','-','--silent'],input=json.dumps(payload).encode(),check=True)
 
 
+def darwin_device_width_supported(value):
+    """The fixed-descriptor facts expect Darwin's signed 32-bit dev_t.
+
+    lifecycle_fixed_descriptors.local_fact encodes st_dev as uint32 after
+    proving it is the signed 32-bit value Darwin reports. CPython 3.12+ instead
+    sign-extends that value into unsigned 64-bit, so the same real descriptor
+    fails 61 attestation fixtures with `device_width` before any product
+    behavior runs. Accept the documented interpreter's value and refuse an
+    interpreter that cannot report it.
+    """
+    return -(2**31)<=value<2**32
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo',type=Path,default=Path.cwd())
@@ -115,6 +128,8 @@ def main():
     args=parser.parse_args()
     _terminate_on_signals()
     if sys.platform!='darwin' or platform.machine()!='arm64':raise ReleaseError('regression_requires_macos_arm64')
+    if not darwin_device_width_supported(os.stat(os.devnull).st_dev):
+        raise ReleaseError('regression_python_device_width')
     repo=args.repo.resolve();work=args.work.resolve()
     actual=Path(subprocess.check_output(['git','rev-parse','--show-toplevel'],cwd=repo,text=True).strip()).resolve()
     if repo!=actual:raise ReleaseError('regression_repository_root_required')
