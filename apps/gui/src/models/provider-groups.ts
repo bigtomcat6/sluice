@@ -16,6 +16,7 @@ const SERVICES = new Map<string, ServiceIdentity>([
   ["opendesign", { name: "OpenDesign", brand: "opendesign" }],
   ["ratecloud", { name: "Rate Cloud", brand: "ratecloud" }],
   ["openscale", { name: "OpenScale", brand: "openscale" }],
+  ["openkodo", { name: "OpenKodo", brand: "openkodo" }],
 ]);
 const PRESET_BRANDS = new Map([...SERVICES].map(([id, service]) => [id, service.brand]));
 const HOST_BRANDS = new Map([
@@ -24,6 +25,7 @@ const HOST_BRANDS = new Map([
   ["open.bigmodel.cn", "zhipu"], ["api.z.ai", "zai"], ["developer.amd.com.cn", "amdradeoncloud"],
   ["zro.moonmath.ai", "zro"], ["api.mistral.ai", "mistral"], ["api.cline.bot", "cline"],
   ["llm.rate-cloud.com", "ratecloud"], ["api.openscale.so", "openscale"],
+  ["api.openkodo.dev", "openkodo"],
 ]);
 export const MONOCHROME_BRANDS = new Set(["openai", "kimi", "opencode", "commandcode", "openrouter", "opendesign", "zai", "amdradeoncloud", "zro", "cline", "typesafeai"]);
 

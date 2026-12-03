@@ -273,7 +273,7 @@ the shared message representation, and has no stream variant.
 | Request | `{"model":"<route>","state":...,"questions":{name:question}}`, strict JSON; `state` is a string, object or array (number, boolean and null rejected) and `questions` non-empty |
 | Question types | `choice` (object criteria with 1–255 members; values string/object/array/null), `score` (array criteria with 1–10 entries), `noul` (optional object criteria); optional `instructions` (string/object/array/null); unknown types and fields rejected |
 | Answer | native `{"answers":{name:answer},"model":?,...,"usage":?}` ordinary JSON; each answer needs at least one non-empty `choice`, numeric `score` or numeric `noul`; extra members and raw numbers are preserved |
-| Upstream | saved API base plus exactly `/systemone`, standard `Authorization: Bearer` with the provider key, `Content-Type`/`Accept: application/json` |
+| Upstream | saved API base plus `/systemone` by default, or `/ai/run` for an explicit Cloudflare Workers AI provider; both use the saved provider's `Authorization: Bearer` and `Content-Type`/`Accept: application/json` |
 | Attempts | route numeric `attempts` 1–4, or `-1` for every distinct frozen candidate; only a complete status-only HTTP rejection may fall back |
 
 The client body `model` selects the route; the saved provider's upstream name is
@@ -342,7 +342,7 @@ contains it. The GUI reads the same enum, shows a
 native decision/non-stream/no-conversion note, and waits for a matching
 snapshot/revision instead of saving optimistically. System One is not
 automatic effort/score routing and does not enable Vercel, Vercel-eval,
-Cloudflare/Ark envelopes, OAuth or any live-service claim.
+Ark envelopes, OAuth or any live-service claim.
 
 A minimal private `router.json` shape for one decision provider (synthetic
 values; credentials are environment references, never inline keys):
@@ -356,6 +356,39 @@ values; credentials are environment references, never inline keys):
   "retired": {"providers":[]}
 }
 ```
+
+For Jev on Cloudflare Workers AI, use this provider entry in place of the
+`decisions` entry above:
+
+```json
+{
+  "protocol": "system-one",
+  "id": "decisions",
+  "preset": null,
+  "system_one_upstream_format": "cloudflare-workers-ai",
+  "base_url": "https://api.cloudflare.com/client/v4/accounts/<account-id>",
+  "auth": {"type":"env","env":"CLOUDFLARE_API_TOKEN"},
+  "models": [{"model":"decision-model","upstream":"typesafe/jev"}]
+}
+```
+
+Replace `<account-id>` yourself and leave `/ai/run` off the base; Core appends
+that path and sends `{"model":"typesafe/jev","input":{"state":...,"questions":...}}`.
+There is no account or model discovery and no hostname-based format selection.
+
+The [Cloudflare Jev model page](https://developers.cloudflare.com/workers-ai/models/jev/)
+shows the bare model payload (`model`, `answers`, `usage`). The generic
+`POST /ai/run` endpoint in the [Workers AI REST API](https://developers.cloudflare.com/api/resources/ai/)
+wraps that payload in `result`, alongside platform `success` and `errors`.
+Sluice expects this REST envelope, not the bare payload.
+
+The client still uses the same standard `/v1/systemone` request. Core validates
+and relays only the platform `result` as the native answer. `success:false` or
+a non-empty `errors` array in an HTTP 200 response produces a sanitized 502
+without fallback; platform messages and errors are not exposed. The existing
+privacy gate still applies. The opt-in needs no version bump or migration;
+omitting the field restores ordinary System One format. Older strict readers
+may reject a document containing the new field.
 
 A local client base is Core's data address (`http://<data_addr>`) and the only
 decision path is `/v1/systemone`:
@@ -375,7 +408,8 @@ The local data token is only the Router's caller credential; it is never sent
 upstream, and the provider key is never returned to the caller. The answer body
 is relayed as the upstream bytes; the example's model and usage are observations
 and may legitimately be missing or invalid without failing the answer. Against a fake
-upstream, offline tests cover the round trip, cross-family zero-send rejection,
+upstream, offline tests cover ordinary and Cloudflare-wrapped round trips, platform
+failures, cross-family zero-send rejection,
 privacy blocking/exemption, cancellation, attempt bounds, restart metadata and
 observation/no-replay boundaries. They use synthetic fixtures only and are not a
 claim that the current Jev/System One service, real model names, bearer

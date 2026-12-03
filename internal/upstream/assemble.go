@@ -12,6 +12,7 @@ import (
 	"sluice/internal/credentials"
 	"sluice/internal/jsonstrict"
 	"sluice/internal/protocol"
+	"sluice/internal/requestbudget"
 )
 
 // AssembleBody applies top-level overlays and the saved Chat target policy.
@@ -350,6 +351,31 @@ func AssembleSystemOneBodyWithin(route configured.Route, raw json.RawMessage, li
 	}
 	if err := protocol.ValidateSystemOneRequestWithin(body, limit); err != nil {
 		return nil, errf(CodeInvalidBody, "assembled body does not match the System One profile")
+	}
+	return body, nil
+}
+
+// WrapSystemOneCloudflareBody wraps one fully validated and assembled System
+// One body for Workers AI, keeping the mapped model and each raw input value.
+func WrapSystemOneCloudflareBody(ordinary json.RawMessage, limits requestbudget.Limits) (json.RawMessage, error) {
+	if err := limits.ReserveConservative(requestbudget.ConversionBound(int64(len(ordinary)))); err != nil {
+		return nil, err
+	}
+	top, err := parseObject(ordinary)
+	if err != nil {
+		return nil, errf(CodeInvalidBody, "body does not match the System One profile")
+	}
+	model := top["model"]
+	delete(top, "model")
+	body := marshalRawObject(map[string]json.RawMessage{
+		"input": marshalRawObject(top),
+		"model": model,
+	})
+	if int64(len(body)) > limits.HardCapLimit() {
+		return nil, errf(CodeTooLarge, "assembled body exceeds size limit")
+	}
+	if err := jsonstrict.CheckNoDuplicateKeys(body); err != nil {
+		return nil, errf(CodeInvalidBody, "assembled body does not match the Cloudflare System One profile")
 	}
 	return body, nil
 }

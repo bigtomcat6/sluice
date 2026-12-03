@@ -76,6 +76,12 @@ type snapshotProducer interface {
 // TestMain disables the implicit transport; focused tests inject a fake.
 var disableStartupImageRefreshForTest bool
 
+// disableStartupCatalogRefreshForTest is set by the in-package test environment
+// so the suite never performs the public models.dev download. Integration
+// harnesses use the existing isolated ROUTER_TEST_INSTANCE mode instead. The
+// downloader itself is covered directly in internal/modelcatalog.
+var disableStartupCatalogRefreshForTest bool
+
 type serveRuntime struct {
 	privacyAncestor       func(string) (*os.Root, error)
 	newPrivacyRuntime     func(context.Context, string) (*privacyRuntime, error)
@@ -101,16 +107,23 @@ type serveRuntime struct {
 	loadCatalog  func() ([]catalog.Template, error)
 	// imageTransport is the narrowed refresh transport seam for lifecycle
 	// tests; production leaves it nil and uses the bounded outbound transport.
-	imageTransport  http.RoundTripper
-	configPath      string
-	stateDir        string
-	stdout          io.Writer
-	stderr          io.Writer
-	grace           time.Duration
-	listen          func(network, addr string) (net.Listener, error)
-	now             func() time.Time
-	retention       func(context.Context, *store.Store, func() time.Time, chan<- struct{})
-	awaitActivation lifecycle.OperationID
+	imageTransport http.RoundTripper
+	// catalogTransport is the narrow catalog-metadata seam for lifecycle tests;
+	// production leaves it nil and uses the bounded outbound transport.
+	catalogTransport http.RoundTripper
+	// catalogAutoRefresh opts a test fixture into the startup models.dev check.
+	// runServeRouting sets it for production; direct test fixtures default off
+	// so the suite stays offline.
+	catalogAutoRefresh bool
+	configPath         string
+	stateDir           string
+	stdout             io.Writer
+	stderr             io.Writer
+	grace              time.Duration
+	listen             func(network, addr string) (net.Listener, error)
+	now                func() time.Time
+	retention          func(context.Context, *store.Store, func() time.Time, chan<- struct{})
+	awaitActivation    lifecycle.OperationID
 	// memoryWatch, when set by a test, replaces the production memory watcher
 	// so shutdown ordering can be observed deterministically. Production leaves
 	// it nil and builds the real watcher below.
@@ -181,16 +194,17 @@ func (e cliEnv) runServeRouting(cfg config.Loaded, configPath, stateDir string, 
 		now = clock
 	}
 	r := &serveRuntime{
-		privacyAncestor: e.deps.privacyAncestor,
-		loaded:          cfg,
-		configPath:      configPath,
-		stateDir:        stateDir,
-		stdout:          e.stdout,
-		stderr:          e.stderr,
-		grace:           shutdownGrace,
-		listen:          net.Listen,
-		now:             now,
-		awaitActivation: await,
+		privacyAncestor:    e.deps.privacyAncestor,
+		loaded:             cfg,
+		configPath:         configPath,
+		stateDir:           stateDir,
+		stdout:             e.stdout,
+		stderr:             e.stderr,
+		grace:              shutdownGrace,
+		listen:             net.Listen,
+		now:                now,
+		awaitActivation:    await,
+		catalogAutoRefresh: true,
 	}
 	return r.run(e.ctx)
 }
@@ -835,7 +849,26 @@ func (r *serveRuntime) run(ctx context.Context) int {
 		controlHandler = control.WithRuntimeImageRefusals(controlHandler, runtimeImageRefusalsForControl(dispatcher))
 		controlHandler = control.WithFailover(controlHandler, dispatcher.healthForControl(p.epoch))
 	}
-	catalogService := modelcatalog.NewService(modelcatalog.Dependencies{Transport: configuredRoundTripper(http.DefaultTransport), CacheDir: filepath.Join(r.stateDir, "catalog"), AcquireMutation: acquireMutation})
+	catalogHTTP := r.catalogTransport
+	if catalogHTTP == nil {
+		catalogHTTP = configuredRoundTripper(http.DefaultTransport)
+	}
+	catalogService := modelcatalog.NewService(modelcatalog.Dependencies{Transport: catalogHTTP, CacheDir: filepath.Join(r.stateDir, "catalog"), AcquireMutation: acquireMutation})
+	// The one-time models.dev download must start only once the lifecycle
+	// admits mutations: an --await-activation Core is not active yet, so its
+	// startup check runs from the activation callback instead. Failures keep
+	// the old cache and are not retried automatically within an hour. Test
+	// runs never reach the public network; the downloader is exercised
+	// directly in internal/modelcatalog.
+	var startCatalogRefreshOnce sync.Once
+	startCatalogRefreshLocked := func() {
+		startCatalogRefreshOnce.Do(func() {
+			if !r.catalogAutoRefresh || disableStartupCatalogRefreshForTest || os.Getenv("ROUTER_TEST_INSTANCE") == "1" {
+				return
+			}
+			catalogService.AutoRefreshAsync()
+		})
+	}
 	defer func() { _ = catalogService.Shutdown(context.Background()) }()
 	controlHandler = control.WithModelCatalog(controlHandler, catalogForControl(runtime, catalogService, credentials.Resolve, templates, cfg.OpenCodeAuthFile))
 	controlHandler = control.WithQuotaValue(controlHandler, quotaValueForControl(st, quotaSampler, catalogService))
@@ -927,6 +960,7 @@ func (r *serveRuntime) run(ctx context.Context) int {
 				return err
 			}
 			startImageStateLocked()
+			startCatalogRefreshLocked()
 			return nil
 		},
 	})
@@ -999,6 +1033,7 @@ func (r *serveRuntime) run(ctx context.Context) int {
 	if gate.Ready() {
 		runtime.MutationMu.Lock()
 		startImageStateLocked()
+		startCatalogRefreshLocked()
 		runtime.MutationMu.Unlock()
 	}
 	runRetention := r.retention

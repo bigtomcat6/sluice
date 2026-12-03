@@ -12,6 +12,7 @@ import (
 // function restores the previous environment and removes the temporary tree.
 func isolateAppTestEnvironment() (func(), error) {
 	disableStartupImageRefreshForTest = true
+	disableStartupCatalogRefreshForTest = true
 	base, err := os.MkdirTemp("", "sluice-app-test-environment-")
 	if err != nil {
 		return nil, err

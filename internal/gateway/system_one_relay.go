@@ -1,14 +1,15 @@
 package gateway
 
 import (
+	"errors"
 	"io"
 
 	"sluice/internal/protocol"
 )
 
 // systemOneNonStream relays one complete native System One decision answer.
-// The validated answers are written exactly as received: no conversation IR,
-// no re-encoding, no dropped extension members and no rewritten JSON numbers.
+// The validated answer (inside result for Workers AI) is written as received:
+// no conversation IR, no dropped answer members and no rewritten JSON numbers.
 // Observation reads the same raw bytes before the write, while business success
 // and recovery are recorded only after the complete downstream write succeeds.
 func (r *relayRun) systemOneNonStream() (RelayResult, error) {
@@ -31,6 +32,22 @@ func (r *relayRun) systemOneNonStream() (RelayResult, error) {
 	}
 	if int64(len(data)) > MaxNonStreamResponseBytes {
 		return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
+	}
+	switch r.systemOneUpstreamFormat {
+	case "":
+	case protocol.SystemOneUpstreamCloudflare:
+		inner, err := protocol.UnwrapSystemOneCloudflareResponse(data)
+		if err != nil {
+			// Use only the finite error code, never the platform error text.
+			var failure *protocol.Error
+			if errors.As(err, &failure) && failure.Code == protocol.CodeUpstreamFailed {
+				return r.failResponseLocally(CodeUpstreamUnavailable, "Cloudflare Workers AI reported an upstream failure")
+			}
+			return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported Cloudflare System One representation")
+		}
+		data = inner
+	default:
+		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported System One representation")
 	}
 	if err := protocol.ValidateSystemOneResponse(data); err != nil {
 		// The decision profile has no finite error vocabulary. A non-null error,

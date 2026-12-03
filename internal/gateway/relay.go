@@ -94,6 +94,10 @@ type RelayOptions struct {
 	// raw path. A native relay never passes bytes through by protocol identity.
 	ClientProtocol   protocol.ID
 	UpstreamProtocol protocol.ID
+	// SystemOneUpstreamFormat is the saved System One envelope. Empty is the
+	// ordinary System One wire; the only other supported value is the
+	// Cloudflare Workers AI platform envelope.
+	SystemOneUpstreamFormat string
 	// Provisional allows this stream to write its 200 header and buffer every
 	// non-semantic frame until the first semantic frame or completion. The
 	// dispatcher sets it only while another candidate and an attempt remain.
@@ -350,27 +354,28 @@ func relayWith(ctx context.Context, w http.ResponseWriter, resp *http.Response, 
 		return res, relayErrf(CodeUpstreamReadFailed, "upstream response has no body")
 	}
 	run := &relayRun{
-		ctx:               ctx,
-		w:                 w,
-		resp:              resp,
-		requestID:         options.RequestID,
-		expectedStream:    options.ExpectedStream,
-		providerID:        options.ProviderID,
-		redactError:       options.RedactError,
-		mapping:           mapping,
-		transform:         mapping.UpstreamField != mapping.LocalField,
-		t:                 t,
-		committer:         newCommitter(w),
-		res:               res,
-		classifier:        options.FailureClassifier,
-		onFirstSemantic:   options.OnFirstSemantic,
-		onUpstreamFailure: options.OnUpstreamFailure,
-		answer:            newAnswerTiming(),
-		thinking:          thinkingVerification{requirement: options.ThinkingRequirement, pending: options.ThinkingRequirement == upstream.ThinkingSendRequired && !options.ThinkingConfirmed, verify: options.VerifyThinking},
-		provisional:       options.ProvisionalStream,
-		provisionalOn:     options.Provisional && options.ProvisionalStream != nil,
-		abortCh:           options.AbortBeforeSemantic,
-		sentBody:          options.SentBody,
+		ctx:                     ctx,
+		w:                       w,
+		resp:                    resp,
+		requestID:               options.RequestID,
+		expectedStream:          options.ExpectedStream,
+		providerID:              options.ProviderID,
+		redactError:             options.RedactError,
+		mapping:                 mapping,
+		transform:               mapping.UpstreamField != mapping.LocalField,
+		t:                       t,
+		committer:               newCommitter(w),
+		res:                     res,
+		classifier:              options.FailureClassifier,
+		onFirstSemantic:         options.OnFirstSemantic,
+		onUpstreamFailure:       options.OnUpstreamFailure,
+		answer:                  newAnswerTiming(),
+		thinking:                thinkingVerification{requirement: options.ThinkingRequirement, pending: options.ThinkingRequirement == upstream.ThinkingSendRequired && !options.ThinkingConfirmed, verify: options.VerifyThinking},
+		provisional:             options.ProvisionalStream,
+		provisionalOn:           options.Provisional && options.ProvisionalStream != nil,
+		abortCh:                 options.AbortBeforeSemantic,
+		sentBody:                options.SentBody,
+		systemOneUpstreamFormat: options.SystemOneUpstreamFormat,
 	}
 	if err := run.bindProtocols(options); err != nil {
 		run.res.ErrorCode = CodeTransformFailed
@@ -443,6 +448,10 @@ type relayRun struct {
 	upstreamID      protocol.ID
 	native          bool
 	nativeMediaType string
+	// systemOneUpstreamFormat is the saved decision envelope. Empty is the
+	// ordinary System One wire; Cloudflare unwraps the platform result before
+	// ordinary answer validation.
+	systemOneUpstreamFormat string
 
 	res             RelayResult
 	pendingRecovery upstream.RecoveryEvidence

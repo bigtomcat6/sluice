@@ -13,6 +13,13 @@ const (
 	systemOneNoul   = "noul"
 )
 
+// SystemOneUpstreamCloudflare is the saved System One upstream-format value
+// for the Cloudflare Workers AI generic /ai/run envelope. The model wire body
+// is {"model":...,"input":{"state":...,"questions":...}} and a successful
+// HTTP response is the Cloudflare v4 platform envelope carrying the ordinary
+// System One answer in result.
+const SystemOneUpstreamCloudflare = "cloudflare-workers-ai"
+
 // ValidateSystemOneRequest strictly validates one native System One request:
 //
 //	{"model": string, "state": string|object|array, "questions": {name: question}}
@@ -195,6 +202,51 @@ func ValidateSystemOneResponse(body []byte) error {
 		}
 	}
 	return nil
+}
+
+// UnwrapSystemOneCloudflareResponse extracts the raw model result from one
+// successful Cloudflare v4 platform response. Only the platform success flag,
+// the errors array and the result member are interpreted; platform messages,
+// error text and every other platform member are ignored and never returned.
+// A false success flag, a non-empty errors array or an absent/null result is a
+// failed upstream representation, not an answer. The result bytes are returned
+// unchanged so the ordinary System One validator can decide whether they are a
+// supported answer, and a valid usage observation is preserved.
+func UnwrapSystemOneCloudflareResponse(body []byte) ([]byte, error) {
+	if err := checkDocument(body, maxResponseBytes); err != nil {
+		return nil, err
+	}
+	top, err := decodeObject(body, "answer")
+	if err != nil {
+		return nil, err
+	}
+	rawSuccess, ok := top.get("success")
+	if !ok {
+		return nil, invalidf("answer is not a Cloudflare platform envelope")
+	}
+	success, err := decodeBool(rawSuccess, "success")
+	if err != nil {
+		return nil, err
+	}
+	if !success {
+		return nil, errorf(CodeUpstreamFailed, "answer reports an error")
+	}
+	rawErrors, ok := top.get("errors")
+	if !ok {
+		return nil, invalidf("answer has no errors member")
+	}
+	errors, err := decodeArray(rawErrors, "errors")
+	if err != nil {
+		return nil, err
+	}
+	if len(errors) > 0 {
+		return nil, errorf(CodeUpstreamFailed, "answer reports an error")
+	}
+	result, ok := top.get("result")
+	if !ok {
+		return nil, invalidf("answer has no result")
+	}
+	return append([]byte(nil), result...), nil
 }
 
 func validateSystemOneAnswer(raw json.RawMessage) error {
