@@ -40,6 +40,16 @@ queue_rules:
     batch_size: 1
     max_checks_retries: 0
     checks_timeout: 90 minutes
+    # The in-place update above adds "Merge branch 'main'" commits authored by
+    # mergify[bot]. GitHub's default squash message turns them into a
+    # `Co-authored-by: mergify[bot]` trailer, which lists Mergify as a
+    # repository contributor. Sending the pull request body ourselves, with no
+    # trailers, keeps that line out. The title still follows GitHub's default
+    # ("<title> (#N)").
+    commit_message_format:
+      title: inherit
+      body: pr-body
+      trailers: []
 
 # Priority changes only the order inside the queue. An `urgent` pull request
 # still has to match queue_conditions, including both checks, before it enters
