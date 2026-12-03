@@ -30,6 +30,21 @@ type RequestEvaluationCache struct {
 	// admission path. A nil analysis means it was never needed; an analysis
 	// with ok=false falls back to the per-candidate path.
 	request *candidateRequestAnalysis
+
+	// audit memoizes protocol media inspections over the exact source, native
+	// source and selected bodies this request actually assembles. It is
+	// request-local and retains no body bytes.
+	audit protocol.RequestAuditCache
+
+	// deferredTop is the one assembled body top of the most recent fast
+	// admission result that still has to materialize. A caller materializes the
+	// candidate it just evaluated, so one slot is enough; a different key must
+	// rebuild instead of borrowing another candidate's body. The slot is owned
+	// by this cache, consumed read-only and cleared once spent.
+	deferredKey  candidateBodyKey
+	deferredTop  map[string]json.RawMessage
+	deferredSend upstream.ThinkingSendRequirement
+	deferredOK   bool
 }
 
 type candidateOverlays [3]map[string]json.RawMessage
@@ -103,7 +118,11 @@ func NewRequestEvaluationCache() *RequestEvaluationCache {
 
 func (c *RequestEvaluationCache) analysis(req ValidatedRequest) *upstream.CandidateSourceBody {
 	if c.source == nil && c.sourceErr == nil {
-		c.source, c.sourceErr = upstream.ParseCandidateSourceBody(req.Body)
+		if snapshot := req.RequestSnapshot(); snapshot != nil {
+			c.source = upstream.CandidateSourceBodyFromTop(snapshot.Top())
+		} else {
+			c.source, c.sourceErr = upstream.ParseCandidateSourceBody(req.Body)
+		}
 	}
 	return c.source
 }
@@ -141,6 +160,10 @@ func CandidateSourceNeedsToolsComplete(cache *RequestEvaluationCache, req Valida
 // candidateSourceNeedsToolsReserved is the original assembly preflight after
 // the caller has already reserved the candidate source envelope.
 func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req ValidatedRequest, route configured.Route) (bool, error) {
+	return candidateSourceNeedsToolsReservedWithAudit(cache, &cache.audit, req, route)
+}
+
+func candidateSourceNeedsToolsReservedWithAudit(cache *RequestEvaluationCache, audit *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route) (bool, error) {
 	sourceRoute := upstream.NativeSourceOverlayRoute(route)
 	overlays := overlaysFor(sourceRoute)
 	model := route.UpstreamModel
@@ -160,7 +183,7 @@ func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req Valida
 		err = cache.sourceErr
 	}
 	body, err = stripCandidateSource(req, body, err)
-	needs, err := checkCandidateSourceTools(req, route, body, err)
+	needs, err := checkCandidateSourceToolsCached(audit, req, route, body, err)
 	cache.preflights[cache.next] = candidatePreflight{overlays: overlays, model: model, needs: needs, err: err, valid: true}
 	cache.next = (cache.next + 1) % len(cache.preflights)
 	return needs, err
@@ -206,7 +229,7 @@ func evaluateCandidateReuseReserved(cache *RequestEvaluationCache, req Validated
 	} else {
 		selected, err = validateSelectedRequest(req, route, false, &budget.Output)
 	}
-	eval, err := evaluateSelectedCandidate(req, route, budget, selected, err)
+	eval, err := evaluateSelectedCandidateCache(&cache.audit, req, route, budget, selected, err)
 	cache.bodyKey, cache.full, cache.fullErr, cache.hasBody = key, eval, err, true
 	return eval, err
 }

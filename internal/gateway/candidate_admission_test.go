@@ -310,3 +310,115 @@ func TestEvaluateCandidateAdmissionPostOutputStructureFallback(t *testing.T) {
 	}
 	assertSameCandidateEvaluation(t, route, legacy, legacyErr, cached, cachedErr)
 }
+
+// TestEvaluateCandidateAdmissionLegacyFunctions pins the Chat legacy function
+// declaration: the snapshot counts it exactly like ChatBodyNeedsTools, and the
+// source codec rejects the legacy member, so admission keeps the complete path
+// and its tool-capped refusal rather than materializing a deferred body.
+func TestEvaluateCandidateAdmissionLegacyFunctions(t *testing.T) {
+	req := reuseEvaluationRequest(t, `{"model":"router","messages":[{"role":"user","content":"x"}],"functions":[{"name":"x","parameters":{"type":"object"}}],"max_tokens":1024}`)
+	base := reuseEvaluationRoute("shared-wire")
+	toolCapped := reuseEvaluationRoute("shared-wire")
+	caps := configured.InstanceSpec{Limit: configured.Limit{Context: 1 << 20, Output: 8192}, Tools: false, Images: true}
+	toolCapped.Capabilities = &caps
+	budget := RequestBudget{Output: 1024}
+	for _, route := range []configured.Route{base, toolCapped} {
+		legacy, legacyErr := legacyEvaluateCandidate(req, route, budget)
+		cache := NewRequestEvaluationCache()
+		cached, deferred, ok, cachedErr := EvaluateCandidateAdmission(cache, req, route, budget)
+		if ok || deferred {
+			t.Fatalf("%s: legacy functions must keep the complete path", route.UpstreamModel)
+		}
+		if !cached.NeedsTools {
+			t.Fatalf("%s: legacy functions were not counted as tools", route.UpstreamModel)
+		}
+		assertSameCandidateEvaluation(t, route, legacy, legacyErr, cached, cachedErr)
+	}
+}
+
+// TestMaterializeCandidateAdmissionBodyKeepsCandidateKey pins the one deferred
+// slot: materializing a different candidate must rebuild its own body, never
+// return the candidate that happened to be evaluated last.
+func TestMaterializeCandidateAdmissionBodyKeepsCandidateKey(t *testing.T) {
+	req := reuseEvaluationRequest(t, `{"model":"router","messages":[{"role":"user","content":"x"}],"max_tokens":1024}`)
+	a := reuseEvaluationRoute("wire-a")
+	b := reuseEvaluationRoute("wire-b")
+	budget := RequestBudget{Output: 1024}
+	cache := NewRequestEvaluationCache()
+
+	if _, deferred, ok, err := EvaluateCandidateAdmission(cache, req, a, budget); !ok || !deferred || err != nil {
+		t.Fatalf("candidate a: deferred=%v ok=%v err=%v", deferred, ok, err)
+	}
+	if _, deferred, ok, err := EvaluateCandidateAdmission(cache, req, b, budget); !ok || !deferred || err != nil {
+		t.Fatalf("candidate b: deferred=%v ok=%v err=%v", deferred, ok, err)
+	}
+
+	wantA, wantErrA := legacyEvaluateCandidate(req, a, budget)
+	bodyA, thinkingA, errA := MaterializeCandidateAdmissionBody(cache, req, a, budget)
+	if wantErrA != nil || errA != nil || !bytes.Equal(wantA.Body, bodyA) || wantA.Thinking != thinkingA {
+		t.Fatalf("candidate a rebuild differs: legacy err=%v fast err=%v", wantErrA, errA)
+	}
+
+	wantB, wantErrB := legacyEvaluateCandidate(req, b, budget)
+	bodyB, thinkingB, errB := MaterializeCandidateAdmissionBody(cache, req, b, budget)
+	if wantErrB != nil || errB != nil || !bytes.Equal(wantB.Body, bodyB) || wantB.Thinking != thinkingB {
+		t.Fatalf("candidate b rebuild differs: legacy err=%v fast err=%v", wantErrB, errB)
+	}
+	if bytes.Equal(bodyA, bodyB) {
+		t.Fatal("two distinct upstream models produced the same body")
+	}
+
+	// The slot was consumed by b; a later a materialization must still rebuild.
+	bodyAAgain, _, errAAgain := MaterializeCandidateAdmissionBody(cache, req, a, budget)
+	if errAAgain != nil || !bytes.Equal(bodyA, bodyAAgain) {
+		t.Fatal("cleared deferred slot did not rebuild candidate a")
+	}
+}
+
+// TestEvaluateCandidateAdmissionRejectsReplacedBody proves the snapshot is
+// bound to the exact admitted bytes: a replaced body must be analyzed again and
+// keep the original image capability refusal.
+func TestEvaluateCandidateAdmissionRejectsReplacedBody(t *testing.T) {
+	req := reuseEvaluationRequest(t, `{"model":"router","messages":[{"role":"user","content":"x"}],"max_tokens":1024}`)
+	req.Body = []byte(`{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.example.test/a.png"}}]}],"max_tokens":1024}`)
+	route := reuseEvaluationRoute("shared-wire")
+	caps := configured.InstanceSpec{Limit: configured.Limit{Context: 1 << 20, Output: 8192}, Tools: true, Images: false}
+	route.Capabilities = &caps
+	budget := RequestBudget{Output: 1024}
+
+	legacy, legacyErr := legacyEvaluateCandidate(req, route, budget)
+	cache := NewRequestEvaluationCache()
+	cached, deferred, ok, cachedErr := EvaluateCandidateAdmission(cache, req, route, budget)
+	if !ok || deferred {
+		t.Fatalf("fast path deferred=%v ok=%v", deferred, ok)
+	}
+	if !errors.Is(cachedErr, ErrCandidateImages) || !errors.Is(legacyErr, ErrCandidateImages) {
+		t.Fatalf("image refusal lost: legacy=%v fast=%v", legacyErr, cachedErr)
+	}
+	assertSameCandidateEvaluation(t, route, legacy, legacyErr, cached, cachedErr)
+}
+
+// TestRequestHasImagesUsesNativeSnapshot pins the native request facts path:
+// the snapshot's media walk answers the image question without parsing the
+// source again, and a replaced body is still measured from its new bytes.
+func TestRequestHasImagesUsesNativeSnapshot(t *testing.T) {
+	png := mediaTestPayload("png")
+	rc := configured.RequestContext{Protocol: protocol.AnthropicMessages}
+	req := nativeRequest(t, rc, `{"model":"router","max_tokens":10,"messages":[{"role":"user","content":[`+
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"`+png+`"}}]}]}`)
+	if req.RequestSnapshot() == nil {
+		t.Fatal("native request has no snapshot")
+	}
+	has, err := RequestHasImages(req)
+	if err != nil || !has {
+		t.Fatalf("native image not detected: has=%v err=%v", has, err)
+	}
+	req.Body = []byte(`{"model":"router","max_tokens":10,"messages":[{"role":"user","content":"plain text"}]}`)
+	if req.RequestSnapshot() != nil {
+		t.Fatal("snapshot still matches a replaced body")
+	}
+	has, err = RequestHasImages(req)
+	if err != nil || has {
+		t.Fatalf("replaced text body reported media: has=%v err=%v", has, err)
+	}
+}

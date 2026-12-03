@@ -27,10 +27,19 @@ func authorizeRequestMediaWithin(p Policy, id protocol.ID, body []byte, limit in
 }
 
 func inspectRequestPrivacy(p Policy, id protocol.ID, body []byte, limit int64) (media, sealedReasoning bool, err error) {
+	return inspectRequestPrivacyCached(nil, p, id, body, limit)
+}
+
+// inspectRequestPrivacyCached is inspectRequestPrivacy with an optional
+// request-local protocol audit memo. A hit requires the exact final body,
+// protocol and effective limit, so a rewritten or differently bounded body does
+// not reuse another stage's verdict. The permission below still uses this
+// request's frozen policy; only the structural count is shared.
+func inspectRequestPrivacyCached(cache *protocol.RequestAuditCache, p Policy, id protocol.ID, body []byte, limit int64) (media, sealedReasoning bool, err error) {
 	if p.data == nil {
 		return false, false, unavailableError()
 	}
-	summary, sealedReasoning, err := protocol.InspectRequestPrivacyWithin(id, body, limit)
+	summary, sealedReasoning, err := cache.InspectPrivacy(id, body, limit)
 	if err != nil {
 		return false, false, invalidError()
 	}

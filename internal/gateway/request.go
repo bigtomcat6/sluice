@@ -87,20 +87,27 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 	if err := singleChoice(top); err != nil {
 		return ValidatedRequest{}, err
 	}
-	if err := validateMessages(top["messages"]); err != nil {
+	messages, err := decodeMessages(top["messages"])
+	if err != nil {
 		return ValidatedRequest{}, configuredError(err)
 	}
 	// The shared inspector owns the exact Chat media slots and wire source
 	// forms, including data URL unwrapping. It cannot be bypassed by a raw
 	// content part that the text whitelist alone would accept.
-	if _, err := protocol.InspectRequestMediaWithin(protocol.OpenAIChat, normalized, limits.HardCap); err != nil {
+	snapshot, err := protocol.NewValidatedRequestSnapshot(protocol.OpenAIChat, normalized, limits.HardCapLimit(), top, messages)
+	if err != nil {
+		return ValidatedRequest{}, gatewayMediaError(err)
+	}
+	if _, err := snapshot.Media(); err != nil {
 		return ValidatedRequest{}, gatewayMediaError(err)
 	}
 	if err := validateTools(top); err != nil {
 		return ValidatedRequest{}, configuredError(err)
 	}
-	var messages []json.RawMessage
-	_ = json.Unmarshal(top["messages"], &messages)
+	// Tool presence is not computed here: validateTools already owns the tools
+	// error order, and the snapshot derives the structural flag lazily when
+	// admission asks for it. Keeping it lazy also preserves the legacy
+	// functions/function_call error path for the complete evaluation.
 	var role string
 	_ = decodeStructuralFields(messages[len(messages)-1], map[string]any{"role": &role})
 	turn := "continuation"
@@ -110,7 +117,7 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 	if !appended && (role == "user" || role == "system") {
 		turn = "new_turn"
 	}
-	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits}, nil
+	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits, snapshot: snapshot}, nil
 }
 
 // SelectedRequest is one effective target body together with the thinking send
@@ -340,13 +347,17 @@ func auditSelectedBodyWithin(id protocol.ID, body json.RawMessage, limit int64) 
 }
 
 func selectedMedia(id protocol.ID, body json.RawMessage, limit int64) (protocol.MediaSummary, error) {
+	return selectedMediaCached(nil, id, body, limit)
+}
+
+func selectedMediaCached(cache *protocol.RequestAuditCache, id protocol.ID, body json.RawMessage, limit int64) (protocol.MediaSummary, error) {
 	if limit <= 0 {
 		limit = config.MaxRequestBodyBytes
 	}
 	if int64(len(body)) > limit {
 		return protocol.MediaSummary{}, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
 	}
-	media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+	media, err := cache.InspectMedia(id, body, limit)
 	if err != nil {
 		if conversion, ok := err.(*protocol.Error); ok {
 			switch conversion.Code {

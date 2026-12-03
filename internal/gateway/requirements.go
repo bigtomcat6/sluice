@@ -130,11 +130,24 @@ func AuditInstanceBody(id protocol.ID, body []byte) error {
 // whether an image candidate is eligible is decided per frozen route by
 // EvaluateCandidate.
 func AuditInstanceBodyWithin(id protocol.ID, body []byte, limit int64) error {
-	_, err := auditInstanceMediaWithin(id, body, limit)
+	return AuditInstanceBodyWithinCache(nil, id, body, limit)
+}
+
+// AuditInstanceBodyWithinCache applies the same instance-media audit with an
+// optional request-local memo for identical bytes and bound.
+func AuditInstanceBodyWithinCache(cache *protocol.RequestAuditCache, id protocol.ID, body []byte, limit int64) error {
+	_, err := auditInstanceMediaWithinCache(cache, id, body, limit)
 	return err
 }
 
 func auditInstanceMediaWithin(id protocol.ID, body []byte, limit int64) (protocol.MediaSummary, error) {
+	return auditInstanceMediaWithinCache(nil, id, body, limit)
+}
+
+// auditInstanceMediaWithinCache is auditInstanceMediaWithin with an optional
+// request-local audit memo. It audits only the exact bytes it is given, so a
+// final privacy body is never replaced by a source-body verdict.
+func auditInstanceMediaWithinCache(cache *protocol.RequestAuditCache, id protocol.ID, body []byte, limit int64) (protocol.MediaSummary, error) {
 	if limit <= 0 {
 		limit = config.MaxRequestBodyBytes
 	}
@@ -142,7 +155,7 @@ func auditInstanceMediaWithin(id protocol.ID, body []byte, limit int64) (protoco
 	if !ok || d.Family != protocol.FamilyConversation {
 		return protocol.MediaSummary{}, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
 	}
-	m, err := selectedMedia(id, body, limit)
+	m, err := selectedMediaCached(cache, id, body, limit)
 	if err != nil {
 		return protocol.MediaSummary{}, err
 	}
@@ -186,8 +199,23 @@ func FrozenImageRefusedError() *Error {
 // image. Instance overlays cannot introduce media, so this one bounded
 // inspection is enough to decide whether image capability filtering applies.
 func RequestHasImages(req ValidatedRequest) (bool, error) {
+	return RequestHasImagesCached(nil, req)
+}
+
+// RequestHasImagesCached is RequestHasImages with an optional request-local
+// audit memo. The validator's immutable snapshot is preferred when it covers
+// these exact bytes, so the request's one media walk is reused instead of
+// parsing the source again; otherwise the same exact-bytes inspection runs.
+func RequestHasImagesCached(cache *protocol.RequestAuditCache, req ValidatedRequest) (bool, error) {
 	id := sourceProtocol(req)
-	media, err := protocol.InspectRequestMediaWithin(id, req.Body, req.bodyLimits().HardCapLimit())
+	if snapshot := req.RequestSnapshot(); snapshot != nil {
+		media, err := snapshot.Media()
+		if err != nil {
+			return false, gatewayMediaError(err)
+		}
+		return media.Images > 0, nil
+	}
+	media, err := cache.InspectMedia(id, req.Body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return false, gatewayMediaError(err)
 	}
@@ -207,6 +235,10 @@ func evaluateCandidate(req ValidatedRequest, route configured.Route, budget Requ
 }
 
 func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
+	return evaluateSelectedCandidateCache(nil, req, route, budget, selected, err)
+}
+
+func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
 	if err == errCandidateTools {
 		return CandidateEvaluation{NeedsTools: true}, nil
 	}
@@ -217,7 +249,7 @@ func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, bud
 	if !ok {
 		return CandidateEvaluation{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
 	}
-	media, err := auditInstanceMediaWithin(id, selected.Body, req.bodyLimits().HardCapLimit())
+	media, err := auditInstanceMediaWithinCache(cache, id, selected.Body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return CandidateEvaluation{}, err
 	}
@@ -326,11 +358,15 @@ func CandidateSourceNeedsTools(req ValidatedRequest, route configured.Route) (bo
 }
 
 func checkCandidateSourceTools(req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
+	return checkCandidateSourceToolsCached(nil, req, route, body, err)
+}
+
+func checkCandidateSourceToolsCached(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
 	id := sourceProtocol(req)
-	if err := AuditInstanceBodyWithin(id, body, req.bodyLimits().HardCapLimit()); err != nil {
+	if err := AuditInstanceBodyWithinCache(cache, id, body, req.bodyLimits().HardCapLimit()); err != nil {
 		return false, err
 	}
 	return selectedSourceNeedsTools(req, route, id, body)
@@ -384,6 +420,13 @@ func selectedSourceNeedsTools(req ValidatedRequest, route configured.Route, id p
 // CheckRouteBodyCapabilitiesWithin gates the final outgoing body, including
 // changes made by conversion, preparation and privacy.
 func CheckRouteBodyCapabilitiesWithin(route configured.Route, body []byte, limit int64) error {
+	return CheckRouteBodyCapabilitiesWithinCache(nil, route, body, limit)
+}
+
+// CheckRouteBodyCapabilitiesWithinCache is CheckRouteBodyCapabilitiesWithin
+// with an optional request-local audit memo. It still audits only the exact
+// final bytes and the route's frozen declarations.
+func CheckRouteBodyCapabilitiesWithinCache(cache *protocol.RequestAuditCache, route configured.Route, body []byte, limit int64) error {
 	if route.Capabilities == nil {
 		return nil // Policy-only routes have no selected instance.
 	}
@@ -401,7 +444,7 @@ func CheckRouteBodyCapabilitiesWithin(route configured.Route, body []byte, limit
 	if d.Family == protocol.FamilyDecision {
 		return nil
 	}
-	media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+	media, err := cache.InspectMedia(id, body, limit)
 	if err != nil {
 		return gatewayMediaError(err)
 	}

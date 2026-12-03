@@ -116,6 +116,21 @@ type ValidatedRequest struct {
 	TurnKind string
 	Protocol protocol.ID
 	Limits   requestbudget.Limits
+
+	// snapshot is the protocol-owned read-only structural view of Body at the
+	// admission bound. It is built once by the original validator and shared by
+	// admission, audits and candidate evaluation; it is never rebuilt from a
+	// rewritten body.
+	snapshot *protocol.RequestSnapshot
+}
+
+// RequestSnapshot returns the immutable source snapshot when it describes the
+// request's current exact bytes and bound; otherwise nil.
+func (r ValidatedRequest) RequestSnapshot() *protocol.RequestSnapshot {
+	if r.snapshot == nil || !r.snapshot.Matches(sourceProtocol(r), r.Body, r.bodyLimits().HardCapLimit()) {
+		return nil
+	}
+	return r.snapshot
 }
 
 // withLimits returns the request with an explicit reservation source.
@@ -243,22 +258,32 @@ func optionalBool(top map[string]json.RawMessage, field string) (bool, error) {
 }
 
 func validateMessages(raw json.RawMessage) error {
+	_, err := decodeMessages(raw)
+	return err
+}
+
+// decodeMessages validates the array shape and returns the decoded members so
+// the same unmarshal can seed the request snapshot.
+func decodeMessages(raw json.RawMessage) ([]json.RawMessage, error) {
 	if len(raw) == 0 || isNull(raw) {
-		return errf(CodeInvalidMessages, "messages is required")
+		return nil, errf(CodeInvalidMessages, "messages is required")
 	}
 	var messages []json.RawMessage
 	if err := json.Unmarshal(raw, &messages); err != nil {
-		return errf(CodeInvalidMessages, "messages must be an array")
+		return nil, errf(CodeInvalidMessages, "messages must be an array")
 	}
 	if len(messages) == 0 {
-		return errf(CodeInvalidMessages, "messages must not be empty")
+		return nil, errf(CodeInvalidMessages, "messages must not be empty")
 	}
 	for _, message := range messages {
 		if err := validateMessage(message); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return validateToolSequence(messages)
+	if err := validateToolSequence(messages); err != nil {
+		return nil, err
+	}
+	return messages, nil
 }
 
 // decodeStructuralFields looks up standard fields by exact JSON key, not Go's

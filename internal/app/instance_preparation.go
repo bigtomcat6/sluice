@@ -8,6 +8,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/gateway"
 	"sluice/internal/privacy"
+	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
 	"sluice/internal/session"
 	"sluice/internal/upstream"
@@ -66,10 +67,11 @@ func (d *Dispatcher) prepareInstanceCandidate(ctx context.Context, sel *session.
 		return prepared, nil, elapsed, fail()
 	}
 	limit := requestbudget.LimitsFrom(ctx).HardCapLimit()
-	if err := gateway.AuditInstanceBodyWithin(id, prepared.Body, limit); err != nil {
+	cache := protocol.RequestAuditCacheFrom(ctx)
+	if err := gateway.AuditInstanceBodyWithinCache(cache, id, prepared.Body, limit); err != nil {
 		return prepared, nil, elapsed, err
 	}
-	if err := gateway.CheckRouteBodyCapabilitiesWithin(route, prepared.Body, limit); err != nil {
+	if err := gateway.CheckRouteBodyCapabilitiesWithinCache(cache, route, prepared.Body, limit); err != nil {
 		return prepared, nil, elapsed, err
 	}
 	if prepared.ExpectedStream != stream || upstream.ValidateNativeBodyWithin(id, prepared.Body, stream, limit) != nil {

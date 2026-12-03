@@ -148,3 +148,18 @@ func TestUnknownExtensionsAndRawNumbersPreserved(t *testing.T) {
 		t.Fatal("raw numbers changed at preparation", err)
 	}
 }
+
+// TestValidateRejectsUnpairedUnicodeEscape pins the strict document check the
+// Chat validator used to inherit from the protocol media inspector. The
+// snapshot now replaces that parse, so the escape must still be refused before
+// any media decision while a paired escape stays valid.
+func TestValidateRejectsUnpairedUnicodeEscape(t *testing.T) {
+	bad := `{"model":"router","messages":[{"role":"user","content":"\ud800"}]}`
+	if _, err := ValidateRequest([]byte(bad)); gatewayCode(t, err) != CodeUnsupportedContent {
+		t.Fatalf("unpaired escape: %v", err)
+	}
+	paired := `{"model":"router","messages":[{"role":"user","content":"\ud83d\ude80"}]}`
+	if _, err := ValidateRequest([]byte(paired)); err != nil {
+		t.Fatalf("paired escape rejected: %v", err)
+	}
+}
