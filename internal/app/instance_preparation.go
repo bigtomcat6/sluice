@@ -81,7 +81,7 @@ func (d *Dispatcher) prepareInstanceCandidate(ctx context.Context, sel *session.
 	if !ok {
 		return prepared, nil, elapsed, fail()
 	}
-	fit, err := gateway.CheckCandidateBodyWithin(prepared.Body, route, budget, limit)
+	fit, err := gateway.CheckCandidateBodyWithinCache(cache, prepared.Body, route, budget, limit)
 	if err != nil {
 		return prepared, nil, elapsed, err
 	}

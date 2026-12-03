@@ -73,27 +73,32 @@ type CandidateEvaluation struct {
 }
 
 func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, error) {
-	id := req.Protocol
-	if id == "" {
-		id = protocol.OpenAIChat
-	}
-	if err := AuditInstanceBodyWithin(id, req.Body, req.bodyLimits().HardCapLimit()); err != nil {
+	id, limit := sourceProtocol(req), req.bodyLimits().HardCapLimit()
+	if err := AuditInstanceBodyWithinCache(req.audit, id, req.Body, limit); err != nil {
 		return RequestBudget{}, err
 	}
+	budget, _, err := freezeAuditedBudget(id, req.Body, limit, published)
+	return budget, err
+}
+
+// freezeAuditedBudget requires an instance media audit of these exact bytes at
+// limit. Native codecs also return their decoded request for the same-body fit.
+func freezeAuditedBudget(id protocol.ID, body []byte, limit, published int64) (RequestBudget, *protocol.Request, error) {
+	var decoded *protocol.Request
 	if id == protocol.OpenAIChat {
-		top, err := decodeTopLevel(req.Body)
+		top, err := decodeTopLevel(body)
 		if err != nil {
-			return RequestBudget{}, err
+			return RequestBudget{}, nil, err
 		}
 		found := false
 		for _, key := range []string{"max_tokens", "max_completion_tokens"} {
 			if raw, ok := top[key]; ok {
 				if found {
-					return RequestBudget{}, errf(CodeConflictingTokens, "output token limits conflict")
+					return RequestBudget{}, nil, errf(CodeConflictingTokens, "output token limits conflict")
 				}
 				found = true
 				if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
-					return RequestBudget{}, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
+					return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
 				}
 			}
 		}
@@ -102,18 +107,19 @@ func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, 
 		// and replaced by the selected conversion, so an exact source spelling
 		// the codec does not yet know (Messages output_config) must not fail
 		// this preflight.
-		decoded, err := decodeBudgetRequest(id, req.Body, req.bodyLimits().HardCapLimit())
+		var err error
+		decoded, err = decodeBudgetRequest(id, body, limit)
 		if err != nil {
-			return RequestBudget{}, selectedProtocolError(err)
+			return RequestBudget{}, nil, selectedProtocolError(err)
 		}
 		if decoded.MaxTokens != nil {
 			published = *decoded.MaxTokens
 		}
 	}
 	if published < 1 {
-		return RequestBudget{}, errf(CodeInvalidRequest, "the route publishes no output limit")
+		return RequestBudget{}, nil, errf(CodeInvalidRequest, "the route publishes no output limit")
 	}
-	return RequestBudget{published}, nil
+	return RequestBudget{published}, decoded, nil
 }
 
 // AuditInstanceBody is applied before conversion and again to the final privacy body.
@@ -263,7 +269,7 @@ func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req Valid
 	if err != nil {
 		return CandidateEvaluation{}, err
 	}
-	fit, err := CheckCandidateBodyWithin(selected.Body, route, budget, req.bodyLimits().HardCapLimit())
+	fit, err := CheckCandidateBodyWithinCache(cache, selected.Body, route, budget, req.bodyLimits().HardCapLimit())
 	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking}, err
 }
 
@@ -530,6 +536,12 @@ func CheckCandidateBody(body []byte, route configured.Route, b RequestBudget) (F
 // CheckCandidateBodyWithin is CheckCandidateBody with the admitted decoded
 // bound. A zero limit keeps the production hard cap.
 func CheckCandidateBodyWithin(body []byte, route configured.Route, b RequestBudget, limit int64) (FitCheck, error) {
+	return CheckCandidateBodyWithinCache(nil, body, route, b, limit)
+}
+
+// CheckCandidateBodyWithinCache shares exact-body media inspections with
+// admission and dispatch without changing the fit check's gate order.
+func CheckCandidateBodyWithinCache(cache *protocol.RequestAuditCache, body []byte, route configured.Route, b RequestBudget, limit int64) (FitCheck, error) {
 	if err := checkCapacityInputs(route, b); err != nil {
 		return FitCheck{}, err
 	}
@@ -540,19 +552,32 @@ func CheckCandidateBodyWithin(body []byte, route configured.Route, b RequestBudg
 	if !ok {
 		return FitCheck{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
 	}
-	if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+	budgetLimit := (requestbudget.Limits{HardCap: limit}).HardCapLimit()
+	if err := AuditInstanceBodyWithinCache(cache, id, body, budgetLimit); err != nil {
 		return FitCheck{}, err
 	}
-	limits := requestbudget.Limits{HardCap: limit}.Normalized()
-	body = stripInternalCarryInclude(id, body)
-	actual, err := FreezeRequestBudget(ValidatedRequest{Protocol: id, Body: body, Limits: limits}, b.Output)
+	stripped := stripInternalCarryInclude(id, body)
+	if !bytes.Equal(body, stripped) {
+		if err := AuditInstanceBodyWithinCache(cache, id, stripped, budgetLimit); err != nil {
+			return FitCheck{}, err
+		}
+	}
+	actual, decoded, err := freezeAuditedBudget(id, stripped, budgetLimit, b.Output)
 	if err != nil {
 		return FitCheck{}, err
 	}
 	if actual.Output != b.Output {
 		return FitCheck{}, &Error{Code: CodeInvalidRequest, Detail: "the frozen output budget changed", reason: reasonOutputBudgetChanged}
 	}
-	input, known := estimateInputWithin(id, body, limit)
+	var input int64
+	var known bool
+	if decoded != nil && limit == budgetLimit {
+		input, known = estimateDecodedInput(decoded), true
+	} else {
+		// A zero bound still means the smaller protocol default for the
+		// advisory estimate; it cannot borrow a wider budget decode.
+		input, known = estimateInputWithin(id, stripped, limit)
+	}
 	fit := FitCheck{Input: input, InputKnown: known, Budget: b}
 	if b.Output > route.Limit.Output {
 		fit.Mismatch = MismatchOutputBudget

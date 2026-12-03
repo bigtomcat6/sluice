@@ -397,6 +397,51 @@ func TestCheckCandidateBodyUsesFinalDecodedContent(t *testing.T) {
 	}
 }
 
+func TestCheckCandidateBodyNativeEffectiveDecode(t *testing.T) {
+	body := []byte(`{"model":"wire-model","max_output_tokens":100,"input":"abcdefgh","reasoning":{"effort":"medium"}}`)
+	route := capacityRoute("openai-responses", 118, 100)
+	fit, err := CheckCandidateBodyWithin(body, route, RequestBudget{Output: 100}, 1024)
+	if err != nil || !fit.InputKnown || fit.Input != 18 || !fit.Fits() {
+		t.Fatalf("native fit at the exact context boundary: %+v %v", fit, err)
+	}
+}
+
+func TestCheckCandidateBodyMemoKeepsExactBytesAndBound(t *testing.T) {
+	body := []byte(`{"max_tokens":100,"messages":[{"role":"user","content":"masked"}]}`)
+	cache := protocol.NewRequestAuditCache()
+	const limit = 1024
+	if err := AuditInstanceBodyWithinCache(cache, protocol.OpenAIChat, body, limit); err != nil {
+		t.Fatal(err)
+	}
+	route, budget := capacityRoute("openai-compatible", 200, 100), RequestBudget{Output: 100}
+	if fit, err := CheckCandidateBodyWithinCache(cache, bytes.Clone(body), route, budget, limit); err != nil || !fit.Fits() {
+		t.Fatalf("identical body failed fit: %+v %v", fit, err)
+	}
+	_, err := CheckCandidateBodyWithinCache(cache, body, route, budget, int64(len(body)-1))
+	capacityError(t, err, CodeBodyTooLarge)
+	rewritten := bytes.Replace(body, []byte(`masked`), []byte(`\ud800`), 1)
+	_, err = CheckCandidateBodyWithinCache(cache, rewritten, route, budget, limit)
+	capacityError(t, err, CodeInvalidRequest)
+	newOutput := bytes.Replace(body, []byte(`100`), []byte(`101`), 1)
+	_, err = CheckCandidateBodyWithinCache(cache, newOutput, route, budget, limit)
+	if e := capacityError(t, err, CodeInvalidRequest); e.reason != reasonOutputBudgetChanged {
+		t.Fatalf("rewritten output lost its budget-change refusal: %v", err)
+	}
+}
+
+func TestCheckCandidateBodyNativeDefaultEstimateBound(t *testing.T) {
+	// An omitted limit keeps the codec's smaller default for the advisory
+	// estimate, even though the frozen budget check uses the gateway hard cap.
+	body := []byte(`{"model":"wire-model","max_output_tokens":100,"input":"` + strings.Repeat("x", 8<<20) + `"}`)
+	route := capacityRoute("openai-responses", 200, 100)
+	if fit, err := CheckCandidateBody(body, route, RequestBudget{Output: 100}); err != nil || fit.InputKnown || !fit.Fits() {
+		t.Fatalf("unbounded-call advisory estimate: %+v %v", fit, err)
+	}
+	if fit, err := CheckCandidateBodyWithin(body, route, RequestBudget{Output: 100}, int64(len(body))); err != nil || !fit.InputKnown || fit.Mismatch != MismatchContextEstimate {
+		t.Fatalf("explicitly bounded advisory estimate: %+v %v", fit, err)
+	}
+}
+
 // The decoded estimate ignores wire-only growth: escaping, whitespace, the
 // compacted top level and configured route body members are not conversation
 // content and do not consume the caller's window.
