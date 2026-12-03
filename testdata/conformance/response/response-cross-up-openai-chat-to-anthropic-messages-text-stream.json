@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-openai-chat-to-anthropic-messages-text-stream",
+  "description": "openai-chat upstream response converts to the anthropic-messages client wire (stream=true).",
+  "upstream": "openai-chat",
+  "client": "anthropic-messages",
+  "stream": true,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": true,
+    "system": "system alpha"
+  },
+  "upstream_body": "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"matrix \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"text \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Ω\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n",
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "end_turn",
+      "usage": {
+        "input": 11,
+        "output": 7
+      },
+      "terminal": true
+    }
+  },
+  "upstream_model": "wire-large"
+}

@@ -1,0 +1,44 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-openai-chat-to-openai-responses-text-stream",
+  "description": "openai-chat upstream response converts to the openai-responses client wire (stream=true).",
+  "upstream": "openai-chat",
+  "client": "openai-responses",
+  "stream": true,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"matrix \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"text \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Ω\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n",
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "completed",
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "total": 18
+      },
+      "terminal": true
+    }
+  },
+  "upstream_model": "wire-large"
+}

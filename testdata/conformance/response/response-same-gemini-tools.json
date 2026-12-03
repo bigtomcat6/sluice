@@ -1,0 +1,59 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-gemini-tools",
+  "description": "gemini upstream response converts to the gemini client wire (stream=false).",
+  "upstream": "gemini",
+  "client": "gemini",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "upstream_body": "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"args\":{\"path\":\"alpha.txt\"},\"id\":\"call_a\",\"name\":\"read_file\"}},{\"functionCall\":{\"args\":{\"path\":\"/\"},\"id\":\"call_b\",\"name\":\"list_dir\"}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"wire-large\",\"responseId\":\"gemini_up\",\"usageMetadata\":{\"candidatesTokenCount\":7,\"promptTokenCount\":11,\"thoughtsTokenCount\":0}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "finish_reason": "STOP",
+      "tool_calls": [
+        {
+          "id": "",
+          "name": "read_file",
+          "arguments": "{\"path\":\"alpha.txt\"}"
+        },
+        {
+          "id": "",
+          "name": "list_dir",
+          "arguments": "{\"path\":\"/\"}"
+        }
+      ],
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "reasoning": 0,
+        "total": 18
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

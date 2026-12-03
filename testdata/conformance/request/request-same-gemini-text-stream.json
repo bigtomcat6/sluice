@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-gemini-text-stream",
+  "description": "gemini request converts to the gemini upstream wire (stream=true, tools=false).",
+  "inbound": "gemini",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": true,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:streamGenerateContent?alt=sse",
+    "headers": {
+      "Accept": "text/event-stream",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "user beta Ω"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 128
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "system alpha"
+          }
+        ]
+      }
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key"
+    ]
+  }
+}

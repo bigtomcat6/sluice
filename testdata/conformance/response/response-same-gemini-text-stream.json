@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-gemini-text-stream",
+  "description": "gemini upstream response converts to the gemini client wire (stream=true).",
+  "upstream": "gemini",
+  "client": "gemini",
+  "stream": true,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "upstream_body": "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"matrix \"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"text \"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Ω\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"thoughtsTokenCount\":0},\"modelVersion\":\"wire-large\"}\n\n",
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "STOP",
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "reasoning": 0,
+        "total": 18
+      },
+      "terminal": true
+    }
+  },
+  "upstream_model": "wire-large"
+}

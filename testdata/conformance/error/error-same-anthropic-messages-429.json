@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-anthropic-messages-429",
+  "description": "anthropic-messages upstream error becomes the anthropic-messages client error (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "anthropic-messages",
+  "stream": false,
+  "upstream_status": 429,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-429\"}}",
+  "expect": {
+    "status": 429,
+    "error_type": "rate_limit_error",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

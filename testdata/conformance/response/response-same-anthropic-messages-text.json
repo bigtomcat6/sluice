@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-anthropic-messages-text",
+  "description": "anthropic-messages upstream response converts to the anthropic-messages client wire (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "anthropic-messages",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "upstream_body": "{\"content\":[{\"text\":\"matrix text Ω\",\"type\":\"text\"}],\"id\":\"msg_up\",\"model\":\"wire-large\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"type\":\"message\",\"usage\":{\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"input_tokens\":11,\"output_tokens\":7}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "end_turn",
+      "usage": {
+        "input": 11,
+        "cached": 0,
+        "cache_write": 0,
+        "output": 7
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

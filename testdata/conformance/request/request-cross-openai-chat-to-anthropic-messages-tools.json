@@ -1,0 +1,113 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-chat-to-anthropic-messages-tools",
+  "description": "openai-chat request converts to the anthropic-messages upstream wire (stream=false, tools=true).",
+  "inbound": "openai-chat",
+  "target": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "use the tools",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "List a directory",
+          "name": "list_dir",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1/messages",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-api-key": "{{provider_key}}",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "model": "wire-large",
+      "max_tokens": 128,
+      "system": "system alpha",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "use the tools"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "list_dir",
+          "description": "List a directory",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        }
+      ],
+      "stream": false
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-goog-api-key"
+    ]
+  }
+}

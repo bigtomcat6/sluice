@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-anthropic-messages-text",
+  "description": "anthropic-messages request converts to the anthropic-messages upstream wire (stream=false, tools=false).",
+  "inbound": "anthropic-messages",
+  "target": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "expect": {
+    "path": "/v1/messages",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-api-key": "{{provider_key}}",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "content": "user beta Ω",
+          "role": "user"
+        }
+      ],
+      "model": "wire-large",
+      "stream": false,
+      "system": "system alpha"
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-goog-api-key"
+    ]
+  }
+}
