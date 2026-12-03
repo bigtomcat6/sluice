@@ -182,7 +182,7 @@ func TestResolveRequiresPrivateChainAndRejectsSymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	core := filepath.Join(versionDir, "model-router")
+	core := filepath.Join(versionDir, platform.CoreExecutableName)
 	writeTestFile(t, core, []byte("core"), 0o700)
 	attachment := filepath.Join(versionDir, AttachmentDirName)
 	if err := os.Mkdir(attachment, 0o700); err != nil {
