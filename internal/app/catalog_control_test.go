@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"sluice/internal/control"
 	"sluice/internal/credentials"
 	"sluice/internal/modelcatalog"
 	"sluice/internal/routepolicy"
-	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -147,5 +147,40 @@ func TestCatalogRefreshAfterProviderRecreate(t *testing.T) {
 	page, e := api.List(context.Background(), "replacement", modelcatalog.PageQuery{})
 	if e != nil || page.Status != "not_loaded" {
 		t.Fatal("replacement inherited old cache", page, e)
+	}
+}
+
+func TestCatalogDescribeUsesLocalMetadataWithoutCredentialOrNetwork(t *testing.T) {
+	f := newTask6ControlFixture(t)
+	var calls atomic.Int32
+	s := modelcatalog.NewService(modelcatalog.Dependencies{Transport: catalogRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"openai":{"name":"OpenAI","api":"https://api.openai.com/v1","models":{"gpt-5":{"id":"gpt-5","limit":{"context":128000,"output":32000}}}}}`))}, nil
+	})})
+	if _, err := s.RefreshMetadata(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls.Store(0)
+	api := catalogForControl(f.runtime, s, func(context.Context, credentials.Ref) (string, error) {
+		t.Fatal("describe resolved a credential")
+		return "", nil
+	}, nil, "")
+	result, err := api.Describe(context.Background(), control.ModelDescribeRequest{
+		BaseURL: "https://proxy.invalid/v1", IDs: []string{"GPT-5", "unknown"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 2 ||
+		result.Items[0].Match == nil || *result.Items[0].Match != "same_model" ||
+		result.Items[0].ContextLimit == nil || *result.Items[0].ContextLimit != 128000 ||
+		result.Items[0].OutputLimit == nil || *result.Items[0].OutputLimit != 32000 {
+		t.Fatalf("resolved item: %+v", result.Items)
+	}
+	if result.Items[1].Match != nil || result.Items[1].ContextLimit != nil || result.Items[1].OutputLimit != nil {
+		t.Fatalf("unknown item must be null: %+v", result.Items[1])
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("describe contacted the network: calls=%d", calls.Load())
 	}
 }

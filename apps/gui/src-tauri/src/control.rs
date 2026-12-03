@@ -189,6 +189,11 @@ pub enum Route {
     ModelsPreview {
         body: String,
     },
+    // Batch model-limit lookup from Core's local models.dev snapshot. The body
+    // is opaque JSON validated by Core; no credential or upstream is involved.
+    ModelsDescribe {
+        body: String,
+    },
     HistoryQuery {
         body: String,
     },
@@ -586,6 +591,12 @@ impl Route {
             }
             Self::RoutingPreview { body } if body.len() > 256 * 1024 => return Err(Code::TooLarge),
             Self::ModelsPreview { body } if body.len() > 16 * 1024 => return Err(Code::TooLarge),
+            // 200 ids x 4096 printable ASCII bytes under maximal legal JSON
+            // escaping plus the small envelope; Core enforces the same 8 MiB
+            // ceiling.
+            Self::ModelsDescribe { body } if body.len() > 8 * 1024 * 1024 => {
+                return Err(Code::TooLarge)
+            }
             Self::UsageCache { request } => {
                 usage::cache::body(request)?;
             }
@@ -1360,7 +1371,9 @@ impl Inner {
         let privacy_policy = route.privacy_policy();
         let catalog_refresh = matches!(
             route,
-            Route::ProviderModelsRefresh { .. } | Route::CatalogRefresh {}
+            Route::ProviderModelsRefresh { .. }
+                | Route::CatalogRefresh {}
+                | Route::ModelsDescribe { .. }
         );
         let capture = self.settings.clone();
         let paths = tauri::async_runtime::spawn_blocking(move || capture.core_paths())
@@ -1555,6 +1568,11 @@ impl Inner {
             ),
             Route::ModelsPreview { .. } => (
                 "/api/v3/models/preview".to_owned(),
+                "application/json",
+                Some(4 * 1024 * 1024usize),
+            ),
+            Route::ModelsDescribe { .. } => (
+                "/api/v3/models/describe".to_owned(),
                 "application/json",
                 Some(4 * 1024 * 1024usize),
             ),
@@ -1843,7 +1861,7 @@ impl Inner {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body("{}"),
             Route::ProviderModelsRefresh { .. } | Route::CatalogRefresh {} => self.http.post(url),
-            Route::ModelsPreview { body } => self
+            Route::ModelsPreview { body } | Route::ModelsDescribe { body } => self
                 .http
                 .post(url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")

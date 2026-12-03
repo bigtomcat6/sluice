@@ -490,7 +490,7 @@ onBeforeUnmount(() => {
             <div v-for="id in display.flat" :key="id" :ref="hostRef(rowHost('flat', id))" class="provider-row-slot"></div>
           </div>
           <Teleport v-for="p in providers" :key="p.id" :to="activeRowHost(p.id)" :disabled="!activeRowHost(p.id)">
-            <ProviderListItem v-show="visibleIDs.has(p.id)" :style="{ order: rowOrder(p.id) }" :item="p" :document="document" :snapshot="snapshot" :connected="!!connected" :disabled="disabled" :base-url="baseURL(p)" :expanded="selected === p.id" :fetch="fetch" :quota-fetch="quotaFetch ?? fetch" :quota-open="quotaOpen" :now="now" :drag="dragEnabled ? dragged : undefined" :drag-id="rowDragId(p.id)" @open="openProvider(p.id)" @close="closeProvider" @rank="onRank" @quota-refresh="onQuotaRefresh" @edit="(id, deleting) => editProvider(id, deleting)" />
+            <ProviderListItem v-show="visibleIDs.has(p.id)" :style="{ order: rowOrder(p.id) }" :item="p" :document="document" :snapshot="snapshot" :connected="!!connected" :disabled="disabled" :base-url="baseURL(p)" :expanded="selected === p.id" :fetch="fetch" :quota-fetch="quotaFetch ?? fetch" :quota-open="quotaOpen" :now="props.now" :drag="dragEnabled ? dragged : undefined" :drag-id="rowDragId(p.id)" @open="openProvider(p.id)" @close="closeProvider" @rank="onRank" @quota-refresh="onQuotaRefresh" @edit="(id, deleting) => editProvider(id, deleting)" />
           </Teleport>
           <p v-if="!filtered.length" class="service-list-empty" role="status">没有匹配的提供商</p>
         </div>

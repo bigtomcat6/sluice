@@ -97,18 +97,20 @@ type DatedListPrice struct {
 	Price        *ListPrice `json:"price"`
 }
 type CatalogItem struct {
-	UpstreamID   string                 `json:"upstream_id"`
-	SuggestedID  string                 `json:"suggested_id"`
-	Importable   bool                   `json:"importable"`
-	Conflict     bool                   `json:"conflict"`
-	Ambiguous    bool                   `json:"ambiguous"`
-	Name         *string                `json:"name"`
-	ContextLimit *int64                 `json:"context_limit"`
-	OutputLimit  *int64                 `json:"output_limit"`
-	Capabilities DeclaredCapabilities   `json:"declared_capabilities"`
-	Sources      map[string]FieldSource `json:"source_metadata"`
-	ListPrice    *ListPrice             `json:"list_price"`
-	Details      *CatalogItemDetails    `json:"details,omitempty"`
+	UpstreamID      string                 `json:"upstream_id"`
+	SuggestedID     string                 `json:"suggested_id"`
+	Importable      bool                   `json:"importable"`
+	Conflict        bool                   `json:"conflict"`
+	Ambiguous       bool                   `json:"ambiguous"`
+	Name            *string                `json:"name"`
+	ContextLimit    *int64                 `json:"context_limit"`
+	OutputLimit     *int64                 `json:"output_limit"`
+	Capabilities    DeclaredCapabilities   `json:"declared_capabilities"`
+	Sources         map[string]FieldSource `json:"source_metadata"`
+	ListPrice       *ListPrice             `json:"list_price"`
+	Details         *CatalogItemDetails    `json:"details,omitempty"`
+	CatalogMatch    *string                `json:"catalog_match"`
+	OutputDefaulted bool                   `json:"output_defaulted,omitempty"`
 }
 
 // CatalogItemDetails is the provider model-list row itself. It is deliberately
@@ -167,7 +169,17 @@ type Metadata struct {
 	// models.dev provider it is an alias of. It is populated only from the
 	// validated catalogEndpointAliases table.
 	aliasEndpoints map[string]string
-	official       map[string][]*metadataRow
+	// normalized indexes every provider row by NormalizeModelID once per
+	// immutable parsed catalog, so cross-provider lookups never rescan or
+	// normalize under a service lock.
+	normalized map[string][]normalizedRef
+	official   map[string][]*metadataRow
+}
+
+// normalizedRef points at one immutable provider-row entry in providerRows.
+type normalizedRef struct {
+	provider string
+	row      *metadataRow
 }
 type MatchResult struct {
 	Item      *CatalogItem

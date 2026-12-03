@@ -3,10 +3,10 @@ package modelcatalog
 import (
 	"encoding/json"
 	"io"
-	"sluice/internal/catalog/thinking"
-	"sluice/internal/configured"
 	"regexp"
 	"slices"
+	"sluice/internal/catalog/thinking"
+	"sluice/internal/configured"
 	"sort"
 	"strings"
 )
@@ -106,6 +106,7 @@ func ParseMetadata(r io.Reader) (Metadata, error) {
 		providerNames:     make(map[string]string),
 		endpointProviders: make(map[string]map[string]struct{}),
 		aliasEndpoints:    make(map[string]string),
+		normalized:        make(map[string][]normalizedRef),
 		official:          make(map[string][]*metadataRow),
 	}
 	count := 0
@@ -230,8 +231,24 @@ func ParseMetadata(r io.Reader) (Metadata, error) {
 		sort.Slice(rows, func(i, j int) bool { return rows[i].item.UpstreamID < rows[j].item.UpstreamID })
 		m.providerRows[provider] = rows
 	}
+	m.buildNormalizedIndex()
 	m.buildOfficialIndex()
 	return m, nil
+}
+
+// buildNormalizedIndex maps every provider row to its normalized model id once.
+// providerRows is sorted and never mutated after ParseMetadata, so the stored
+// row pointers stay valid for the lifetime of this immutable snapshot.
+func (m *Metadata) buildNormalizedIndex() {
+	for provider, rows := range m.providerRows {
+		for i := range rows {
+			key := NormalizeModelID(rows[i].item.UpstreamID)
+			if key == "" {
+				continue
+			}
+			m.normalized[key] = append(m.normalized[key], normalizedRef{provider: provider, row: &rows[i]})
+		}
+	}
 }
 
 // buildOfficialIndex keeps the exact configured-template/model relation even

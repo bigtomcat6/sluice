@@ -36,6 +36,8 @@ type lifecycleCoreOptions struct {
 	afterIdleStop      func()
 	afterDrainDecision func()
 	imageTransport     http.RoundTripper
+	catalogTransport   http.RoundTripper
+	catalogAutoRefresh bool
 	prepare            func(config.Loaded, string)
 }
 
@@ -56,7 +58,14 @@ type lifecycleCoreFixture struct {
 
 func startLifecycleCore(t *testing.T, opts lifecycleCoreOptions) *lifecycleCoreFixture {
 	t.Helper()
-	t.Setenv("ROUTER_TEST_INSTANCE", "1")
+	// Production-mode fixtures (the catalog startup check) need the ordinary
+	// active lifecycle to admit mutations; every other fixture keeps the
+	// isolated test instance.
+	testInstance := "1"
+	if opts.catalogAutoRefresh {
+		testInstance = ""
+	}
+	t.Setenv("ROUTER_TEST_INSTANCE", testInstance)
 	path, state := prepareTestRouterConfig(t, t.TempDir())
 	writeConfig(t, path, testConfigTOML(freeLoopbackPair(t)))
 	cfg, err := loadRoutingConfig(path)
@@ -79,6 +88,10 @@ func startLifecycleCore(t *testing.T, opts lifecycleCoreOptions) *lifecycleCoreF
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	joined := make(chan struct{})
+	// prepareTestRouterConfig isolates HOME and re-enters test-instance mode;
+	// apply the requested mode last so a catalog production-mode fixture keeps
+	// the ordinary active lifecycle.
+	t.Setenv("ROUTER_TEST_INSTANCE", testInstance)
 	r := &serveRuntime{
 		loaded:               cfg,
 		configPath:           path,
@@ -95,6 +108,8 @@ func startLifecycleCore(t *testing.T, opts lifecycleCoreOptions) *lifecycleCoreF
 		newPrivacyRuntime:    testPrivacyRuntime,
 		newRoutingDispatcher: offlineDispatcherFactory(rt),
 		imageTransport:       opts.imageTransport,
+		catalogTransport:     opts.catalogTransport,
+		catalogAutoRefresh:   opts.catalogAutoRefresh,
 	}
 	if opts.prepare != nil {
 		// A supplied configuration exercises the production publication hooks.

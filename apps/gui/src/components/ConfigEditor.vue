@@ -14,7 +14,7 @@ const base = props.session.base, kind = props.session.kind, existing = !!props.s
 // what a save would write. The model editor keeps its one-model draft.
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const documentDraft = ref<ConfigDocument>(clone(base));
-const model = ref<ConfigModel>(clone(base.models.find(m => m.id === props.session.id) ?? { id: "", context_limit: 200000, output_limit: 20000 }));
+const model = ref<ConfigModel>(clone(base.models.find(m => m.id === props.session.id) ?? { id: "", context_limit: 0, output_limit: 0 }));
 // Only a model no conversation provider references may drop the output editor:
 // a shared model's Chat users still need that limit.
 const modelSystemOneOnly = computed(() => kind === "model" && !!props.session.id && systemOneOnlyModel(base, props.session.id));
@@ -93,7 +93,7 @@ onUnmounted(() => { password.value = ""; });
         <p v-if="affectedLinks.length">影响路由：{{ affectedLinks.join('、') }}；将检查是否仍有提供商覆盖每个模型。</p>
         <template v-if="!session.deleting">
           <ProviderSetup v-if="kind === 'provider'" v-model:password="password" v-model:auth-type="authType" v-model:reference="reference" v-model:auth-changed="authChanged" :document="documentDraft" :base="base" :provider-id="session.id" :existing="existing" :busy="busy" :available="available" :snapshot="snapshot" :fetch="fetch" @provider="newProvider = $event" @close="emit('close')" />
-          <ModelForm v-else :model="model" :existing="existing" :system-one-only="modelSystemOneOnly" />
+          <ModelForm v-else :model="model" :existing="existing" :system-one-only="modelSystemOneOnly" :fetch="fetch" />
           <p v-for="issue in issues" :key="issue" class="warning" role="status">{{ issue }}</p>
         </template>
         <template v-else><p>确定删除 {{ session.id }}？</p><p v-if="kind === 'provider'">提供商 id 删除后不能复用。会检查所有受影响的路由。</p></template>

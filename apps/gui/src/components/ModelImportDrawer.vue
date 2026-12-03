@@ -1,21 +1,23 @@
 <script setup lang="ts">
 import {computed,onUnmounted,ref,toRef,watch} from 'vue';
 import type {ConfigDocument,Credential,ConfigProvider} from '../control/config-client';
-import {acquiredLimits,availableImportID,buildImportDraft,catalogLimits,importDocument,prefillLimits,type AcquiredLimit,type CatalogItem,type CatalogItemComparison,type ImportSelection} from '../control/model-catalog-client';
+import {validBaseURL} from '../control/config-client';
+import {acquiredLimits,availableImportID,buildImportDraft,catalogLimits,describeModels,importDocument,parseLimitInput,prefillLimitSources,resolveDefaultLimits,type AcquiredLimit,type CatalogItem,type CatalogItemComparison,type DescribeResponse,type ImportSelection} from '../control/model-catalog-client';
 import {providerDisplayGroups,type ProviderDisplayGroup} from '../models/provider-groups';
 import {displayModelName,exactTokens,shortTokens,splitId} from '../models/display';
 import {useModelCatalog} from '../composables/useModelCatalog';
 import type {FetchLike} from '../control/api/client';
 import {sanitize} from '../control/display';
 import {SYSTEM_ONE_OUTPUT_NOTE} from '../models/system-one';
+import {CONTROL_URL} from '../transport/tauri-fetch';
 import BrandLogo from './BrandLogo.vue';
 import ModelPicker,{type PickerGroup,type PickerRow} from './ModelPicker.vue';
 
 const props=defineProps<{base:ConfigDocument;identity:string;fetch:FetchLike;busy:boolean;available:boolean;message:string}>();
 const emit=defineEmits<{save:[document:ConfigDocument,credentials:Record<string,Credential>];close:[]}>();
 // Prefix remote IDs so they never become prototype or Vue-internal object keys.
-type LimitOrigin='auto'|'saved'|'manual'|'pick';
-type Entry=ImportSelection&{selected:boolean;contextOrigin:LimitOrigin;outputOrigin:LimitOrigin};
+type LimitOrigin='provider'|'catalog'|'default'|'saved'|'manual'|'pick';
+type Entry=ImportSelection&{selected:boolean;contextOrigin:LimitOrigin;outputOrigin:LimitOrigin;contextText?:string|null;outputText?:string|null};
 const entries=ref<Record<string,Entry>>(Object.create(null)),localError=ref(''),selected=ref(''),query=ref('');
 const groups=computed(()=>providerDisplayGroups(props.base.providers,props.base.presets));
 const groupKey=ref(groups.value[0]?.key??''),accountID=ref(groups.value[0]?.providers[0]?.id??'');
@@ -40,8 +42,13 @@ const pickerGroups=computed<PickerGroup[]>(()=>account.value?[{key:account.value
 const emptyText=(text:string)=>text.trim()?`没有匹配「${text}」的模型。`:reading.value?'正在读取模型列表…':account.value?(referenceIsList.value?'参考目录没有可用模型；可在右上角 ⋯ 更新 models.dev 参考。':referenceProviders.value.length?'该账号没有已缓存的模型；点右上角刷新获取。':'该账号没有已缓存的模型；可在右上角 ⋯ 更新 models.dev 参考。'):'没有可用的已保存 AI 服务账号。';
 const showId=(row:PickerRow)=>(row.name??'').toLowerCase()!==row.id.toLowerCase();
 
-function resetEntries(){entries.value=Object.create(null);selected.value='';localError.value=''}
+let describeEpoch=0;
+const describeTimers=new Map<string,ReturnType<typeof setTimeout>>();
+const describeControllers=new Map<string,AbortController>();
+function cancelDescribe(key?:string){if(key!==undefined){const timer=describeTimers.get(key);if(timer!==undefined)clearTimeout(timer);describeTimers.delete(key);describeControllers.get(key)?.abort();describeControllers.delete(key);return}describeEpoch++;for(const timer of describeTimers.values())clearTimeout(timer);describeTimers.clear();for(const controller of describeControllers.values())controller.abort();describeControllers.clear()}
+function resetEntries(){cancelDescribe();entries.value=Object.create(null);selected.value='';localError.value=''}
 function resetScope(){referenceChoice.value='';resetEntries();query.value=''}
+onUnmounted(()=>cancelDescribe());
 function chooseGroup(key:string){groupKey.value=key}
 watch(groups,list=>{const next=list.find(item=>item.key===groupKey.value)??list[0];groupKey.value=next?.key??'';if(!next||!next.providers.some(item=>item.id===accountID.value))accountID.value=next?.providers[0]?.id??''},{immediate:true});
 watch(groupKey,()=>{if(!group.value?.providers.some(item=>item.id===accountID.value))accountID.value=group.value?.providers[0]?.id??''});
@@ -54,20 +61,67 @@ watch(scopeRevision,resetEntries,{flush:'sync'});
 watch(referenceProviders,list=>{if(list.length&&referenceChoice.value&&!list.some(item=>item.id===referenceChoice.value))referenceChoice.value=''});
 function chooseReference(event:Event){referenceChoice.value=(event.target as HTMLSelectElement).value;if(menu.value)menu.value.open=false}
 
-// A successful refresh may replace a row's provider declaration. Saved values,
-// manual edits (including clearing) and explicit chip picks stay authoritative;
-// only fields still owned by the automatic prefill follow the new declaration.
+// Automatic origins follow a refreshed row; saved values, manual edits
+// (including clearing), and explicit chip picks stay authoritative.
+function isAutoOrigin(origin:LimitOrigin){return origin==='provider'||origin==='catalog'||origin==='default'}
+function autoLimits(item:CatalogItem){
+ const prefills=prefillLimitSources(item,listStale.value),resolved=resolveDefaultLimits(prefills.context.value,prefills.output.value);
+ return {context:resolved.context,output:resolved.output,contextOrigin:(prefills.context.value!==null?prefills.context.source:'default') as LimitOrigin,outputOrigin:(prefills.output.value!==null?prefills.output.source:'default') as LimitOrigin};
+}
 function refreshAuto(current:Entry,item:CatalogItem){
  current.item=item;
- if(current.contextOrigin!=='auto'&&current.outputOrigin!=='auto')return;
- const auto=prefillLimits(item,listStale.value);
- if(current.contextOrigin==='auto')current.context=auto.context;
- if(current.outputOrigin==='auto')current.output=auto.output;
+ const prefills=prefillLimitSources(item,listStale.value);
+ if(isAutoOrigin(current.contextOrigin)){current.context=resolveDefaultLimits(prefills.context.value,null).context;current.contextOrigin=prefills.context.value!==null?prefills.context.source:'default'}
+ if(isAutoOrigin(current.outputOrigin)){const resolved=resolveDefaultLimits(current.context,prefills.output.value);current.output=resolved.output;current.outputOrigin=prefills.output.value!==null?prefills.output.source:'default'}
 }
-watch(items,rows=>{const seen=new Set<string>();for(const item of rows){const key='$'+item.upstream_id;seen.add(key);const current=entries.value[key];if(current){refreshAuto(current,item);continue}const reserved=new Set(Object.values(entries.value).map(entry=>entry.id));const id=availableImportID(props.base,provider.value,item,reserved);reserved.add(id);const saved=props.base.models.find(model=>model.id===id),auto=prefillLimits(item,listStale.value),spec=props.base.providers.find(entry=>entry.id===provider.value)?.models.find(model=>model.model===id)?.spec;entries.value[key]={item,id,context:saved?saved.context_limit:auto.context,output:saved?saved.output_limit:auto.output,input:spec?.input_limit??null,contextOrigin:saved?'saved':'auto',outputOrigin:saved?'saved':'auto',selected:false}}
- for(const key of Object.keys(entries.value))if(!seen.has(key))delete entries.value[key];
+// The describe lookup is advisory and keyed by the immutable upstream ID, never
+// the editable public ID. The selected provider's effective base URL is omitted
+// when unknown so Core can still answer for supported IDs.
+function selectedBaseURL():string|undefined{
+ const target=props.base.providers.find(item=>item.id===provider.value);if(!target)return undefined;
+ return target.preset===null?target.base_url:props.base.presets.find(item=>item.id===target.preset)?.base_url;
+}
+function applyDescribe(current:Entry,response:DescribeResponse,item:CatalogItem){
+ const result=response.items.find(candidate=>candidate.id===item.upstream_id);if(!result)return;
+ const outputDefaulted=result.outputDefaulted??response.outputDefaulted===true;
+ if(current.contextOrigin==='default'&&result.context_limit!==null){
+   current.context=result.context_limit;current.contextOrigin='catalog';
+ }
+ if(!systemOne.value&&current.outputOrigin==='default'){
+   // A synthesized output is a default capped by the effective chosen context,
+   // which may be a user-edited value rather than the response's context.
+   const resolved=resolveDefaultLimits(current.context,outputDefaulted?null:result.output_limit);
+   current.output=resolved.output;current.outputOrigin=resolved.outputDefaulted?'default':'catalog';
+ }
+}
+function scheduleDescribe(current:Entry,item:CatalogItem){
+ const key='$'+item.upstream_id;
+ cancelDescribe(key);
+ if(systemOne.value||current.contextOrigin==='saved'||current.outputOrigin==='saved')return;
+ if(current.contextOrigin!=='default'&&current.outputOrigin!=='default')return;
+ const epoch=describeEpoch,providerId=provider.value,upstream=item.upstream_id;
+ const timer=setTimeout(()=>{
+  describeTimers.delete(key);
+  if(epoch!==describeEpoch)return;
+  const base=selectedBaseURL(),controller=new AbortController();describeControllers.set(key,controller);
+  const request={baseUrl:CONTROL_URL,token:"rust-owned",fetch:props.fetch,signal:controller.signal};
+  void describeModels(request,{...(base&&validBaseURL(base)?{base_url:base}:{}),ids:[upstream]}).then(response=>{
+   if(controller.signal.aborted||epoch!==describeEpoch||providerId!==provider.value)return;
+   const live=entries.value[key];if(!live||!live.selected||live.item?.upstream_id!==upstream)return;
+   applyDescribe(live,response,item);
+  }).catch(()=>{}).finally(()=>{if(describeControllers.get(key)===controller)describeControllers.delete(key)});
+ },400);
+ describeTimers.set(key,timer);
+}
+watch([items,listStale],([rows,stale],[,previousStale])=>{const seen=new Set<string>();for(const item of rows){const key='$'+item.upstream_id;seen.add(key);const current=entries.value[key];if(current){
+ // Appending another page retains the earlier item objects. Keep their
+ // current values and any debounced/in-flight lookup intact.
+ if(current.item===item&&stale===previousStale)continue;
+ refreshAuto(current,item);if(current.selected)scheduleDescribe(current,item);continue
+ }const reserved=new Set(Object.values(entries.value).map(entry=>entry.id));const id=availableImportID(props.base,provider.value,item,reserved);reserved.add(id);const saved=props.base.models.find(model=>model.id===id),auto=autoLimits(item),spec=props.base.providers.find(entry=>entry.id===provider.value)?.models.find(model=>model.model===id)?.spec;entries.value[key]={item,id,context:saved?saved.context_limit:auto.context,output:saved?saved.output_limit:auto.output,input:spec?.input_limit??null,contextOrigin:saved?'saved':auto.contextOrigin,outputOrigin:saved?'saved':auto.outputOrigin,selected:false}}
+ for(const key of Object.keys(entries.value))if(!seen.has(key)){cancelDescribe(key);delete entries.value[key]}
  if(selected.value&&!rows.some(item=>item.upstream_id===selected.value))selected.value=''});
-function setChecked(id:string,event:Event){const target=entries.value['$'+id];if(target)target.selected=(event.target as HTMLInputElement).checked}
+function setChecked(id:string,event:Event){const target=entries.value['$'+id];if(!target)return;const checked=(event.target as HTMLInputElement).checked;target.selected=checked;if(checked&&target.item)scheduleDescribe(target,target.item);else cancelDescribe('$'+id)}
 function checked(id:string){return entries.value['$'+id]?.selected??false}
 function canImport(id:string){return items.value.find(item=>item.upstream_id===id)?.importable??false}
 function accountLabel(item:ConfigProvider|null|undefined){return sanitize(item?.name||item?.id||'无')}
@@ -84,11 +138,20 @@ const canFillContext=computed(()=>{const limit=acquired.value?.context;return !!
 const canFillOutput=computed(()=>{const limit=acquired.value?.output;return !!entry.value&&limit?.source==='provider'&&!!limit.value&&entry.value.output!==limit.value&&!idTaken()});
 const canFillInput=computed(()=>{const limit=acquired.value?.input;return !!entry.value&&limit?.source==='provider'&&!!limit.value&&entry.value.input!==limit.value&&!idTaken()});
 function acceptName(){if(!entry.value||!selectedItem.value?.name||idTaken())return;entry.value.name=selectedItem.value.name}
-function markManual(field:'context'|'output'){const current=entry.value;if(!current)return;if(field==='context')current.contextOrigin='manual';else current.outputOrigin='manual'}
+function originText(origin:LimitOrigin):string{return origin==='provider'?'厂商':origin==='catalog'?'models.dev':origin==='default'?'默认':''}
+// The visible limit input keeps the raw text while the user types so "128k"
+// is not reformatted mid-entry; the parsed value drives validation/import.
+function setEntryLimit(field:'context'|'output',event:Event){
+ const current=entry.value;if(!current)return;
+ const raw=(event.target as HTMLInputElement).value;
+ current[field]=parseLimitInput(raw);
+ if(field==='context'){current.contextOrigin='manual';current.contextText=raw}
+ else{current.outputOrigin='manual';current.outputText=raw}
+}
 // The input cap is optional. An empty field means "no cap applied": it stays
 // absent from the import selection, so a saved cap is not silently removed.
 function setInput(event:Event){const current=entry.value;if(!current)return;const raw=(event.target as HTMLInputElement).value;current.input=raw.trim()===''?null:Number(raw)}
-function acceptLimit(field:'context'|'input'|'output',limit:AcquiredLimit|undefined):boolean{if(!entry.value||!limit?.value||idTaken())return false;entry.value[field]=limit.value;if(field==='context')entry.value.contextOrigin='pick';else if(field==='output')entry.value.outputOrigin='pick';return true}
+function acceptLimit(field:'context'|'input'|'output',limit:AcquiredLimit|undefined):boolean{if(!entry.value||!limit?.value||idTaken())return false;entry.value[field]=limit.value;if(field==='context'){entry.value.contextOrigin='pick';delete entry.value.contextText}else if(field==='output'){entry.value.outputOrigin='pick';delete entry.value.outputText}return true}
 function acceptContext(){acceptLimit('context',acquired.value?.context)}
 function acceptInput(){acceptLimit('input',acquired.value?.input)}
 function acceptOutput(){acceptLimit('output',acquired.value?.output)}
@@ -166,7 +229,8 @@ const limitPairNote=computed(()=>{
  else if(current.context&&current.input&&current.input>current.context)notes.push('输入上限不能大于上下文上限');
  return notes.length?`${notes.join('；')}；请调整后导入。`:'';
 });
-function apply(){if(!canApply.value||!account.value)return;localError.value='';try{emit('save',importDocument(props.base,account.value.id,selection.value),{})}catch{localError.value=systemOne.value?'检查 ID、映射冲突和上下文上限':'检查 ID、映射冲突和上下文 / 输入 / 输出上限'}}
+function close(){cancelDescribe();emit('close')}
+function apply(){if(!canApply.value||!account.value)return;localError.value='';try{cancelDescribe();emit('save',importDocument(props.base,account.value.id,selection.value),{})}catch{localError.value=systemOne.value?'检查 ID、映射冲突和上下文上限':'检查 ID、映射冲突和上下文 / 输入 / 输出上限'}}
 
 const sourceLabels:Record<string,string>={upstream_id:'上游 ID',name:'名称',context_limit:'上下文',output_limit:'输出',tools:'工具',vision:'视觉',reasoning:'推理',list_price:'标价',details:'服务商声明'};
 const fieldLabels:Record<string,string>={context_window:'上下文窗口',max_input_tokens:'最大输入',max_output_tokens:'最大输出',input_modalities:'输入模态',output_modalities:'输出模态',tools:'工具',vision:'视觉',reasoning:'推理'};
@@ -218,7 +282,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
 </script>
 <template>
  <form data-model-import @submit.prevent="apply">
-  <header class="acq-head"><h2>从服务商获取</h2><button type="button" class="icon-button acq-icon" aria-label="关闭" :disabled="busy" @click="emit('close')"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></header>
+  <header class="acq-head"><h2>从服务商获取</h2><button type="button" class="icon-button acq-icon" aria-label="关闭" :disabled="busy" @click="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></header>
   <fieldset :disabled="blocked">
    <div class="import-layout">
     <nav class="import-providers" aria-label="已保存的 AI 服务">
@@ -260,7 +324,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
          <span class="acq-info" tabindex="0" role="img" :title="sourceNote" :aria-label="sourceNote" data-source-note>i</span>
         </div>
         <p v-if="!selectedItem.importable" class="acq-line warning">上游 ID 超出可导入范围，保留原文，不能截断导入。</p>
-        <p v-if="selectedItem.conflict" class="acq-line warning" data-limit-conflict>上游 ID 有重复声明；不会自动填入，请手动核对或显式填入。</p>
+        <p v-if="selectedItem.conflict" class="acq-line warning" data-limit-conflict>上游 ID 有重复声明；不会自动填入服务商或目录值，已用默认上限，请手动核对或显式填入。</p>
         <p v-else-if="selectedItem.ambiguous" class="acq-line warning">目录参考存在多行歧义；请手动核对。</p>
         <p v-if="referenceIsList" class="acq-line warning" data-reference-unverified>参考目录；当前账号可用性未验证</p>
         <p v-if="referenceIsList" class="acq-line acq-muted" data-reference-detail>{{referenceMeta}}</p>
@@ -272,7 +336,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
         <p v-else-if="comparison?.status==='same'" class="acq-line acq-muted" data-comparison-status="same">与官方一致</p>
         <section v-if="entry && entry.selected" class="acq-settings" data-import-settings>
          <div class="acq-stitle">导入设置</div>
-         <p v-if="selectedItem.conflict" class="acq-line warning" data-limit-conflict-note>上游 ID 有重复声明；不会自动填入，请手动核对或显式填入。</p>
+         <p v-if="selectedItem.conflict" class="acq-line warning" data-limit-conflict-note>上游 ID 有重复声明；不会自动填入服务商或目录值，已用默认上限，请手动核对或显式填入。</p>
          <p v-if="referenceIsList" class="acq-line warning" data-reference-import-warning>参考目录建议；当前账号可用性未验证，请确认覆盖范围与上限。</p>
          <div class="acq-field"><label>显示名称<input v-model="entry.name" maxlength="256"></label><button v-if="canFillName" type="button" class="acq-chip" data-fill="name" :title="sanitize(selectedItem.name ?? '')" @click="acceptName">填入</button></div>
          <div class="acq-field"><label>公共 ID<input v-model="entry.id" data-import-id class="mono" maxlength="64"></label></div>
@@ -282,8 +346,8 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
           <p v-if="limitPairNote" class="acq-line warning" data-limit-note="range">{{limitPairNote}}</p>
          </div>
          <div class="acq-two" :class="{ 'acq-one': systemOne }">
-          <div class="acq-field"><label>上下文<input v-model.number="entry.context" data-limit="context" type="number" min="1" step="1" placeholder="必填" @input="markManual('context')"></label><button v-if="canFillContext" type="button" class="acq-chip" data-fill="context" :title="fillTitle(acquired?.context)" :aria-label="fillTitle(acquired?.context)" @click="acceptContext">{{fillLabel('context',acquired?.context)}}</button></div>
-          <div v-if="!systemOne" class="acq-field"><label>输出<input v-model.number="entry.output" data-limit="output" type="number" min="1" step="1" placeholder="必填" @input="markManual('output')"></label><button v-if="canFillOutput" type="button" class="acq-chip" data-fill="output" :title="fillTitle(acquired?.output)" :aria-label="fillTitle(acquired?.output)" @click="acceptOutput">{{fillLabel('output',acquired?.output)}}</button></div>
+          <div class="acq-field"><label>上下文<span v-if="entry?.context !== null && originText(entry?.contextOrigin)" class="acq-origin" data-limit-origin="context">{{ originText(entry?.contextOrigin) }}</span><input inputmode="numeric" :value="entry?.contextText ?? (entry?.context ?? '')" data-limit="context" type="text" min="1" step="1" placeholder="必填" @input="setEntryLimit('context',$event)"></label><button v-if="canFillContext" type="button" class="acq-chip" data-fill="context" :title="fillTitle(acquired?.context)" :aria-label="fillTitle(acquired?.context)" @click="acceptContext">{{fillLabel('context',acquired?.context)}}</button></div>
+          <div v-if="!systemOne" class="acq-field"><label>输出<span v-if="entry?.output !== null && originText(entry?.outputOrigin)" class="acq-origin" data-limit-origin="output">{{ originText(entry?.outputOrigin) }}</span><input inputmode="numeric" :value="entry?.outputText ?? (entry?.output ?? '')" data-limit="output" type="text" min="1" step="1" placeholder="必填" @input="setEntryLimit('output',$event)"></label><button v-if="canFillOutput" type="button" class="acq-chip" data-fill="output" :title="fillTitle(acquired?.output)" :aria-label="fillTitle(acquired?.output)" @click="acceptOutput">{{fillLabel('output',acquired?.output)}}</button></div>
          </div>
          <p v-if="systemOne" class="acq-line acq-muted" data-system-one-output>{{SYSTEM_ONE_OUTPUT_NOTE}}</p>
          <div class="acq-field"><label>最大输入（可选）<input :value="entry.input ?? ''" data-limit="input" type="number" min="1" step="1" placeholder="未声明" @input="setInput"></label><button v-if="canFillInput" type="button" class="acq-chip" data-fill="input" :title="fillTitle(acquired?.input)" :aria-label="fillTitle(acquired?.input)" @click="acceptInput">{{fillLabel('input',acquired?.input)}}</button></div>
@@ -302,7 +366,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
   </fieldset>
   <footer class="acq-foot">
    <div class="acq-foot-left"><span class="acq-count">已选 <b>{{selection.length}}</b> 个</span><p v-if="notice" class="acq-notice warning" role="status" :title="notice" :data-stale-cache="cacheStale || undefined">{{notice}}</p></div>
-   <div class="acq-actions"><button type="button" :disabled="busy" @click="emit('close')">取消</button><button type="submit" class="primary-action" :disabled="!canApply">导入</button></div>
+   <div class="acq-actions"><button type="button" :disabled="busy" @click="close">取消</button><button type="submit" class="primary-action" :disabled="!canApply">导入</button></div>
   </footer>
  </form>
 </template>
@@ -363,6 +427,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
 .acq-settings{display:grid;gap:10px;padding-top:12px;border-top:1px solid var(--border)}
 .acq-stitle{font-size:12px;font-weight:600;color:var(--muted-text)}
 .acq-field{position:relative;min-width:0}
+.acq-origin{font-size:11px;color:var(--muted-text);margin-left:4px;white-space:nowrap}
 .acq-field label{display:grid;gap:4px;font-size:12px;color:var(--muted-text);min-width:0}
 .acq-field input{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px}
 .acq-field input.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12px}

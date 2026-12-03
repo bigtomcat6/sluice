@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {expect,it} from 'vitest';
 import {mount,flushPromises} from '@vue/test-utils';
 import {defineComponent,h,ref} from 'vue';
-import {acquiredLimits,buildImportDraft,catalogLimits,decodeCatalogPage,importDocument,listCatalog,prefillLimits,prefilledLimit,type CatalogItem,type CatalogItemDetails} from '../src/control/model-catalog-client';
+import {acquiredLimits,buildImportDraft,catalogLimits,decodeCatalogPage,decodeDescribeResponse,decodePreviewPage,importDocument,listCatalog,parseLimitInput,prefillLimitSources,prefillLimits,prefilledLimit,resolveDefaultLimits,type CatalogItem,type CatalogItemDetails} from '../src/control/model-catalog-client';
 import {useModelCatalog} from '../src/composables/useModelCatalog';
 import type {ConfigDocument,RouterInstanceSpec} from '../src/control/config-client';
 const base:ConfigDocument={router_version:6,revision:'a'.repeat(64),models:[{id:'saved',context_limit:1000,output_limit:100}],providers:[{protocol:'openai-chat',id:'p',preset:null,base_url:'https://p.invalid',cache_ttl_seconds:300,auth:{type:'api',has_key:true,key_hint:'safe'},models:[]}],links:[],schedules:[],groups:[],presets:[],max_concurrent_requests:32};
@@ -84,8 +84,10 @@ it('ModelCatalogAcquiredLimits keep the provider total window and the input cap 
   output:{value:null,source:null,detail:null,reason:'missing',stale:false},
  });
  expect(catalogLimits({...item,context_limit:8192,source_metadata:{context_limit:{source:'catalog',status:'stale',fetched_at:'2026-10-28T00:00:00Z'}}}).context).toMatchObject({value:8192,source:'catalog',stale:true});
- // A duplicate upstream row keeps Core's first declaration but must not auto-apply it.
- expect(prefillLimits({...item,conflict:true,details:detailsOf({context_window:128000,max_output_tokens:4096})})).toEqual({context:null,output:null});
+ // A duplicate upstream row keeps Core's first declaration but must not borrow
+ // provider or catalog values; the GUI defaults still apply so the row saves.
+ expect(prefillLimitSources({...item,conflict:true,details:detailsOf({context_window:128000,max_output_tokens:4096})})).toEqual({context:{value:null,source:'default'},output:{value:null,source:'default'}});
+ expect(prefillLimits({...item,conflict:true,details:detailsOf({context_window:128000,max_output_tokens:4096})})).toEqual({context:128000,output:32000});
  expect(prefillLimits({...item,details:detailsOf({context_window:128000,max_output_tokens:4096})})).toEqual({context:128000,output:4096});
 });
 it('ModelImportInputCapMaterializesOnlyWhenExplicitlyApplied',()=>{
@@ -211,11 +213,80 @@ it('ModelCatalogList sends the selected modelsdev provider with every page and v
  await expect(listCatalog(options,'p',undefined,'../bad')).rejects.toThrow();expect(urls).toHaveLength(2);
 });
 it('ModelImportPagedSelection keeps rows and rejects LateResults and 409',async()=>{let calls=0;let release!:(v:Response)=>void;const identity=ref('epoch/'+base.revision),provider=ref('p');let flow!:ReturnType<typeof useModelCatalog>;const w=mount(defineComponent({setup(){flow=useModelCatalog(provider,identity,async()=>{calls++;if(calls===3)return new Promise<Response>(r=>release=r);if(calls===4)return new Response('',{status:409});return new Response(JSON.stringify(page(calls===1?'first':'second',calls===1?'next':null)))});return()=>h('div')}}));await flushPromises();await flow.next();expect(flow.items.value.map(x=>x.upstream_id)).toEqual(['first','second']);const pending=flow.reload();await flushPromises();identity.value='newEpoch/'+base.revision;await flushPromises();expect(flow.updatedAt.value).toBeNull();expect(flow.status.value).toBe('not_loaded');release(new Response(JSON.stringify(page('stale'))));await pending;expect(flow.items.value).toEqual([]);expect(flow.error.value).toContain('变化');w.unmount()});
-it('ModelImportDrawer treats arbitrary upstream IDs as data and requires explicit limits',async()=>{
+it('ModelImportDrawer treats arbitrary upstream IDs as data and fills defaults without explicit limits',async()=>{
  const {default:Drawer}=await import('../src/components/ModelImportDrawer.vue');const known={...item,upstream_id:'__proto__',suggested_id:'safe',context_limit:8192,output_limit:512};
  const w=mount(Drawer,{props:{base,identity:'epoch/'+base.revision,busy:false,available:true,message:'',fetch:async()=>new Response(JSON.stringify({...page(),items:[known]}))}});await flushPromises();
  expect(w.findAll('article input[type="checkbox"]')).toHaveLength(1);await w.get('article input[type="checkbox"]').setValue(true);
- const apply=w.findAll('button').find(b=>b.text()==='导入')!;expect(apply.attributes('disabled')).toBeDefined();
- await w.get('[data-model-row="__proto__"]').trigger('click');await w.get('[data-fill="context-reference"]').trigger('click');await w.get('[data-fill="output-reference"]').trigger('click');
- expect(apply.attributes('disabled')).toBeUndefined();await w.get('form').trigger('submit');expect(w.emitted('save')).toHaveLength(1);const saved=w.emitted('save')![0][0] as ConfigDocument;expect(saved.models.find(m=>m.id==='safe')?.context_limit).toBe(8192);expect(saved.links).toEqual(base.links);expect(Object.hasOwn(Object.prototype,'item')).toBe(false);w.unmount();
+ await w.get('[data-model-row="__proto__"]').trigger('click');await flushPromises();
+ const apply=w.findAll('button').find(b=>b.text()==='导入')!;
+ // No provider declaration and no catalog match: the task-B defaults make the
+ // row immediately importable, and both fields are labelled 默认.
+ expect(apply.attributes('disabled')).toBeUndefined();
+ expect(w.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe(String(128000));
+ expect(w.get<HTMLInputElement>('[data-limit="output"]').element.value).toBe(String(32000));
+ expect(w.get('[data-limit-origin="context"]').text()).toBe('默认');
+ expect(w.get('[data-limit-origin="output"]').text()).toBe('默认');
+ await w.get('form').trigger('submit');expect(w.emitted('save')).toHaveLength(1);const saved=w.emitted('save')![0][0] as ConfigDocument;expect(saved.models.find(m=>m.id==='safe')?.context_limit).toBe(128000);expect(saved.models.find(m=>m.id==='safe')?.output_limit).toBe(32000);expect(saved.links).toEqual(base.links);expect(Object.hasOwn(Object.prototype,'item')).toBe(false);w.unmount();
+});
+it('ModelCatalogOutputDefaulted labels a synthesized output as default and uses the effective context',()=>{
+ const source={source:'catalog' as const,status:'fresh' as const,fetched_at:'2026-10-28T00:00:00Z'};
+ const synthesized={...item,context_limit:8192,output_limit:8192,catalog_match:'exact' as const,source_metadata:{context_limit:source,output_limit:source}};
+ const pageDefaulted=decodeCatalogPage({...page(),output_defaulted:true,items:[synthesized]});
+ expect(pageDefaulted.output_defaulted).toBe(true);expect(pageDefaulted.items[0]!.output_defaulted).toBe(true);
+ expect(prefillLimitSources(pageDefaulted.items[0]!)).toEqual({context:{value:8192,source:'catalog'},output:{value:null,source:'default'}});
+ expect(prefillLimits(pageDefaulted.items[0]!)).toEqual({context:8192,output:8192});
+ expect(catalogLimits(pageDefaulted.items[0]!).output.value).toBeNull();
+ // False and absent are both real catalog values.
+ for(const flag of [false,undefined]){
+  const decodedPage=decodeCatalogPage({...page(),...(flag===undefined?{}:{output_defaulted:flag}),items:[{...synthesized}]});
+  expect(decodedPage.items[0]!.output_defaulted).toBe(flag);
+  expect(prefillLimitSources(decodedPage.items[0]!)).toEqual({context:{value:8192,source:'catalog'},output:{value:8192,source:'catalog'}});
+ }
+ // A page flag applies only where the item did not state its own decision.
+ const itemFalse=decodeCatalogPage({...page(),output_defaulted:true,items:[{...synthesized,output_defaulted:false}]});
+ expect(itemFalse.items[0]!.output_defaulted).toBe(false);
+ expect(()=>decodeCatalogPage({...page(),output_defaulted:'yes',items:[synthesized]})).toThrow();
+ expect(()=>decodeCatalogPage({...page(),items:[{...synthesized,output_defaulted:1}]})).toThrow();
+});
+it('ModelDescribeOutputDefaulted decodes both item and top-level flags compatibly',()=>{
+ const itemOf=(over:Record<string,unknown>={})=>({id:'gpt-5',context_limit:8192,output_limit:8192,match:'exact',...over});
+ expect(decodeDescribeResponse({items:[itemOf({output_defaulted:true})]})).toMatchObject({items:[{outputDefaulted:true}]});
+ expect(decodeDescribeResponse({items:[itemOf()],output_defaulted:true})).toMatchObject({outputDefaulted:true});
+ expect(decodeDescribeResponse({items:[itemOf({output_defaulted:false})],output_defaulted:true}).items[0]!.outputDefaulted).toBe(false);
+ expect(decodeDescribeResponse({items:[itemOf()]})).not.toHaveProperty('outputDefaulted');
+ expect(()=>decodeDescribeResponse({items:[itemOf({output_defaulted:'yes'})]})).toThrow();
+ expect(()=>decodeDescribeResponse({items:[itemOf({extra:true})]})).toThrow();
+});
+it('ModelLimitShorthand parses k and M as decimal multiples and rejects invalid text',()=>{
+ expect(parseLimitInput('128000')).toBe(128000);
+ expect(parseLimitInput('128k')).toBe(128000);
+ expect(parseLimitInput('1M')).toBe(1000000);
+ expect(parseLimitInput(' 1m ')).toBe(1000000);
+ expect(parseLimitInput('1.5k')).toBe(1500);
+ expect(parseLimitInput('abc')).toBeNull();
+ expect(parseLimitInput('0')).toBeNull();
+ expect(parseLimitInput('-1')).toBeNull();
+ expect(parseLimitInput('1.5')).toBeNull();
+ expect(parseLimitInput('')).toBeNull();
+ const source={source:'catalog' as const,status:'fresh' as const,fetched_at:'2026-10-28T00:00:00Z'};
+ const onlyContext={...item,context_limit:8192,output_limit:null,catalog_match:'exact' as const,source_metadata:{context_limit:source}};
+ expect(resolveDefaultLimits(prefillLimits(onlyContext).context,null)).toEqual({context:8192,output:8192,outputDefaulted:true});
+});
+it('ModelPreviewOutputDefaulted applies the page flag to preview items',()=>{
+ const source={source:'catalog' as const,status:'fresh' as const,fetched_at:'2026-10-28T00:00:00Z'};
+ const synthesized={...item,context_limit:8192,output_limit:8192,catalog_match:'exact' as const,source_metadata:{context_limit:source,output_limit:source}};
+ const preview=decodePreviewPage({status:'loaded',items:[synthesized],total:1,truncated:false,output_defaulted:true});
+ expect(preview.output_defaulted).toBe(true);
+ expect(preview.items[0]!.output_defaulted).toBe(true);
+ expect(prefillLimits(preview.items[0]!)).toEqual({context:8192,output:8192});
+ const real=decodePreviewPage({status:'loaded',items:[synthesized],total:1,truncated:false,output_defaulted:false});
+ expect(prefillLimitSources(real.items[0]!).output).toEqual({value:8192,source:'catalog'});
+ expect(()=>decodePreviewPage({status:'loaded',items:[synthesized],total:1,truncated:false,output_defaulted:'yes'})).toThrow();
+});
+it('ModelPrefillFallsThroughProviderZeroToTheDefaultCappedByProviderContext',()=>{
+ const itemWithZeroOutput={...item,context_limit:null,output_limit:null,catalog_match:'exact' as const,details:{source:'provider' as const,context_window:8192,max_input_tokens:null,max_output_tokens:0,input_modalities:null,output_modalities:null,tools:null,vision:null,reasoning:null,comparison:{status:'unknown' as const,official_provider:null,official_id:null,differing_fields:[],reference_source:'models.dev' as const}}};
+ const sources=prefillLimitSources(itemWithZeroOutput);
+ expect(sources.context).toEqual({value:8192,source:'provider'});
+ expect(sources.output).toEqual({value:null,source:'default'});
+ expect(prefillLimits(itemWithZeroOutput)).toEqual({context:8192,output:8192});
 });

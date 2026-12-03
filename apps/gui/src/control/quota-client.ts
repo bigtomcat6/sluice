@@ -7,7 +7,7 @@ export interface QuotaModelUsage { model: string; requests: number; total_tokens
 export interface QuotaWindow { id: string; unit: "percent" | "credits" | "units" | "pts" | "currency"; used: number | null; limit: number | null; remaining: number | null; used_percent: number | null; limited: boolean | null; resets_at: string | null; by_model?: QuotaModelUsage[]; limit_source?: "local"; duration_seconds?: number; reset_mode?: string; used_exact?: string; limit_exact?: string; remaining_exact?: string; updated_at?: string; currency?: string; payg_enabled?: boolean; informational?: boolean }
 export interface QuotaBalance { id: "monthly" | "purchased" | "free" | "wallet"; unit: "credits" | "USD" | "units"; remaining: number | null; exact_decimal?: string; updated_at?: string }
 export interface QuotaExhaustion { windows: string[]; resets_at: string | null }
-export interface QuotaReport { provider: string; vendor: QuotaVendor; config_revision: string; status: QuotaStatus; checked_at: string; updated_at: string | null; error_code?: "queued"; binding_revision?: string; plan: { id: string; resets_at: string | null } | null; windows: QuotaWindow[]; balances: QuotaBalance[]; exhaustion: QuotaExhaustion | null }
+export interface QuotaReport { provider: string; vendor: QuotaVendor; config_revision: string; status: QuotaStatus; checked_at: string; updated_at: string | null; error_code?: "queued"; binding_revision?: string; plan: { id: string; resets_at: string | null; auto_renew?: boolean } | null; windows: QuotaWindow[]; balances: QuotaBalance[]; exhaustion: QuotaExhaustion | null }
 const fail = (): never => { throw new Error("invalid_quota"); };
 function object(v: unknown): Record<string, unknown> { if (!v || typeof v !== "object" || Array.isArray(v)) return fail(); return v as Record<string, unknown>; }
 function choice<T extends string>(v: unknown, choices: readonly T[]): T { if (typeof v !== "string" || !choices.includes(v as T)) return fail(); return v as T; }
@@ -188,8 +188,13 @@ export function decodeQuota(raw: unknown, provider: string, revision: string, bi
  // allowance shape. Reject injected legacy buckets instead of mislabeling them.
  if (amd && (plan !== null || balances.length !== 0)) return fail();
  if (new Set(windows.map(w => w.id)).size !== windows.length || new Set(balances.map(b => b.id)).size !== balances.length) return fail();
+ // The renewal marker is optional and only a real boolean is meaningful. A
+ // missing, null or malformed value stays unknown instead of failing the whole
+ // report or becoming a false "cancelled" claim, so a newer Core's extra field
+ // never breaks this decoder.
+ const autoRenew = plan?.auto_renew === true || plan?.auto_renew === false ? plan.auto_renew : undefined;
  // Error prose and unknown fields are intentionally not retained in UI state.
- const report: QuotaReport = { provider, config_revision: revision, vendor, status: choice(r.status, ["ready", "partial", "stale", "unsupported", "auth_required", "no_subscription", "unavailable"] as const), checked_at: instant(r.checked_at), updated_at: nullableInstant(r.updated_at), plan: plan ? { id: sanitize(plan.id as string), resets_at: nullableInstant(plan.resets_at) } : null, windows, balances, exhaustion: exhaustion(r.exhaustion, mistral ? MISTRAL_EXHAUSTED_WINDOW : EXHAUSTED_WINDOW) };
+ const report: QuotaReport = { provider, config_revision: revision, vendor, status: choice(r.status, ["ready", "partial", "stale", "unsupported", "auth_required", "no_subscription", "unavailable"] as const), checked_at: instant(r.checked_at), updated_at: nullableInstant(r.updated_at), plan: plan ? { id: sanitize(plan.id as string), resets_at: nullableInstant(plan.resets_at), ...(autoRenew === undefined ? {} : { auto_renew: autoRenew }) } : null, windows, balances, exhaustion: exhaustion(r.exhaustion, mistral ? MISTRAL_EXHAUSTED_WINDOW : EXHAUSTED_WINDOW) };
  // The only retained error code is the Core's literal serialization marker;
  // every other value keeps the existing discard behavior.
  if (r.error_code === "queued") report.error_code = "queued";

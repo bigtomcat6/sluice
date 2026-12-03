@@ -84,17 +84,23 @@
    the list is focusable so its overflow is reachable from the keyboard. */
 .policy-dialog-actions .policy-issues { max-height: min(180px, 30dvh); overflow-y: auto; overscroll-behavior: contain; }
 .policy-dialog-actions .policy-issues:focus-visible { outline-offset: 1px; }
-/* Each window is a name/value line above a thin remaining bar. The DOM order
-   stays label, meter, value; grid areas put the bar on its own line. */
-.provider-quota-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px 12px; align-items: start; min-width: 0; }
-.provider-quota-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label left" "meter meter"; align-items: baseline; gap: 3px 8px; min-width: 0; }
-.provider-quota-label { grid-area: label; min-width: 0; font-size: 11px; color: var(--muted-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.provider-quota-left { grid-area: left; white-space: nowrap; color: var(--ink); font-size: 12px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
-.provider-quota-bar meter { grid-area: meter; display: block; appearance: none; width: 100%; min-width: 0; height: 4px; border: 0; border-radius: 2px; background: var(--seg-track); accent-color: var(--accent-ink); }
+/* Each window is one aligned line: label, thin remaining bar, percentage and
+   reset time. The whole quota column stays 280px; a window without a bar merges
+   the two middle cells so its existing text still fits. */
+.provider-quota-summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; align-items: start; min-width: 0; }
+.provider-quota-bar { display: grid; grid-template-columns: 40px minmax(24px, 1fr) 36px 140px; align-items: center; gap: 8px; min-width: 0; min-height: 16px; }
+.provider-quota-label { grid-column: 1; min-width: 0; font-size: 11px; color: var(--muted-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.provider-quota-left { grid-column: 3; white-space: nowrap; color: var(--ink); font-size: 12px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+.provider-quota-left[data-merged] { grid-column: 2 / 4; }
+.provider-quota-bar meter { grid-column: 2; display: block; appearance: none; width: 100%; min-width: 0; height: 4px; border: 0; border-radius: 2px; background: var(--seg-track); accent-color: var(--accent-ink); }
 .provider-quota-bar meter::-webkit-meter-bar { border: 0; border-radius: 2px; background: var(--seg-track); box-shadow: none; height: 4px; }
 .provider-quota-bar meter::-webkit-meter-optimum-value { border-radius: 2px; background: var(--accent-ink); }
-.provider-quota-unknown { grid-area: meter; display: block; width: 100%; min-width: 0; height: 4px; border-radius: 2px; background: var(--seg-track); }
-.provider-quota-bar.provider-quota-empty .provider-quota-left { color: var(--danger); }
+.provider-quota-unknown { grid-column: 2; display: block; width: 100%; min-width: 0; height: 4px; border-radius: 2px; background: var(--seg-track); }
+.provider-quota-time { grid-column: 4; min-width: 0; overflow-wrap: anywhere; white-space: normal; color: var(--muted-text); font-size: 11px; font-variant-numeric: tabular-nums; }
+.provider-quota-time b { color: var(--ink); font-weight: 500; }
+.provider-quota-time[data-tone=warning], .provider-quota-time[data-tone=warning] b { color: var(--warning); }
+.provider-quota-plan-tag { grid-column: 2 / 4; justify-self: end; }
+.provider-quota-bar.provider-quota-empty .provider-quota-left, .provider-quota-bar.provider-quota-empty .provider-quota-time[data-tone=normal], .provider-quota-bar.provider-quota-empty .provider-quota-time[data-tone=normal] b { color: var(--danger); }
 /* A used-up window keeps only a light red track; no fill is drawn on it. */
 .provider-quota-bar.provider-quota-empty meter, .provider-quota-bar.provider-quota-empty .provider-quota-unknown { background: var(--danger-surface); accent-color: var(--danger-surface); }
 .provider-quota-bar.provider-quota-empty meter::-webkit-meter-bar { background: var(--danger-surface); }

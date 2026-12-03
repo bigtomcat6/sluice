@@ -61,14 +61,16 @@ It is full colour (orange through red), so it is not inverted in dark
 appearance. LobeHub's MIT notice above covers this artwork.
 
 The following official icons were verified byte for byte against the providers'
-homepages' linked artwork on 2026-11-27:
+homepages' linked artwork: Rate Cloud and OpenScale on 2026-11-27, OpenKodo on
+2026-12-02.
 
 | File | Official source | SHA-256 |
 | --- | --- | --- |
 | `ratecloud.png` | [Rate Cloud touch icon](https://rate-cloud.com/assets/apple-touch-icon.png) | `453ececa51264a74e0e22f6397583838a0ad9fff204703687a18cd0989567588` |
 | `openscale.svg` | [OpenScale favicon](https://openscale.so/favicon.svg) | `7cd9dacafad0b5114501801b7eaf32aa3443175d7f28088f94e8a80178082ef2` |
+| `openkodo.svg` | [OpenKodo favicon](https://openkodo.dev/favicon.svg) | `5715880f44046e53730a78e3122f493897dff1469babc8f6b9c2937a697689d2` |
 
-The PNG and standalone SVG retain their original colors in all appearances.
+The PNG and standalone SVGs retain their original colors in all appearances.
 They are included as official brand identifiers; the LobeHub MIT license is
 not asserted to cover them.
 

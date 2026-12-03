@@ -2159,36 +2159,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sluice-gui"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "block2",
- "flate2",
- "libc",
- "mac-usernotifications",
- "minisign-verify",
- "native-tls",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "objc2-uniform-type-identifiers",
- "objc2-web-kit",
- "reqwest",
- "security-framework",
- "serde",
- "serde_json",
- "tar",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-notification",
- "tempfile",
- "tokio",
- "toml 1.1.8+spec-1.1.0",
-]
-
-[[package]]
 name = "muda"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3462,6 +3432,36 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "sluice-gui"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "block2",
+ "flate2",
+ "libc",
+ "mac-usernotifications",
+ "minisign-verify",
+ "native-tls",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-uniform-type-identifiers",
+ "objc2-web-kit",
+ "reqwest",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "tar",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-notification",
+ "tempfile",
+ "tokio",
+ "toml 1.1.8+spec-1.1.0",
+]
 
 [[package]]
 name = "smallvec"

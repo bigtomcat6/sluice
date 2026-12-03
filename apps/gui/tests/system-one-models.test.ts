@@ -3,7 +3,7 @@
 // context/output wire invariant by writing output_limit = context_limit, hides
 // the meaningless output editor for decision-only models, and keeps Chat forms
 // untouched.
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { reactive } from "vue";
 import ConfigEditor from "../src/components/ConfigEditor.vue";
@@ -18,7 +18,7 @@ import { configFixture } from "./config-fixture";
 import { mountProviderSetup } from "./provider-setup-host";
 
 const wrappers: ReturnType<typeof mount>[] = [];
-afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); document.body.replaceChildren(); });
+afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); document.body.replaceChildren(); vi.useRealTimers(); });
 
 function newProviderSetup(fetchCalls: string[] = []) {
   const base = decodeConfig(configFixture());
@@ -468,4 +468,34 @@ it("rejects saving an unreplaced WorkspaceId placeholder before any save event",
   expect(wrapper.text()).toContain("<WorkspaceId>");
   expect(configIssues(base).join()).toContain("<WorkspaceId>");
   expect(() => buildConfigPut(base, base)).toThrow("配置数据无效");
+});
+
+it("ModelImportDrawer never describes a System One selection", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const base = systemOneDocument();
+  const calls: string[] = [];
+  const item = {
+    upstream_id: "decision-model-preview", suggested_id: "decision-model-preview", importable: true, conflict: false, ambiguous: false,
+    name: null, context_limit: null, output_limit: null, declared_capabilities: { tools: null, vision: null, reasoning: null },
+    source_metadata: {}, list_price: null,
+  };
+  const wrapper = mount(ModelImportDrawer, {
+    props: {
+      base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "",
+      fetch: async (url: string) => {
+        calls.push(url);
+        return new Response(JSON.stringify({ provider: "sys", config_revision: base.revision, status: "loaded", updated_at: "2026-12-02T00:00:00Z", items: [item], next_cursor: null, total: 1, truncated: false, list_source: "provider", reference_provider: null, reference_updated_at: null, reference_version: null, reference_providers: [] }));
+      },
+    },
+  });
+  wrappers.push(wrapper);
+  await flushPromises();
+  await wrapper.get('[data-model-row="decision-model-preview"]').trigger("click");
+  await wrapper.get('article input[type="checkbox"]').setValue(true);
+  await vi.advanceTimersByTimeAsync(400);
+  await flushPromises();
+  expect(calls.some(url => url.includes("/models/describe"))).toBe(false);
+  expect(wrapper.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("128000");
+  expect(wrapper.find('[data-limit="output"]').exists()).toBe(false);
+  vi.useRealTimers();
 });

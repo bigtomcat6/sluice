@@ -44,7 +44,7 @@ const KNOWN_PROVIDER_BASES = new Map<string, string>([...KNOWN_SERVICES].map(([i
 
 // The approved grid order. A preset missing from this list still has a home:
 // the title list stays fixed and every other Core preset falls into 按量 API.
-const SUBSCRIPTION = ["opencode-go", "commandcode", "clinepass", "zro", "amd-radeon-cloud", "opendesign", "mistral", "bigmodel"] as const;
+const SUBSCRIPTION = ["opencode-go", "commandcode", "clinepass", "zro", "amd-radeon-cloud", "opendesign", "mistral", "bigmodel", "openkodo"] as const;
 const METERED = ["deepseek", "zai", "openrouter"] as const;
 
 const CUSTOM_SUMMARIES: Record<Protocol, string> = {
