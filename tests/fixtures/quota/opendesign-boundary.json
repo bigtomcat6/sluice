@@ -21,7 +21,8 @@
     "binding_revision": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
     "plan": {
       "id": "go",
-      "resets_at": "2026-11-27T00:00:00Z"
+      "resets_at": "2026-11-27T00:00:00Z",
+      "auto_renew": true
     },
     "windows": [
       {
