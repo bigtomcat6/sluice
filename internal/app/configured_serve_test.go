@@ -617,7 +617,7 @@ func TestHotServeRealListenersSingleRouterAndDrain(t *testing.T) {
 	case code := <-done:
 		joined = true
 		t.Fatalf("serve failed before listeners: %d %s", code, stderr.String())
-	case <-time.After(5 * time.Second):
+	case <-time.After(coreWaitBudget(5 * time.Second)):
 		t.Fatal("startup barrier not reached")
 	}
 	if constructors.Load() != 1 || producer.dispatcher.router != core.router || resolves.Load() != 0 {

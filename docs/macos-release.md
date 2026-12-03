@@ -172,7 +172,7 @@ GitHub journal 更新显式保留已核验的 tag、source 和 draft 状态，�
 
 ## 验证与恢复部署
 
-本地回归命令为 Python `python3 -m unittest discover -s scripts/release/tests -v`、Rust `cargo test --locked --manifest-path apps/gui/src-tauri/Cargo.toml`；GUI 在 `apps/gui` 执行 `bun x vue-tsc --noEmit`、`bun x vitest run --maxWorkers=1 --testTimeout=20000`、`bun run build`；根目录执行 `GOENV=off GOFLAGS=-mod=readonly go run ./scripts/verify fast|integration|platform`，每个模式分别运行；这两个变量避免用户 Go 环境配置意外启用 race，也可只使用已固定的 Python 回归入口。使用工具链清单中的版本及显式根 `ROUTER_BUN`，发行工具支持 Xcode 系统 Python 3.9。构建还固定 Node `24.6.0`（官方 ARM64 归档与 SHA-256），供 `vue-tsc` 等带 Node shebang 的 CLI 使用；依赖安装始终使用上述 Bun，Node 不会进入发行 App。
+本地回归命令为 Python `/usr/bin/python3 -m unittest discover -s scripts/release/tests -v`、Rust `cargo test --locked --manifest-path apps/gui/src-tauri/Cargo.toml`；GUI 在 `apps/gui` 执行 `bun x vue-tsc --noEmit`、`bun x vitest run --maxWorkers=1 --testTimeout=20000`、`bun run build`；根目录执行 `GOENV=off GOFLAGS=-mod=readonly go run ./scripts/verify fast|integration|platform`，每个模式分别运行；这两个变量避免用户 Go 环境配置意外启用 race，也可只使用已固定的 Python 回归入口。使用工具链清单中的版本及显式根 `ROUTER_BUN`，发行工具支持 Xcode 系统 Python 3.9；回归入口必须以该解释器启动（`/usr/bin/python3`），CPython 3.12 起在 Darwin 上将 `st_dev` 报成符号扩展的 64 位值，固定描述符夹具会以 `device_width` 拒绝，入口因此直接返回 `regression_python_device_width`。构建还固定 Node `24.6.0`（官方 ARM64 归档与 SHA-256），供 `vue-tsc` 等带 Node shebang 的 CLI 使用；依赖安装始终使用上述 Bun，Node 不会进入发行 App。
 
 ### 本地结果复用（试用）
 
@@ -186,7 +186,7 @@ real_home="$(/usr/bin/python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()
 work="$real_home/mr-work"
 umask 077
 mkdir -p -m 700 "$work"
-python3 -m scripts.release.regression --work "$work"
+/usr/bin/python3 -m scripts.release.regression --work "$work"
 ```
 
 仍优先在 Tart 的隔离 macOS ARM64 环境执行。`$work` 必须在源码外，为当前账号独占的

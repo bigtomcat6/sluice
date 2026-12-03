@@ -134,7 +134,7 @@ func startLifecycleCore(t *testing.T, opts lifecycleCoreOptions) *lifecycleCoreF
 
 func waitLifecycleControl(t *testing.T, addr string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(coreWaitBudget(5 * time.Second))
 	client := &http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true}}
 	defer client.CloseIdleConnections()
 	for {

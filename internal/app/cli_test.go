@@ -2088,11 +2088,13 @@ func TestShutdownExpiredDeadlineNonCleanEvenWhenQueueDrained(t *testing.T) {
 }
 
 // waitForDataUp waits until the data listener answers, regardless of status
-// (a degraded router answers /healthz with 503).
+// (a degraded router answers /healthz with 503). Like waitForHealth, a
+// fresh-state Core may need more than the ordinary bound under -race; see
+// coreWaitBudget.
 func waitForDataUp(t *testing.T, addr string) {
 	t.Helper()
 	client := &http.Client{Timeout: 200 * time.Millisecond}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(coreWaitBudget(5 * time.Second))
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://" + addr + "/healthz")
 		if err == nil {
