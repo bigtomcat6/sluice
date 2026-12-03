@@ -5,6 +5,7 @@ import type { ProviderConfig, Snapshot } from "../control/api/schema";
 import type { FetchLike } from "../control/api/client";
 import { credentialText, sanitize } from "../control/display";
 import { hasListQuota, useProviderQuota } from "../composables/useProviderQuota";
+import { useMinuteClock } from "../composables/useMinuteClock";
 import type { DragReorder } from "../composables/useDragReorder";
 import type { QuotaRefreshOutcome } from "../composables/useQuota";
 import { activeQuotaExhaustion, mistralQuotaState, quotaRank, type QuotaRank } from "../quotapure";
@@ -18,6 +19,16 @@ import StatusTag from "./StatusTag.vue";
 const props = defineProps<{ item: ConfigProvider | ProviderConfig; document: ConfigDocument | null; snapshot: Snapshot | null; connected: boolean; disabled: boolean; baseUrl: string; expanded: boolean; fetch?: FetchLike; quotaFetch?: FetchLike; quotaOpen?: (url: string) => Promise<void>; now?: () => number; drag?: DragReorder; dragId?: string }>();
 const emit = defineEmits<{ open: []; close: []; edit: [id?: string, deleting?: boolean]; rank: [id: string, rank: QuotaRank]; "quota-refresh": [id: string, refresh: (() => Promise<QuotaRefreshOutcome>) | null] }>();
 const known = computed(() => hasListQuota(props.baseUrl));
+// One shared minute clock drives every countdown. A test may inject its own
+// clock through the existing now prop; production reads the shared tick.
+const minute = useMinuteClock();
+const clockNow = computed(() => {
+  // Always read the shared tick so an injected clock (for example
+  // () => Date.now()) resamples on minute ticks and visibility changes, not
+  // only when the row happens to recompute for another reason.
+  const tick = minute.value;
+  return props.now?.() ?? tick;
+});
 const quota = useProviderQuota(computed(() => ({ provider: props.item.id, revision: props.snapshot?.config_revision ?? "", epoch: props.snapshot?.server_epoch ?? "", connected: props.connected && !!props.snapshot && (known.value || props.expanded), baseURL: props.baseUrl })), props.quotaFetch ?? createTauriFetch().fetch, props.quotaOpen ?? (async () => { throw new Error("open_unavailable"); }), computed(() => props.expanded));
 // The Core's confirmed runtime quota freeze is authoritative account state: it
 // also covers explicit errors on providers without a quota reader, where no
@@ -82,7 +93,7 @@ function dragKey(event: KeyboardEvent) { props.drag?.keydown(event, props.dragId
     <button ref="opener" type="button" class="provider-simple-row" :data-provider-select="item.id" aria-haspopup="dialog" :aria-expanded="expanded" @pointerdown="dragPointer" @keydown="dragKey" @click="activate">
       <BrandLogo type="service" :id="item.id" :name="item.name" :preset="item.preset" :base-url="baseUrl" />
       <span class="provider-simple-copy"><b>{{ sanitize(item.name || item.id) }}</b><StatusTag v-if="exhaustion" tone="danger">额度已耗尽</StatusTag><small>{{ item.models.length }} 个模型 · {{ credential }}</small></span>
-      <ProviderQuotaSummary v-if="known" :model="quota" />
+      <ProviderQuotaSummary v-if="known" :model="quota" :now="clockNow" />
       <span v-else class="provider-no-quota"></span>
       <span class="provider-open-mark" aria-hidden="true">›</span>
     </button>

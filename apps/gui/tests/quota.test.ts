@@ -18,6 +18,14 @@ const response=(value:unknown,status=200):HttpResponse=>({ok:status===200,status
 afterEach(()=>{vi.useRealTimers();});
 describe("quota decoder",()=>{
  it("preserves unknown versus zero and discards unknown fields",()=>{const r=decodeQuota({...report(),secret:"SECRET"},"a",revision);expect(r.windows[0].used_percent).toBeNull();expect(r.windows[1].used_percent).toBe(0);expect(JSON.stringify(r)).not.toContain("SECRET");});
+ it("retains only a real plan auto-renew flag and keeps an absent or malformed one unknown",()=>{
+  for(const auto_renew of [true,false]) expect(decodeQuota({...report(),plan:{id:"go",resets_at:null,auto_renew}},"a",revision).plan).toEqual({id:"go",resets_at:null,auto_renew});
+  for(const auto_renew of [undefined,null,"true",1,0,{},[]]) {
+   const plan={id:"go",resets_at:null} as Record<string,unknown>;
+   if(auto_renew!==undefined) plan.auto_renew=auto_renew;
+   expect(decodeQuota({...report(),plan},"a",revision).plan).toEqual({id:"go",resets_at:null});
+  }
+ });
  it("accepts an explicit null, a populated projection and an older Core that omits it",()=>{
   expect(decodeQuota({...report(),exhaustion:null},"a",revision).exhaustion).toBeNull();
   expect(decodeQuota(report(),"a",revision).exhaustion).toBeNull();

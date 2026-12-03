@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import Providers from "../src/pages/Providers.vue";
 import { decodeConfig } from "../src/control/config-client";
@@ -9,6 +9,10 @@ import type { FetchLike } from "../src/control/api/client";
 import type { QuotaBalance, QuotaReport, QuotaWindow } from "../src/control/quota-client";
 
 const mounted: ReturnType<typeof mount>[] = [];
+// The fixtures below carry near-future reset instants. Freezing the clock keeps
+// the percentage and reset wording stable wherever and whenever the suite runs;
+// only Date is faked here.
+beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(2026, 10, 19, 0, 0, 0)); });
 afterEach(() => { mounted.splice(0).forEach(w => w.unmount()); vi.useRealTimers(); });
 function setup(windows: QuotaWindow[] = [{ id: "rolling", unit: "percent", used: 25, limit: 100, remaining: 75, used_percent: 25, limited: false, resets_at: null }], exhaustion?: unknown) {
   const raw = configFixture();
@@ -157,9 +161,12 @@ describe("simple provider list", () => {
     mounted.push(w);
     await flushPromises();
     const cloud = w.get('[data-provider-select="a"]'), chrome = w.get('[data-provider-select="b"]');
-    expect(cloud.text()).toContain("剩余 0 pts（本地上限）");
     expect(cloud.text()).not.toContain("额度已耗尽");
-    expect(chrome.text()).toContain("剩余 0.7926 pts（本地上限）");
+    expect(cloud.get(".provider-quota-left").text()).toBe("0%");
+    expect(cloud.get("meter").attributes("aria-valuetext")).toBe("剩余 0 pts（本地上限）");
+    expect(chrome.text()).not.toContain("额度已耗尽");
+    expect(chrome.get(".provider-quota-left").text()).toBe("95.85%");
+    expect(chrome.get("meter").attributes("aria-valuetext")).toBe("剩余 0.7926 pts（本地上限）");
     expect(w.get(".provider-group-heading").text()).toBe("developer.amd.com.cn · 2 个 · 1 个有额度");
   });
 
@@ -173,7 +180,8 @@ describe("simple provider list", () => {
     mounted.push(w);
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.text()).toContain("剩余 5 pts（本地上限）");
+    expect(row.get(".provider-quota-left").text()).toBe("50%");
+    expect(row.get("meter").attributes("aria-valuetext")).toBe("剩余 5 pts（本地上限）");
     expect(row.text()).toContain("额度已耗尽");
   });
 
@@ -233,7 +241,7 @@ describe("simple provider list", () => {
     expect(w.find('[data-provider-detail]').exists()).toBe(false);
     const row = w.get('[data-provider-select="a"]');
     expect(row.get('meter').attributes('value')).toBe('75');
-    expect(row.text()).toContain('剩余 75%');
+    expect(row.get('.provider-quota-left').text()).toBe('75%');
     expect(reads).toHaveLength(1);
     await row.trigger('click'); await flushPromises();
     expect(w.get('dialog').attributes('open')).toBeDefined();
@@ -254,8 +262,7 @@ describe("simple provider list", () => {
     const row = w.get('[data-provider-select="a"]');
     expect(row.findAll('meter')).toHaveLength(1);
     expect(row.get('meter').attributes('value')).toBe('0');
-    expect(row.text()).toContain('剩余未知');
-    expect(row.text()).toContain('剩余 0%');
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余未知', '0%']);
   });
 
   it("shows Zro's free, plan and usage pack separately with percentages and explicit pack USD", async () => {
@@ -265,34 +272,33 @@ describe("simple provider list", () => {
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['免费', '套餐']);
     expect(row.findAll('meter').map(meter => meter.attributes('value'))).toEqual(['60', '25']);
     expect(row.get('[aria-label="套餐额度剩余百分比"]').attributes('aria-valuetext')).toBe('25%');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['60%', '剩余 25%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['60%', '25%']);
     expect(row.findAll('.provider-quota-balance').map(balance => balance.text())).toEqual(['用量包 5 USD']);
     expect(reads).toHaveLength(1);
   });
 
-  it("shows an isolated Zro free percentage without a redundant name or 剩余", async () => {
+  it("shows an isolated Zro free percentage with its label", async () => {
     const { w } = setupZro([
       { id: 'free', unit: 'percent', used: 40, limit: 100, remaining: 60, used_percent: 40, limited: false, resets_at: null },
     ], []);
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.findAll('.provider-quota-label')).toHaveLength(0);
+    expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['免费']);
     expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['60%']);
     expect(row.findAll('meter')).toHaveLength(1);
     expect(row.get('meter').attributes('value')).toBe('60');
     expect(row.get('meter').attributes('aria-valuetext')).toBe('60%');
     expect(row.find('[aria-label="免费额度剩余百分比"]').exists()).toBe(true);
-    expect(row.text()).not.toContain('免费');
     expect(row.text()).not.toContain('剩余');
   });
 
-  it("keeps an isolated Zro free percentage plain beside a usage pack", async () => {
+  it("keeps an isolated Zro free percentage beside a usage pack", async () => {
     const { w } = setupZro([
       { id: 'free', unit: 'percent', used: 40, limit: 100, remaining: 60, used_percent: 40, limited: false, resets_at: null },
     ], [{ id: 'purchased', unit: 'units', remaining: 5 }]);
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.findAll('.provider-quota-label')).toHaveLength(0);
+    expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['免费']);
     expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['60%']);
     expect(row.findAll('meter').map(meter => meter.attributes('value'))).toEqual(['60']);
     expect(row.get('[aria-label="免费额度剩余百分比"]').attributes('aria-valuetext')).toBe('60%');
@@ -318,7 +324,7 @@ describe("simple provider list", () => {
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['免费', '套餐']);
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余未知', '剩余 0%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余未知', '0%']);
     expect(row.findAll('.provider-quota-balance').map(balance => balance.text())).toEqual(['用量包 0 USD']);
     expect(row.findAll('meter')).toHaveLength(1);
     expect(row.get('meter').attributes('value')).toBe('0');
@@ -334,7 +340,7 @@ describe("simple provider list", () => {
     expect(row.text()).toContain("额度已耗尽");
     // The freeze adds a badge only: the original 0.12% remaining estimate and
     // every window number stay exactly as the Core report projected them.
-    expect(row.text()).toContain("剩余约 0.12%");
+    expect(row.findAll('.provider-quota-left').at(-1)!.text()).toBe("0.12%");
     expect(row.findAll("meter").length).toBeGreaterThan(0);
   });
 
@@ -342,10 +348,12 @@ describe("simple provider list", () => {
     const { w, reads } = setupCommandCode();
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['5 小时', '每周', '每月']);
+    expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['5 小时', '每周', '每月', '订阅']);
     expect(row.findAll('meter').map(meter => meter.attributes('value'))).toEqual(['90', '80', '50']);
     expect(row.get('[aria-label="每月额度剩余百分比（估算）"]').attributes('aria-valuetext')).toBe('50%');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 90%', '剩余 80%', '剩余约 50%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['90%', '80%', '50%']);
+    expect(row.findAll('.provider-quota-time').map(node => node.text()).at(-2)).toBe('随订阅重置');
+    expect(row.findAll('.provider-quota-time').map(node => node.text()).at(-1)).toContain('本期结束');
     expect(row.text()).not.toContain('剩余 35');
     expect(row.findAll('.provider-quota-balance').map(balance => balance.text())).toEqual(['余额 12.5 credits', '余额 3 credits']);
     expect(w.find('[data-provider-detail]').exists()).toBe(false);
@@ -360,7 +368,7 @@ describe("simple provider list", () => {
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
     expect(row.get('[aria-label="每月额度剩余百分比（估算）"]').attributes('value')).toBe(percent);
-    expect(row.findAll('.provider-quota-left').at(-1)!.text()).toBe(`剩余约 ${percent}%`);
+    expect(row.findAll('.provider-quota-left').at(-1)!.text()).toBe(`${percent}%`);
     expect(row.text()).not.toContain(`剩余 ${remaining}`);
   });
 
@@ -411,8 +419,7 @@ describe("simple provider list", () => {
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['每日']);
     expect(row.findAll('meter').map(meter => meter.attributes('value'))).toEqual(['75']);
     expect(row.get('meter').attributes('aria-valuetext')).toBe('剩余 3.75 pts');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual([expect.stringContaining('剩余 3.75 pts')]);
-    expect(row.text()).toContain('重置');
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['75%']);
     expect(row.text()).not.toContain('USD');
     expect(reads).toHaveLength(1);
     await row.trigger('click'); await flushPromises();
@@ -426,7 +433,7 @@ describe("simple provider list", () => {
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
     expect(row.get('meter').attributes('aria-valuetext')).toBe('剩余 3.75 pts（本地上限）');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual([expect.stringContaining('剩余 3.75 pts（本地上限）')]);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['75%']);
     await row.trigger('click'); await flushPromises();
     const detail = w.get('[data-provider-detail]');
     expect(detail.get('[data-limit-source="local"]').text()).toBe('本地上限');
@@ -447,7 +454,7 @@ describe("simple provider list", () => {
     expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['已用 0.5 pts']);
     expect(row.text()).not.toContain('剩余');
     expect(row.text()).not.toContain('%');
-    expect(row.text()).not.toContain('重置');
+    expect(row.text()).toContain('重置时间未知');
     expect(row.text()).not.toContain('已达限额');
     expect(row.text()).not.toContain('USD');
   });
@@ -456,7 +463,7 @@ describe("simple provider list", () => {
     const { w } = setupAmd(undefined, { status });
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.text()).toContain('剩余 3.75 pts');
+    expect(row.get('.provider-quota-bar').attributes('title')).toContain('剩余 3.75 pts');
     expect(row.text()).toContain(status === 'partial' ? '部分额度暂不可用' : '上次额度，已过时');
   });
 
@@ -501,7 +508,8 @@ describe("simple provider list", () => {
     const { w } = setupAmd([{ id: 'daily', unit: 'pts', used: 999.96, limit: 1000, remaining: 0.04, used_percent: 99.996, limited: false, resets_at: null, limit_source: 'local', by_model: [] }]);
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.text()).toContain('剩余 0.04 pts（本地上限）');
+    expect(row.get('meter').attributes('aria-valuetext')).toBe('剩余 0.04 pts（本地上限）');
+    expect(row.get('.provider-quota-left').text()).toBe('<0.01%');
     expect(row.get('meter').attributes('value')).toBe('0');
     expect(row.get('.provider-quota-bar').classes()).not.toContain('provider-quota-empty');
   });
@@ -531,7 +539,7 @@ describe("simple provider list", () => {
     const row=w.get('[data-provider-select="a"]');
     expect(row.findAll('meter')).toHaveLength(2);
     expect(row.findAll('meter')[0].attributes('value')).toBe('25');
-    expect(row.text()).toContain('剩余 <0.01%');
+    expect(row.text()).toContain('<0.01%');
     expect(row.text()).toContain('0.00000001 USD');
   });
 
@@ -651,7 +659,7 @@ describe("simple provider list", () => {
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['Vibe 月']);
     expect(row.findAll('meter').map(meter => meter.attributes('value'))).toEqual(['57.5']);
     expect(row.get('meter').attributes('aria-valuetext')).toBe('57.5%');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 57.5%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['57.5%']);
     expect(row.get('.provider-quota-bar').attributes('title')).toContain('172.5 EUR');
     expect(row.get('.provider-quota-bar').attributes('title')).toContain('重置');
     expect(row.text()).toContain('重置');
@@ -676,7 +684,7 @@ describe("simple provider list", () => {
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['API 月']);
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 57.5%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['57.5%']);
     expect(row.text()).not.toContain('EUR');
     expect(row.text()).not.toContain('USD');
     await row.trigger('click'); await flushPromises();
@@ -695,7 +703,7 @@ describe("simple provider list", () => {
     const row = w.get('[data-provider-select="a"]');
     expect(row.text()).not.toContain('额度已耗尽');
     expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['按量付费中']);
-    expect(row.get('meter').attributes('aria-valuetext')).toBe('0%（按量付费继续）');
+    expect(row.find('meter').exists()).toBe(false);
     await row.trigger('click'); await flushPromises();
     const detail = w.get('[data-provider-detail]');
     expect(detail.get('.quota-window-value').classes()).not.toContain('danger');
@@ -721,7 +729,7 @@ describe("simple provider list", () => {
     const { w } = setupMistral(undefined, { used: 300, limit: 300, remaining: 0, used_percent: 100, limited: true, payg_enabled: undefined });
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 0%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['0%']);
     expect(row.text()).not.toContain('已用完');
     expect(row.text()).not.toContain('按量付费继续');
     expect(row.get('meter').attributes('value')).toBe('0');
@@ -739,7 +747,7 @@ describe("simple provider list", () => {
     expect(row.text()).not.toContain('额度已耗尽');
     expect(row.text()).not.toContain('已用完');
     expect(row.text()).not.toContain('按量付费继续');
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 <0.01%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['<0.01%']);
     await row.trigger('click'); await flushPromises();
     const detail = w.get('[data-provider-detail]');
     expect(detail.text()).toContain('剩余 0.001 EUR');
@@ -771,7 +779,7 @@ describe("simple provider list", () => {
     await flushPromises();
     const row = w.get('[data-provider-select="a"]');
     expect(row.findAll('.provider-quota-label').map(label => label.text())).toEqual(['Vibe 月', 'API 月']);
-    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['剩余 57.5%', '剩余 0%']);
+    expect(row.findAll('.provider-quota-left').map(left => left.text())).toEqual(['57.5%', '0%']);
     expect(row.text()).not.toContain('额度已耗尽');
     expect(row.findAll('.provider-quota-bar.provider-quota-empty')).toHaveLength(0);
     await row.trigger('click'); await flushPromises();
@@ -793,5 +801,32 @@ describe("simple provider list", () => {
     expect(row.get('.provider-quota-bar').attributes('title')).toContain('重置');
     expect(row.get('.service-sr').text()).toContain('重置');
     expect(row.find('meter').exists()).toBe(false);
+  });
+
+  it("resamples an injected clock on the shared minute tick and visibility change", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 2, 13, 50, 10));
+    const raw = configFixture(); raw.providers[0].preset = null;
+    Object.assign(raw.providers[0], { base_url: "https://opencode.ai/zen/go/v1", name: "Go 账户" });
+    const doc = decodeConfig(raw);
+    const reset = new Date(2026, 11, 2, 14, 49, 10).toISOString(), reportedAt = new Date().toISOString();
+    const fetch: FetchLike = async () => new Response(JSON.stringify({
+      provider: "a", vendor: "opencode-go", config_revision: doc.revision, status: "ready",
+      checked_at: reportedAt, updated_at: reportedAt, plan: null,
+      windows: [{ id: "rolling", unit: "percent", used: 10, limit: 100, remaining: 90, used_percent: 10, limited: false, resets_at: reset }],
+      balances: [],
+    }));
+    const w = mount(Providers, { props: { document: doc, snapshot: fixture(), connected: true, disabled: false, quotaFetch: fetch, now: () => Date.now() } });
+    mounted.push(w);
+    await flushPromises();
+    const row = w.get('[data-provider-select="a"]');
+    expect(row.get(".provider-quota-time").text()).toBe("14:49 · 59分钟");
+    await vi.advanceTimersByTimeAsync(50_000);
+    await flushPromises();
+    expect(row.get(".provider-quota-time").text()).toBe("14:49 · 58分钟");
+    vi.setSystemTime(new Date(2026, 11, 2, 13, 52, 10));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushPromises();
+    expect(row.get(".provider-quota-time").text()).toBe("14:49 · 57分钟");
   });
 });
