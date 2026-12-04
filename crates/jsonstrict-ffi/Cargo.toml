@@ -1,0 +1,16 @@
+[package]
+name = "sluice-jsonstrict-ffi"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Experimental C static library for the strict JSON duplicate-key scan"
+license = "Apache-2.0"
+
+[lib]
+name = "sluice_jsonstrict_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true

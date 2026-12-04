@@ -1,0 +1,209 @@
+name: experiment-go-rust-ffi
+
+# Draft-PR-only experiment. It is intentionally independent from verify.yml and
+# verify-pr.yml, is not a required check, and never publishes or merges
+# anything. Every runner below is GitHub-hosted and native to the target:
+#
+#   macos-26        darwin/arm64
+#   macos-15-intel  darwin/amd64
+#   ubuntu-24.04    linux/amd64
+#   windows-2022    windows/amd64 (native MinGW-w64 GNU toolchain)
+#
+# The path filter keeps ordinary Core and release pull requests untouched.
+# The default build is unchanged; the Rust backend exists only under the
+# sluice_jsonstrict_rust tag plus the go_overlay.py overlay.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+    paths:
+      - ".github/workflows/experiment-go-rust-ffi.yml"
+      - "crates/jsonstrict-ffi/**"
+      - "internal/jsonstrict/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experiment-go-rust-ffi-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  ffi:
+    name: ffi (${{ matrix.goos }}/${{ matrix.goarch }})
+    if: github.event.pull_request.draft == true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            goos: darwin
+            goarch: arm64
+            rust_target: aarch64-apple-darwin
+            cc: clang
+            exe: ""
+            python: python3
+          - os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            rust_target: x86_64-apple-darwin
+            cc: clang
+            exe: ""
+            python: python3
+          - os: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            rust_target: x86_64-unknown-linux-gnu
+            cc: gcc
+            exe: ""
+            python: python3
+          - os: windows-2022
+            goos: windows
+            goarch: amd64
+            rust_target: x86_64-pc-windows-gnu
+            cc: x86_64-w64-mingw32-gcc
+            exe: ".exe"
+            python: python
+    env:
+      PYTHON: ${{ matrix.python }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Go 1.25.14
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.25.14"
+          cache: false
+
+      - name: Install pinned Rust 1.100.1 and target
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup target add --toolchain 1.100.1 "$RUST_TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Check the native C toolchain
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          command -v "$CC"
+          "$CC" --version | head -n 1
+
+      - name: Build the Cargo release static library
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          cd crates/jsonstrict-ffi
+          cargo +1.100.1 build --release --locked --target "$RUST_TARGET"
+          mkdir -p target/release
+          cp "target/$RUST_TARGET/release/libsluice_jsonstrict_ffi.a" target/release/
+          test -s target/release/libsluice_jsonstrict_ffi.a
+
+      - name: Linked Go tests (Rust backend)
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          if "$PYTHON" crates/jsonstrict-ffi/go_overlay.py test \
+              ./internal/jsonstrict -count=1 >/dev/null 2>&1; then
+            echo 'overlay wrapper accepted a missing build tag' >&2
+            exit 1
+          fi
+          "$PYTHON" crates/jsonstrict-ffi/go_overlay.py test \
+            -tags=sluice_jsonstrict_rust ./internal/jsonstrict -count=1
+          "$PYTHON" crates/jsonstrict-ffi/go_overlay.py test \
+            -tags=sluice_jsonstrict_rust ./internal/jsonstrict \
+            -run 'TestRustFFIBackendLinked|TestCheckNoDuplicateKeysMatchesLegacy' -count=1
+
+      - name: Benchmark the linked backend
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.cc }}
+        run: |
+          "$PYTHON" crates/jsonstrict-ffi/go_overlay.py test \
+            -tags=sluice_jsonstrict_rust ./internal/jsonstrict \
+            -run '^$' \
+            -bench 'Benchmark(StrictJSON|RustHeap|FFICallOverhead)' \
+            -benchmem -benchtime=20x -count=1
+
+      - name: Build the default Core and prove it is unchanged
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CORE_EXE: ${{ matrix.exe }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          identity="-X sluice/internal/app.Version=0.0.0-experiment \
+          -X sluice/internal/app.Commit=56a3dd5 \
+          -X sluice/internal/app.BuildDate=1970-01-01T00:00:00Z"
+          base="$(git merge-base "$HEAD_SHA" "$BASE_SHA")"
+          echo "branch point: $base"
+          git worktree add --detach "$RUNNER_TEMP/sluice-baseline-src" "$base"
+          mkdir -p "$RUNNER_TEMP/core"
+          go test ./internal/jsonstrict -count=1
+          (
+            cd "$RUNNER_TEMP/sluice-baseline-src"
+            go build -buildvcs=false -trimpath \
+              -ldflags="-s -w $identity" \
+              -o "$RUNNER_TEMP/core/sluice-baseline$CORE_EXE" ./cmd/sluice
+          )
+          go build -buildvcs=false -trimpath \
+            -ldflags="-s -w $identity" \
+            -o "$RUNNER_TEMP/core/sluice-untagged$CORE_EXE" ./cmd/sluice
+          cmp "$RUNNER_TEMP/core/sluice-baseline$CORE_EXE" \
+            "$RUNNER_TEMP/core/sluice-untagged$CORE_EXE"
+          ls -l "$RUNNER_TEMP/core"
+
+      - name: Build the tagged Core
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.cc }}
+          CORE_EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          identity="-X sluice/internal/app.Version=0.0.0-experiment \
+          -X sluice/internal/app.Commit=56a3dd5 \
+          -X sluice/internal/app.BuildDate=1970-01-01T00:00:00Z"
+          "$PYTHON" crates/jsonstrict-ffi/go_overlay.py build \
+            -tags=sluice_jsonstrict_rust -buildvcs=false -trimpath \
+            -ldflags="-s -w $identity" \
+            -o "$RUNNER_TEMP/core/sluice-experiment$CORE_EXE" ./cmd/sluice
+          ls -l "$RUNNER_TEMP/core"
+          experiment_meta="$(go version -m "$RUNNER_TEMP/core/sluice-experiment$CORE_EXE")"
+          printf '%s\n' "$experiment_meta"
+          printf '%s\n' "$experiment_meta" | grep -F -- '-tags=sluice_jsonstrict_rust'
+          grep -a -q 'sluice_jsonstrict_check' "$RUNNER_TEMP/core/sluice-experiment$CORE_EXE"
+          if grep -a -q 'sluice_jsonstrict_check' "$RUNNER_TEMP/core/sluice-untagged$CORE_EXE"; then
+            echo 'untagged Core unexpectedly carries the Rust symbol' >&2
+            exit 1
+          fi
