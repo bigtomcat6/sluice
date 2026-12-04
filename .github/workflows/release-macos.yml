@@ -148,7 +148,8 @@ jobs:
           set -euo pipefail
           [ "$(uname -m)" = arm64 ]
           [ -d "$DEVELOPER_DIR" ]
-          xcodebuild -version | head -n 1 | grep -Fx 'Xcode 26.6'
+          xcodebuild_version="$(xcodebuild -version)"
+          [ "${xcodebuild_version%%$'\n'*}" = 'Xcode 26.6' ]
           sdk="$(xcrun --sdk macosx --show-sdk-version)"
           case "$sdk" in
             26.*) ;;
