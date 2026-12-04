@@ -16,12 +16,11 @@ name: verify
 # ephemeral hosted runners. On the public repository, keep workflow approval
 # enabled for all external contributors.
 #
-# verify-pr.yml calls these jobs for every pull request event it handles; other
-# same-repository callers reuse the same jobs. The pull_request caller runs on
-# the pull request's test merge commit, not a temporary queue draft. If main
-# moves while a run waits for a hosted runner, Mergify updates the branch in
-# place and the rerun on the updated head is what it uses, so a stale result
-# never merges.
+# verify-pr.yml calls these jobs for every pull request event it handles and
+# for every MergeSpan queue candidate; other same-repository callers reuse the
+# same jobs. The pull_request caller runs on the pull request's test merge
+# commit. The candidate caller runs on the exact commit MergeSpan will merge
+# (latest main plus the pull request), so a stale result never merges.
 
 on:
   workflow_call:
