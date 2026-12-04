@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-cross-chat-to-messages-401",
+  "description": "anthropic-messages upstream error becomes the openai-chat client error (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "openai-chat",
+  "stream": false,
+  "upstream_status": 401,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-401\"}}",
+  "expect": {
+    "status": 401,
+    "error_code": "upstream_auth_failed",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

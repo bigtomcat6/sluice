@@ -1,0 +1,59 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-gemini-to-openai-chat-text",
+  "description": "gemini request converts to the openai-chat upstream wire (stream=false, tools=false).",
+  "inbound": "gemini",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "system",
+          "content": "system alpha"
+        },
+        {
+          "role": "user",
+          "content": "user beta Ω"
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

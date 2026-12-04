@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-openai-chat-429-retry-after",
+  "description": "openai-chat upstream rate limit preserves a valid Retry-After on the client 429.",
+  "upstream": "openai-chat",
+  "client": "openai-chat",
+  "stream": false,
+  "upstream_status": 429,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-429\"}}",
+  "expect": {
+    "status": 429,
+    "error_code": "upstream_rate_limited",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ],
+    "retry_after": "7"
+  },
+  "upstream_model": "wire-large"
+}

@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-openai-chat-to-openai-responses-tools",
+  "description": "openai-chat upstream response converts to the openai-responses client wire (stream=false).",
+  "upstream": "openai-chat",
+  "client": "openai-responses",
+  "stream": false,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"message\":{\"content\":null,\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\",\"name\":\"read_file\"},\"id\":\"call_a\",\"type\":\"function\"},{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\",\"name\":\"list_dir\"},\"id\":\"call_b\",\"type\":\"function\"}]}}],\"created\":1,\"id\":\"chatcmpl-up\",\"model\":\"wire-large\",\"object\":\"chat.completion\",\"usage\":{\"completion_tokens\":7,\"prompt_tokens\":11}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "finish_reason": "completed",
+      "tool_calls": [
+        {
+          "id": "",
+          "name": "read_file",
+          "arguments": "{\"path\":\"alpha.txt\"}"
+        },
+        {
+          "id": "",
+          "name": "list_dir",
+          "arguments": "{\"path\":\"/\"}"
+        }
+      ],
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "total": 18
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

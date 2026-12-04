@@ -160,11 +160,23 @@ type protocolCoreFixture struct {
 // and outbound provider protocol, then starts the real Core.
 func newProtocolCore(t testing.TB, in, out protocol.ID) *protocolCoreFixture {
 	t.Helper()
+	return newProtocolCoreWithModel(t, in, out, protocolWireModel)
+}
+
+// newProtocolCoreWithModel is newProtocolCore with the provider's upstream
+// wire model selected by the caller. It still starts the real Core and writes
+// the routing document before boot, so a fixture's upstream_model is the route
+// fact rather than a later control update.
+func newProtocolCoreWithModel(t testing.TB, in, out protocol.ID, upstreamModel string) *protocolCoreFixture {
+	t.Helper()
 	if _, err := protocol.Parse(string(in)); err != nil {
 		t.Fatalf("inbound protocol: %v", err)
 	}
 	if _, err := protocol.Parse(string(out)); err != nil {
 		t.Fatalf("outbound protocol: %v", err)
+	}
+	if upstreamModel == "" {
+		t.Fatal("upstream model is required")
 	}
 	coreTransportMu.Lock()
 	released := false
@@ -220,7 +232,7 @@ func newProtocolCore(t testing.TB, in, out protocol.ID) *protocolCoreFixture {
 		Client:       &http.Client{Transport: noProxyTransport(http.DefaultTransport), Timeout: waitBudget(10 * time.Second)},
 		t:            t,
 		root:         root,
-		doc:          protocolRouterDocument(out, protocolBaseURL(out, upstream.URL)),
+		doc:          protocolRouterDocumentWithModel(out, protocolBaseURL(out, upstream.URL), upstreamModel),
 	}
 	if _, err := credentials.WriteRouter(filepath.Join(stateDir, "router.json"), f.doc); err != nil {
 		t.Fatal(err)
@@ -258,6 +270,12 @@ func protocolBaseURL(out protocol.ID, upstream string) string {
 }
 
 func protocolRouterDocument(out protocol.ID, base string) credentials.RouterDocument {
+	return protocolRouterDocumentWithModel(out, base, protocolWireModel)
+}
+
+// protocolRouterDocumentWithModel is the same synthetic document with an
+// explicit upstream wire model for the provider.
+func protocolRouterDocumentWithModel(out protocol.ID, base, upstreamModel string) credentials.RouterDocument {
 	images := out == protocol.OpenAIChat || out == protocol.OpenAIResponses || out == protocol.AnthropicMessages || out == protocol.Gemini
 	provider := func(id string) credentials.RouterProvider {
 		return credentials.RouterProvider{
@@ -266,7 +284,7 @@ func protocolRouterDocument(out protocol.ID, base string) credentials.RouterDocu
 			Protocol: out,
 			BaseURL:  base,
 			Auth:     credentials.RouterAuth{Type: credentials.AuthTypeEnv, Env: "PROTOCOL_FAKE_KEY"},
-			Models:   []credentials.RouterProviderModel{{Model: protocolPublicModel, Upstream: protocolWireModel}},
+			Models:   []credentials.RouterProviderModel{{Model: protocolPublicModel, Upstream: upstreamModel}},
 		}
 	}
 	return credentials.RouterDocument{

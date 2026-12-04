@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-gemini-401",
+  "description": "gemini upstream error becomes the gemini client error (stream=false).",
+  "upstream": "gemini",
+  "client": "gemini",
+  "stream": false,
+  "upstream_status": 401,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-401\"}}",
+  "expect": {
+    "status": 401,
+    "wire_status": "UNAUTHENTICATED",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

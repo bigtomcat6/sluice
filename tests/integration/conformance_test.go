@@ -1,0 +1,1339 @@
+package integration
+
+// Language-neutral protocol-conformance fixtures replayed through the real
+// Core loopback entry. The fixture envelope, format version and comparison
+// rules are documented in docs/protocol-conformance.md. Expectations describe
+// the observable wire contract only: exact upstream path/important headers/body,
+// client-native response semantics and usage counters, and sanitized error
+// status/code/type. Volatile identifiers and localized message text are not
+// fixture values.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"sluice/internal/protocol"
+)
+
+const (
+	conformanceFormat      = 1
+	conformanceRoot        = "../../testdata/conformance"
+	providerKeyPlaceholder = "{{provider_key}}"
+)
+
+var (
+	conformanceIDRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
+	conformanceHeaderRE = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	conformanceKinds    = map[string]bool{"request": true, "response": true, "error": true}
+)
+
+type conformanceCase struct {
+	kind     string
+	id       string
+	request  *conformanceRequestCase
+	response *conformanceResponseCase
+	error    *conformanceErrorCase
+}
+
+type conformanceRequestCase struct {
+	Format        int                      `json:"format"`
+	Kind          string                   `json:"kind"`
+	ID            string                   `json:"id"`
+	Description   string                   `json:"description"`
+	Inbound       protocol.ID              `json:"inbound"`
+	Target        protocol.ID              `json:"target"`
+	UpstreamModel string                   `json:"upstream_model"`
+	Stream        bool                     `json:"stream"`
+	ClientBody    json.RawMessage          `json:"client_body"`
+	Expect        conformanceRequestExpect `json:"expect"`
+}
+
+type conformanceRequestExpect struct {
+	Path          string            `json:"path"`
+	Headers       map[string]string `json:"headers"`
+	AbsentHeaders []string          `json:"absent_headers,omitempty"`
+	Body          json.RawMessage   `json:"body"`
+}
+
+type conformanceResponseCase struct {
+	Format        int                       `json:"format"`
+	Kind          string                    `json:"kind"`
+	ID            string                    `json:"id"`
+	Description   string                    `json:"description"`
+	Upstream      protocol.ID               `json:"upstream"`
+	Client        protocol.ID               `json:"client"`
+	UpstreamModel string                    `json:"upstream_model"`
+	Stream        bool                      `json:"stream"`
+	ClientBody    json.RawMessage           `json:"client_body"`
+	UpstreamBody  string                    `json:"upstream_body"`
+	Expect        conformanceResponseExpect `json:"expect"`
+}
+
+type conformanceResponseExpect struct {
+	Status      int                            `json:"status"`
+	ContentType string                         `json:"content_type"`
+	Response    *conformanceResponseViewExpect `json:"response"`
+}
+
+type conformanceResponseViewExpect struct {
+	Model        string                  `json:"model,omitempty"`
+	Text         string                  `json:"text,omitempty"`
+	FinishReason string                  `json:"finish_reason,omitempty"`
+	ToolCalls    []conformanceToolCall   `json:"tool_calls,omitempty"`
+	Usage        *conformanceUsageExpect `json:"usage,omitempty"`
+	Terminal     *bool                   `json:"terminal,omitempty"`
+}
+
+type conformanceToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type conformanceUsageExpect struct {
+	Input      *int64 `json:"input,omitempty"`
+	Cached     *int64 `json:"cached,omitempty"`
+	CacheWrite *int64 `json:"cache_write,omitempty"`
+	Output     *int64 `json:"output,omitempty"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+	Total      *int64 `json:"total,omitempty"`
+}
+
+type conformanceErrorCase struct {
+	Format         int                    `json:"format"`
+	Kind           string                 `json:"kind"`
+	ID             string                 `json:"id"`
+	Description    string                 `json:"description"`
+	Upstream       protocol.ID            `json:"upstream"`
+	Client         protocol.ID            `json:"client"`
+	UpstreamModel  string                 `json:"upstream_model"`
+	Stream         bool                   `json:"stream"`
+	UpstreamStatus int                    `json:"upstream_status"`
+	ClientBody     json.RawMessage        `json:"client_body"`
+	UpstreamBody   string                 `json:"upstream_body"`
+	Expect         conformanceErrorExpect `json:"expect"`
+}
+
+type conformanceErrorExpect struct {
+	Status              int      `json:"status"`
+	ErrorCode           string   `json:"error_code,omitempty"`
+	ErrorType           string   `json:"error_type,omitempty"`
+	WireStatus          string   `json:"wire_status,omitempty"`
+	MessageNonEmpty     bool     `json:"message_nonempty,omitempty"`
+	RetryAfter          string   `json:"retry_after,omitempty"`
+	ForbiddenSubstrings []string `json:"forbidden_substrings"`
+	StreamErrorCode     string   `json:"stream_error_code,omitempty"`
+	AllowReadError      bool     `json:"allow_read_error,omitempty"`
+	TerminalAbsent      bool     `json:"terminal_absent,omitempty"`
+}
+
+// TestProtocolConformanceFixtures replays every versioned fixture through the
+// documented real-Core loopback harness. It never calls an internal codec to
+// build an expectation.
+func TestProtocolConformanceFixtures(t *testing.T) {
+	cases := loadConformanceCases(t)
+	for _, c := range cases {
+		c := c
+		t.Run(c.kind+"/"+c.id, func(t *testing.T) {
+			switch c.kind {
+			case "request":
+				runConformanceRequest(t, c.request)
+			case "response":
+				runConformanceResponse(t, c.response)
+			case "error":
+				runConformanceError(t, c.error)
+			default:
+				t.Fatalf("unknown conformance kind %q", c.kind)
+			}
+		})
+	}
+}
+
+// loadConformanceCases strictly decodes every fixture and rejects unknown keys,
+// wrong versions, duplicate IDs and inert values before the Core can act on it.
+func loadConformanceCases(t testing.TB) []conformanceCase {
+	t.Helper()
+	var all []conformanceCase
+	seen := map[string]bool{}
+	for _, kind := range []string{"request", "response", "error"} {
+		dir := filepath.Join(conformanceRoot, kind)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read conformance %s fixtures: %v", kind, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read conformance fixture %s: %v", path, err)
+			}
+			header, err := conformanceHeaderOf(raw)
+			if err != nil {
+				t.Fatalf("conformance fixture %s: %v", path, err)
+			}
+			if header.format != conformanceFormat {
+				t.Fatalf("conformance fixture %s: format=%d want %d", path, header.format, conformanceFormat)
+			}
+			if header.kind != kind {
+				t.Fatalf("conformance fixture %s: kind=%q in %s directory", path, header.kind, kind)
+			}
+			var c conformanceCase
+			c.kind, c.id = kind, header.id
+			switch kind {
+			case "request":
+				var request conformanceRequestCase
+				decodeConformance(t, path, raw, &request)
+				validateConformanceRequest(t, path, request)
+				c.request = &request
+			case "response":
+				var response conformanceResponseCase
+				decodeConformance(t, path, raw, &response)
+				validateConformanceResponse(t, path, response)
+				c.response = &response
+			case "error":
+				var errorCase conformanceErrorCase
+				decodeConformance(t, path, raw, &errorCase)
+				validateConformanceError(t, path, errorCase)
+				c.error = &errorCase
+			}
+			if !conformanceIDRE.MatchString(c.id) {
+				t.Fatalf("conformance fixture %s: invalid id %q", path, c.id)
+			}
+			if seen[c.id] {
+				t.Fatalf("conformance fixture %s: duplicate id %q", path, c.id)
+			}
+			seen[c.id] = true
+			all = append(all, c)
+		}
+	}
+	if len(all) == 0 {
+		t.Fatal("no conformance fixtures")
+	}
+	return all
+}
+
+type conformanceHeader struct {
+	format int
+	kind   string
+	id     string
+}
+
+func conformanceHeaderOf(raw []byte) (conformanceHeader, error) {
+	var header struct {
+		Format *int    `json:"format"`
+		Kind   *string `json:"kind"`
+		ID     *string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return conformanceHeader{}, err
+	}
+	if header.Format == nil || header.Kind == nil || header.ID == nil {
+		return conformanceHeader{}, fmt.Errorf("format, kind and id are required")
+	}
+	return conformanceHeader{format: *header.Format, kind: *header.Kind, id: *header.ID}, nil
+}
+
+func decodeConformance(t testing.TB, path string, raw []byte, target any) {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		t.Fatalf("conformance fixture %s: %v", path, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		t.Fatalf("conformance fixture %s: trailing data", path)
+	}
+}
+
+func validateConformanceProtocol(t testing.TB, path, field string, id protocol.ID) {
+	t.Helper()
+	parsed, err := protocol.Parse(string(id))
+	if err != nil {
+		t.Fatalf("conformance fixture %s: %s=%q: %v", path, field, id, err)
+	}
+	if descriptor, ok := protocol.Lookup(parsed); !ok || descriptor.Family != protocol.FamilyConversation {
+		t.Fatalf("conformance fixture %s: %s=%q is not a conversation protocol", path, field, id)
+	}
+}
+
+func validateConformanceCommon(t testing.TB, path string, format int, kind, id, description string) {
+	t.Helper()
+	if format != conformanceFormat {
+		t.Fatalf("conformance fixture %s: format=%d want %d", path, format, conformanceFormat)
+	}
+	if !conformanceKinds[kind] {
+		t.Fatalf("conformance fixture %s: kind=%q", path, kind)
+	}
+	if !conformanceIDRE.MatchString(id) {
+		t.Fatalf("conformance fixture %s: invalid id %q", path, id)
+	}
+	if strings.TrimSpace(description) == "" {
+		t.Fatalf("conformance fixture %s: description is required", path)
+	}
+}
+
+func validateConformanceBody(t testing.TB, path, field string, body json.RawMessage) {
+	t.Helper()
+	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(body) {
+		t.Fatalf("conformance fixture %s: %s must be valid JSON", path, field)
+	}
+	if first := bytes.TrimSpace(body)[0]; first != '{' && first != '[' {
+		t.Fatalf("conformance fixture %s: %s must be a JSON object or array", path, field)
+	}
+}
+
+func validateConformanceRequest(t testing.TB, path string, c conformanceRequestCase) {
+	t.Helper()
+	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
+	validateConformanceProtocol(t, path, "inbound", c.Inbound)
+	validateConformanceProtocol(t, path, "target", c.Target)
+	if c.UpstreamModel == "" {
+		t.Fatalf("conformance fixture %s: upstream_model is required", path)
+	}
+	validateConformanceBody(t, path, "client_body", c.ClientBody)
+	if !strings.HasPrefix(c.Expect.Path, "/") || strings.HasPrefix(c.Expect.Path, "//") ||
+		strings.Contains(c.Expect.Path, "://") || strings.ContainsAny(c.Expect.Path, "\r\n\x00") {
+		t.Fatalf("conformance fixture %s: expect.path=%q is not a safe relative path", path, c.Expect.Path)
+	}
+	if len(c.Expect.Headers) == 0 {
+		t.Fatalf("conformance fixture %s: expect.headers must name the important request headers", path)
+	}
+	for name, value := range c.Expect.Headers {
+		if !conformanceHeaderRE.MatchString(name) || strings.ContainsAny(value, "\r\n\x00") {
+			t.Fatalf("conformance fixture %s: invalid expected header %q", path, name)
+		}
+		if strings.Contains(value, "://") || strings.HasPrefix(value, "//") {
+			t.Fatalf("conformance fixture %s: expected header %q may not contain a URL", path, name)
+		}
+	}
+	validateConformanceAbsentHeaders(t, path, c.Expect.Headers, c.Expect.AbsentHeaders)
+	validateConformanceBody(t, path, "expect.body", c.Expect.Body)
+}
+
+func validateConformanceAbsentHeaders(t testing.TB, path string, present map[string]string, absent []string) {
+	t.Helper()
+	if err := conformanceAbsentHeadersError(present, absent); err != nil {
+		t.Fatalf("conformance fixture %s: %v", path, err)
+	}
+}
+
+func conformanceAbsentHeadersError(present map[string]string, absent []string) error {
+	seen := map[string]bool{}
+	for _, name := range absent {
+		lower := strings.ToLower(name)
+		if !conformanceHeaderRE.MatchString(name) {
+			return fmt.Errorf("invalid absent header %q", name)
+		}
+		if seen[lower] {
+			return fmt.Errorf("duplicate absent header %q", name)
+		}
+		seen[lower] = true
+		for presentName := range present {
+			if strings.EqualFold(presentName, name) {
+				return fmt.Errorf("header %q is both expected and absent", name)
+			}
+		}
+	}
+	return nil
+}
+
+func conformanceUnexpectedHeader(header http.Header, name string) bool {
+	return len(header.Values(name)) != 0
+}
+
+func validateConformanceResponse(t testing.TB, path string, c conformanceResponseCase) {
+	t.Helper()
+	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
+	validateConformanceProtocol(t, path, "upstream", c.Upstream)
+	validateConformanceProtocol(t, path, "client", c.Client)
+	if c.UpstreamModel == "" {
+		t.Fatalf("conformance fixture %s: upstream_model is required", path)
+	}
+	validateConformanceBody(t, path, "client_body", c.ClientBody)
+	if c.UpstreamBody == "" {
+		t.Fatalf("conformance fixture %s: upstream_body is required", path)
+	}
+	if c.Stream {
+		if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
+			t.Fatalf("conformance fixture %s: upstream_body is not strict SSE: %v", path, err)
+		}
+	}
+	if c.Expect.Status < 100 || c.Expect.Status > 599 {
+		t.Fatalf("conformance fixture %s: expect.status=%d", path, c.Expect.Status)
+	}
+	if c.Expect.ContentType == "" {
+		t.Fatalf("conformance fixture %s: expect.content_type is required", path)
+	}
+	if c.Expect.Response == nil {
+		t.Fatalf("conformance fixture %s: expect.response is required", path)
+	}
+	validateConformanceToolCalls(t, path, c.Expect.Response.ToolCalls)
+	validateConformanceUsage(t, path, c.Expect.Response.Usage)
+	if c.Stream && c.Expect.Response.Terminal == nil {
+		t.Fatalf("conformance fixture %s: streaming responses require expect.response.terminal", path)
+	}
+	if !c.Stream && c.Expect.Response.Terminal != nil {
+		t.Fatalf("conformance fixture %s: non-stream responses must not set expect.response.terminal", path)
+	}
+}
+
+func validateConformanceToolCalls(t testing.TB, path string, calls []conformanceToolCall) {
+	t.Helper()
+	for i, call := range calls {
+		if call.Name == "" {
+			t.Fatalf("conformance fixture %s: tool_calls[%d].name is required", path, i)
+		}
+		if !json.Valid([]byte(call.Arguments)) && call.Arguments != "" {
+			t.Fatalf("conformance fixture %s: tool_calls[%d].arguments must be JSON text", path, i)
+		}
+	}
+}
+
+func validateConformanceUsage(t testing.TB, path string, usage *conformanceUsageExpect) {
+	t.Helper()
+	if usage == nil {
+		return
+	}
+	for name, value := range map[string]*int64{
+		"input": usage.Input, "cached": usage.Cached, "cache_write": usage.CacheWrite,
+		"output": usage.Output, "reasoning": usage.Reasoning, "total": usage.Total,
+	} {
+		if value != nil && *value < 0 {
+			t.Fatalf("conformance fixture %s: usage.%s must be non-negative", path, name)
+		}
+	}
+}
+
+func validateConformanceError(t testing.TB, path string, c conformanceErrorCase) {
+	t.Helper()
+	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
+	validateConformanceProtocol(t, path, "upstream", c.Upstream)
+	validateConformanceProtocol(t, path, "client", c.Client)
+	if c.UpstreamModel == "" {
+		t.Fatalf("conformance fixture %s: upstream_model is required", path)
+	}
+	validateConformanceBody(t, path, "client_body", c.ClientBody)
+	if c.UpstreamBody == "" {
+		t.Fatalf("conformance fixture %s: upstream_body is required", path)
+	}
+	if c.Stream {
+		if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
+			t.Fatalf("conformance fixture %s: upstream_body is not strict SSE: %v", path, err)
+		}
+	}
+	if c.UpstreamStatus < 100 || c.UpstreamStatus > 599 {
+		t.Fatalf("conformance fixture %s: upstream_status=%d", path, c.UpstreamStatus)
+	}
+	if c.Expect.Status < 100 || c.Expect.Status > 599 {
+		t.Fatalf("conformance fixture %s: expect.status=%d", path, c.Expect.Status)
+	}
+	if c.Expect.Status >= 200 && c.Expect.Status < 300 && c.Expect.StreamErrorCode == "" {
+		t.Fatalf("conformance fixture %s: a successful error expectation requires stream_error_code", path)
+	}
+	for _, value := range c.Expect.ForbiddenSubstrings {
+		if value == "" {
+			t.Fatalf("conformance fixture %s: forbidden_substrings must not be empty", path)
+		}
+	}
+	if c.Expect.AllowReadError && !c.Stream {
+		t.Fatalf("conformance fixture %s: allow_read_error is only valid for a committed stream", path)
+	}
+}
+
+func runConformanceRequest(t *testing.T, c *conformanceRequestCase) {
+	t.Helper()
+	f := newProtocolCoreWithModel(t, c.Inbound, c.Target, c.UpstreamModel)
+	// The request fixture asserts the upstream wire; the Core still needs a
+	// valid response in the target protocol so the real relay completes.
+	tools := bytes.Contains(c.ClientBody, []byte(`"tools"`))
+	if c.Stream {
+		setStreamReply(t, f, protocolUpstreamResponse(c.Target, tools, true), c.Target)
+	} else {
+		setJSONReply(t, f, protocolUpstreamResponse(c.Target, tools, false))
+	}
+	status, _, raw := f.SendClient(t, c.Inbound, c.Stream, protocolSessionID, c.ClientBody)
+	if status != http.StatusOK {
+		t.Fatalf("client status=%d body=%s", status, raw)
+	}
+	sends := f.Upstream.Sends()
+	if len(sends) != 1 {
+		t.Fatalf("upstream sends=%d want 1", len(sends))
+	}
+	send := sends[0]
+	if send.URL != c.Expect.Path {
+		t.Fatalf("upstream path=%q want %q", send.URL, c.Expect.Path)
+	}
+	for name, want := range c.Expect.Headers {
+		want = strings.ReplaceAll(want, providerKeyPlaceholder, protocolProviderKey)
+		if got := send.Header.Get(name); got != want {
+			t.Fatalf("upstream header %s=%q want %q", name, got, want)
+		}
+	}
+	for _, name := range c.Expect.AbsentHeaders {
+		if conformanceUnexpectedHeader(send.Header, name) {
+			t.Fatalf("upstream header %s=%q must be absent", name, send.Header.Values(name))
+		}
+	}
+	requireConformanceJSON(t, "upstream body", send.Body, c.Expect.Body)
+	if bytes.Contains(send.Body, []byte(protocolDataToken)) || bytes.Contains(send.Body, []byte(protocolControlToken)) {
+		t.Fatalf("upstream body leaked a local token")
+	}
+}
+
+func runConformanceResponse(t *testing.T, c *conformanceResponseCase) {
+	t.Helper()
+	f := newProtocolCoreWithModel(t, c.Client, c.Upstream, c.UpstreamModel)
+	upstreamBody := []byte(c.UpstreamBody)
+	if c.Stream {
+		if err := validateConformanceSSE(upstreamBody, c.Upstream); err != nil {
+			t.Fatalf("upstream_body is not strict SSE: %v", err)
+		}
+		setStreamReply(t, f, upstreamBody, c.Upstream)
+	} else {
+		setJSONReply(t, f, upstreamBody)
+	}
+	status, header, raw := f.SendClient(t, c.Client, c.Stream, protocolSessionID, c.ClientBody)
+	if sends := f.Upstream.Sends(); len(sends) != 1 {
+		t.Fatalf("upstream sends=%d want 1", len(sends))
+	}
+	if status != c.Expect.Status {
+		t.Fatalf("client status=%d want %d body=%s", status, c.Expect.Status, raw)
+	}
+	if got := header.Get("Content-Type"); got != c.Expect.ContentType {
+		t.Fatalf("client Content-Type=%q want %q", got, c.Expect.ContentType)
+	}
+	var view wireResponseView
+	if c.Stream {
+		if err := validateConformanceSSE(raw, c.Client); err != nil {
+			t.Fatalf("client stream is not strict SSE: %v\n%s", err, raw)
+		}
+		view = protocolStreamView(t, c.Client, raw)
+	} else {
+		view = protocolResponseView(t, c.Client, raw)
+	}
+	requireConformanceResponseView(t, view, *c.Expect.Response)
+	if c.Expect.Response.Usage != nil {
+		usage := conformanceUsageOf(t, c.Client, raw, c.Stream)
+		requireConformanceUsage(t, usage, *c.Expect.Response.Usage)
+	}
+}
+
+func requireConformanceResponseView(t *testing.T, got wireResponseView, want conformanceResponseViewExpect) {
+	t.Helper()
+	if got.Text != want.Text {
+		t.Fatalf("client text=%q want %q", got.Text, want.Text)
+	}
+	if want.Model != "" && got.Model != want.Model {
+		t.Fatalf("client model=%q want %q", got.Model, want.Model)
+	}
+	if want.FinishReason != "" && got.Finish != want.FinishReason {
+		t.Fatalf("client finish=%q want %q", got.Finish, want.FinishReason)
+	}
+	if want.Terminal != nil && got.Terminal != *want.Terminal {
+		t.Fatalf("client terminal=%v want %v", got.Terminal, *want.Terminal)
+	}
+	if len(got.Calls) != len(want.ToolCalls) {
+		t.Fatalf("client tool calls=%+v want %+v", got.Calls, want.ToolCalls)
+	}
+	for i, call := range want.ToolCalls {
+		actual := got.Calls[i]
+		if actual.Name != call.Name {
+			t.Fatalf("client tool call[%d] name=%q want %q", i, actual.Name, call.Name)
+		}
+		if !sameArgs(actual.Args, call.Arguments) {
+			t.Fatalf("client tool call[%d] arguments=%q want %q", i, actual.Args, call.Arguments)
+		}
+		if call.ID == "" {
+			if actual.ID == "" {
+				t.Fatalf("client tool call[%d] lost its ID", i)
+			}
+		} else if actual.ID != call.ID {
+			t.Fatalf("client tool call[%d] id=%q want %q", i, actual.ID, call.ID)
+		}
+	}
+}
+
+func requireConformanceUsage(t *testing.T, got, want conformanceUsageExpect) {
+	t.Helper()
+	check := func(name string, got, want *int64) {
+		if want == nil {
+			return
+		}
+		if got == nil || *got != *want {
+			gotText := "absent"
+			if got != nil {
+				gotText = strconv.FormatInt(*got, 10)
+			}
+			t.Fatalf("client usage.%s=%s want %d", name, gotText, *want)
+		}
+	}
+	check("input", got.Input, want.Input)
+	check("cached", got.Cached, want.Cached)
+	check("cache_write", got.CacheWrite, want.CacheWrite)
+	check("output", got.Output, want.Output)
+	check("reasoning", got.Reasoning, want.Reasoning)
+	check("total", got.Total, want.Total)
+}
+
+func runConformanceError(t *testing.T, c *conformanceErrorCase) {
+	t.Helper()
+	f := newProtocolCoreWithModel(t, c.Client, c.Upstream, c.UpstreamModel)
+	if c.Stream {
+		if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
+			t.Fatalf("upstream_body is not strict SSE: %v", err)
+		}
+	}
+	contentType := "application/json"
+	if c.Stream {
+		d, _ := protocol.Lookup(c.Upstream)
+		contentType = d.StreamContentType
+	}
+	f.Upstream.SetReply(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		status := c.UpstreamStatus
+		if status == http.StatusTooManyRequests && c.Expect.RetryAfter != "" {
+			w.Header().Set("Retry-After", c.Expect.RetryAfter)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, c.UpstreamBody)
+	})
+	status, header, raw, readErr := f.DoRaw(t, f.DataAddr, http.MethodPost,
+		protocolRoutes(c.Client, c.Stream), protocolHeaders(c.Client, protocolSessionID), c.ClientBody)
+	if sends := f.Upstream.Sends(); len(sends) != 1 {
+		t.Fatalf("upstream sends=%d want 1", len(sends))
+	}
+	if readErr != nil && !c.Expect.AllowReadError {
+		t.Fatalf("client read failed: %v body=%s", readErr, raw)
+	}
+	if status != c.Expect.Status {
+		t.Fatalf("client status=%d want %d body=%s", status, c.Expect.Status, raw)
+	}
+	if c.Expect.RetryAfter != "" {
+		if got := header.Get("Retry-After"); got != c.Expect.RetryAfter {
+			t.Fatalf("client Retry-After=%q want %q", got, c.Expect.RetryAfter)
+		}
+	}
+	if c.Stream && c.Expect.Status == http.StatusOK {
+		if err := validateConformanceSSE(raw, c.Client); err != nil {
+			t.Fatalf("client stream is not strict SSE: %v\n%s", err, raw)
+		}
+	}
+	if c.Expect.StreamErrorCode != "" {
+		if got := conformanceStreamErrorCode(t, raw); got != c.Expect.StreamErrorCode {
+			t.Fatalf("stream error code=%q want %q body=%s", got, c.Expect.StreamErrorCode, raw)
+		}
+	}
+	if c.Expect.ErrorCode != "" || c.Expect.ErrorType != "" || c.Expect.WireStatus != "" || c.Expect.MessageNonEmpty {
+		envelope := conformanceErrorEnvelopeOf(t, c.Client, raw)
+		if c.Expect.ErrorCode != "" && envelope.code != c.Expect.ErrorCode {
+			t.Fatalf("client error code=%q want %q body=%s", envelope.code, c.Expect.ErrorCode, raw)
+		}
+		if c.Expect.ErrorType != "" && envelope.errorType != c.Expect.ErrorType {
+			t.Fatalf("client error type=%q want %q body=%s", envelope.errorType, c.Expect.ErrorType, raw)
+		}
+		if c.Expect.WireStatus != "" && envelope.wireStatus != c.Expect.WireStatus {
+			t.Fatalf("client wire status=%q want %q body=%s", envelope.wireStatus, c.Expect.WireStatus, raw)
+		}
+		if c.Expect.MessageNonEmpty && envelope.message == "" {
+			t.Fatalf("client error has no message: %s", raw)
+		}
+	}
+	for _, forbidden := range c.Expect.ForbiddenSubstrings {
+		if bytes.Contains(raw, []byte(forbidden)) {
+			t.Fatalf("client body leaked %q: %s", forbidden, raw)
+		}
+	}
+	if c.Expect.TerminalAbsent {
+		if bytes.Contains(raw, []byte("[DONE]")) || bytes.Contains(raw, []byte(`"finish_reason":"stop"`)) {
+			t.Fatalf("truncated stream manufactured a success terminal: %s", raw)
+		}
+	}
+}
+
+type conformanceErrorView struct {
+	code, errorType, wireStatus, message string
+}
+
+func conformanceErrorEnvelopeOf(t *testing.T, id protocol.ID, raw []byte) conformanceErrorView {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("%s client error is not JSON: %v\n%s", id, err, raw)
+	}
+	errorRaw, ok := top["error"]
+	if !ok {
+		t.Fatalf("%s client error has no error member: %s", id, raw)
+	}
+	switch id {
+	case protocol.Ollama:
+		var message string
+		if json.Unmarshal(errorRaw, &message) != nil {
+			t.Fatalf("%s client error is not a string: %s", id, raw)
+		}
+		return conformanceErrorView{message: message}
+	case protocol.Gemini:
+		var wire struct {
+			Code    int    `json:"code"`
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(errorRaw, &wire) != nil {
+			t.Fatalf("%s client error shape: %s", id, raw)
+		}
+		return conformanceErrorView{wireStatus: wire.Status, message: wire.Message}
+	default:
+		var object struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(errorRaw, &object) != nil {
+			t.Fatalf("%s client error shape: %s", id, raw)
+		}
+		return conformanceErrorView{code: object.Code, errorType: object.Type, message: object.Message}
+	}
+}
+
+func conformanceStreamErrorCode(t *testing.T, raw []byte) string {
+	t.Helper()
+	for _, frame := range parseSSE(t, raw) {
+		var payload struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(frame.data), &payload) != nil {
+			continue
+		}
+		if payload.Error.Code != "" {
+			return payload.Error.Code
+		}
+	}
+	return ""
+}
+
+// validateConformanceSSE is the D2-only strict framing check: every event must
+// end with a blank line, and the named-event protocols (Messages and Responses)
+// must carry an event name that equals the data object's type. It deliberately
+// does not change the shared protocolMatrix parser, which accepts a final
+// unterminated frame for legacy cases.
+func validateConformanceSSE(raw []byte, id protocol.ID) error {
+	if id == protocol.Ollama {
+		return nil
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return fmt.Errorf("empty stream")
+	}
+	if !bytes.HasSuffix(raw, []byte("\n\n")) && !bytes.HasSuffix(raw, []byte("\r\n\r\n")) {
+		return fmt.Errorf("missing blank line terminator")
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	var event, data string
+	hasData, frames := false, 0
+	flush := func() error {
+		if event == "" && !hasData {
+			return nil
+		}
+		frames++
+		if id == protocol.AnthropicMessages || id == protocol.OpenAIResponses {
+			if event == "" {
+				return fmt.Errorf("named-event frame has no event name")
+			}
+			if !hasData || strings.TrimSpace(data) == "" {
+				return fmt.Errorf("event %q has no data", event)
+			}
+			var payload struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal([]byte(data), &payload); err != nil {
+				return fmt.Errorf("event %q data is not JSON: %w", event, err)
+			}
+			if payload.Type == "" {
+				return fmt.Errorf("event %q data has no type", event)
+			}
+			if payload.Type != event {
+				return fmt.Errorf("event %q data type %q", event, payload.Type)
+			}
+		}
+		event, data, hasData = "", "", false
+		return nil
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if hasData {
+				data += "\n"
+			}
+			data += strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+			hasData = true
+			continue
+		}
+		// id:, retry: and unknown fields are ignored; they do not affect the
+		// named-event/data-type contract.
+	}
+	if event != "" || hasData {
+		return fmt.Errorf("missing blank line terminator")
+	}
+	if frames == 0 {
+		return fmt.Errorf("empty stream")
+	}
+	return nil
+}
+
+// conformanceUsageOf reads the client's own wire usage counters. It intentionally
+// mirrors the published protocol shapes instead of the internal representation.
+func conformanceUsageOf(t *testing.T, id protocol.ID, raw []byte, stream bool) conformanceUsageExpect {
+	t.Helper()
+	if stream {
+		return conformanceStreamUsageOf(t, id, raw)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("%s client response is not JSON: %v", id, err)
+	}
+	return conformanceUsageFromTop(t, id, top)
+}
+
+func conformanceUsageFromTop(t *testing.T, id protocol.ID, top map[string]json.RawMessage) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	switch id {
+	case protocol.OpenAIChat:
+		var usage struct {
+			Prompt     *int64 `json:"prompt_tokens"`
+			Completion *int64 `json:"completion_tokens"`
+			Total      *int64 `json:"total_tokens"`
+			PromptInfo struct {
+				Cached *int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionInfo struct {
+				Reasoning *int64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		}
+		unmarshalConformance(t, "usage", top["usage"], &usage)
+		out.Input, out.Output, out.Total, out.Cached, out.Reasoning =
+			usage.Prompt, usage.Completion, usage.Total, usage.PromptInfo.Cached, usage.CompletionInfo.Reasoning
+		if rawUsage := top["usage"]; len(rawUsage) == 0 && hasConformanceCounter(top, "prompt_tokens") {
+			var inline struct {
+				Prompt     *int64 `json:"prompt_tokens"`
+				Completion *int64 `json:"completion_tokens"`
+			}
+			unmarshalConformance(t, "inline usage", mustConformanceJSON(t, top), &inline)
+			out.Input, out.Output = inline.Prompt, inline.Completion
+		}
+	case protocol.OpenAIResponses:
+		var usage struct {
+			Input     *int64 `json:"input_tokens"`
+			Output    *int64 `json:"output_tokens"`
+			Total     *int64 `json:"total_tokens"`
+			InputInfo struct {
+				Cached *int64 `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+			OutputInfo struct {
+				Reasoning *int64 `json:"reasoning_tokens"`
+			} `json:"output_tokens_details"`
+		}
+		unmarshalConformance(t, "usage", top["usage"], &usage)
+		out.Input, out.Output, out.Total, out.Cached, out.Reasoning =
+			usage.Input, usage.Output, usage.Total, usage.InputInfo.Cached, usage.OutputInfo.Reasoning
+	case protocol.AnthropicMessages:
+		var usage struct {
+			Input      *int64 `json:"input_tokens"`
+			CacheWrite *int64 `json:"cache_creation_input_tokens"`
+			Cached     *int64 `json:"cache_read_input_tokens"`
+			Output     *int64 `json:"output_tokens"`
+		}
+		unmarshalConformance(t, "usage", top["usage"], &usage)
+		out.Input, out.CacheWrite, out.Cached, out.Output = usage.Input, usage.CacheWrite, usage.Cached, usage.Output
+	case protocol.Gemini:
+		var usage struct {
+			Input      *int64 `json:"promptTokenCount"`
+			Candidates *int64 `json:"candidatesTokenCount"`
+			Reasoning  *int64 `json:"thoughtsTokenCount"`
+			Cached     *int64 `json:"cachedContentTokenCount"`
+			Total      *int64 `json:"totalTokenCount"`
+		}
+		unmarshalConformance(t, "usageMetadata", top["usageMetadata"], &usage)
+		out.Input, out.Output, out.Reasoning, out.Cached, out.Total =
+			usage.Input, usage.Candidates, usage.Reasoning, usage.Cached, usage.Total
+	case protocol.Ollama:
+		var usage struct {
+			Input  *int64 `json:"prompt_eval_count"`
+			Output *int64 `json:"eval_count"`
+		}
+		unmarshalConformance(t, "usage", mustConformanceJSON(t, top), &usage)
+		out.Input, out.Output = usage.Input, usage.Output
+	}
+	return out
+}
+
+func conformanceStreamUsageOf(t *testing.T, id protocol.ID, raw []byte) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	switch id {
+	case protocol.OpenAIChat:
+		for _, frame := range parseSSE(t, raw) {
+			var chunk struct {
+				Usage json.RawMessage `json:"usage"`
+			}
+			if json.Unmarshal([]byte(frame.data), &chunk) != nil || len(chunk.Usage) == 0 || string(bytes.TrimSpace(chunk.Usage)) == "null" {
+				continue
+			}
+			var usage map[string]json.RawMessage
+			_ = json.Unmarshal(chunk.Usage, &usage)
+			mergeConformanceUsage(&out, conformanceChatUsage(t, usage))
+		}
+	case protocol.OpenAIResponses:
+		for _, frame := range parseSSE(t, raw) {
+			var event struct {
+				Response struct {
+					Usage json.RawMessage `json:"usage"`
+				} `json:"response"`
+			}
+			if json.Unmarshal([]byte(frame.data), &event) != nil || len(event.Response.Usage) == 0 {
+				continue
+			}
+			var usage map[string]json.RawMessage
+			_ = json.Unmarshal(event.Response.Usage, &usage)
+			mergeConformanceUsage(&out, conformanceResponsesUsage(t, usage))
+		}
+	case protocol.AnthropicMessages:
+		for _, frame := range parseSSE(t, raw) {
+			var event struct {
+				Message struct {
+					Usage json.RawMessage `json:"usage"`
+				} `json:"message"`
+				Usage json.RawMessage `json:"usage"`
+			}
+			if json.Unmarshal([]byte(frame.data), &event) != nil {
+				continue
+			}
+			var usage map[string]json.RawMessage
+			if len(event.Message.Usage) > 0 {
+				_ = json.Unmarshal(event.Message.Usage, &usage)
+				mergeConformanceUsage(&out, conformanceMessagesUsage(t, usage))
+			}
+			if len(event.Usage) > 0 {
+				_ = json.Unmarshal(event.Usage, &usage)
+				mergeConformanceUsage(&out, conformanceMessagesUsage(t, usage))
+			}
+		}
+	case protocol.Gemini:
+		for _, frame := range parseSSE(t, raw) {
+			var chunk struct {
+				UsageMetadata json.RawMessage `json:"usageMetadata"`
+			}
+			if json.Unmarshal([]byte(frame.data), &chunk) != nil || len(chunk.UsageMetadata) == 0 {
+				continue
+			}
+			var usage map[string]json.RawMessage
+			_ = json.Unmarshal(chunk.UsageMetadata, &usage)
+			mergeConformanceUsage(&out, conformanceGeminiUsage(t, usage))
+		}
+	case protocol.Ollama:
+		scanner := bufio.NewScanner(bytes.NewReader(raw))
+		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var chunk struct {
+				Input  *int64 `json:"prompt_eval_count"`
+				Output *int64 `json:"eval_count"`
+			}
+			if json.Unmarshal(line, &chunk) != nil {
+				continue
+			}
+			if chunk.Input != nil {
+				out.Input = chunk.Input
+			}
+			if chunk.Output != nil {
+				out.Output = chunk.Output
+			}
+		}
+	}
+	return out
+}
+
+func conformanceChatUsage(t *testing.T, top map[string]json.RawMessage) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	var usage struct {
+		Prompt     *int64 `json:"prompt_tokens"`
+		Completion *int64 `json:"completion_tokens"`
+		Total      *int64 `json:"total_tokens"`
+		PromptInfo struct {
+			Cached *int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		CompletionInfo struct {
+			Reasoning *int64 `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	}
+	unmarshalConformance(t, "usage", mustConformanceJSON(t, top), &usage)
+	out.Input, out.Output, out.Total, out.Cached, out.Reasoning =
+		usage.Prompt, usage.Completion, usage.Total, usage.PromptInfo.Cached, usage.CompletionInfo.Reasoning
+	return out
+}
+
+func conformanceResponsesUsage(t *testing.T, top map[string]json.RawMessage) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	var usage struct {
+		Input     *int64 `json:"input_tokens"`
+		Output    *int64 `json:"output_tokens"`
+		Total     *int64 `json:"total_tokens"`
+		InputInfo struct {
+			Cached *int64 `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
+		OutputInfo struct {
+			Reasoning *int64 `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
+	}
+	unmarshalConformance(t, "usage", mustConformanceJSON(t, top), &usage)
+	out.Input, out.Output, out.Total, out.Cached, out.Reasoning =
+		usage.Input, usage.Output, usage.Total, usage.InputInfo.Cached, usage.OutputInfo.Reasoning
+	return out
+}
+
+func conformanceMessagesUsage(t *testing.T, top map[string]json.RawMessage) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	var usage struct {
+		Input      *int64 `json:"input_tokens"`
+		CacheWrite *int64 `json:"cache_creation_input_tokens"`
+		Cached     *int64 `json:"cache_read_input_tokens"`
+		Output     *int64 `json:"output_tokens"`
+	}
+	unmarshalConformance(t, "usage", mustConformanceJSON(t, top), &usage)
+	out.Input, out.CacheWrite, out.Cached, out.Output = usage.Input, usage.CacheWrite, usage.Cached, usage.Output
+	return out
+}
+
+func conformanceGeminiUsage(t *testing.T, top map[string]json.RawMessage) conformanceUsageExpect {
+	t.Helper()
+	var out conformanceUsageExpect
+	var usage struct {
+		Input      *int64 `json:"promptTokenCount"`
+		Candidates *int64 `json:"candidatesTokenCount"`
+		Reasoning  *int64 `json:"thoughtsTokenCount"`
+		Cached     *int64 `json:"cachedContentTokenCount"`
+		Total      *int64 `json:"totalTokenCount"`
+	}
+	unmarshalConformance(t, "usageMetadata", mustConformanceJSON(t, top), &usage)
+	out.Input, out.Output, out.Reasoning, out.Cached, out.Total =
+		usage.Input, usage.Candidates, usage.Reasoning, usage.Cached, usage.Total
+	return out
+}
+
+func mergeConformanceUsage(dst *conformanceUsageExpect, src conformanceUsageExpect) {
+	if src.Input != nil {
+		dst.Input = src.Input
+	}
+	if src.Cached != nil {
+		dst.Cached = src.Cached
+	}
+	if src.CacheWrite != nil {
+		dst.CacheWrite = src.CacheWrite
+	}
+	if src.Output != nil {
+		dst.Output = src.Output
+	}
+	if src.Reasoning != nil {
+		dst.Reasoning = src.Reasoning
+	}
+	if src.Total != nil {
+		dst.Total = src.Total
+	}
+}
+
+func unmarshalConformance(t *testing.T, field string, raw json.RawMessage, target any) {
+	t.Helper()
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return
+	}
+	if err := json.Unmarshal(raw, target); err != nil {
+		t.Fatalf("client %s: %v", field, err)
+	}
+}
+
+func hasConformanceCounter(top map[string]json.RawMessage, key string) bool {
+	_, ok := top[key]
+	return ok
+}
+
+func mustConformanceJSON(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal conformance value: %v", err)
+	}
+	return raw
+}
+
+// conformanceJSONText keeps a JSON-encoded string's native outer type: it
+// compares equal only to another encoded string with the same embedded value,
+// never to an actual JSON object or array.
+type conformanceJSONText struct {
+	Value any
+}
+
+func requireConformanceJSON(t *testing.T, field string, got, want []byte) {
+	t.Helper()
+	ok, err := conformanceJSONEqual(got, want)
+	if err != nil {
+		t.Fatalf("%s: %v\n got %s\nwant %s", field, err, got, want)
+	}
+	if !ok {
+		gotValue, _ := decodeConformanceJSON(got)
+		wantValue, _ := decodeConformanceJSON(want)
+		t.Fatalf("%s differs:\n got %s\nwant %s", field, canonicalConformanceJSON(t, normalizeConformanceJSONStrings(gotValue)), canonicalConformanceJSON(t, normalizeConformanceJSONStrings(wantValue)))
+	}
+}
+
+func conformanceJSONEqual(got, want []byte) (bool, error) {
+	gotValue, err := decodeConformanceJSON(got)
+	if err != nil {
+		return false, fmt.Errorf("actual is not JSON: %w", err)
+	}
+	wantValue, err := decodeConformanceJSON(want)
+	if err != nil {
+		return false, fmt.Errorf("expectation is not JSON: %w", err)
+	}
+	gotValue = normalizeConformanceJSONStrings(gotValue)
+	wantValue = normalizeConformanceJSONStrings(wantValue)
+	return reflect.DeepEqual(gotValue, wantValue), nil
+}
+
+func decodeConformanceJSON(raw []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("trailing JSON")
+	}
+	return value, nil
+}
+
+// normalizeConformanceJSONStrings wraps JSON text carried by a string-valued
+// "arguments" field. The wrapper keeps the native outer wire type distinct:
+// a JSON string never equals an object or array merely because its content
+// parses as JSON. Embedded whitespace is still insignificant.
+func normalizeConformanceJSONStrings(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			text, ok := item.(string)
+			if ok && key == "arguments" {
+				trimmed := strings.TrimSpace(text)
+				if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+					if embedded, err := decodeConformanceJSON([]byte(trimmed)); err == nil {
+						v[key] = conformanceJSONText{Value: normalizeConformanceJSONStrings(embedded)}
+						continue
+					}
+				}
+			}
+			v[key] = normalizeConformanceJSONStrings(item)
+		}
+		return v
+	case []any:
+		for i, item := range v {
+			v[i] = normalizeConformanceJSONStrings(item)
+		}
+		return v
+	default:
+		return value
+	}
+}
+
+func canonicalConformanceJSON(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("canonical JSON: %v", err)
+	}
+	return string(raw)
+}
+
+// TestProtocolConformanceCoverage keeps the first-batch coverage explicit:
+// every conversation protocol appears in both directions, and the suite keeps
+// streaming, tools, cached usage and error cases.
+func TestProtocolConformanceCoverage(t *testing.T) {
+	cases := loadConformanceCases(t)
+	requests, responses, errors := map[protocol.ID]bool{}, map[protocol.ID]bool{}, map[protocol.ID]bool{}
+	var streamRequests, streamResponses, toolRequests, toolResponses, cached, errorCases int
+	for _, c := range cases {
+		switch c.kind {
+		case "request":
+			requests[c.request.Inbound] = true
+			requests[c.request.Target] = true
+			if c.request.Stream {
+				streamRequests++
+			}
+			if len(c.request.Expect.Body) > 0 && bytes.Contains(c.request.Expect.Body, []byte(`"tools"`)) {
+				toolRequests++
+			}
+		case "response":
+			responses[c.response.Upstream] = true
+			responses[c.response.Client] = true
+			if c.response.Stream {
+				streamResponses++
+			}
+			if strings.TrimSpace(c.response.Expect.Response.Text) == "" && len(c.response.Expect.Response.ToolCalls) > 0 {
+				toolResponses++
+			}
+			if c.response.Expect.Response.Usage != nil && c.response.Expect.Response.Usage.Cached != nil {
+				cached++
+			}
+		case "error":
+			errors[c.error.Upstream] = true
+			errors[c.error.Client] = true
+			errorCases++
+		}
+	}
+	for _, desc := range protocolConversationDescriptors() {
+		id := desc.ID
+		if !requests[id] {
+			t.Fatalf("%s has no request-conversion fixture", id)
+		}
+		if !responses[id] {
+			t.Fatalf("%s has no response-conversion fixture", id)
+		}
+		if !errors[id] {
+			t.Fatalf("%s has no error fixture", id)
+		}
+	}
+	if streamRequests < 5 {
+		t.Fatalf("streaming request fixtures=%d want at least 5", streamRequests)
+	}
+	if streamResponses < 10 {
+		t.Fatalf("streaming response fixtures=%d want at least 10", streamResponses)
+	}
+	if toolRequests < 2 || toolResponses < 2 {
+		t.Fatalf("tool fixtures request=%d response=%d want at least 2 each", toolRequests, toolResponses)
+	}
+	if cached < 4 {
+		t.Fatalf("cached-usage response fixtures=%d want at least 4", cached)
+	}
+	if errorCases < 10 {
+		t.Fatalf("error fixtures=%d want at least 10", errorCases)
+	}
+}
+
+// TestProtocolConformanceJSONPreservesOuterType proves a JSON string carrying an
+// object is not silently folded into an actual object: the native wire type
+// stays distinct, while whitespace inside the embedded JSON is ignored.
+func TestProtocolConformanceJSONPreservesOuterType(t *testing.T) {
+	spaced := []byte(`{"arguments":"{\"path\": \"alpha.txt\"}"}`)
+	compact := []byte(`{"arguments":"{\"path\":\"alpha.txt\"}"}`)
+	object := []byte(`{"arguments":{"path":"alpha.txt"}}`)
+	if ok, err := conformanceJSONEqual(spaced, compact); err != nil || !ok {
+		t.Fatalf("equivalent embedded JSON strings: ok=%v err=%v", ok, err)
+	}
+	if ok, err := conformanceJSONEqual(spaced, object); err != nil || ok {
+		t.Fatalf("JSON string and object were folded together: ok=%v err=%v", ok, err)
+	}
+}
+
+// TestProtocolConformanceStrictSSE proves the D2 framing check rejects an unterminated
+// frame and a named event whose data type differs, without changing the shared
+// protocolMatrix SSE parser.
+func TestProtocolConformanceStrictSSE(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   protocol.ID
+		raw  string
+		ok   bool
+	}{
+		{"chat_data_only", protocol.OpenAIChat, "data: {\"x\":1}\n\n", true},
+		{"chat_unterminated", protocol.OpenAIChat, "data: {\"x\":1}", false},
+		{"messages_named", protocol.AnthropicMessages, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n", true},
+		{"messages_mismatch", protocol.AnthropicMessages, "event: message_start\ndata: {\"type\":\"message_delta\"}\n\n", false},
+		{"messages_missing_event", protocol.AnthropicMessages, "data: {\"type\":\"message_start\"}\n\n", false},
+		{"responses_named", protocol.OpenAIResponses, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n", true},
+		{"responses_mismatch", protocol.OpenAIResponses, "event: response.created\ndata: {\"type\":\"response.completed\"}\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateConformanceSSE([]byte(tc.raw), tc.id)
+			if tc.ok && err != nil {
+				t.Fatalf("strict SSE rejected valid input: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("strict SSE accepted invalid input")
+			}
+		})
+	}
+}
+
+// TestProtocolConformanceCredentialCarriers proves the absent-header contract is real:
+// an unexpected carrier is visible to the check and a declared expected carrier
+// cannot also be declared absent.
+func TestProtocolConformanceCredentialCarriers(t *testing.T) {
+	if !conformanceUnexpectedHeader(http.Header{"Authorization": {"Bearer synthetic"}}, "Authorization") {
+		t.Fatal("present carrier was not detected")
+	}
+	if conformanceUnexpectedHeader(http.Header{"X-Other": {"value"}}, "Authorization") {
+		t.Fatal("absent carrier was reported present")
+	}
+	if err := conformanceAbsentHeadersError(map[string]string{"Authorization": "Bearer synthetic"}, []string{"authorization"}); err == nil {
+		t.Fatal("overlap between expected and absent headers was accepted")
+	}
+}
+
+// TestProtocolConformanceUsesFixtureUpstreamModel proves the route is configured from
+// the fixture model before boot rather than hardcoded to wire-large.
+func TestProtocolConformanceUsesFixtureUpstreamModel(t *testing.T) {
+	const model = "fixture-wire-model"
+	f := newProtocolCoreWithModel(t, protocol.OpenAIChat, protocol.OpenAIChat, model)
+	setJSONReply(t, f, wireJSON(map[string]any{
+		"id": "fixture-model", "object": "chat.completion", "created": 1, "model": model,
+		"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+		"usage":   map[string]any{"prompt_tokens": 1, "completion_tokens": 1},
+	}))
+	status, _, raw := f.SendClient(t, protocol.OpenAIChat, false, protocolSessionID, protocolTextRequest(protocol.OpenAIChat, false))
+	if status != http.StatusOK {
+		t.Fatalf("client status=%d body=%s", status, raw)
+	}
+	sends := f.Upstream.Sends()
+	if len(sends) != 1 {
+		t.Fatalf("sends=%d", len(sends))
+	}
+	var sent map[string]json.RawMessage
+	if json.Unmarshal(sends[0].Body, &sent) != nil || string(sent["model"]) != `"`+model+`"` {
+		t.Fatalf("upstream model was not the fixture model: %s", sends[0].Body)
+	}
+	if view := protocolResponseView(t, protocol.OpenAIChat, raw); view.Model != model {
+		t.Fatalf("client model=%q want %q", view.Model, model)
+	}
+}

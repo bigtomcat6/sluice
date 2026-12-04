@@ -1,0 +1,52 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-anthropic-messages-to-openai-chat-text-stream",
+  "description": "anthropic-messages request converts to the openai-chat upstream wire (stream=true, tools=false).",
+  "inbound": "anthropic-messages",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": true,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": true,
+    "system": "system alpha"
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "text/event-stream",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "system",
+          "content": "system alpha"
+        },
+        {
+          "role": "user",
+          "content": "user beta Ω"
+        }
+      ],
+      "model": "wire-large",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-gemini-429-retry-after",
+  "description": "gemini upstream rate limit preserves a valid Retry-After on the client 429.",
+  "upstream": "gemini",
+  "client": "gemini",
+  "stream": false,
+  "upstream_status": 429,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-429\"}}",
+  "expect": {
+    "status": 429,
+    "wire_status": "RESOURCE_EXHAUSTED",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ],
+    "retry_after": "7"
+  },
+  "upstream_model": "wire-large"
+}

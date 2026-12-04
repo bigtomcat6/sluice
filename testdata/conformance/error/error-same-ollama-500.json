@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-ollama-500",
+  "description": "ollama upstream error becomes the ollama client error (stream=false).",
+  "upstream": "ollama",
+  "client": "ollama",
+  "stream": false,
+  "upstream_status": 500,
+  "client_body": {
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "options": {
+      "num_predict": 128
+    },
+    "stream": false
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-500\"}}",
+  "expect": {
+    "status": 502,
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

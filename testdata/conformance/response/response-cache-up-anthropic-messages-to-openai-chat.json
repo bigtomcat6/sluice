@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cache-up-anthropic-messages-to-openai-chat",
+  "description": "anthropic-messages upstream response converts to the openai-chat client wire (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "openai-chat",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"content\":[{\"text\":\"matrix text Ω\",\"type\":\"text\"}],\"id\":\"msg_obs\",\"model\":\"wire-large\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"type\":\"message\",\"usage\":{\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":5,\"input_tokens\":12,\"output_tokens\":9}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "stop",
+      "usage": {
+        "input": 20,
+        "cached": 5,
+        "output": 9,
+        "total": 29
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}
