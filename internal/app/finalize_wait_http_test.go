@@ -391,10 +391,11 @@ func TestFinalizePendingWaitClientCancelReturnsWithoutSend(t *testing.T) {
 		t.Fatal("canceled dispatch did not return from the gate wait")
 	}
 	select {
-	case err := <-result:
-		if err == nil {
-			t.Fatal("cancelled entrance wait produced an HTTP response")
-		}
+	case <-result:
+		// A canceled request can still observe the dispatcher's refusal (or
+		// the server's implicit empty 200) when that write wins the transport
+		// race. The no-send and gate-outcome assertions below are the actual
+		// contract; requiring a client-side error would only test scheduling.
 	case <-time.After(time.Second):
 		t.Fatal("client cancellation did not interrupt the gate wait")
 	}

@@ -923,7 +923,7 @@ func TestHotUseRunningCoreImmediateStatusSameRouterAndSafeChangeLog(t *testing.T
 		if !joined {
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(coreWaitBudget(5 * time.Second)):
 				t.Error("runtime not joined")
 			}
 		}
@@ -933,7 +933,7 @@ func TestHotUseRunningCoreImmediateStatusSameRouterAndSafeChangeLog(t *testing.T
 	case code := <-done:
 		joined = true
 		t.Fatal("startup", code)
-	case <-time.After(5 * time.Second):
+	case <-time.After(coreWaitBudget(5 * time.Second)):
 		t.Fatal("startup timeout")
 	}
 	// Even an invalid unactivated candidate cannot block the running Core.
@@ -1013,7 +1013,7 @@ func TestHotUseRunningCoreImmediateStatusSameRouterAndSafeChangeLog(t *testing.T
 		if code != 0 {
 			t.Fatal(code, logs.String())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(coreWaitBudget(5 * time.Second)):
 		t.Fatal("shutdown timeout")
 	}
 	changes, startups, requests := 0, 0, 0

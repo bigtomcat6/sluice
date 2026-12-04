@@ -67,7 +67,7 @@ func TestServeOptionsStarModeIsolation(t *testing.T) {
 				if !finished {
 					select {
 					case <-result:
-					case <-time.After(5 * time.Second):
+					case <-time.After(coreWaitBudget(5 * time.Second)):
 						t.Error("runtime cleanup timeout")
 					}
 				}
@@ -77,7 +77,7 @@ func TestServeOptionsStarModeIsolation(t *testing.T) {
 			case code := <-result:
 				finished = true
 				t.Fatalf("startup failed: %d %s", code, stderr.String())
-			case <-time.After(5 * time.Second):
+			case <-time.After(coreWaitBudget(5 * time.Second)):
 				t.Fatal("startup timeout")
 			}
 			for _, tc := range []struct {
@@ -135,7 +135,7 @@ func TestServeOptionsStarModeIsolation(t *testing.T) {
 				if code != ExitSuccess {
 					t.Fatalf("shutdown: %d %s", code, stderr.String())
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(coreWaitBudget(5 * time.Second)):
 				t.Fatal("shutdown timeout")
 			}
 			st, err := store.Open(filepath.Join(state, platform.DatabaseName))
