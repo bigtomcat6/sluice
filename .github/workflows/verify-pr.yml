@@ -12,9 +12,9 @@ name: verify-pr
 # which combines the base and the head, not merely from the base branch, so the
 # checks cover the merged result. Fork pull requests also run from that merge
 # commit but receive the read-only token below and no repository secret; keep
-# GitHub workflow approval enabled for all external contributors. Review the
-# current head (including workflow changes) before adding the `queue` label to
-# an external pull request, because queueing may merge it into main.
+# GitHub workflow approval enabled for all external contributors. MergeSpan
+# queues only same-repository pull requests, so a fork's code reaches main only
+# after someone pushes its reviewed head to a branch here.
 #
 # MergeSpan candidates: the queue builds each candidate (latest main plus the
 # pull request) on a `mergespan/queue/<n>` branch owned by the MergeSpan App.

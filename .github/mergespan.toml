@@ -4,7 +4,7 @@
 # the running candidate. Each candidate (latest main plus the pull request) is
 # verified by the two jobs below, which verify-pr.yml runs on the candidate's
 # `mergespan/queue/<n>` branch. The names are the exact check-run names.
-# The timeout keeps Mergify's former 90-minute checks timeout.
+# Candidate validation may take up to 90 minutes.
 base = "main"
 queue_label = "queue"
 urgent_label = "urgent"
