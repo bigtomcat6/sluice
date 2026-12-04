@@ -18,30 +18,27 @@
 - Use conventional commit and PR titles, such as `fix(gui): preserve route selection`.
   A request to edit code or documentation does not itself request a commit, push,
   merge, installation, or release.
-- Merging to `main` uses the Mergify merge queue. Every push to a pull request,
-  whatever its base (`opened`, `synchronize`, `reopened`, `ready_for_review`,
-  drafts included), runs the two verification jobs from
-  `.github/workflows/verify-pr.yml` on the pull request's test merge commit; run
-  `gh pr checks <N>` and wait for both to pass. Never run `gh pr merge` or
-  `gh pr merge --auto`. Only label a ready pull request: when the head is final
-  and green, add the `queue` label (`gh pr edit <N> --add-label queue`). Do not
-  sync merely because the branch is behind: Mergify updates it by merging
-  current `main` into it in place, reruns both checks on the updated head, and
-  squash-merges it when they pass. The label declares the current head final:
-  to change a queued pull request, first remove it with
-  `gh pr edit <N> --remove-label queue`, then edit and push, and add the label
-  back only when the new head is green and final. A same-repository push that
-  skips that step is caught by `.github/workflows/queue-guard.yml`, which
-  removes the label and comments; handle it the same way. Watch the pull
-  request until its state is `MERGED` (`gh pr view <N> --json state,labels`).
-  If Mergify dequeues it, read the `Mergify Merge Queue` check on the pull
+- Merging to `main` uses the MergeSpan merge queue (GitHub App `mergespan`).
+  Every push to a pull request, whatever its base (`opened`, `synchronize`,
+  `reopened`, `ready_for_review`, drafts included), runs the two verification
+  jobs from `.github/workflows/verify-pr.yml` on the pull request's test merge
+  commit; run `gh pr checks <N>` and wait for both to pass. Never run
+  `gh pr merge` or `gh pr merge --auto`. Only label a ready pull request: when
+  the head is final and green, add the `queue` label
+  (`gh pr edit <N> --add-label queue`); `urgent` moves it to the front. Do not
+  sync merely because the branch is behind: MergeSpan builds latest `main` plus
+  the pull request on a `mergespan/queue/<N>` branch, runs the same two checks
+  there, and squash-merges the pull request when they pass. It never pushes to
+  the pull request branch. A push to a queued pull request takes it out of the
+  queue; add the label back only when the new head is green and final. Watch
+  the pull request until its state is `MERGED`
+  (`gh pr view <N> --json state,labels`). If MergeSpan removes the label, read
+  its newest `mergespan[bot]` comment and the `mergespan` check on the pull
   request: for a failed check, open the linked run, fix the cause, push, wait
-  for green, and re-add the label; for an interrupted or flaky check, comment
-  `@mergifyio queue` to requeue (Mergify's official command; the older
-  `@mergifyio requeue` spelling that some guidance still uses is a deprecated
-  alias). The comment only requeues: it does not skip the two checks or any
-  queue condition. For a conflict, merge current `main` only to resolve it,
-  push, and re-add the label.
+  for green, and re-add the label. Do not requeue without changing anything; a
+  flaky check is a bug to fix. For a conflict, merge current `main` only to
+  resolve it, push, and re-add the label. `@mergespan help` lists the comment
+  commands. Agents that have the `mergespan-pr` skill follow it.
 - Workflow exception: every job in this repository runs on GitHub-hosted
   runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
   `build-macos` producer in `.github/workflows/release-macos.yml`, which uses
@@ -50,9 +47,9 @@
   `verify-pr.yml` runs for fork pull requests too, executing their code on
   those ephemeral runners with the read-only token and no repository secrets,
   so keep GitHub workflow approval enabled for all external contributors.
-  Review the current head (including workflow changes) before adding the
-  `queue` label to an external pull request, because queueing may merge it into
-  `main`.
+  MergeSpan queues only same-repository pull requests: to land an external
+  contribution, review its head (including workflow changes), push it to a
+  branch in this repository, and open a pull request from that branch.
 
 ## Repository map and sources of truth
 
