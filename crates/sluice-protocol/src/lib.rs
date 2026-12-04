@@ -19,3 +19,5 @@ mod tests {
         assert_eq!(CONFORMANCE_FORMAT, 1);
     }
 }
+
+// M1 rehearsal: path-aware verification Rust lane.
