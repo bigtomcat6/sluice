@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "error",
   "id": "error-stream-error-chat-to-messages",
-  "description": "anthropic-messages upstream stream error before any text becomes the openai-chat 502 stream_failed error; no partial text is emitted.",
+  "description": "anthropic-messages ping followed by a stream error before any text becomes the openai-chat 502 stream_failed error; the non-committing prefix is never emitted as client data.",
   "upstream": "anthropic-messages",
   "client": "openai-chat",
   "stream": true,
@@ -22,7 +22,7 @@
     "model": "build",
     "stream": true
   },
-  "upstream_body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"model\":\"wire-large\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"conformance-private-stream\"}}\n\n",
+  "upstream_body": "event: ping\ndata: {\"type\":\"ping\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"conformance-private-stream\"}}\n\n",
   "expect": {
     "status": 502,
     "error_code": "stream_failed",

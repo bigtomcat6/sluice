@@ -22,7 +22,9 @@ import (
 func TestRelayQuotaEvidenceOnlyForCompletePreCommitEnvelope(t *testing.T) {
 	responses := upstream.NewFailureClassifier(configured.ProviderSpec{API: "openai-responses"})
 	chat := upstream.NewFailureClassifier(configured.ProviderSpec{API: "openai-compatible"})
+	messages := upstream.NewFailureClassifier(configured.ProviderSpec{API: "anthropic-messages"})
 	const quotaEnvelope = `{"type":"error","sequence_number":0,"code":"insufficient_quota","message":"synthetic"}`
+	const messagesQuota = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"billing_error\",\"message\":\"synthetic\"}}\n\n"
 
 	t.Run("responses 200 quota envelope is pre-commit evidence", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
@@ -154,59 +156,55 @@ func TestRelayQuotaEvidenceOnlyForCompletePreCommitEnvelope(t *testing.T) {
 		}
 	})
 
-	t.Run("stream quota error before any frame is evidence", func(t *testing.T) {
-		// The start frame makes this a validated Responses stream; both frames
-		// arrive in one feed, so the failing frame is classified before any
-		// client frame is written.
-		start := nativeStreamEvents(t, protocol.OpenAIResponses, []protocol.Event{
-			{Kind: protocol.EventStart, ID: "resp_synthetic", Model: "vendor/responses"},
-		}, false)
-		body := append(append([]byte(nil), start...), []byte("data: "+quotaEnvelope+"\n\n")...)
-		recorder := httptest.NewRecorder()
-		result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, body, false), RelayOptions{
-			RequestID:         testRequestID,
-			ProviderID:        "a",
-			ExpectedStream:    true,
-			ClientProtocol:    protocol.OpenAIChat,
-			UpstreamProtocol:  protocol.OpenAIResponses,
-			FailureClassifier: responses,
-		})
-		if err == nil || result.CommitState != CommitYes || result.Failure.Class != upstream.FailureQuota {
-			t.Fatalf("result=%+v err=%v", result, err)
-		}
-		if !result.QuotaEvidence() {
-			t.Fatal("pre-commit stream quota frame lost its evidence")
-		}
-	})
-
-	t.Run("stream quota error after delivered data is not evidence", func(t *testing.T) {
+	t.Run("stream quota error after a committable prefix is not evidence", func(t *testing.T) {
 		start := nativeStreamEvents(t, protocol.OpenAIResponses, []protocol.Event{
 			{Kind: protocol.EventStart, ID: "resp_synthetic", Model: "vendor/responses"},
 			{Kind: protocol.EventText, ItemIndex: 0, Text: "delivered"},
 		}, false)
 		body := append(append([]byte(nil), start...), []byte("data: "+quotaEnvelope+"\n\n")...)
-		// A one-byte read delivers the valid frames before the failing one, so
-		// the client already observed committed bytes when it was classified.
-		recorder := httptest.NewRecorder()
-		result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, body, true), RelayOptions{
+		options := RelayOptions{
 			RequestID:         testRequestID,
 			ProviderID:        "a",
 			ExpectedStream:    true,
 			ClientProtocol:    protocol.OpenAIChat,
 			UpstreamProtocol:  protocol.OpenAIResponses,
 			FailureClassifier: responses,
-		})
-		if err == nil || result.CommitState != CommitYes {
-			t.Fatalf("result=%+v err=%v", result, err)
 		}
-		if result.Failure.Class != upstream.FailureQuota {
-			t.Fatalf("classification=%+v", result.Failure)
+		for _, oneByte := range []bool{false, true} {
+			recorder := httptest.NewRecorder()
+			result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, body, oneByte), options)
+			if err == nil || result.CommitState != CommitYes || result.Failure.Class != upstream.FailureQuota {
+				t.Fatalf("oneByte=%v result=%+v err=%v", oneByte, result, err)
+			}
+			if !strings.Contains(recorder.Body.String(), "delivered") {
+				t.Fatalf("oneByte=%v delivered content was not committed first: %s", oneByte, recorder.Body.String())
+			}
+			if result.QuotaEvidence() {
+				t.Fatalf("oneByte=%v a post-commit stream error produced quota evidence", oneByte)
+			}
 		}
-		if !strings.Contains(recorder.Body.String(), "delivered") {
-			t.Fatalf("delivered content was not committed first: %s", recorder.Body.String())
-		}
-		if result.QuotaEvidence() {
-			t.Fatal("a post-commit stream error produced quota evidence")
+	})
+
+	t.Run("stream quota error before any frame is evidence", func(t *testing.T) {
+		// Anthropic ping is valid framing but produces no client data, so the
+		// quota classification still precedes the local error commit.
+		body := []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n" + messagesQuota)
+		for _, oneByte := range []bool{false, true} {
+			recorder := httptest.NewRecorder()
+			result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.AnthropicMessages, body, oneByte), RelayOptions{
+				RequestID:         testRequestID,
+				ProviderID:        "a",
+				ExpectedStream:    true,
+				ClientProtocol:    protocol.OpenAIChat,
+				UpstreamProtocol:  protocol.AnthropicMessages,
+				FailureClassifier: messages,
+			})
+			if err == nil || result.CommitState != CommitYes || result.Failure.Class != upstream.FailureQuota {
+				t.Fatalf("oneByte=%v result=%+v err=%v", oneByte, result, err)
+			}
+			if !result.QuotaEvidence() {
+				t.Fatalf("oneByte=%v pre-commit stream quota frame lost its evidence", oneByte)
+			}
 		}
 	})
 }

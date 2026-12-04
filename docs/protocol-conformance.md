@@ -86,21 +86,31 @@ message text:
 - Gemini: `expect.wire_status` (`error.status`).
 - Ollama exposes only a message string, so assert `expect.status` and
   `message_nonempty`.
-- Optional: `retry_after`, `forbidden_substrings` (leak checks),
+- Optional: `text` (client text delivered before a committed stream error; only
+  valid for a 200 stream), `retry_after`, `forbidden_substrings` (leak checks),
   `stream_error_code`, `allow_read_error` (a committed stream may abort), and
   `terminal_absent` (a truncated stream must not synthesize `[DONE]` or a
   success finish). `error_code`/`error_type`/`wire_status` on a streaming
   fixture assert a JSON error envelope, not an SSE error frame.
 
-### Known discrepancy, not canonized
+### Streaming read boundaries
 
-When a valid upstream stream text frame is delivered before an upstream error
-frame, the current Core outcome depends on how the network read batches those
-frames: an error in the same batch can yield a pre-commit 502 with no text,
-while an earlier batch can commit partial text and then end the stream. The
-corpus deliberately uses an upstream error before any text and asserts the
-pre-commit `stream_failed` envelope; it does not encode either batching outcome
-as correct.
+Network reads must not decide the client result. For every streaming error
+fixture, the runner replays the same `upstream_body` twice through isolated real
+Cores: once with the complete body delivered in one upstream read, and once with
+one completed protocol frame per read. Both client outcomes must match in
+status, content, frames and error surface after normalizing only server-generated
+opaque IDs and timestamps. A case may assert the delivered prefix with
+`expect.text`.
+
+The decoder returns frames it completed before a failing frame in the same
+`Feed`, and the relay processes that prefix before applying the failure. A valid
+prefix that reaches the client's first data frame therefore commits exactly as
+it would when the frames arrive in separate reads: the real 200 status and text
+stay, followed by the client protocol's existing sanitized in-stream error frame
+or abort. A prefix with no committable client data keeps the pre-commit error
+envelope. The legacy same-protocol Chat relay keeps its existing ordered-frame
+abort behavior.
 
 ## Adding a case
 

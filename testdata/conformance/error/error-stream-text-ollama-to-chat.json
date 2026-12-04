@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-stream-text-ollama-to-chat",
+  "description": "ollama upstream text followed by a stream error must deliver the text and the openai-chat client stream error for one whole read or one frame per read.",
+  "upstream": "ollama",
+  "client": "openai-chat",
+  "stream": true,
+  "upstream_status": 200,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"streamed \"},\"done\":false}\n{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"text\"},\"done\":false}\n{\"error\":\"conformance-private-stream\"}\n",
+  "expect": {
+    "status": 200,
+    "text": "streamed text",
+    "stream_error_code": "stream_failed",
+    "forbidden_substrings": [
+      "conformance-private"
+    ],
+    "terminal_absent": true,
+    "allow_read_error": true
+  },
+  "upstream_model": "wire-large"
+}

@@ -169,6 +169,15 @@ func newProtocolCore(t testing.TB, in, out protocol.ID) *protocolCoreFixture {
 // fact rather than a later control update.
 func newProtocolCoreWithModel(t testing.TB, in, out protocol.ID, upstreamModel string) *protocolCoreFixture {
 	t.Helper()
+	return newProtocolCoreWithModelRead(t, in, out, upstreamModel, protocolReadDefault)
+}
+
+// newProtocolCoreWithModelRead is newProtocolCoreWithModel with a test-only
+// outbound read boundary. The boundary wraps the Core's upstream response body,
+// so the decoder sees deterministic read sizes instead of relying on TCP write
+// or flush timing.
+func newProtocolCoreWithModelRead(t testing.TB, in, out protocol.ID, upstreamModel string, readMode protocolReadMode) *protocolCoreFixture {
+	t.Helper()
 	if _, err := protocol.Parse(string(in)); err != nil {
 		t.Fatalf("inbound protocol: %v", err)
 	}
@@ -237,9 +246,18 @@ func newProtocolCoreWithModel(t testing.TB, in, out protocol.ID, upstreamModel s
 	if _, err := credentials.WriteRouter(filepath.Join(stateDir, "router.json"), f.doc); err != nil {
 		t.Fatal(err)
 	}
+	restoreTransport := func() {}
+	if readMode != protocolReadDefault {
+		base := noProxyTransport(http.DefaultTransport)
+		f.Client.Transport = base
+		previous := http.DefaultTransport
+		http.DefaultTransport = &protocolReadTransport{base: base, mode: readMode, upstream: out}
+		restoreTransport = func() { http.DefaultTransport = previous }
+	}
 	t.Cleanup(func() {
 		f.stop(t)
 		upstream.close()
+		restoreTransport()
 		release()
 	})
 	f.start(t)

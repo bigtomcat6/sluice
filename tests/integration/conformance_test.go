@@ -127,6 +127,7 @@ type conformanceErrorCase struct {
 
 type conformanceErrorExpect struct {
 	Status              int      `json:"status"`
+	Text                string   `json:"text,omitempty"`
 	ErrorCode           string   `json:"error_code,omitempty"`
 	ErrorType           string   `json:"error_type,omitempty"`
 	WireStatus          string   `json:"wire_status,omitempty"`
@@ -445,6 +446,9 @@ func validateConformanceError(t testing.TB, path string, c conformanceErrorCase)
 	if c.Expect.Status >= 200 && c.Expect.Status < 300 && c.Expect.StreamErrorCode == "" {
 		t.Fatalf("conformance fixture %s: a successful error expectation requires stream_error_code", path)
 	}
+	if c.Expect.Text != "" && (!c.Stream || c.Expect.Status != 200) {
+		t.Fatalf("conformance fixture %s: expect.text requires a committed 200 stream", path)
+	}
 	for _, value := range c.Expect.ForbiddenSubstrings {
 		if value == "" {
 			t.Fatalf("conformance fixture %s: forbidden_substrings must not be empty", path)
@@ -590,9 +594,43 @@ func requireConformanceUsage(t *testing.T, got, want conformanceUsageExpect) {
 	check("total", got.Total, want.Total)
 }
 
+type conformanceErrorOutcome struct {
+	status      int
+	header      http.Header
+	raw         []byte
+	readErr     error
+	contentType string
+}
+
+// runConformanceError replays a streaming error fixture with one whole upstream
+// read and with one frame per read, then requires the client result to match.
+// Batching must not decide whether a valid prefix is delivered or committed.
 func runConformanceError(t *testing.T, c *conformanceErrorCase) {
 	t.Helper()
-	f := newProtocolCoreWithModel(t, c.Client, c.Upstream, c.UpstreamModel)
+	if !c.Stream {
+		outcome := replayConformanceError(t, c, protocolReadDefault)
+		assertConformanceError(t, c, outcome)
+		return
+	}
+	var whole, framed conformanceErrorOutcome
+	if !t.Run("single_read", func(t *testing.T) {
+		whole = replayConformanceError(t, c, protocolReadWhole)
+		assertConformanceError(t, c, whole)
+	}) {
+		return
+	}
+	if !t.Run("per_frame", func(t *testing.T) {
+		framed = replayConformanceError(t, c, protocolReadPerFrame)
+		assertConformanceError(t, c, framed)
+	}) {
+		return
+	}
+	requireConformanceErrorPair(t, c, whole, framed)
+}
+
+func replayConformanceError(t *testing.T, c *conformanceErrorCase, mode protocolReadMode) conformanceErrorOutcome {
+	t.Helper()
+	f := newProtocolCoreWithModelRead(t, c.Client, c.Upstream, c.UpstreamModel, mode)
 	if c.Stream {
 		if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
 			t.Fatalf("upstream_body is not strict SSE: %v", err)
@@ -617,6 +655,12 @@ func runConformanceError(t *testing.T, c *conformanceErrorCase) {
 	if sends := f.Upstream.Sends(); len(sends) != 1 {
 		t.Fatalf("upstream sends=%d want 1", len(sends))
 	}
+	return conformanceErrorOutcome{status: status, header: header, raw: raw, readErr: readErr, contentType: contentType}
+}
+
+func assertConformanceError(t *testing.T, c *conformanceErrorCase, outcome conformanceErrorOutcome) {
+	t.Helper()
+	status, header, raw, readErr := outcome.status, outcome.header, outcome.raw, outcome.readErr
 	if readErr != nil && !c.Expect.AllowReadError {
 		t.Fatalf("client read failed: %v body=%s", readErr, raw)
 	}
@@ -631,6 +675,10 @@ func runConformanceError(t *testing.T, c *conformanceErrorCase) {
 	if c.Stream && c.Expect.Status == http.StatusOK {
 		if err := validateConformanceSSE(raw, c.Client); err != nil {
 			t.Fatalf("client stream is not strict SSE: %v\n%s", err, raw)
+		}
+		view := protocolStreamView(t, c.Client, raw)
+		if c.Expect.Text != "" && view.Text != c.Expect.Text {
+			t.Fatalf("client text=%q want %q body=%s", view.Text, c.Expect.Text, raw)
 		}
 	}
 	if c.Expect.StreamErrorCode != "" {
@@ -658,10 +706,106 @@ func runConformanceError(t *testing.T, c *conformanceErrorCase) {
 			t.Fatalf("client body leaked %q: %s", forbidden, raw)
 		}
 	}
-	if c.Expect.TerminalAbsent {
-		if bytes.Contains(raw, []byte("[DONE]")) || bytes.Contains(raw, []byte(`"finish_reason":"stop"`)) {
-			t.Fatalf("truncated stream manufactured a success terminal: %s", raw)
+	if c.Expect.TerminalAbsent && conformanceClientTerminal(c.Client, raw) {
+		t.Fatalf("stream manufactured a success terminal: %s", raw)
+	}
+}
+
+func requireConformanceErrorPair(t *testing.T, c *conformanceErrorCase, whole, framed conformanceErrorOutcome) {
+	t.Helper()
+	if whole.status != framed.status {
+		t.Fatalf("read boundary changed status: whole=%d per_frame=%d", whole.status, framed.status)
+	}
+	if got, want := framed.header.Get("Content-Type"), whole.header.Get("Content-Type"); got != want {
+		t.Fatalf("read boundary changed Content-Type: whole=%q per_frame=%q", want, got)
+	}
+	if (whole.readErr != nil) != (framed.readErr != nil) {
+		t.Fatalf("read boundary changed client read failure: whole=%v per_frame=%v", whole.readErr, framed.readErr)
+	}
+	normalizedWhole := conformanceNormalizeStream(t, c.Client, whole.raw)
+	normalizedFramed := conformanceNormalizeStream(t, c.Client, framed.raw)
+	if !bytes.Equal(normalizedWhole, normalizedFramed) {
+		t.Fatalf("read boundary changed the client stream:\nwhole=%s\nper_frame=%s", normalizedWhole, normalizedFramed)
+	}
+}
+
+// conformanceClientTerminal reports the protocol's successful terminal marker.
+// A failed stream must not synthesize any of them.
+func conformanceClientTerminal(id protocol.ID, raw []byte) bool {
+	switch id {
+	case protocol.OpenAIChat:
+		return bytes.Contains(raw, []byte("[DONE]")) || bytes.Contains(raw, []byte(`"finish_reason":"stop"`))
+	case protocol.OpenAIResponses:
+		return bytes.Contains(raw, []byte("response.completed"))
+	case protocol.AnthropicMessages:
+		return bytes.Contains(raw, []byte("message_stop"))
+	case protocol.Gemini:
+		return bytes.Contains(raw, []byte(`"finishReason"`))
+	case protocol.Ollama:
+		return bytes.Contains(raw, []byte(`"done":true`))
+	}
+	return false
+}
+
+// conformanceNormalizeStream rewrites only server-generated volatile values
+// (opaque IDs and creation times) and re-encodes each frame canonically. Text,
+// frame order, frame boundaries, events and error surfaces remain compared.
+func conformanceNormalizeStream(t *testing.T, id protocol.ID, raw []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	if id == protocol.Ollama {
+		for _, line := range bytes.Split(raw, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			out.Write(conformanceNormalizeJSON(t, line))
+			out.WriteByte('\n')
 		}
+		return out.Bytes()
+	}
+	for _, frame := range parseSSE(t, raw) {
+		data := conformanceNormalizeJSON(t, []byte(frame.data))
+		if frame.event != "" {
+			out.WriteString("event: " + frame.event + "\n")
+		}
+		out.WriteString("data: " + string(data) + "\n\n")
+	}
+	return out.Bytes()
+}
+
+func conformanceNormalizeJSON(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return raw
+	}
+	normalized, err := json.Marshal(conformanceNormalizeValue(value))
+	if err != nil {
+		t.Fatalf("normalize conformance frame: %v", err)
+	}
+	return normalized
+}
+
+func conformanceNormalizeValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, member := range v {
+			switch key {
+			case "id", "item_id", "created", "created_at":
+				v[key] = "<volatile>"
+			default:
+				v[key] = conformanceNormalizeValue(member)
+			}
+		}
+		return v
+	case []any:
+		for i, member := range v {
+			v[i] = conformanceNormalizeValue(member)
+		}
+		return v
+	default:
+		return value
 	}
 }
 
@@ -716,12 +860,16 @@ func conformanceStreamErrorCode(t *testing.T, raw []byte) string {
 			Error struct {
 				Code string `json:"code"`
 			} `json:"error"`
+			Code *string `json:"code"`
 		}
 		if json.Unmarshal([]byte(frame.data), &payload) != nil {
 			continue
 		}
 		if payload.Error.Code != "" {
 			return payload.Error.Code
+		}
+		if payload.Code != nil && *payload.Code != "" {
+			return *payload.Code
 		}
 	}
 	return ""

@@ -240,6 +240,26 @@ func TestRelayDiagnosticNativeStream(t *testing.T) {
 		}
 	})
 
+	t.Run("upstream error in one read keeps committed output", func(t *testing.T) {
+		wire := append(append([]byte(nil), prefix...), envelope...)
+		// A bytes.Reader hands the whole wire to the relay's single read, so the
+		// text frame and the failing frame reach one Feed call. The decoded
+		// prefix must still commit and be delivered exactly as when the frames
+		// arrive in separate reads.
+		recorder := httptest.NewRecorder()
+		result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIChat, wire, false), options)
+		if err == nil {
+			t.Fatal("a native upstream error event must fail the relay")
+		}
+		assertRelayDiagnostic(t, result, DiagnosticUpstreamStream)
+		if result.UpstreamStatus != http.StatusOK || result.CommitState != CommitYes || result.DownstreamStatus != http.StatusOK {
+			t.Fatalf("status/commit = %d/%s/%d, want 200/yes/200", result.UpstreamStatus, result.CommitState, result.DownstreamStatus)
+		}
+		if !strings.Contains(recorder.Body.String(), "hello") {
+			t.Fatalf("committed text was dropped from one read: %s", recorder.Body.String())
+		}
+	})
+
 	t.Run("truncated without terminal", func(t *testing.T) {
 		result, err := Relay(context.Background(), httptest.NewRecorder(), nativeStreamResponse(t, protocol.OpenAIChat, prefix, false), options)
 		if err == nil {

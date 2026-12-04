@@ -122,7 +122,9 @@ func NewDecoder(id ID) (*Decoder, error) {
 }
 
 // Feed decodes the next upstream bytes. Bytes may be split anywhere, including
-// inside a multi-byte character.
+// inside a multi-byte character. A failing frame ends decoding, but the frames
+// already decoded from this input are returned with the error so a caller can
+// deliver the valid prefix before it acts on the failure.
 func (d *Decoder) Feed(p []byte) ([]Frame, error) {
 	if d.closed || d.failed {
 		return nil, errorf(CodeStreamClosed, "stream decoding has ended")
@@ -135,7 +137,7 @@ func (d *Decoder) Feed(p []byte) ([]Frame, error) {
 	})
 	if err != nil {
 		d.failed = true
-		return nil, err
+		return out, err
 	}
 	return out, nil
 }
