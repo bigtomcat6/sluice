@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-stream-text-responses-to-chat",
+  "description": "openai-responses upstream text followed by a stream error must deliver the text and the openai-chat client stream error for one whole read or one frame per read.",
+  "upstream": "openai-responses",
+  "client": "openai-chat",
+  "stream": true,
+  "upstream_status": 200,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"streamed \"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"text\"}\n\nevent: error\ndata: {\"type\":\"error\",\"sequence_number\":6,\"code\":\"rate_limit_exceeded\",\"message\":\"conformance-private-stream\",\"param\":null}\n\n",
+  "expect": {
+    "status": 200,
+    "text": "streamed text",
+    "stream_error_code": "stream_failed",
+    "forbidden_substrings": [
+      "conformance-private"
+    ],
+    "terminal_absent": true,
+    "allow_read_error": true
+  },
+  "upstream_model": "wire-large"
+}

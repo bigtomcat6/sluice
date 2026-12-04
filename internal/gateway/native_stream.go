@@ -156,7 +156,18 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 				return r.readFailure(nil)
 			}
 			frames, feedErr := decoder.Feed(buffer[:n])
+			// Deliver the valid prefix the decoder already returned before acting
+			// on its error. A prefix failure (cancellation, write, restore,
+			// conversion) keeps its authority over the later decoder error, and a
+			// prefix that reaches the first data frame commits exactly as it
+			// would when the frames arrive in separate reads.
+			if err := process(frames); err != nil {
+				return r.nativeProcessFailure(encoder, err)
+			}
 			if feedErr != nil {
+				if r.streamInterrupted() {
+					return r.readFailure(nil)
+				}
 				if nativeStreamUpstreamFailed(feedErr) {
 					// Never scan a network-read tail: only the decoder's actual
 					// failing frame may supply finite upstream evidence.
@@ -170,9 +181,6 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 					r.markProvisionalFailure()
 				}
 				return r.nativeStreamFailure(encoder, feedErr)
-			}
-			if err := process(frames); err != nil {
-				return r.nativeProcessFailure(encoder, err)
 			}
 		}
 		if readErr != nil {

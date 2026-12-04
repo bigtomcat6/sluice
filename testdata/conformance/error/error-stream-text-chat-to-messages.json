@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-stream-text-chat-to-messages",
+  "description": "An openai-chat upstream failure after text preserves the text and emits an anthropic-messages error event regardless of read boundaries.",
+  "upstream": "openai-chat",
+  "client": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": true,
+  "upstream_status": 200,
+  "client_body": {
+    "model": "build",
+    "max_tokens": 128,
+    "messages": [{"role": "user", "content": "user beta Ω"}],
+    "stream": true
+  },
+  "upstream_body": "data: {\"id\":\"chatcmpl-up\",\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed text\"},\"finish_reason\":null}]}\n\ndata: {\"error\":{\"code\":429,\"message\":\"conformance-private-stream\"}}\n\n",
+  "expect": {
+    "status": 200,
+    "text": "streamed text",
+    "error_type": "api_error",
+    "message_nonempty": true,
+    "forbidden_substrings": ["conformance-private"],
+    "terminal_absent": true,
+    "allow_read_error": true
+  }
+}

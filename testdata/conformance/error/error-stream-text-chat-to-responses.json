@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-stream-text-chat-to-responses",
+  "description": "openai-chat upstream text followed by a stream error must deliver the text and the openai-responses client stream error for one whole read or one frame per read.",
+  "upstream": "openai-chat",
+  "client": "openai-responses",
+  "stream": true,
+  "upstream_status": 200,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"text\"},\"finish_reason\":null}]}\n\ndata: {\"error\":{\"code\":429,\"message\":\"conformance-private-stream\"}}\n\n",
+  "expect": {
+    "status": 200,
+    "text": "streamed text",
+    "stream_error_code": "stream_failed",
+    "forbidden_substrings": [
+      "conformance-private"
+    ],
+    "terminal_absent": true,
+    "allow_read_error": true
+  },
+  "upstream_model": "wire-large"
+}

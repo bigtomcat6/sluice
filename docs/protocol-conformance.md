@@ -86,21 +86,42 @@ message text:
 - Gemini: `expect.wire_status` (`error.status`).
 - Ollama exposes only a message string, so assert `expect.status` and
   `message_nonempty`.
-- Optional: `retry_after`, `forbidden_substrings` (leak checks),
-  `stream_error_code`, `allow_read_error` (a committed stream may abort), and
-  `terminal_absent` (a truncated stream must not synthesize `[DONE]` or a
-  success finish). `error_code`/`error_type`/`wire_status` on a streaming
-  fixture assert a JSON error envelope, not an SSE error frame.
+- Optional: `text` (client text delivered before a committed stream error; only
+  valid for a 200 stream), `retry_after`, `forbidden_substrings` (leak checks),
+  `allow_read_error` (a committed stream may abort), and `terminal_absent` (a
+  failed stream must not synthesize a success terminal).
+- For a committed 200 stream, assert the final native error frame: Chat and
+  Responses use `stream_error_code`, Messages uses `error_type`, Gemini uses
+  `wire_status`, and Ollama uses `message_nonempty` on its NDJSON error line.
+  If the streaming request fails before commit with a non-200 status, the
+  error expectations still apply to the HTTP JSON error envelope.
 
-### Known discrepancy, not canonized
+The corpus remains format 1 with no new top-level fields. Existing fixtures
+keep their meaning; format-1 runners predating the new committed-error cases
+need to support those stream assertions to replay the expanded corpus.
 
-When a valid upstream stream text frame is delivered before an upstream error
-frame, the current Core outcome depends on how the network read batches those
-frames: an error in the same batch can yield a pre-commit 502 with no text,
-while an earlier batch can commit partial text and then end the stream. The
-corpus deliberately uses an upstream error before any text and asserts the
-pre-commit `stream_failed` envelope; it does not encode either batching outcome
-as correct.
+### Streaming read boundaries
+
+Network reads must not decide the client result. For every streaming error
+fixture, the runner replays the same `upstream_body` twice through isolated real
+Cores: once with the complete body delivered in one upstream read, and once with
+one completed protocol frame per read. Both client outcomes must match in
+HTTP status, content type, and whether the client read fails. A committed 200
+stream compares the ordered SSE or NDJSON frames after normalizing generated
+IDs and creation timestamps. A pre-commit HTTP error compares the JSON
+structure and values, ignoring only the generated correlation ID value.
+Paired text-then-error fixtures cover all five client ingresses and all five
+upstream origins, and assert the delivered prefix with `expect.text`.
+
+The decoder returns frames it completed before a failing frame in the same
+`Feed`, and the relay processes that prefix before applying the failure. A valid
+prefix that reaches the client's first data frame therefore commits exactly as
+it would when the frames arrive in separate reads: the real 200 status and text
+stay, followed by the client protocol's existing sanitized in-stream error frame
+or abort. A prefix with no committable client data keeps the pre-commit error
+envelope. The legacy same-protocol Chat relay keeps its existing ordered-frame
+abort behavior. If the request is cancelled while delivering the prefix, the
+relay preserves the cancellation and emits no later in-stream error.
 
 ## Adding a case
 

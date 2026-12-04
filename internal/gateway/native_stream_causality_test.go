@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +12,38 @@ import (
 	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
+
+func TestNativeStreamCancellationAfterPrefixBeatsLaterFeedError(t *testing.T) {
+	const text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered text\"}}]}\n\n"
+	const failure = "data: {\"error\":{\"code\":429,\"message\":\"synthetic upstream failure\"}}\n\n"
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+	}{
+		{"same read", strings.NewReader(text + failure)},
+		{"separate reads", io.MultiReader(strings.NewReader(text), strings.NewReader(failure))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := httptest.NewRecorder()
+			result, err := Relay(ctx, w, nativeStreamResponseWithBody(t, protocol.OpenAIChat, io.NopCloser(tc.body)), RelayOptions{
+				RequestID: testRequestID, ExpectedStream: true, ClientProtocol: protocol.OpenAIResponses, UpstreamProtocol: protocol.OpenAIChat,
+				FailureClassifier: upstream.NewFailureClassifier(configured.ProviderSpec{API: "openai-compatible"}),
+				OnFirstSemantic:   cancel,
+			})
+			wire := w.Body.String()
+			if w.Code != http.StatusOK || !strings.Contains(wire, "delivered text") ||
+				strings.Contains(wire, "event: error\n") || strings.Contains(wire, "response.completed") {
+				t.Errorf("want only the committed prefix after cancellation, got status=%d body=%s", w.Code, wire)
+			}
+			if err == nil || result.ErrorCode != CodeCancelled || result.TerminalState != TerminalCancelled ||
+				result.Diagnostic != DiagnosticCancel || result.Failure != (upstream.Failure{}) {
+				t.Errorf("cancellation must win without later failure evidence: result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
 
 // A Read boundary must not let a later, unprocessed error supply evidence for
 // the frame which actually stopped the decoder.
