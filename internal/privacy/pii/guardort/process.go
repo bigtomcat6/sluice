@@ -65,6 +65,12 @@ const (
 // deadline always wins.
 var readyTimeout = 30 * time.Second
 
+// readyTimeoutFP16 is the experimental path's cold budget. The CoreML static
+// graph may compile on its first run, which takes longer than the settled INT8
+// model load; no other engine mode uses it. A caller's shorter context deadline
+// still wins.
+var readyTimeoutFP16 = 5 * time.Minute
+
 // inferCallTimeout is the absolute deadline of one Infer call. It covers
 // admission wait, write, inference and reply. A caller's shorter context
 // deadline always wins.
@@ -119,12 +125,28 @@ type Process struct {
 // hello. On timeout, cancellation, protocol error or process failure the child
 // is killed, reaped and joined before the error is returned.
 func Start(ctx context.Context, helperPath, dylibPath, modelDir string, threads int) (*Process, error) {
+	return start(ctx, helperPath, dylibPath, modelDir, threads, false)
+}
+
+// StartFP16 starts the same helper in the experimental static-512 FP16 CoreML
+// mode. It passes the one extra boolean argument; an older helper rejects it as
+// an unknown argument, which is a helper failure, never a silent FP16 success.
+// Its cold ready budget is longer because CoreML may compile the graph.
+func StartFP16(ctx context.Context, helperPath, dylibPath, modelDir string, threads int) (*Process, error) {
+	return start(ctx, helperPath, dylibPath, modelDir, threads, true)
+}
+
+func start(ctx context.Context, helperPath, dylibPath, modelDir string, threads int, fp16CoreML bool) (*Process, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("guardort: nil context")
 	}
+	bound := readyTimeout
+	if fp16CoreML {
+		bound = readyTimeoutFP16
+	}
 	// The bound is absolute from entry: process launch and every check below
 	// count against it, not just the hello read.
-	readyDeadline := time.Now().Add(readyTimeout)
+	readyDeadline := time.Now().Add(bound)
 	readyCtx, cancel := context.WithDeadline(ctx, readyDeadline)
 	defer cancel()
 	if err := cutoffError(ctx, readyDeadline, ErrUnavailable); err != nil {
@@ -143,11 +165,15 @@ func Start(ctx context.Context, helperPath, dylibPath, modelDir string, threads 
 		return nil, fmt.Errorf("guardort: invalid thread count")
 	}
 
-	cmd := exec.Command(helperPath,
+	args := []string{
 		"--dylib", dylibPath,
 		"--model-dir", modelDir,
 		"--threads", strconv.Itoa(threads),
-	)
+	}
+	if fp16CoreML {
+		args = append(args, "--fp16-coreml")
+	}
+	cmd := exec.Command(helperPath, args...)
 	// Never inherit the Core's environment: provider credentials, proxy
 	// variables and loader injection (DYLD_*, ORT_DYLIB_PATH) must not reach the
 	// child. The runtime path is passed explicitly and the executable is

@@ -310,7 +310,7 @@ func (b *GuardBackend) execGuardCall(workCtx, requestCtx context.Context, model 
 		}
 		// The optional engine's transport or protocol failure stays identifiable
 		// so the caller can stop and reap it, then retry the original texts on Go.
-		if model.engine == guardEngineORT {
+		if model.engine.usesORT() {
 			return fmt.Errorf("%w: protocol", guardort.ErrUnavailable)
 		}
 		return codeError(CodeVerificationFailed)

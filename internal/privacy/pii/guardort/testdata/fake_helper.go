@@ -109,14 +109,22 @@ func readMode() string {
 // empty environment. A failure exits before hello, so Start reports a helper
 // failure and the test fails.
 func checkStart(requested string) {
-	if requested != "check" && requested != "ok" {
+	checked := requested == "check" || requested == "fp16-check"
+	if !checked && requested != "ok" {
 		return
 	}
-	if len(os.Args) != 7 ||
+	args := 7
+	if requested == "fp16-check" {
+		args = 8
+	}
+	if len(os.Args) != args ||
 		os.Args[1] != "--dylib" || os.Args[3] != "--model-dir" || os.Args[5] != "--threads" ||
 		filepath.Base(os.Args[2]) != "libonnxruntime.dylib" ||
 		!filepath.IsAbs(os.Args[4]) ||
 		len(os.Environ()) != 0 {
+		os.Exit(4)
+	}
+	if args == 8 && os.Args[7] != "--fp16-coreml" {
 		os.Exit(4)
 	}
 	threads, err := strconv.Atoi(os.Args[6])

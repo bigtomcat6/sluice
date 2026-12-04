@@ -102,6 +102,11 @@ func assemblePrivacyRuntimeWithDeps(ctx context.Context, stateDir string, anchor
 	guardDeps := deps.guard
 	guardDeps.CacheKey = backendDeps.CacheKey
 	guardDeps.PolicyEpoch = r.repo.DetectorEpoch
+	if guardDeps.ExperimentalFP16Model == "" {
+		// Explicit startup opt-in only. A relative, missing or invalid value
+		// disables the trial inside the detector; it never fails Core startup.
+		guardDeps.ExperimentalFP16Model = os.Getenv("SLUICE_EXPERIMENTAL_GUARD_FP16_MODEL")
+	}
 	r.guard, err = pii.NewGuardBackend(life, stateDir, guardDeps)
 	if err != nil || r.guard == nil {
 		return nil, privacyAssemblyError(err)

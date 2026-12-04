@@ -22,7 +22,19 @@ type guardEngine uint8
 const (
 	guardEngineGo guardEngine = iota
 	guardEngineORT
+	// guardEngineORTFP16 is the experimental FP16 CoreML session under the same
+	// public "ort" engine. It shares the one helper slot and core lease with the
+	// signed INT8 session, but keeps its own identity and an isolated claim
+	// scope and no persistent cache.
+	guardEngineORTFP16
 )
+
+// usesORT reports an engine that runs the out-of-process helper. Both helper
+// modes share the one session slot and its core lease.
+func (e guardEngine) usesORT() bool { return e == guardEngineORT || e == guardEngineORTFP16 }
+
+// experimentalFP16 reports the trial-only engine.
+func (e guardEngine) experimentalFP16() bool { return e == guardEngineORTFP16 }
 
 func (b *GuardBackend) engineFromSetting(engine string) guardEngine {
 	if engine == privacy.ModelEngineORT && b != nil && b.ortSupported {
@@ -62,8 +74,11 @@ func (b *GuardBackend) ensureORTCache() error {
 }
 
 // engineCache returns the cache for one engine, or nil when the optional cache
-// has not been created.
+// has not been created or the trial deliberately keeps no persistent cache.
 func (b *GuardBackend) engineCache(engine guardEngine) *detectionCache {
+	if engine.experimentalFP16() {
+		return nil
+	}
 	if engine == guardEngineORT {
 		return b.optionalORTCache()
 	}
@@ -71,17 +86,23 @@ func (b *GuardBackend) engineCache(engine guardEngine) *detectionCache {
 }
 
 func (b *GuardBackend) engineClaims(engine guardEngine) *claimSet {
-	if engine == guardEngineORT {
+	switch engine {
+	case guardEngineORT:
 		return b.ortClaims
+	case guardEngineORTFP16:
+		return b.fp16Claims
+	default:
+		return b.claims
 	}
-	return b.claims
 }
 
 // stateCache is the cache a prepared state was admitted under, with the legacy
 // Go default for a state built directly by a test.
 func (b *GuardBackend) stateCache(state *guardState) *detectionCache {
 	if state != nil {
-		if state.engine == guardEngineORT {
+		if state.engine.usesORT() {
+			// A helper state owns its cache choice: the trial has none, and
+			// must never fall through to the Go cache.
 			return state.cache
 		}
 		if state.cache != nil {
@@ -93,9 +114,12 @@ func (b *GuardBackend) stateCache(state *guardState) *detectionCache {
 
 func (b *GuardBackend) stateClaims(state *guardState) *claimSet {
 	if state != nil {
-		if state.engine == guardEngineORT {
+		if state.engine.usesORT() {
 			if state.claimScope != nil {
 				return state.claimScope
+			}
+			if state.engine.experimentalFP16() {
+				return b.fp16Claims
 			}
 			return b.ortClaims
 		}
@@ -119,9 +143,12 @@ func (b *GuardBackend) resolveORTArtifact() (guardort.Artifact, error) {
 	return b.ortArtifact, b.ortResolveErr
 }
 
-func (b *GuardBackend) startORTProcess(ctx context.Context, artifact guardort.Artifact, modelDir string, threads int) (guardORTProcess, error) {
+func (b *GuardBackend) startORTProcess(ctx context.Context, artifact guardort.Artifact, modelDir string, threads int, fp16 bool) (guardORTProcess, error) {
 	if b.startORT != nil {
-		return b.startORT(ctx, artifact, modelDir, threads)
+		return b.startORT(ctx, artifact, modelDir, threads, fp16)
+	}
+	if fp16 {
+		return guardort.StartFP16(ctx, artifact.HelperPath(), artifact.DylibPath(), modelDir, threads)
 	}
 	return guardort.Start(ctx, artifact.HelperPath(), artifact.DylibPath(), modelDir, threads)
 }
@@ -132,6 +159,22 @@ func (b *GuardBackend) startORTProcess(ctx context.Context, artifact guardort.Ar
 // directory. Read-back compares every byte and the private identity before the
 // directory is returned.
 func stageGuardORTModel(stateDir string, onnx, external []byte) (string, func(), error) {
+	return stageGuardORTModelFiles(stateDir, []guardStagedModelFile{
+		{name: "model_int8.onnx", raw: onnx},
+		{name: "model_int8.onnx_data", raw: external},
+	})
+}
+
+// guardStagedModelFile is one file to write into a fresh private session
+// directory. Its name is fixed by the caller, never derived from an input path.
+type guardStagedModelFile struct {
+	name string
+	raw  []byte
+}
+
+// stageGuardORTModelFiles is the shared staging boundary for the signed INT8
+// and experimental FP16 session directories.
+func stageGuardORTModelFiles(stateDir string, files []guardStagedModelFile) (string, func(), error) {
 	root := guardORTModelDirectory(stateDir)
 	if err := platform.EnsurePrivateDir(root); err != nil {
 		return "", nil, codeError(CodeVerificationFailed)
@@ -145,14 +188,7 @@ func stageGuardORTModel(stateDir string, onnx, external []byte) (string, func(),
 		cleanup()
 		return "", nil, codeError(CodeVerificationFailed)
 	}
-	type staged struct {
-		name string
-		raw  []byte
-	}
-	for _, file := range []staged{
-		{name: "model_int8.onnx", raw: onnx},
-		{name: "model_int8.onnx_data", raw: external},
-	} {
+	for _, file := range files {
 		path := filepath.Join(dir, file.name)
 		if err := platform.WritePrivateFile(path, file.raw); err != nil {
 			cleanup()
@@ -177,11 +213,23 @@ func stageGuardORTModel(stateDir string, onnx, external []byte) (string, func(),
 	return dir, cleanup, nil
 }
 
-// loadGuardORT starts the optional helper from verified bytes, reserves the
-// shared core budget for the whole session, and loads only the Go tokenizer.
+// loadGuardORT starts the signed INT8 optional helper from verified bytes.
+func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCredential, installer *guardInstaller, threads int) (*guardModel, error) {
+	return b.loadGuardORTSession(ctx, credential, installer, threads, false)
+}
+
+// loadGuardORTFP16 starts the experimental FP16 CoreML helper from the exact
+// verified local model. It still requires the signed tokenizer/artifact to be
+// installed; it never downloads or substitutes another file set.
+func (b *GuardBackend) loadGuardORTFP16(ctx context.Context, credential *guardCredential, installer *guardInstaller, threads int) (*guardModel, error) {
+	return b.loadGuardORTSession(ctx, credential, installer, threads, true)
+}
+
+// loadGuardORTSession is the one helper launch path for both modes. It reserves
+// the shared core budget for the whole session and loads only the Go tokenizer.
 // Every failure reaps the child, removes the staged bytes and releases the
 // reservation before returning.
-func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCredential, installer *guardInstaller, threads int) (*guardModel, error) {
+func (b *GuardBackend) loadGuardORTSession(ctx context.Context, credential *guardCredential, installer *guardInstaller, threads int, fp16 bool) (*guardModel, error) {
 	if ctx == nil {
 		return nil, codeError(CodeCanceled)
 	}
@@ -196,6 +244,20 @@ func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCreden
 	if ctxErr := guardCallerContextError(ctx); ctxErr != nil {
 		return nil, ctxErr
 	}
+	var fp16Raw []byte
+	if fp16 {
+		config := b.fp16Config()
+		if config == nil {
+			return nil, fmt.Errorf("%w: fp16 artifact", guardort.ErrUnavailable)
+		}
+		fp16Raw, err = readGuardFP16Model(config.path, config.size, config.sha)
+		if err != nil {
+			return nil, fmt.Errorf("%w: fp16 artifact", guardort.ErrUnavailable)
+		}
+		if ctxErr := guardCallerContextError(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
 	raw, err := installer.consume(ctx, credential)
 	if err != nil {
 		return nil, err
@@ -206,7 +268,13 @@ func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCreden
 	if ctxErr := guardCallerContextError(ctx); ctxErr != nil {
 		return nil, ctxErr
 	}
-	dir, cleanup, err := stageGuardORTModel(b.stateDir, raw[0], raw[1])
+	var dir string
+	var cleanup func()
+	if fp16 {
+		dir, cleanup, err = stageGuardORTFP16Model(b.stateDir, fp16Raw)
+	} else {
+		dir, cleanup, err = stageGuardORTModel(b.stateDir, raw[0], raw[1])
+	}
 	if err != nil {
 		// Staging is part of launching the optional engine; the verified bytes
 		// are still in memory and the Go engine can read them through its own
@@ -238,7 +306,7 @@ func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCreden
 		lease.Release()
 		return nil, ctxErr
 	}
-	proc, err := b.startORTProcess(ctx, artifact, dir, threads)
+	proc, err := b.startORTProcess(ctx, artifact, dir, threads, fp16)
 	if err != nil {
 		cleanup()
 		lease.Release()
@@ -260,10 +328,14 @@ func (b *GuardBackend) loadGuardORT(ctx context.Context, credential *guardCreden
 		lease.Release()
 		return nil, codeError(CodeVerificationFailed)
 	}
+	engine := guardEngineORT
+	if fp16 {
+		engine = guardEngineORTFP16
+	}
 	return &guardModel{
 		detector: detector,
-		engine:   guardEngineORT,
-		identity: b.ortIdentity,
+		engine:   engine,
+		identity: b.actualEngineIdentity(engine),
 		threads:  threads,
 		process:  proc,
 		close: func() {
@@ -295,7 +367,7 @@ func (b *GuardBackend) inferORT(ctx context.Context, ids []int) ([]float32, erro
 		// ensureModel closes it before taking a fresh grant; check again in
 		// case the limit shrank while the replacement was starting.
 		var err error
-		model, err = b.ensureModel(ctx, guardEngineORT, limit)
+		model, err = b.ensureModel(ctx, model.engine, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -316,25 +388,56 @@ func (b *GuardBackend) markORTGone() {
 	b.mu.Unlock()
 }
 
-// PreselectModelEngine answers before any cache lookup or queue admission. An
-// open breaker, a known-missing bundle or a host without the capability sends
-// the request straight to the unchanged Go engine.
-func (b *GuardBackend) PreselectModelEngine(_ privacy.ModelIdentity, engine string, threads int) (string, int) {
+// fp16Config is the live startup opt-in, absent when the operator did not
+// supply one.
+func (b *GuardBackend) fp16Config() *guardFP16Config {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.fp16
+}
+
+// fp16Active reports whether the next helper attempt may use the experiment.
+// A failed FP16 session stays disabled until this process restarts.
+func (b *GuardBackend) fp16Active() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ortSupported && b.fp16 != nil && !b.fp16Gone
+}
+
+// fp16Failed disables only the experimental session. The signed INT8 breaker
+// and its failure count are deliberately untouched.
+func (b *GuardBackend) fp16Failed() {
+	b.mu.Lock()
+	b.fp16Gone = true
+	queued := b.queue.detachFP16()
+	b.mu.Unlock()
+	failJobs(queued, retiredFP16Error(), b.now())
+}
+
+func (b *GuardBackend) PreselectModelEngine(expected privacy.ModelIdentity, engine string, threads int) (string, int) {
+	engine, threads, _ = b.PreselectModelEngineVariant(expected, engine, threads)
+	return engine, threads
+}
+
+// PreselectModelEngineVariant chooses the engine and its exact helper variant
+// before cache lookup. The signed INT8 breaker does not hide an active trial.
+func (b *GuardBackend) PreselectModelEngineVariant(_ privacy.ModelIdentity, engine string, threads int) (string, int, bool) {
 	if engine != privacy.ModelEngineORT || !b.ortSupported {
-		return privacy.ModelEngineGo, 0
+		return privacy.ModelEngineGo, 0, false
 	}
 	if _, err := b.resolveORTArtifact(); err != nil {
 		b.markORTGone()
-		return privacy.ModelEngineGo, 0
+		return privacy.ModelEngineGo, 0, false
 	}
 	b.mu.Lock()
+	fp16 := b.fp16 != nil && !b.fp16Gone
 	open := b.ortFails > 0 && b.now().Before(b.ortFailureAt.Add(backoffAfter(b.ortFails)))
 	gone := b.ortGone
 	b.mu.Unlock()
-	if open || gone {
-		return privacy.ModelEngineGo, 0
+	if gone || (open && !fp16) {
+		return privacy.ModelEngineGo, 0, false
 	}
-	return privacy.ModelEngineORT, guard.ClampThreads(threads)
+	return privacy.ModelEngineORT, guard.ClampThreads(threads), fp16
 }
 
 // ortBackedOff reports the optional engine's own breaker without touching the
@@ -405,7 +508,7 @@ func (b *GuardBackend) reconcileEngine() {
 // actualIdentity is the engine identity a result from this state must carry.
 // Go returns the zero value so the unchanged path persists no new field.
 func (s *guardState) actualIdentity() privacy.ModelIdentity {
-	if s != nil && s.engine == guardEngineORT {
+	if s != nil && s.engine.usesORT() {
 		return s.modelIdentity
 	}
 	return privacy.ModelIdentity{}
@@ -413,6 +516,17 @@ func (s *guardState) actualIdentity() privacy.ModelIdentity {
 
 func guardORTFallbackError(err error) error {
 	return fmt.Errorf("%w: %w", privacy.ErrDetectorFallback, err)
+}
+
+// guardORTFP16FallbackError marks a failed experimental session. The parent
+// engine retries the original texts on the signed INT8 helper before its
+// existing Go fallback; this is deliberately not the generic fallback marker.
+func guardORTFP16FallbackError(err error) error {
+	return fmt.Errorf("%w: %w", privacy.ErrDetectorFP16Fallback, err)
+}
+
+func retiredFP16Error() error {
+	return guardORTFP16FallbackError(&privacy.Error{Code: privacy.CodeConfigurationUnavailable})
 }
 
 // guardCallerContextError reports the caller's own ended bound. It also checks
@@ -555,6 +669,13 @@ func (b *GuardBackend) requestEngine(ctx context.Context) (guardEngine, int) {
 	if !ok || engine != privacy.ModelEngineORT || !b.ortSupported {
 		return guardEngineGo, 0
 	}
+	fp16, exact := privacy.ModelEngineFP16FromContext(ctx)
+	if !exact {
+		fp16 = b.fp16Active()
+	}
+	if fp16 {
+		return guardEngineORTFP16, guard.ClampThreads(threads)
+	}
 	return guardEngineORT, guard.ClampThreads(threads)
 }
 
@@ -562,8 +683,12 @@ func (b *GuardBackend) requestEngine(ctx context.Context) (guardEngine, int) {
 // returns zero so the unchanged path adds no field to results, stats or the
 // journal.
 func (b *GuardBackend) actualEngineIdentity(engine guardEngine) privacy.ModelIdentity {
-	if engine == guardEngineORT {
+	switch engine {
+	case guardEngineORT:
 		return b.ortIdentity
+	case guardEngineORTFP16:
+		return b.fp16Identity
+	default:
+		return privacy.ModelIdentity{}
 	}
-	return privacy.ModelIdentity{}
 }

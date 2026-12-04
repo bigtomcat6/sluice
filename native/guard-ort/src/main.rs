@@ -1,10 +1,12 @@
 //! `guard-ort` is the logits-only ONNX Runtime helper for the AstrLink Guard
 //! token classifier.
 //!
-//! It loads one CPU-only int8 session and serves one independent token window
-//! per request over a little-endian stdin/stdout protocol. It never sees text,
-//! offsets, labels, scores or policy, and it implements no detection semantics.
-//! Diagnostics go to stderr only; stdout carries frames only.
+//! It loads one int8 CPU session by default, or one pinned FP16 static-512
+//! CoreML session when `--fp16-coreml` is given, and serves one independent
+//! token window per request over a little-endian stdin/stdout protocol. It
+//! never sees text, offsets, labels, scores or policy, and it implements no
+//! detection semantics. Diagnostics go to stderr only; stdout carries frames
+//! only.
 
 mod engine;
 mod protocol;
@@ -19,6 +21,7 @@ struct Args {
     dylib: PathBuf,
     model_dir: PathBuf,
     threads: usize,
+    fp16_coreml: bool,
 }
 
 fn main() -> ExitCode {
@@ -35,7 +38,8 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args = parse_args(std::env::args_os().skip(1))?;
-    let mut engine = engine::Engine::load(&args.dylib, &args.model_dir, args.threads)?;
+    let mut engine =
+        engine::Engine::load(&args.dylib, &args.model_dir, args.threads, args.fp16_coreml)?;
 
     let stdout = io::stdout();
     let mut output = BufWriter::new(stdout.lock());
@@ -77,6 +81,7 @@ where
     let mut dylib = None;
     let mut model_dir = None;
     let mut threads = None;
+    let mut fp16_coreml = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == OsStr::new("--dylib") {
@@ -102,6 +107,11 @@ where
                     .parse::<usize>()
                     .context("--threads is not a number")?,
             );
+        } else if arg == OsStr::new("--fp16-coreml") {
+            if fp16_coreml {
+                bail!("duplicate --fp16-coreml");
+            }
+            fp16_coreml = true;
         } else {
             bail!("unknown argument");
         }
@@ -122,6 +132,7 @@ where
         dylib,
         model_dir,
         threads,
+        fp16_coreml,
     })
 }
 
@@ -147,6 +158,23 @@ mod tests {
         assert_eq!(parsed.dylib, PathBuf::from("/tmp/libonnxruntime.dylib"));
         assert_eq!(parsed.model_dir, PathBuf::from("/tmp/model"));
         assert_eq!(parsed.threads, 4);
+        assert!(!parsed.fp16_coreml);
+    }
+
+    #[test]
+    fn parses_the_optional_fp16_coreml_flag() {
+        let parsed = parse_args(args(&[
+            "--dylib",
+            "/tmp/libonnxruntime.dylib",
+            "--model-dir",
+            "/tmp/fp16-model",
+            "--threads",
+            "2",
+            "--fp16-coreml",
+        ]))
+        .unwrap();
+        assert!(parsed.fp16_coreml);
+        assert_eq!(parsed.model_dir, PathBuf::from("/tmp/fp16-model"));
     }
 
     #[test]
@@ -177,6 +205,26 @@ mod tests {
                 "--model-dir",
                 "/tmp/model",
                 "--threads",
+                "1",
+            ],
+            vec![
+                "--dylib",
+                "/tmp/libonnxruntime.dylib",
+                "--model-dir",
+                "/tmp/model",
+                "--threads",
+                "1",
+                "--fp16-coreml",
+                "--fp16-coreml",
+            ],
+            vec![
+                "--dylib",
+                "/tmp/libonnxruntime.dylib",
+                "--model-dir",
+                "/tmp/model",
+                "--threads",
+                "1",
+                "--fp16-coreml",
                 "1",
             ],
             vec![
