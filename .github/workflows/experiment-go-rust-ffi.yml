@@ -9,6 +9,11 @@ name: experiment-go-rust-ffi
 #   ubuntu-24.04    linux/amd64
 #   windows-2022    windows/amd64 (native MinGW-w64 GNU toolchain)
 #
+# The repository Actions policy allows only the commit-pinned
+# actions/checkout, so Go is downloaded from go.dev and verified against a
+# pinned SHA-256 instead of using a setup action. Rust comes from the runner's
+# preinstalled rustup, pinned to the same 1.100.1 toolchain on every host.
+#
 # The path filter keeps ordinary Core and release pull requests untouched.
 # The default build is unchanged; the Rust backend exists only under the
 # sluice_jsonstrict_rust tag plus the go_overlay.py overlay.
@@ -54,6 +59,8 @@ jobs:
             cc: clang
             exe: ""
             python: python3
+            go_archive: go1.25.14.darwin-arm64.tar.gz
+            go_sha256: 5b26c0b6f308240fca2614fb02f622cfcc8c0cc3b69c78bba4845489a4590259
           - os: macos-15-intel
             goos: darwin
             goarch: amd64
@@ -61,6 +68,8 @@ jobs:
             cc: clang
             exe: ""
             python: python3
+            go_archive: go1.25.14.darwin-amd64.tar.gz
+            go_sha256: b09087a67d5792a8b0fcbf74212d62560c94ac8a8fd750ff920d8cb5f1e20118
           - os: ubuntu-24.04
             goos: linux
             goarch: amd64
@@ -68,6 +77,8 @@ jobs:
             cc: gcc
             exe: ""
             python: python3
+            go_archive: go1.25.14.linux-amd64.tar.gz
+            go_sha256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
           - os: windows-2022
             goos: windows
             goarch: amd64
@@ -75,6 +86,8 @@ jobs:
             cc: x86_64-w64-mingw32-gcc
             exe: ".exe"
             python: python
+            go_archive: go1.25.14.windows-amd64.zip
+            go_sha256: 119044a92b3987c341cd6aebb256676dd4780d292f7b4e72a3e9976677841697
     env:
       PYTHON: ${{ matrix.python }}
     defaults:
@@ -88,10 +101,36 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Go 1.25.14
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: "1.25.14"
-          cache: false
+        env:
+          GO_ARCHIVE: ${{ matrix.go_archive }}
+          GO_ARCHIVE_SHA256: ${{ matrix.go_sha256 }}
+          GO_VERSION: go1.25.14
+          GO_EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          archive="$RUNNER_TEMP/$GO_ARCHIVE"
+          curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE" \
+            || fail "cannot download $GO_ARCHIVE"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | sha256sum -c - \
+            || fail "$GO_ARCHIVE does not match the pinned SHA-256"
+          case "$GO_ARCHIVE" in
+            *.zip)
+              "$PYTHON" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+                "$archive" "$RUNNER_TEMP"
+              ;;
+            *)
+              tar -C "$RUNNER_TEMP" -xzf "$archive"
+              ;;
+          esac
+          rm -f -- "$archive"
+          go_bin="$RUNNER_TEMP/go/bin/go$GO_EXE"
+          [ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \
+            || fail "unpacked Go is not $GO_VERSION"
+          [ "$("$go_bin" env GOTOOLCHAIN)" = local ] \
+            || fail "GOTOOLCHAIN is not local"
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          "$go_bin" version
 
       - name: Install pinned Rust 1.100.1 and target
         env:
