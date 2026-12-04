@@ -1,5 +1,8 @@
 .DS_Store
 llm-router-mvp-r1.zip
+
+# Root Rust workspace build output
+/target/
 node_modules
 dist/
 *.bun-build
