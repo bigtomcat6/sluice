@@ -152,7 +152,7 @@ func TestGuardORTShrinksBeforeNextInferInSameCall(t *testing.T) {
 	backend.ortCoreLimit = func() int { return limit }
 	var launches, inferences, inputSizes []int
 	var first *fakeORTProcess
-	backend.startORT = func(_ context.Context, _ guardort.Artifact, _ string, threads int) (guardORTProcess, error) {
+	backend.startORT = func(_ context.Context, _ guardort.Artifact, _ string, threads int, _ bool) (guardORTProcess, error) {
 		proc := &fakeORTProcess{}
 		if first == nil {
 			first = proc
@@ -204,7 +204,7 @@ func TestGuardORTLaunchesExactlyTheGrantedThreads(t *testing.T) {
 
 	var launched []int
 	var procs []*fakeORTProcess
-	backend.startORT = func(_ context.Context, _ guardort.Artifact, _ string, threads int) (guardORTProcess, error) {
+	backend.startORT = func(_ context.Context, _ guardort.Artifact, _ string, threads int, _ bool) (guardORTProcess, error) {
 		launched = append(launched, threads)
 		p := &fakeORTProcess{}
 		procs = append(procs, p)
@@ -398,7 +398,7 @@ func TestGuardORTUnsupportedHostNeverStarts(t *testing.T) {
 	backend := newGuardEngineFixture(t, goDetector, &fakeGuardDetector{})
 	backend.ortSupported = false
 	starts, resolves := 0, 0
-	backend.startORT = func(context.Context, guardort.Artifact, string, int) (guardORTProcess, error) {
+	backend.startORT = func(context.Context, guardort.Artifact, string, int, bool) (guardORTProcess, error) {
 		starts++
 		return nil, guardort.ErrUnavailable
 	}
@@ -452,7 +452,7 @@ func TestGuardORTStartCallerDeadlinePreserved(t *testing.T) {
 	backend.resolveORT = func() (guardort.Artifact, error) { return guardort.Artifact{}, nil }
 	started := false
 	ctx := &guardDeadlineContext{Context: context.Background(), deadline: time.Now().Add(time.Hour)}
-	backend.startORT = func(context.Context, guardort.Artifact, string, int) (guardORTProcess, error) {
+	backend.startORT = func(context.Context, guardort.Artifact, string, int, bool) (guardORTProcess, error) {
 		started = true
 		// The caller's timer has not published Expired yet, but the absolute
 		// deadline has crossed while startup ran.

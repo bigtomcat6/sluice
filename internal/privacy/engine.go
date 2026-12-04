@@ -555,8 +555,8 @@ type detectedBatch struct {
 // second, and only the remaining texts from the selected detector itself. The
 // optional engine is attempted as a whole batch; if it fails before producing a
 // complete result, every one of its cache hits and partial reads is discarded
-// and the original texts are retried from scratch under the unchanged Go
-// engine. A caller cancellation, a policy/identity refusal or a typed
+// and the original texts are retried from scratch: FP16 to signed INT8, then
+// to Go if eligible. A caller cancellation, a policy/identity refusal or a typed
 // request-local admission refusal is never retried.
 func (e *Engine) detectTexts(ctx context.Context, p Policy, texts []string, priority Priority) (detectedBatch, error) {
 	engine := p.ModelEngine()
@@ -564,11 +564,31 @@ func (e *Engine) detectTexts(ctx context.Context, p Policy, texts []string, prio
 	if engine != ModelEngineORT {
 		return e.detectTextsOn(WithModelEngine(ctx, ModelEngineGo, 0), p, texts, priority, ModelEngineGo)
 	}
-	if selector, ok := e.model.(ModelEnginePreselector); ok {
+	var fp16 bool
+	if selector, ok := e.model.(ModelEngineVariantPreselector); ok {
+		engine, threads, fp16 = selector.PreselectModelEngineVariant(p.ModelArtifact(), engine, threads)
+	} else if selector, ok := e.model.(ModelEnginePreselector); ok {
 		engine, threads = selector.PreselectModelEngine(p.ModelArtifact(), engine, threads)
 	}
-	primary, err := e.detectTextsOn(WithModelEngine(ctx, engine, threads), p, texts, priority, engine)
-	if err == nil || engine != ModelEngineORT || !errors.Is(err, ErrDetectorFallback) {
+	primary, err := e.detectTextsOn(WithModelEngineVariant(ctx, engine, threads, fp16), p, texts, priority, engine)
+	if err == nil || engine != ModelEngineORT {
+		return primary, err
+	}
+	if fp16 && errors.Is(err, ErrDetectorFP16Fallback) {
+		// The experimental session failed before a complete result. Discard it
+		// and retry every original text on the signed INT8 helper; only if that
+		// also fails does the existing whole-preparation Go retry run.
+		if ctxErr := maskingDetectorContextError(ctx); ctxErr != nil {
+			return primary, maskingModelError(ctxErr)
+		}
+		signed, signedErr := e.detectTextsOn(WithModelEngineVariant(ctx, ModelEngineORT, threads, false), p, texts, priority, ModelEngineORT)
+		if signedErr == nil || !errors.Is(signedErr, ErrDetectorFallback) {
+			return signed, signedErr
+		}
+		primary = signed
+		err = signedErr
+	}
+	if !errors.Is(err, ErrDetectorFallback) {
 		return primary, err
 	}
 	// The optional attempt did not complete. Its caller still owns the request

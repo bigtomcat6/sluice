@@ -33,6 +33,12 @@ type GuardDeps struct {
 	// this detector's adoption callback runs. Nil keeps the backend's own adopted
 	// epoch for direct construction.
 	PolicyEpoch func() uint64
+	// ExperimentalFP16Model is the explicit startup opt-in for the FP16 CoreML
+	// trial. It is an absolute local path to the exact pinned official model;
+	// any other value disables the trial and leaves every existing engine path
+	// unchanged. Production reads SLUICE_EXPERIMENTAL_GUARD_FP16_MODEL once at
+	// assembly and passes it here.
+	ExperimentalFP16Model string
 }
 
 // guardDetector is the loaded model's read surface. Production is
@@ -96,6 +102,7 @@ type GuardBackend struct {
 	policyEpochFn func() uint64
 	load          func(context.Context, *guardCredential, *guardInstaller) (guardDetector, error)
 	loadORT       func(context.Context, *guardCredential, *guardInstaller, int) (*guardModel, error)
+	loadORTFP16   func(context.Context, *guardCredential, *guardInstaller, int) (*guardModel, error)
 
 	// resolveORT and startORT are the two fixed artifact/process seams. Tests
 	// replace them with synthetic helpers; production leaves them nil.
@@ -103,11 +110,12 @@ type GuardBackend struct {
 	ortResolveOnce sync.Once
 	ortArtifact    guardort.Artifact
 	ortResolveErr  error
-	startORT       func(context.Context, guardort.Artifact, string, int) (guardORTProcess, error)
+	startORT       func(context.Context, guardort.Artifact, string, int, bool) (guardORTProcess, error)
 	ortCoreLimit   func() int // live guard.Cores; overridable for synthetic resize tests
 
-	identity    privacy.ModelIdentity
-	ortIdentity privacy.ModelIdentity
+	identity     privacy.ModelIdentity
+	ortIdentity  privacy.ModelIdentity
+	fp16Identity privacy.ModelIdentity
 	// ortSupported is this build's optional-engine capability. Production sets
 	// it from the fixed release gate; tests may inject a supported value into a
 	// synthetic fixture, but the gate itself is never weakened.
@@ -121,6 +129,14 @@ type GuardBackend struct {
 	queue                *jobQueue
 	claims               *claimSet
 	ortClaims            *claimSet
+	fp16Claims           *claimSet
+
+	// fp16 is the explicit startup experiment. It is nil unless the operator
+	// named a local, absolute pinned FP16 file. fp16Gone disables that path for
+	// the rest of this process after its session fails; it never touches the
+	// signed INT8 breaker.
+	fp16     *guardFP16Config
+	fp16Gone bool
 
 	workerDone chan struct{}
 
@@ -202,6 +218,7 @@ func newGuardBackend(ctx context.Context, stateDir string, deps GuardDeps, manif
 		load:           loader,
 		identity:       manifest.Identity(),
 		ortIdentity:    guardORTIdentity(manifest.Identity()),
+		fp16Identity:   guardFP16Identity(manifest.Identity()),
 		ortSupported:   platform.PrivacyORTEngineSupported(),
 		ortCoreLimit:   guard.Cores,
 		cache:          newDetectionCache(dir, nil),
@@ -209,9 +226,11 @@ func newGuardBackend(ctx context.Context, stateDir string, deps GuardDeps, manif
 		workerDone:     make(chan struct{}),
 		adoptedEngine:  guardEngineGo,
 		adoptedThreads: privacy.DefaultModelEngineThreads,
+		fp16:           newGuardFP16Config(deps.ExperimentalFP16Model),
 	}
 	backend.claims = newClaimSet(queue.signal)
 	backend.ortClaims = newClaimSet(queue.signal)
+	backend.fp16Claims = newClaimSet(queue.signal)
 	queue.refresh = func(job *findJob) { backend.guardScannable(job, job.workState().(*guardState)) }
 	if backend.load == nil {
 		backend.load = loadGuard
@@ -486,9 +505,10 @@ func (b *GuardBackend) Find(ctx context.Context, texts []string, priority privac
 		}
 	}
 	cache := b.engineCache(engine)
-	if cache == nil {
+	if cache == nil && !engine.experimentalFP16() {
 		// The cache is required by both a lookup and a Find; its absence here is
-		// a local lifecycle refusal, not evidence the helper failed.
+		// a local lifecycle refusal, not evidence the helper failed. The trial
+		// engine is the one deliberate exception: it keeps no persistent cache.
 		return result, backendError(&privacy.Error{Code: privacy.CodeConfigurationUnavailable})
 	}
 	b.mu.Lock()
@@ -517,7 +537,10 @@ func (b *GuardBackend) Find(ctx context.Context, texts []string, priority privac
 	// selection epoch still live, so a switched request never adopts an old
 	// detector's result.
 	key, keyOK := b.cacheKeyForEngine(engine)
-	generation := cache.generationNow()
+	var generation uint64
+	if cache != nil {
+		generation = cache.generationNow()
+	}
 	if keyOK {
 		if matches, ok := cachedMatchesOn(cache, key, generation, texts); ok {
 			// The result is a boundary of its own: a publication that landed
@@ -537,9 +560,11 @@ func (b *GuardBackend) Find(ctx context.Context, texts []string, priority privac
 	job.engine = engine
 	job.threads = threads
 	job.admit(generation)
-	backedOff := b.backedOff()
+	backedOff := false
 	if engine == guardEngineORT {
 		backedOff = b.ortBackedOff()
+	} else if engine == guardEngineGo {
+		backedOff = b.backedOff()
 	}
 	if backedOff {
 		if engine == guardEngineORT {
@@ -563,6 +588,13 @@ func (b *GuardBackend) Find(ctx context.Context, texts []string, priority privac
 		b.mu.Unlock()
 		return result, errPolicySwitched
 	}
+	if engine.experimentalFP16() && b.fp16Gone {
+		b.mu.Unlock()
+		if err := guardCallerContextError(ctx); err != nil {
+			return result, backendError(err)
+		}
+		return result, retiredFP16Error()
+	}
 	// Register the cache misses while serialized with cache publication. A
 	// concurrent result is either in the cache or in the registered claim.
 	state := b.guardPrepare(job, key, keyOK)
@@ -581,6 +613,12 @@ func (b *GuardBackend) Find(ctx context.Context, texts []string, priority privac
 	case outcome := <-job.done:
 		result.Wait = outcome.wait
 		if outcome.err != nil {
+			if errors.Is(outcome.err, privacy.ErrDetectorFP16Fallback) {
+				if err := guardCallerContextError(ctx); err != nil {
+					return result, backendError(err)
+				}
+				return result, guardORTFP16FallbackError(backendError(outcome.err))
+			}
 			if errors.Is(outcome.err, privacy.ErrDetectorFallback) {
 				return result, guardORTFallbackError(backendError(outcome.err))
 			}
@@ -725,6 +763,11 @@ func (b *GuardBackend) cacheKeyFor() (cacheKey, bool) {
 // engine uses exactly the previous identity and directory; only the optional
 // engine appends its engine and helper pair fields.
 func (b *GuardBackend) cacheKeyForEngine(engine guardEngine) (cacheKey, bool) {
+	if engine.experimentalFP16() {
+		// The trial deliberately keeps no persistent detection cache, so no
+		// FP16 result can ever be read as a signed INT8 result.
+		return cacheKey{}, false
+	}
 	if b.cacheKey == nil {
 		return cacheKey{}, false
 	}
@@ -926,7 +969,7 @@ func (b *GuardBackend) dropModel() {
 func (b *GuardBackend) dropModelEngine(engine guardEngine) {
 	b.mu.Lock()
 	var model *guardModel
-	if engine == guardEngineORT {
+	if engine.usesORT() {
 		model, b.ortModel = b.ortModel, nil
 	} else {
 		model, b.model = b.model, nil
@@ -941,7 +984,7 @@ func (b *GuardBackend) dropModelEngine(engine guardEngine) {
 func (b *GuardBackend) installModel(model *guardModel, loadMS int, engine guardEngine) {
 	var old *guardModel
 	b.mu.Lock()
-	if engine == guardEngineORT {
+	if engine.usesORT() {
 		old, b.ortModel = b.ortModel, model
 	} else {
 		b.model = model
@@ -1008,7 +1051,7 @@ func (b *GuardBackend) runJob(activeCtx context.Context, job *findJob) {
 		job.complete(jobOutcome{wait: wait, err: guardORTFallbackError(&privacy.Error{Code: privacy.CodeConfigurationUnavailable})})
 		return
 	}
-	if job.engine != guardEngineORT && b.backedOff() {
+	if job.engine == guardEngineGo && b.backedOff() {
 		recovery := b.takeRecoveryCall(job, scannable, state)
 		if recovery == nil {
 			// A detector in crash backoff answers at once; a later turn of a
@@ -1036,13 +1079,25 @@ func (b *GuardBackend) runJob(activeCtx context.Context, job *findJob) {
 		// A missing or unverified asset is the installer's state, not a model
 		// crash: the next request must be able to pick up an install that
 		// finished meanwhile instead of waiting out a crash backoff.
-		if job.engine == guardEngineORT {
+		if job.engine.usesORT() {
 			callerEnded := guardCallerContextError(job.ctx) != nil || activeCtx.Err() != nil ||
 				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 			if !callerEnded && !assetStateError(err) && !errors.Is(err, guardort.ErrCapacity) {
-				b.ortFailed()
-				b.dropModelEngine(guardEngineORT)
-				err = guardORTFallbackError(err)
+				b.dropModelEngine(job.engine)
+				if job.engine.experimentalFP16() {
+					// A failed trial session is disabled until restart and
+					// never increments the signed INT8 breaker.
+					b.fp16Failed()
+					err = guardORTFP16FallbackError(err)
+				} else {
+					b.ortFailed()
+					err = guardORTFallbackError(err)
+				}
+			} else if job.engine.experimentalFP16() && !callerEnded && !errors.Is(err, guardort.ErrCapacity) {
+				// Installer state is not a trial session crash. Retry the
+				// signed helper without disabling the experiment: a later
+				// install or replacement may legitimately change that state.
+				err = guardORTFP16FallbackError(err)
 			}
 		} else if activeCtx.Err() == nil && !assetStateError(err) {
 			b.failed(job.ctx, err)
@@ -1114,7 +1169,7 @@ func (b *GuardBackend) runJob(activeCtx context.Context, job *findJob) {
 			job.complete(jobOutcome{wait: wait, err: err})
 			return
 		}
-		if job.engine == guardEngineORT && errors.Is(err, guardort.ErrCapacity) {
+		if job.engine.usesORT() && errors.Is(err, guardort.ErrCapacity) {
 			// The helper is healthy; the single call's admission refused this
 			// request. That is neither a crash nor a fallback: keep the session,
 			// do not open the breaker, and do not hand the texts to Go.
@@ -1123,22 +1178,29 @@ func (b *GuardBackend) runJob(activeCtx context.Context, job *findJob) {
 			job.complete(jobOutcome{wait: wait, err: err, actualIdentity: privacy.ModelIdentity{}})
 			return
 		}
-		if job.engine == guardEngineORT && classifyErr != nil &&
+		if job.engine.usesORT() && classifyErr != nil &&
 			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
 			!errors.Is(err, guard.ErrTextTooLarge) && !errors.Is(err, errPolicySwitched) {
-			b.dropModelEngine(guardEngineORT)
-			b.ortFailed()
-			err = guardORTFallbackError(err)
-		} else if job.engine == guardEngineORT && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			b.dropModelEngine(job.engine)
+			if job.engine.experimentalFP16() {
+				// Disable only the trial. A later request retries on the
+				// signed INT8 helper with its breaker and cache untouched.
+				b.fp16Failed()
+				err = guardORTFP16FallbackError(err)
+			} else {
+				b.ortFailed()
+				err = guardORTFallbackError(err)
+			}
+		} else if job.engine.usesORT() && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			// The transport terminates a child when its call context ends, so a
 			// canceled or timed-out call never leaves a session to reuse. This is
 			// cleanup, not a breaker failure.
-			b.dropModelEngine(guardEngineORT)
-		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && job.engine != guardEngineORT {
+			b.dropModelEngine(job.engine)
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && job.engine == guardEngineGo {
 			b.dropModel()
 		}
 		crashed := workErr == nil && job.ctx.Err() == nil && workCtx.Err() == nil
-		if crashed && job.engine != guardEngineORT {
+		if crashed && job.engine == guardEngineGo {
 			b.failed(job.ctx, err)
 		}
 		b.stateClaims(state).leave(job, state, crashed)
@@ -1150,7 +1212,7 @@ func (b *GuardBackend) runJob(activeCtx context.Context, job *findJob) {
 	}
 	if job.engine == guardEngineORT {
 		b.ortSucceeded()
-	} else {
+	} else if !job.engine.experimentalFP16() {
 		b.succeeded()
 	}
 	if b.switched(job) {
@@ -1541,15 +1603,15 @@ func (b *GuardBackend) ensureModel(ctx context.Context, engine guardEngine, thre
 	if ctxErr := guardCallerContextError(ctx); ctxErr != nil {
 		return nil, ctxErr
 	}
-	if engine != guardEngineORT {
+	if engine == guardEngineGo {
 		// A Go scan takes the shared core budget, which an idle optional child
 		// may still hold whole. Reap it before any window can block forever.
 		b.dropModelEngine(guardEngineORT)
 	}
-	if engine == guardEngineORT {
+	if engine.usesORT() {
 		threads = guard.ClampThreads(threads)
 		if model := b.currentORTModel(); model != nil {
-			if model.threads == threads {
+			if model.engine == engine && model.threads == threads {
 				return model, nil
 			}
 			// The loaded session holds its whole core reservation until its
@@ -1574,7 +1636,13 @@ func (b *GuardBackend) ensureModel(ctx context.Context, engine guardEngine, thre
 		return nil, err
 	}
 	started := time.Now()
-	if engine == guardEngineORT {
+	if engine == guardEngineORTFP16 {
+		load := b.loadORTFP16
+		if load == nil {
+			load = b.loadGuardORTFP16
+		}
+		model, err = load(ctx, credential, b.installer, threads)
+	} else if engine == guardEngineORT {
 		load := b.loadORT
 		if load == nil {
 			load = b.loadGuardORT
@@ -1594,6 +1662,9 @@ func (b *GuardBackend) ensureModel(ctx context.Context, engine guardEngine, thre
 		return nil, ctxErr
 	}
 	if err != nil {
+		if engine.usesORT() && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return nil, err
+		}
 		var layer *Error
 		if errors.As(err, &layer) && layer != nil {
 			return nil, layer

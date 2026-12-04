@@ -19,9 +19,18 @@ type engineFinder struct {
 	goCalls [][]string
 	ortFind [][]string
 	ortHit  map[string][]Found
-	goHit   map[string][]Found
-	actual  ModelIdentity
-	presel  string
+	// cachedFirstHit is returned only by the first cache-only read, so a test
+	// can make the first attempt appear partially settled before it fails.
+	cachedFirstHit map[string][]Found
+	cachedCalls    int
+	// ortSequence overrides ortErr per Find call.
+	ortSequence []error
+	trial       bool
+	cacheModes  []string
+	findModes   []string
+	goHit       map[string][]Found
+	actual      ModelIdentity
+	presel      string
 }
 
 func (f *engineFinder) Find(ctx context.Context, texts []string, _ Priority, expected ModelIdentity) (FindResult, error) {
@@ -29,8 +38,14 @@ func (f *engineFinder) Find(ctx context.Context, texts []string, _ Priority, exp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if engine == ModelEngineORT {
+		f.findModes = append(f.findModes, ortTestMode(ctx))
+		call := len(f.ortFind)
 		f.ortFind = append(f.ortFind, append([]string(nil), texts...))
-		if f.ortErr != nil {
+		if f.ortSequence != nil && call < len(f.ortSequence) {
+			if err := f.ortSequence[call]; err != nil {
+				return FindResult{ModelArtifact: expected, Wait: f.ortWait}, err
+			}
+		} else if f.ortErr != nil {
 			return FindResult{ModelArtifact: expected, Wait: f.ortWait}, f.ortErr
 		}
 		out := make([][]Found, len(texts))
@@ -53,8 +68,18 @@ func (f *engineFinder) FindCached(ctx context.Context, texts []string, expected 
 	if engine != ModelEngineORT {
 		return result, nil
 	}
+	f.cacheModes = append(f.cacheModes, ortTestMode(ctx))
+	hits := f.ortHit
+	if f.cachedFirstHit != nil {
+		if f.cachedCalls == 0 {
+			hits = f.cachedFirstHit
+		} else {
+			hits = nil
+		}
+	}
+	f.cachedCalls++
 	for i, text := range texts {
-		if spans, ok := f.ortHit[text]; ok {
+		if spans, ok := hits[text]; ok {
 			result.Hits[i] = true
 			result.Matches[i] = spans
 			result.ActualModelArtifact = f.actual
@@ -68,6 +93,22 @@ func (f *engineFinder) PreselectModelEngine(ModelIdentity, string, int) (string,
 		return ModelEngineORT, 2
 	}
 	return f.presel, 2
+}
+
+func (f *engineFinder) PreselectModelEngineVariant(expected ModelIdentity, engine string, threads int) (string, int, bool) {
+	engine, threads = f.PreselectModelEngine(expected, engine, threads)
+	return engine, threads, f.trial
+}
+
+func ortTestMode(ctx context.Context) string {
+	fp16, exact := ModelEngineFP16FromContext(ctx)
+	if !exact {
+		return "unspecified"
+	}
+	if fp16 {
+		return "fp16"
+	}
+	return "int8"
 }
 
 func ortTestPolicy(engine string) Policy {
@@ -121,6 +162,69 @@ func TestEngineDiscardsORTMixedBatchAndRetriesOriginalTextsOnGo(t *testing.T) {
 
 func fallbackError(err error) error {
 	return errors.Join(ErrDetectorFallback, err)
+}
+
+func fp16FallbackError(err error) error {
+	return errors.Join(ErrDetectorFP16Fallback, err)
+}
+
+func TestEngineRetriesOriginalTextsOnSignedINT8AfterFP16Failure(t *testing.T) {
+	actual := ModelIdentity{ModelSHA256: "model", DetectorVersion: "guard-test", Target: "test-arm64", Engine: ModelEngineORT}
+	finder := &engineFinder{
+		trial:       true, // Still enabled when the first attempt returns an error.
+		ortSequence: []error{fp16FallbackError(&Error{Code: CodeConfigurationUnavailable}), nil},
+		// The failed attempt happened to settle "a" from a cache-like hit. It
+		// must not mask the signed attempt from receiving the original order.
+		cachedFirstHit: map[string][]Found{"a": nil},
+		ortHit:         map[string][]Found{"b": {{Start: 1, End: 2, Label: "private_email"}}},
+		actual:         actual,
+	}
+	e := NewEngine(nil, finder)
+	batch, err := e.detectTexts(context.Background(), ortTestPolicy(ModelEngineORT), []string{"a", "b"}, RequestPriority)
+	if err != nil {
+		t.Fatalf("case=fp16-int8 code=%d", StatusCode(err))
+	}
+	if len(finder.ortFind) != 2 {
+		t.Fatalf("case=fp16-int8 ort_calls=%d", len(finder.ortFind))
+	}
+	wantModes := []string{"fp16", "int8"}
+	if !reflect.DeepEqual(finder.cacheModes, wantModes) || !reflect.DeepEqual(finder.findModes, wantModes) {
+		t.Fatalf("variant changed or was not frozen: cache=%v find=%v", finder.cacheModes, finder.findModes)
+	}
+	if got := finder.ortFind[1]; len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("case=fp16-int8 retry_texts=%d", len(got))
+	}
+	if len(finder.goCalls) != 0 {
+		t.Fatalf("case=fp16-int8 go_calls=%d", len(finder.goCalls))
+	}
+	if batch.actual != actual {
+		t.Fatalf("case=fp16-int8 actual=%s", batch.actual.Engine)
+	}
+}
+
+func TestEngineRetriesOriginalTextsOnGoAfterFP16AndSignedFailures(t *testing.T) {
+	finder := &engineFinder{
+		trial:       true,
+		ortSequence: []error{fp16FallbackError(&Error{Code: CodeConfigurationUnavailable}), fallbackError(&Error{Code: CodeConfigurationUnavailable})},
+		goHit: map[string][]Found{
+			"a": {{Start: 0, End: 1, Label: "private_person"}},
+			"b": {{Start: 1, End: 2, Label: "private_email"}},
+		},
+	}
+	e := NewEngine(nil, finder)
+	batch, err := e.detectTexts(context.Background(), ortTestPolicy(ModelEngineORT), []string{"a", "b"}, RequestPriority)
+	if err != nil {
+		t.Fatalf("case=fp16-go code=%d", StatusCode(err))
+	}
+	if len(finder.ortFind) != 2 || len(finder.goCalls) != 1 {
+		t.Fatalf("case=fp16-go ort=%d go=%d", len(finder.ortFind), len(finder.goCalls))
+	}
+	if got := finder.goCalls[0]; len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("case=fp16-go go_texts=%d", len(got))
+	}
+	if len(batch.matches) != 2 || len(batch.matches[0]) != 1 || batch.actual != (ModelIdentity{}) {
+		t.Fatalf("case=fp16-go result matches=%d actual=%t", len(batch.matches), batch.actual != (ModelIdentity{}))
+	}
 }
 
 func TestEngineDoesNotFallbackOnCanceledParent(t *testing.T) {
