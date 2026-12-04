@@ -1,0 +1,56 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-ollama-text",
+  "description": "ollama request converts to the ollama upstream wire (stream=false, tools=false).",
+  "inbound": "ollama",
+  "target": "ollama",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "options": {
+      "num_predict": 128
+    },
+    "stream": false
+  },
+  "expect": {
+    "path": "/api/chat",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "messages": [
+        {
+          "content": "system alpha",
+          "role": "system"
+        },
+        {
+          "content": "user beta Ω",
+          "role": "user"
+        }
+      ],
+      "model": "wire-large",
+      "options": {
+        "num_predict": 128
+      },
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

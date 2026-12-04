@@ -1,0 +1,189 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-chat-to-anthropic-messages-tool-history",
+  "description": "openai-chat request converts to the anthropic-messages upstream wire (stream=false, tools=true).",
+  "inbound": "openai-chat",
+  "target": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "use the tools",
+        "role": "user"
+      },
+      {
+        "content": null,
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"path\":\"alpha.txt\"}",
+              "name": "read_file"
+            },
+            "id": "call_a",
+            "type": "function"
+          },
+          {
+            "function": {
+              "arguments": "{\"path\":\"/\"}",
+              "name": "list_dir"
+            },
+            "id": "call_b",
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "content": "alpha file contents",
+        "role": "tool",
+        "tool_call_id": "call_a"
+      },
+      {
+        "content": "beta directory listing",
+        "role": "tool",
+        "tool_call_id": "call_b"
+      },
+      {
+        "content": "finish",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "List a directory",
+          "name": "list_dir",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1/messages",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-api-key": "{{provider_key}}",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "model": "wire-large",
+      "max_tokens": 128,
+      "system": "system alpha",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "use the tools"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "call_a",
+              "name": "read_file",
+              "input": {
+                "path": "alpha.txt"
+              }
+            },
+            {
+              "type": "tool_use",
+              "id": "call_b",
+              "name": "list_dir",
+              "input": {
+                "path": "/"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "call_a",
+              "content": "alpha file contents"
+            },
+            {
+              "type": "tool_result",
+              "tool_use_id": "call_b",
+              "content": "beta directory listing"
+            },
+            {
+              "type": "text",
+              "text": "finish"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "name": "list_dir",
+          "description": "List a directory",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        }
+      ],
+      "stream": false
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-goog-api-key"
+    ]
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-gemini-to-openai-chat-text",
+  "description": "gemini upstream response converts to the openai-chat client wire (stream=false).",
+  "upstream": "gemini",
+  "client": "openai-chat",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"matrix text Ω\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"wire-large\",\"responseId\":\"gemini_up\",\"usageMetadata\":{\"candidatesTokenCount\":7,\"promptTokenCount\":11,\"thoughtsTokenCount\":0}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "stop",
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "reasoning": 0,
+        "total": 18
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

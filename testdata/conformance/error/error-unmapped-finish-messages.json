@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-unmapped-finish-messages",
+  "description": "anthropic-messages upstream error becomes the anthropic-messages client error (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "anthropic-messages",
+  "stream": false,
+  "upstream_status": 200,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "upstream_body": "{\"id\":\"msg_x\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"wire-large\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}],\"stop_reason\":\"sparkle\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}",
+  "expect": {
+    "status": 502,
+    "error_type": "api_error",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

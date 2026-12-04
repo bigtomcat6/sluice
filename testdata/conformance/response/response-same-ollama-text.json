@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-ollama-text",
+  "description": "ollama upstream response converts to the ollama client wire (stream=false).",
+  "upstream": "ollama",
+  "client": "ollama",
+  "stream": false,
+  "client_body": {
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "options": {
+      "num_predict": 128
+    },
+    "stream": false
+  },
+  "upstream_body": "{\"created_at\":\"2026-01-01T00:00:00Z\",\"done\":true,\"done_reason\":\"stop\",\"eval_count\":7,\"message\":{\"content\":\"matrix text Ω\",\"role\":\"assistant\"},\"model\":\"wire-large\",\"prompt_eval_count\":11}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "stop",
+      "usage": {
+        "input": 11,
+        "output": 7
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

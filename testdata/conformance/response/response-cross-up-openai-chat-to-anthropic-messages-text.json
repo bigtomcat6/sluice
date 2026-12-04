@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-openai-chat-to-anthropic-messages-text",
+  "description": "openai-chat upstream response converts to the anthropic-messages client wire (stream=false).",
+  "upstream": "openai-chat",
+  "client": "anthropic-messages",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "upstream_body": "{\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"message\":{\"content\":\"matrix text Ω\",\"role\":\"assistant\"}}],\"created\":1,\"id\":\"chatcmpl-up\",\"model\":\"wire-large\",\"object\":\"chat.completion\",\"usage\":{\"completion_tokens\":7,\"prompt_tokens\":11}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "end_turn",
+      "usage": {
+        "input": 11,
+        "output": 7
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

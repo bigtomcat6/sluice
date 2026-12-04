@@ -859,6 +859,15 @@ by historical records; they grant no current routing authority. Historical
 request records can still carry the old `target_group` decision source; that is
 history, not current routing.
 
+## Protocol conformance fixtures
+
+`testdata/conformance/` is the language-neutral, versioned corpus for request,
+response and error conversion across the five conversation protocols. The
+fixtures are replayed through the real Core loopback harness by
+`TestProtocolConformanceFixtures` in `tests/integration`. See
+[docs/protocol-conformance.md](docs/protocol-conformance.md) for the file
+format, the cross-protocol coverage and the "add a fixture first" rule.
+
 ## Chat Completions compatibility regression (current source, unreleased)
 
 `tests/compatibility` is an offline end-to-end corpus over the real Core handler,

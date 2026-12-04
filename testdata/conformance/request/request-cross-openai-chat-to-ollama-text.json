@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-chat-to-ollama-text",
+  "description": "openai-chat request converts to the ollama upstream wire (stream=false, tools=false).",
+  "inbound": "openai-chat",
+  "target": "ollama",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/api/chat",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "wire-large",
+      "messages": [
+        {
+          "role": "system",
+          "content": "system alpha"
+        },
+        {
+          "role": "user",
+          "content": "user beta Ω"
+        }
+      ],
+      "options": {
+        "num_predict": 128
+      },
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

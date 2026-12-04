@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-anthropic-messages-401",
+  "description": "anthropic-messages upstream error becomes the anthropic-messages client error (stream=false).",
+  "upstream": "anthropic-messages",
+  "client": "anthropic-messages",
+  "stream": false,
+  "upstream_status": 401,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "system": "system alpha"
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-401\"}}",
+  "expect": {
+    "status": 401,
+    "error_type": "authentication_error",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

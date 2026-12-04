@@ -1,0 +1,55 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-openai-responses-tools-stream",
+  "description": "openai-responses upstream response converts to the openai-responses client wire (stream=true).",
+  "upstream": "openai-responses",
+  "client": "openai-responses",
+  "stream": true,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read_file\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"\"}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"alpha.txt\\\"}\"}\n\nevent: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_a\",\"output_index\":0,\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\",\"status\":\"completed\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"list_dir\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"/\\\"}\"}\n\nevent: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_b\",\"output_index\":1,\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\",\"status\":\"completed\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\",\"status\":\"completed\"},{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\",\"status\":\"completed\"}],\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":7}}}\n\n",
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "response": {
+      "model": "wire-large",
+      "finish_reason": "completed",
+      "tool_calls": [
+        {
+          "id": "",
+          "name": "read_file",
+          "arguments": "{\"path\":\"alpha.txt\"}"
+        },
+        {
+          "id": "",
+          "name": "list_dir",
+          "arguments": "{\"path\":\"/\"}"
+        }
+      ],
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "total": 18
+      },
+      "terminal": true
+    }
+  },
+  "upstream_model": "wire-large"
+}

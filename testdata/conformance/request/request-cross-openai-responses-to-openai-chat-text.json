@@ -1,0 +1,55 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-responses-to-openai-chat-text",
+  "description": "openai-responses request converts to the openai-chat upstream wire (stream=false, tools=false).",
+  "inbound": "openai-responses",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "system",
+          "content": "system alpha"
+        },
+        {
+          "role": "user",
+          "content": "user beta Ω"
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

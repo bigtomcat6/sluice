@@ -1,0 +1,116 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-chat-tools",
+  "description": "openai-chat request converts to the openai-chat upstream wire (stream=false, tools=true).",
+  "inbound": "openai-chat",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "use the tools",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "List a directory",
+          "name": "list_dir",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "content": "system alpha",
+          "role": "system"
+        },
+        {
+          "content": "use the tools",
+          "role": "user"
+        }
+      ],
+      "model": "wire-large",
+      "stream": false,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "List a directory",
+            "name": "list_dir",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

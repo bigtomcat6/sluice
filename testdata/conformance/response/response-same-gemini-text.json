@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-gemini-text",
+  "description": "gemini upstream response converts to the gemini client wire (stream=false).",
+  "upstream": "gemini",
+  "client": "gemini",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "parts": [
+          {
+            "text": "user beta Ω"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    },
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "system alpha"
+        }
+      ]
+    }
+  },
+  "upstream_body": "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"matrix text Ω\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"wire-large\",\"responseId\":\"gemini_up\",\"usageMetadata\":{\"candidatesTokenCount\":7,\"promptTokenCount\":11,\"thoughtsTokenCount\":0}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "STOP",
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "reasoning": 0,
+        "total": 18
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

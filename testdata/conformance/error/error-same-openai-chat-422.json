@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-openai-chat-422",
+  "description": "openai-chat upstream request rejection becomes the openai-chat client error (422).",
+  "upstream": "openai-chat",
+  "client": "openai-chat",
+  "stream": false,
+  "upstream_status": 422,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"error\":{\"message\":\"conformance-private-422\"}}",
+  "expect": {
+    "status": 422,
+    "error_code": "upstream_rejected",
+    "message_nonempty": true,
+    "forbidden_substrings": [
+      "conformance-private"
+    ]
+  },
+  "upstream_model": "wire-large"
+}

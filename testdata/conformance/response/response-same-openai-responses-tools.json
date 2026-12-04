@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-openai-responses-tools",
+  "description": "openai-responses upstream response converts to the openai-responses client wire (stream=false).",
+  "upstream": "openai-responses",
+  "client": "openai-responses",
+  "stream": false,
+  "client_body": {
+    "input": [
+      {
+        "content": [
+          {
+            "text": "user beta Ω",
+            "type": "input_text"
+          }
+        ],
+        "role": "user",
+        "type": "message"
+      }
+    ],
+    "instructions": "system alpha",
+    "max_output_tokens": 128,
+    "model": "build",
+    "stream": false
+  },
+  "upstream_body": "{\"created_at\":1,\"id\":\"resp_up\",\"model\":\"wire-large\",\"object\":\"response\",\"output\":[{\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\",\"call_id\":\"call_a\",\"id\":\"fc_a\",\"name\":\"read_file\",\"status\":\"completed\",\"type\":\"function_call\"},{\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\",\"call_id\":\"call_b\",\"id\":\"fc_b\",\"name\":\"list_dir\",\"status\":\"completed\",\"type\":\"function_call\"}],\"status\":\"completed\",\"usage\":{\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"input_tokens\":11,\"output_tokens\":7}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "response": {
+      "model": "wire-large",
+      "finish_reason": "completed",
+      "tool_calls": [
+        {
+          "id": "",
+          "name": "read_file",
+          "arguments": "{\"path\":\"alpha.txt\"}"
+        },
+        {
+          "id": "",
+          "name": "list_dir",
+          "arguments": "{\"path\":\"/\"}"
+        }
+      ],
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "total": 18
+      }
+    }
+  },
+  "upstream_model": "wire-large"
+}

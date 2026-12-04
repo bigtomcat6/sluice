@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-cross-up-gemini-to-openai-chat-text-stream",
+  "description": "gemini upstream response converts to the openai-chat client wire (stream=true).",
+  "upstream": "gemini",
+  "client": "openai-chat",
+  "stream": true,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "content": "system alpha",
+        "role": "system"
+      },
+      {
+        "content": "user beta Ω",
+        "role": "user"
+      }
+    ],
+    "model": "build",
+    "stream": true
+  },
+  "upstream_body": "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"matrix \"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"text \"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Ω\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"thoughtsTokenCount\":0},\"modelVersion\":\"wire-large\"}\n\n",
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "response": {
+      "model": "wire-large",
+      "text": "matrix text Ω",
+      "finish_reason": "stop",
+      "usage": {
+        "input": 11,
+        "output": 7,
+        "reasoning": 0,
+        "total": 18
+      },
+      "terminal": true
+    }
+  },
+  "upstream_model": "wire-large"
+}
