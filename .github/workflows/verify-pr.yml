@@ -1,10 +1,12 @@
 name: verify-pr
 
-# The pull_request entry for Sluice verification. Every pull request runs
-# the two checks in verify.yml from this same commit: opened, new commits,
-# reopened, and leaving draft all trigger it, and drafts are not filtered out.
-# There is no base-branch or same-repository filter. The checks therefore appear
-# on the pull request itself, where `gh pr checks` can watch them.
+# The entry for Sluice verification, on pull requests and on MergeSpan queue
+# candidates.
+#
+# Pull requests: opened, new commits, reopened, and leaving draft all run the
+# two checks in verify.yml from this same commit, and drafts are not filtered
+# out. There is no base-branch or same-repository filter. The checks therefore
+# appear on the pull request itself, where `gh pr checks` can watch them.
 #
 # GitHub runs a pull_request workflow from the pull request's test merge commit,
 # which combines the base and the head, not merely from the base branch, so the
@@ -14,9 +16,12 @@ name: verify-pr
 # current head (including workflow changes) before adding the `queue` label to
 # an external pull request, because queueing may merge it into main.
 #
-# Mergify normally checks a queued pull request in place by merging current main
-# into its branch, which triggers `synchronize` and this workflow again. A newer
-# run for the same pull request cancels the older one.
+# MergeSpan candidates: the queue builds each candidate (latest main plus the
+# pull request) on a `mergespan/queue/<n>` branch owned by the MergeSpan App.
+# The branch is created first and then updated to the candidate commit; only
+# that update push (`created == false`) runs the checks, and those runs are the
+# ones MergeSpan waits for before it squash-merges. The check names are the same
+# as on the pull request, and `.github/mergespan.toml` lists them.
 
 on:
   pull_request:
@@ -25,18 +30,27 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  push:
+    branches:
+      - "mergespan/queue/**"
 
 permissions:
   contents: read
 
-# A newer push to the same pull request supersedes the older run, whether it is
-# a contributor's push or Mergify updating the branch in place. Cancel the stale
-# run so it does not hold a hosted runner.
+# A newer push to the same pull request or candidate branch supersedes the
+# older run; cancel the stale run so it does not hold a hosted runner. The
+# `created` value keeps a candidate branch's creation push from cancelling the
+# candidate run.
 concurrency:
-  group: verify-pr-${{ github.event.pull_request.number }}
+  group: verify-pr-${{ github.event.pull_request.number || github.ref }}-${{ github.event.created }}
   cancel-in-progress: true
 
 jobs:
   verify:
     name: verify
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
     uses: ./.github/workflows/verify.yml

@@ -1,0 +1,16 @@
+# MergeSpan merge queue for main.
+#
+# `queue` enters a pull request; `urgent` moves it to the front and interrupts
+# the running candidate. Each candidate (latest main plus the pull request) is
+# verified by the two jobs below, which verify-pr.yml runs on the candidate's
+# `mergespan/queue/<n>` branch. The names are the exact check-run names.
+# The timeout keeps Mergify's former 90-minute checks timeout.
+base = "main"
+queue_label = "queue"
+urgent_label = "urgent"
+required_checks = [
+  "verify / fast (internal Go + locked Bun TUI)",
+  "verify / integration (offline full-Core fault/security suite)",
+]
+timeout_minutes = 90
+same_repo_only = true
