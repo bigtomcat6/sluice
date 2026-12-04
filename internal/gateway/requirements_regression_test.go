@@ -135,6 +135,9 @@ func TestFreezeRequestBudgetRejectsMalformedExplicitValues(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := capacityRequest(t, tc.body)
+			if req.RequestSnapshot() == nil {
+				t.Fatal("validator did not attach a matching Chat snapshot")
+			}
 			_, err := FreezeRequestBudget(req, 1000)
 			e := capacityError(t, err, tc.code)
 			if e.Code == CodeInvalidRequest && e.reason != reasonOutputLimit {
@@ -150,6 +153,41 @@ func TestFreezeRequestBudgetRejectsMalformedExplicitValues(t *testing.T) {
 	missing := capacityRequest(t, `{"model":"route","messages":[{"role":"user","content":"x"}]}`)
 	if _, err := FreezeRequestBudget(missing, 0); err == nil {
 		t.Fatal("absent client budget with no published output admitted")
+	}
+}
+
+// FreezeRequestBudget reads the two Chat token members from the validator's
+// immutable snapshot only while it still describes the exact request body. A
+// rewritten body falls back to its own bytes, and client precedence is
+// unchanged.
+func TestFreezeRequestBudgetUsesMatchingChatSnapshotOnly(t *testing.T) {
+	body := `{"model":"route","max_tokens":100,"messages":[{"role":"user","content":"x"}]}`
+	req := capacityRequest(t, body)
+	if req.RequestSnapshot() == nil {
+		t.Fatal("validator did not attach a matching Chat snapshot")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 100 {
+		t.Fatalf("snapshot client budget=%+v err=%v", budget, err)
+	}
+
+	// A same-length field rewrite must not borrow the original snapshot's
+	// values; the exact bytes are decoded again.
+	rewritten := strings.Replace(body, `"max_tokens":100`, `"max_tokens":200`, 1)
+	req.Body = json.RawMessage(rewritten)
+	if req.RequestSnapshot() != nil {
+		t.Fatal("snapshot accepted a rewritten body")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 200 {
+		t.Fatalf("rewritten body budget=%+v err=%v", budget, err)
+	}
+
+	// An absent client token keeps the published output precedence.
+	req = capacityRequest(t, `{"model":"route","messages":[{"role":"user","content":"x"}]}`)
+	if req.RequestSnapshot() == nil {
+		t.Fatal("validator did not attach a matching Chat snapshot")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 1000 {
+		t.Fatalf("snapshot absent token budget=%+v err=%v", budget, err)
 	}
 }
 

@@ -90,6 +90,44 @@ func TestRequestSnapshotChatFacts(t *testing.T) {
 	}
 }
 
+// ChatOutputLimits copies only the two budget members: absent stays nil, a
+// present JSON null stays null, and a caller cannot alias the snapshot.
+func TestRequestSnapshotChatOutputLimits(t *testing.T) {
+	body := []byte(`{"model":"m","max_tokens":100,"max_completion_tokens":null,"messages":[{"role":"user","content":"hi"}]}`)
+	snapshot, err := NewRequestSnapshot(OpenAIChat, body, maxRequestBytes)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	maxTokens, maxCompletion := snapshot.ChatOutputLimits()
+	if string(maxTokens) != `100` || string(maxCompletion) != `null` {
+		t.Fatalf("tokens: %q / %q", maxTokens, maxCompletion)
+	}
+	maxTokens[0] = '9'
+	if got, _ := snapshot.ChatOutputLimits(); string(got) != `100` {
+		t.Fatalf("ChatOutputLimits aliases the snapshot: %q", got)
+	}
+
+	plain, err := NewRequestSnapshot(OpenAIChat, []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), maxRequestBytes)
+	if err != nil {
+		t.Fatalf("plain snapshot: %v", err)
+	}
+	if a, b := plain.ChatOutputLimits(); a != nil || b != nil {
+		t.Fatalf("absent members: %q / %q", a, b)
+	}
+
+	other, err := NewRequestSnapshot(OpenAIResponses, []byte(`{"model":"m","input":"x","max_tokens":5}`), maxRequestBytes)
+	if err != nil {
+		t.Fatalf("responses snapshot: %v", err)
+	}
+	if a, b := other.ChatOutputLimits(); a != nil || b != nil {
+		t.Fatalf("non-Chat snapshot returned Chat members: %q / %q", a, b)
+	}
+	var nilSnapshot *RequestSnapshot
+	if a, b := nilSnapshot.ChatOutputLimits(); a != nil || b != nil {
+		t.Fatalf("nil snapshot returned members: %q / %q", a, b)
+	}
+}
+
 func TestRequestSnapshotNeedsToolsError(t *testing.T) {
 	// Malformed legacy functions mirror the tool-history error path.
 	bad := []byte(`{"model":"m","messages":[{"role":"user","content":"x"}],"functions":{"bad":1}}`)

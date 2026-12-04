@@ -1502,6 +1502,15 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		var prepareErr error
 		var prepared upstream.PreparedRequest
 		var restorer *privacy.Restorer
+		// nativeValidated proves, for this attempt only, that the built-in
+		// instance preparation already validated the exact final body for this
+		// protocol, stream mode and root hard cap, and nothing has rewritten it
+		// since. Injected preparers, resumed retries and every other path leave
+		// it false and keep the full final check.
+		var nativeValidated bool
+		var nativeValidatedProtocol protocol.ID
+		var nativeValidatedStream bool
+		var nativeValidatedLimit int64
 		if retryingShort429 {
 			// The one resumed send. It takes a fresh health reservation and
 			// capacity slot exactly like an ordinary candidate; only the
@@ -1787,6 +1796,16 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					prepared, restorer, elapsed, e = d.prepareInstanceCandidate(root, sel, route, body, stream, key)
 					privacyPreparation += elapsed
 					prepareErr = e
+					// Only the built-in preparer can prove its own validated body
+					// here. An injected preparer keeps the final independent check.
+					if e == nil && d.prepare == nil {
+						if id, ok := configured.ProtocolForAPI(route.API); ok && id == protocol.OpenAIChat {
+							nativeValidated = true
+							nativeValidatedProtocol = id
+							nativeValidatedStream = stream
+							nativeValidatedLimit = requestbudget.LimitsFrom(root).HardCapLimit()
+						}
+					}
 					if e == nil && stickyCacheOnly && !cacheLive() {
 						return errStickyEnded
 					}
@@ -2093,7 +2112,16 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		// before dispatch, without re-deriving it from the body or target.
 		limits := requestbudget.LimitsFrom(root)
 		limit := limits.HardCapLimit()
-		validationErr := upstream.ValidateNativeBodyWithin(upstreamProtocol, prepared.Body, lease.Stream, limit)
+		// The built-in instance Chat preparation already validated these exact
+		// bytes at the same frozen protocol, stream mode and root hard cap, and
+		// no rewrite ran between preparation and here. Every other path takes
+		// the full check; the expected-stream comparison below stays outside.
+		nativeChecked := nativeValidated && nativeValidatedProtocol == upstreamProtocol &&
+			nativeValidatedStream == lease.Stream && nativeValidatedLimit == limit
+		var validationErr error
+		if !nativeChecked {
+			validationErr = upstream.ValidateNativeBodyWithin(upstreamProtocol, prepared.Body, lease.Stream, limit)
+		}
 		sentBody := prepared.Body
 		if validationErr == nil && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
 			// Privacy, capability and carry policy all see the native profile,

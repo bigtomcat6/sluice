@@ -235,6 +235,18 @@ func (s *RequestSnapshot) Tools() []json.RawMessage {
 	return cloneRawMessages(s.tools)
 }
 
+// ChatOutputLimits returns owned copies of the two Chat output-limit members
+// the budget freeze reads. It copies only these two values, never the top-level
+// map, and returns nil for either member that is absent (or for another
+// protocol), so a caller can tell absence from a present JSON null. Presence
+// therefore needs no separate flag and no key lookup over the full top level.
+func (s *RequestSnapshot) ChatOutputLimits() (maxTokens, maxCompletionTokens json.RawMessage) {
+	if s == nil || !s.chat {
+		return nil, nil
+	}
+	return slices.Clone(s.top["max_tokens"]), slices.Clone(s.top["max_completion_tokens"])
+}
+
 func cloneRawTop(top map[string]json.RawMessage) map[string]json.RawMessage {
 	copy := make(map[string]json.RawMessage, len(top))
 	for key, raw := range top {

@@ -77,29 +77,43 @@ func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, 
 	if err := AuditInstanceBodyWithinCache(req.audit, id, req.Body, limit); err != nil {
 		return RequestBudget{}, err
 	}
-	budget, _, err := freezeAuditedBudget(id, req.Body, limit, published)
+	var snapshot *protocol.RequestSnapshot
+	if id == protocol.OpenAIChat {
+		snapshot = req.RequestSnapshot()
+	}
+	budget, _, err := freezeAuditedBudget(id, req.Body, limit, published, snapshot)
 	return budget, err
 }
 
 // freezeAuditedBudget requires an instance media audit of these exact bytes at
 // limit. Native codecs also return their decoded request for the same-body fit.
-func freezeAuditedBudget(id protocol.ID, body []byte, limit, published int64) (RequestBudget, *protocol.Request, error) {
+// A snapshot that describes these exact bytes supplies the two Chat
+// output-limit members without decoding the top level again; nil or a
+// non-Chat snapshot keeps the original exact-bytes parse.
+func freezeAuditedBudget(id protocol.ID, body []byte, limit, published int64, snapshot *protocol.RequestSnapshot) (RequestBudget, *protocol.Request, error) {
 	var decoded *protocol.Request
 	if id == protocol.OpenAIChat {
-		top, err := decodeTopLevel(body)
-		if err != nil {
-			return RequestBudget{}, nil, err
+		var maxTokens, maxCompletionTokens json.RawMessage
+		if snapshot != nil {
+			maxTokens, maxCompletionTokens = snapshot.ChatOutputLimits()
+		} else {
+			top, err := decodeTopLevel(body)
+			if err != nil {
+				return RequestBudget{}, nil, err
+			}
+			maxTokens, maxCompletionTokens = top["max_tokens"], top["max_completion_tokens"]
 		}
 		found := false
-		for _, key := range []string{"max_tokens", "max_completion_tokens"} {
-			if raw, ok := top[key]; ok {
-				if found {
-					return RequestBudget{}, nil, errf(CodeConflictingTokens, "output token limits conflict")
-				}
-				found = true
-				if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
-					return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
-				}
+		for _, raw := range []json.RawMessage{maxTokens, maxCompletionTokens} {
+			if raw == nil {
+				continue
+			}
+			if found {
+				return RequestBudget{}, nil, errf(CodeConflictingTokens, "output token limits conflict")
+			}
+			found = true
+			if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
+				return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
 			}
 		}
 	} else {
@@ -562,7 +576,7 @@ func CheckCandidateBodyWithinCache(cache *protocol.RequestAuditCache, body []byt
 			return FitCheck{}, err
 		}
 	}
-	actual, decoded, err := freezeAuditedBudget(id, stripped, budgetLimit, b.Output)
+	actual, decoded, err := freezeAuditedBudget(id, stripped, budgetLimit, b.Output, nil)
 	if err != nil {
 		return FitCheck{}, err
 	}
