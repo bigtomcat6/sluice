@@ -1,20 +1,34 @@
 name: verify
 
-# Reusable verification entries for the Router Core, the read-only TUI and the
-# configuration/verifier scripts. This workflow is callable only: verify-pr.yml
-# is the pull_request entry, and other same-repository callers reuse the same
-# jobs. Every job is offline: no provider DNS, no paid call, no real
-# home/OpenCode auth, no `doctor --live`. The paid live probe is a manual,
-# hard-gated entry (`go run ./scripts/verify --allow-live live`) and is never
-# selected here.
+# Reusable verification entries for the Router Core, the read-only TUI, the
+# configuration/verifier scripts and the shared Rust crates. This workflow is
+# callable only: verify-pr.yml is the pull_request entry, and other
+# same-repository callers reuse the same jobs. Every job is offline: no provider
+# DNS, no paid call, no real home/OpenCode auth, no `doctor --live`. The paid
+# live probe is a manual, hard-gated entry (`go run ./scripts/verify
+# --allow-live live`) and is never selected here.
 #
 # Every job runs on GitHub-hosted ubuntu-24.04. Go and Bun are downloaded from
-# their official release URLs and checked against pinned SHA-256 digests, so the
-# only action remains the repository's commit-pinned actions/checkout.
-# GOTOOLCHAIN=local keeps `go` from downloading a different toolchain. The jobs
-# are read-only (contents:read) and execute untrusted pull-request code only on
-# ephemeral hosted runners. On the public repository, keep workflow approval
-# enabled for all external contributors.
+# their official release URLs and checked against pinned SHA-256 digests. The
+# Rust job uses the hosted Rustup with one pinned toolchain, and the only
+# actions are the repository's commit-pinned actions/checkout and
+# actions/cache. GOTOOLCHAIN=local keeps `go` from downloading a different
+# toolchain. The jobs are read-only (contents:read) and execute untrusted
+# pull-request code only on ephemeral hosted runners. On the public repository,
+# keep workflow approval enabled for all external contributors.
+#
+# The `changes` job classifies the pull request's changed paths, or a MergeSpan
+# queue candidate's event.before..github.sha update. A track is skipped only
+# when every path is positively inside that track's verified roots; mixed,
+# shared, renamed-across-boundary, empty and unknown change sets run both. If
+# the diff cannot be determined, both tracks run.
+#
+# `conformance` is the required summary. It always runs after path detection and
+# the verification jobs. A track skipped by path detection is allowed; a
+# selected job that fails, is cancelled, or has no result fails the summary.
+# During the bootstrap, a temporary alias keeps the previous integration check
+# name and passes only when this summary succeeds, so the old candidate gate
+# cannot merge while Rust or the summary is failing.
 #
 # verify-pr.yml calls these jobs for every pull request event it handles and
 # for every MergeSpan queue candidate; other same-repository callers reuse the
@@ -32,8 +46,188 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  changes:
+    name: detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_go: ${{ steps.detect.outputs.run_go }}
+      run_rust: ${{ steps.detect.outputs.run_rust }}
+    steps:
+      - name: Check out the commit with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect changed paths
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          emit() { # go rust
+            printf 'run_go=%s\nrun_rust=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+          fallback() {
+            printf '::warning::%s; running both verification tracks\n' "$*" >&2
+            emit true true
+            exit 0
+          }
+          [ -n "${GITHUB_OUTPUT:-}" ] \
+            || { printf '::error::GITHUB_OUTPUT is not set\n' >&2; exit 1; }
+
+          event=${EVENT_NAME:-}
+          case "$event" in
+            pull_request)
+              base=${PR_BASE_SHA:-}
+              head=${PR_HEAD_SHA:-}
+              [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]] \
+                || fallback "pull request base/head SHA is unavailable"
+              git cat-file -e "$base^{commit}" 2>/dev/null \
+                || fallback "pull request base commit is not in the fetched history"
+              git cat-file -e "$head^{commit}" 2>/dev/null \
+                || fallback "pull request head commit is not in the fetched history"
+              base_commit=$(git merge-base "$base" "$head") \
+                || fallback "pull request merge base cannot be determined"
+              range="$base_commit..$head"
+              ;;
+            push)
+              before=${EVENT_BEFORE:-}
+              head=${EVENT_SHA:-}
+              case "${EVENT_REF:-}" in
+                refs/heads/mergespan/queue/*) ;;
+                *) fallback "push is not a MergeSpan queue candidate" ;;
+              esac
+              [[ "$head" =~ ^[0-9a-f]{40}$ ]] \
+                || fallback "pushed head SHA is unavailable"
+              case "$before" in
+                '' | 0000000000000000000000000000000000000000)
+                  fallback "queue candidate has no previous base commit"
+                  ;;
+              esac
+              [[ "$before" =~ ^[0-9a-f]{40}$ ]] \
+                || fallback "queue candidate base SHA is unavailable"
+              if ! git cat-file -e "$before^{commit}" 2>/dev/null; then
+                git fetch --no-tags --depth=1 origin "$before" 2>/dev/null \
+                  || fallback "queue candidate base commit is not available"
+              fi
+              git cat-file -e "$before^{commit}" 2>/dev/null \
+                || fallback "queue candidate base commit is not available"
+              range="$before..$head"
+              ;;
+            *)
+              fallback "event '$event' has no defined change set"
+              ;;
+          esac
+
+          changed=$(mktemp "${RUNNER_TEMP:-/tmp}/verify-changed.XXXXXX") \
+            || fallback "cannot create the changed-path file"
+          trap 'rm -f "$changed"' EXIT
+          # --no-renames emits both sides of a rename. A rename across a Go/Rust
+          # boundary therefore cannot hide the old track.
+          if ! git diff --name-only --no-renames -z "$range" > "$changed"; then
+            fallback "the changed-path diff failed"
+          fi
+          if [ ! -s "$changed" ]; then
+            fallback "the changed-path diff is empty"
+          fi
+
+          classification=$(python3 - "$changed" <<'PY'
+          import sys
+
+          with open(sys.argv[1], "rb") as changed:
+              paths = [
+                  path.decode("utf-8", "surrogateescape")
+                  for path in changed.read().split(b"\0")
+                  if path
+              ]
+          if not paths:
+              raise SystemExit("empty changed-path set")
+
+          # Only these roots are verified to be safe to skip the other track.
+          # Everything else, including new top-level paths, shared conformance
+          # data, workflows and configurations, deliberately runs both.
+          go_root_files = {
+              "go.mod",
+              "go.sum",
+              "package.json",
+              "bun.lock",
+              "bunfig.toml",
+              "tsconfig.json",
+          }
+          go_prefixes = ("cmd/", "internal/", "apps/tui/")
+          rust_root_files = {
+              "Cargo.toml",
+              "Cargo.lock",
+              # Exact toolchain files only: a path such as rust-toolchain-probe.go
+              # is Go source, not a Rust-only root.
+              "rust-toolchain",
+              "rust-toolchain.toml",
+          }
+          rust_prefixes = ("crates/", ".cargo/")
+
+          def is_go_only(path):
+              if path in go_root_files:
+                  return True
+              if path.startswith(go_prefixes):
+                  return True
+              if path.startswith("apps/gui/"):
+                  return not path.startswith("apps/gui/src-tauri/")
+              if path.endswith(".go"):
+                  # Go source is Go-only wherever it is not inside an explicit
+                  # Rust root or the GUI Rust crate. A `.go` file under
+                  # `crates/` stays mixed so a stray Go file cannot skip Rust.
+                  return not (
+                      path.startswith(rust_prefixes)
+                      or path.startswith("apps/gui/src-tauri/")
+                  )
+              return False
+
+          def is_rust_only(path):
+              if path in rust_root_files:
+                  return True
+              if path.startswith(rust_prefixes):
+                  # Go source under a Rust-rooted tree is compiled by Go; the
+                  # Rust-only classification would skip that toolchain.
+                  return not path.endswith(".go")
+              return False
+
+          all_go = all(is_go_only(path) for path in paths)
+          all_rust = all(is_rust_only(path) for path in paths)
+          if all_go and all_rust:
+              run_go = run_rust = "true"
+          elif all_go:
+              run_go, run_rust = "true", "false"
+          elif all_rust:
+              run_go, run_rust = "false", "true"
+          else:
+              run_go = run_rust = "true"
+          print(
+              "changed paths: %d; run_go=%s run_rust=%s"
+              % (len(paths), run_go, run_rust),
+              file=sys.stderr,
+          )
+          print(run_go, run_rust)
+          PY
+          ) || fallback "the changed-path classifier failed"
+          read -r run_go run_rust <<< "$classification"
+          case "$run_go:$run_rust" in
+            true:false | false:true | true:true) ;;
+            *) fallback "the changed-path classifier returned '$run_go:$run_rust'" ;;
+          esac
+          emit "$run_go" "$run_rust"
+
   fast:
     name: fast (internal Go + locked Bun TUI)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -115,7 +309,9 @@ jobs:
           bun run check
 
   integration:
-    name: integration (offline full-Core fault/security suite)
+    name: integration suite (offline full-Core fault/security)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -130,3 +326,136 @@ jobs:
         run: *install-go
       - name: Integration entry
         run: go run ./scripts/verify integration
+
+  rust:
+    name: "rust (shared workspace: fmt, clippy, test)"
+    needs: changes
+    if: needs.changes.outputs.run_rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: "1.94.0"
+      CARGO_TARGET_DIR: target-ci
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Require the root Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -f Cargo.toml ] \
+            || { printf '::error::root Cargo.toml is missing\n' >&2; exit 1; }
+          [ -f Cargo.lock ] \
+            || { printf '::error::root Cargo.lock is missing\n' >&2; exit 1; }
+      # The key contains the shared root Cargo.lock, the root and crate
+      # manifests, and the pinned toolchain, and there are no restore-keys: a
+      # shared dependency or manifest change cannot reuse an older
+      # dependency/build cache. Source-only changes reuse the cache and Cargo
+      # re-fingerprints the changed crates. The GUI's separate lockfile is not
+      # part of this workspace and does not invalidate this cache.
+      - name: Cache Rust dependencies and build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target-ci
+          key: rust-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup component add --toolchain "$RUSTUP_TOOLCHAIN" rustfmt clippy
+          rustc --version
+          cargo --version
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+
+  conformance:
+    name: conformance
+    needs: [changes, fast, integration, rust]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the selected verification tracks to succeed
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FAST_RESULT: ${{ needs.fast.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          RUN_GO: ${{ needs.changes.outputs.run_go }}
+          RUN_RUST: ${{ needs.changes.outputs.run_rust }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          check_result() { # name result selected
+            local name=$1 result=${2:-} selected=$3
+            case "$result" in
+              failure | cancelled | '')
+                fail "$name ended with '$result'; the conformance summary fails closed"
+                ;;
+              skipped)
+                [ "$selected" = false ] \
+                  || fail "$name was skipped although path detection selected it"
+                ;;
+              success) ;;
+              *)
+                fail "$name has unexpected result '$result'"
+                ;;
+            esac
+          }
+
+          [ "${CHANGES_RESULT:-}" = success ] \
+            || fail "path detection ended with '${CHANGES_RESULT:-missing}'"
+          case "${RUN_GO:-}" in
+            true | false) ;;
+            *) fail "path detection did not publish run_go: '${RUN_GO:-missing}'" ;;
+          esac
+          case "${RUN_RUST:-}" in
+            true | false) ;;
+            *) fail "path detection did not publish run_rust: '${RUN_RUST:-missing}'" ;;
+          esac
+          [ "$RUN_GO" = true ] || [ "$RUN_RUST" = true ] \
+            || fail "path detection selected no verification track"
+
+          check_result fast "$FAST_RESULT" "$RUN_GO"
+          check_result integration "$INTEGRATION_RESULT" "$RUN_GO"
+          check_result rust "$RUST_RESULT" "$RUN_RUST"
+          printf 'conformance summary: run_go=%s run_rust=%s\n' "$RUN_GO" "$RUN_RUST"
+
+  # TEMPORARY M1 bootstrap: the base branch's MergeSpan configuration still
+  # requires the old integration display name. This alias makes that check pass
+  # only when the new conformance summary succeeds. Remove this job and restore
+  # the integration job's old display name once this gate is on main. The only
+  # caller of verify.yml is verify-pr.yml, so this bridge runs only for normal
+  # pull-request and MergeSpan candidate verification.
+  legacy_integration:
+    name: integration (offline full-Core fault/security suite)
+    needs: conformance
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require conformance success
+        shell: bash
+        env:
+          CONFORMANCE_RESULT: ${{ needs.conformance.result }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFORMANCE_RESULT:-}" != success ]; then
+            printf '::error::legacy integration gate requires conformance success, got %s\n' \
+              "${CONFORMANCE_RESULT:-missing}" >&2
+            exit 1
+          fi
+          printf 'legacy integration gate passed via conformance summary\n'

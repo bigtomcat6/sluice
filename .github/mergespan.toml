@@ -2,15 +2,28 @@
 #
 # `queue` enters a pull request; `urgent` moves it to the front and interrupts
 # the running candidate. Each candidate (latest main plus the pull request) is
-# verified by the two jobs below, which verify-pr.yml runs on the candidate's
-# `mergespan/queue/<n>` branch. The names are the exact check-run names.
-# Candidate validation may take up to 90 minutes.
+# verified by `.github/workflows/verify-pr.yml` on the candidate's
+# `mergespan/queue/<n>` branch.
+#
+# The only required check is the `verify / conformance` summary in verify.yml.
+# It always runs after changed-path detection and after the verification jobs;
+# skipped tracks are allowed, but a failed, cancelled, or missing selected job
+# fails the summary. `verify-pr.yml` calls the same verify.yml jobs that run on
+# the pull request, so the check name on the candidate is identical.
+#
+# The bootstrap pull request that lands this summary is still evaluated against
+# the previous required-check list, so the old names stay available:
+#   - verify / fast (internal Go + locked Bun TUI), unchanged.
+#   - verify / integration (offline full-Core fault/security suite), a temporary
+#     alias that passes only when the conformance summary succeeds. The actual
+#     integration job now has a distinct display name.
+# After this gate lands, `verify / conformance` replaces them as the required
+# gate; the integration alias and old name can then be removed.
 base = "main"
 queue_label = "queue"
 urgent_label = "urgent"
 required_checks = [
-  "verify / fast (internal Go + locked Bun TUI)",
-  "verify / integration (offline full-Core fault/security suite)",
+  "verify / conformance",
 ]
 timeout_minutes = 90
 same_repo_only = true
