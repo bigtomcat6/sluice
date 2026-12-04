@@ -35,32 +35,28 @@ func (c *RequestEvaluationCache) requestAnalysis(req ValidatedRequest) *candidat
 	analysis := &candidateRequestAnalysis{}
 	c.request = analysis
 	limits := req.bodyLimits()
-	// ValidateRequest already checked duplicate keys; this analysis still owns
-	// the structural proof for the bytes it decodes. ValidUnicode is the one
-	// check that the gateway's original validation left to the protocol layer.
-	if !jsonstrict.ValidUnicode(req.Body) {
+	snapshot := req.RequestSnapshot()
+	// The snapshot, when present, is the validator's one parse of exactly these
+	// bytes, including the strict encoding proof. A request without one (only a
+	// direct internal caller) keeps the original explicit Unicode gate plus the
+	// validated media inspection.
+	if snapshot == nil && !jsonstrict.ValidUnicode(req.Body) {
 		return analysis
 	}
 	source := c.analysis(req)
 	if source == nil {
 		return analysis
 	}
-	media, err := protocol.InspectRequestMediaValidatedWithin(protocol.OpenAIChat, req.Body, limits.HardCapLimit())
-	if err != nil {
+	media, ok := requestMediaFacts(snapshot, req)
+	if !ok {
 		return analysis
 	}
-	needsTools, err := protocol.ChatBodyNeedsTools(req.Body)
-	if err != nil {
+	needsTools, ok := requestToolsFacts(snapshot, req)
+	if !ok {
 		return analysis
 	}
-	// StripSourceThinking is the exact body estimateInputWithin decodes:
-	// governed thinking controls are removed before the codec sees the body.
-	stripped, err := source.StripThinkingWithin(protocol.OpenAIChat)
-	if err != nil {
-		return analysis
-	}
-	decoded, _, err := protocol.DecodeRequestValidatedWithin(protocol.OpenAIChat, stripped, protocol.RequestOptions{}, limits.HardCapLimit())
-	if err != nil {
+	decoded, ok := estimateSourceRequest(snapshot, source, limits.HardCapLimit())
+	if !ok {
 		return analysis
 	}
 	analysis.source = source
@@ -71,10 +67,53 @@ func (c *RequestEvaluationCache) requestAnalysis(req ValidatedRequest) *candidat
 	return analysis
 }
 
-// chatAdmissionOverlaySafe reports that no configured overlay member can change
-// the request-level facts or introduce a top-level field the Chat codec would
-// treat as unsupported during the fit estimate. Overlays are compiled and
-// validated at publication, so this is a static property of the route.
+// estimateSourceRequest decodes the source once for the admission estimate.
+// With a matching snapshot it strips thinking on the already-parsed top and
+// decodes that top directly, avoiding a re-marshal and a second source parse.
+func estimateSourceRequest(snapshot *protocol.RequestSnapshot, source *upstream.CandidateSourceBody, limit int64) (*protocol.Request, bool) {
+	if snapshot != nil && snapshot.Chat() {
+		strippedTop, err := upstream.StripThinkingTop(protocol.OpenAIChat, snapshot.Top())
+		if err != nil {
+			return nil, false
+		}
+		decoded, err := snapshot.DecodeChatEstimate(strippedTop)
+		return decoded, err == nil
+	}
+	// StripSourceThinking is the exact body estimateInputWithin decodes:
+	// governed thinking controls are removed before the codec sees the body.
+	stripped, err := source.StripThinkingWithin(protocol.OpenAIChat)
+	if err != nil {
+		return nil, false
+	}
+	decoded, _, err := protocol.DecodeRequestValidatedWithin(protocol.OpenAIChat, stripped, protocol.RequestOptions{}, limit)
+	return decoded, err == nil
+}
+
+// requestMediaFacts returns the request-level media count from the validator's
+// immutable snapshot when it describes these exact bytes; otherwise the
+// original validated-boundary inspection runs. The snapshot replaces the
+// protocol document scan and the per-request media walk, so the source body is
+// never parsed again for admission.
+func requestMediaFacts(snapshot *protocol.RequestSnapshot, req ValidatedRequest) (protocol.MediaSummary, bool) {
+	if snapshot != nil && snapshot.Chat() {
+		media, err := snapshot.Media()
+		return media, err == nil
+	}
+	media, err := protocol.InspectRequestMediaValidatedWithin(protocol.OpenAIChat, req.Body, req.bodyLimits().HardCapLimit())
+	return media, err == nil
+}
+
+// requestToolsFacts returns Chat tool/history presence from the same snapshot,
+// or the original request-level scan when no snapshot covers these bytes.
+func requestToolsFacts(snapshot *protocol.RequestSnapshot, req ValidatedRequest) (bool, bool) {
+	if snapshot != nil && snapshot.Chat() {
+		needs, err := snapshot.NeedsTools()
+		return needs, err == nil
+	}
+	needs, err := protocol.ChatBodyNeedsTools(req.Body)
+	return needs, err == nil
+}
+
 func chatAdmissionOverlaySafe(route configured.Route) bool {
 	for _, overlay := range []map[string]json.RawMessage{route.ProviderBody, route.ModelBody, route.EndpointBody} {
 		for key, value := range overlay {
@@ -391,6 +430,13 @@ func EvaluateCandidateAdmission(cache *RequestEvaluationCache, req ValidatedRequ
 		return CandidateEvaluation{NeedsImages: true}, false, true, ErrCandidateImages
 	}
 	fit := fitFromAnalysis(analysis, route, budget)
+	// Keep the one assembled top for this candidate's deferred materialization.
+	// Every candidate owns its own rewrite; a different candidate key must
+	// rebuild, and the slot is replaced rather than accumulated.
+	cache.deferredKey = makeBodyKey(route, budget)
+	cache.deferredTop = top
+	cache.deferredSend = thinking
+	cache.deferredOK = true
 	return CandidateEvaluation{
 		Fit:         fit,
 		NeedsTools:  analysis.needsTools,
@@ -425,10 +471,25 @@ func MaterializeCandidateAdmissionBody(cache *RequestEvaluationCache, req Valida
 		evaluation, err := evaluateCandidateReuseReserved(cache, req, route, budget)
 		return evaluation.Body, evaluation.Thinking, err
 	}
-	top, thinking, err := chatCandidateTop(analysis, route)
-	if err != nil {
-		evaluation, err := evaluateCandidateReuseReserved(cache, req, route, budget)
-		return evaluation.Body, evaluation.Thinking, err
+	key := makeBodyKey(route, budget)
+	var top map[string]json.RawMessage
+	var thinking upstream.ThinkingSendRequirement
+	var err error
+	if cache.deferredOK && bodyKeyEqual(cache.deferredKey, key) && cache.deferredTop != nil {
+		// The admission fast path already assembled this exact candidate. Its
+		// deferred top is owned here read-only, so the same body is not
+		// reassembled and no other candidate's body is retained. Clear the slot
+		// as soon as it is consumed so admission never keeps a second copy of a
+		// request body beyond this call.
+		top, thinking = cache.deferredTop, cache.deferredSend
+		cache.deferredTop, cache.deferredSend, cache.deferredOK = nil, upstream.ThinkingSendUnset, false
+		cache.deferredKey = candidateBodyKey{}
+	} else {
+		top, thinking, err = chatCandidateTop(analysis, route)
+		if err != nil {
+			evaluation, err := evaluateCandidateReuseReserved(cache, req, route, budget)
+			return evaluation.Body, evaluation.Thinking, err
+		}
 	}
 	if !chatCandidateEstimateSafe(top) {
 		evaluation, err := evaluateCandidateReuseReserved(cache, req, route, budget)

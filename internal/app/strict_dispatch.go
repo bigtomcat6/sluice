@@ -196,7 +196,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", "the frozen upstream protocol is unavailable")
 	}
 	checkMedia := func(body []byte) error {
-		if _, mediaErr := frozenPrivacy.AuthorizeRequestMediaWithin(upstreamProtocol, body, limits.HardCapLimit()); mediaErr != nil {
+		if _, mediaErr := frozenPrivacy.AuthorizeRequestMediaWithinCache(request.AuditCache(), upstreamProtocol, body, limits.HardCapLimit()); mediaErr != nil {
 			code := privacy.CodeConfigurationUnavailable
 			var privacyErr *privacy.Error
 			if errors.As(mediaErr, &privacyErr) && privacyErr != nil {
@@ -255,7 +255,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 			return err
 		}
 	}
-	if err := gateway.CheckRouteBodyCapabilitiesWithin(frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
+	if err := gateway.CheckRouteBodyCapabilitiesWithinCache(request.AuditCache(), frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
 		status, code := classifyBeginError(err)
 		return fail(status, code, beginErrorMessage(err, code))
 	}

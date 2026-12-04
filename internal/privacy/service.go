@@ -591,7 +591,7 @@ func (s *Service) PrepareProtocol(ctx context.Context, p Policy, meta RequestMet
 	}
 	// The final effective body is audited before the provider exemption and
 	// before Engine's Enabled early return. Neither can grant media permission.
-	opaqueMedia, sealedReasoning, err := inspectRequestPrivacy(p, id, body, limits.HardCapLimit())
+	opaqueMedia, sealedReasoning, err := inspectRequestPrivacyCached(protocol.RequestAuditCacheFrom(ctx), p, id, body, limits.HardCapLimit())
 	if err != nil {
 		return fail(err)
 	}

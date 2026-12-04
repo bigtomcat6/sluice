@@ -613,3 +613,38 @@ func TestMediaOpaqueSlots(t *testing.T) {
 		}
 	})
 }
+
+// TestMediaAuditCacheKeepsPolicyAuthorization proves the request-local audit
+// memo shares only the structural media count. The permission itself must still
+// come from each caller's frozen policy, so a cache filled under an allowing
+// policy cannot authorize a denied one (or the reverse) within one request.
+func TestMediaAuditCacheKeepsPolicyAuthorization(t *testing.T) {
+	imageData, _ := mediaTestImage()
+	imageBody := []byte(`{"model":"m","messages":[{"role":"user","content":[
+		{"type":"image_url","image_url":{"url":"` + mediaTestDataURL(imageData) + `"}}
+	]}]}`)
+	textBody := []byte(`{"model":"m","messages":[{"role":"user","content":"plain text"}]}`)
+
+	allow := mustSettingsPolicy(t, Settings{AllowOpaqueMedia: true})
+	deny := mustSettingsPolicy(t, Settings{AllowOpaqueMedia: false})
+	cache := protocol.NewRequestAuditCache()
+
+	media, _, err := inspectRequestPrivacyCached(cache, allow, protocol.OpenAIChat, imageBody, 0)
+	if err != nil || !media {
+		t.Fatalf("allow policy: media=%v err=%v", media, err)
+	}
+	// The same exact bytes now hit the memo, but the deny policy still decides.
+	media, _, err = inspectRequestPrivacyCached(cache, deny, protocol.OpenAIChat, imageBody, 0)
+	if err == nil || privacyErrorCode(t, err) != CodeBlocked || media {
+		t.Fatalf("deny policy reused another policy's permission: media=%v err=%v", media, err)
+	}
+	// A cached text verdict stays no-media and needs no permission.
+	media, _, err = inspectRequestPrivacyCached(cache, deny, protocol.OpenAIChat, textBody, 0)
+	if err != nil || media {
+		t.Fatalf("text body: media=%v err=%v", media, err)
+	}
+	media, _, err = inspectRequestPrivacyCached(cache, allow, protocol.OpenAIChat, textBody, 0)
+	if err != nil || media {
+		t.Fatalf("text body hit: media=%v err=%v", media, err)
+	}
+}

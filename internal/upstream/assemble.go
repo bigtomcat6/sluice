@@ -81,6 +81,13 @@ func ParseCandidateSourceBody(raw json.RawMessage) (*CandidateSourceBody, error)
 	return &CandidateSourceBody{top: top}, nil
 }
 
+// CandidateSourceBodyFromTop wraps an already strictly decoded top-level object.
+// The caller retains ownership; CandidateSourceBody only reads it and copies on
+// assembly.
+func CandidateSourceBodyFromTop(top map[string]json.RawMessage) *CandidateSourceBody {
+	return &CandidateSourceBody{top: top}
+}
+
 func (s *CandidateSourceBody) AssembleChatWithin(route configured.Route, limit int64) (json.RawMessage, ThinkingSendRequirement, error) {
 	return assembleChatTop(route, maps.Clone(s.top), limit, true)
 }

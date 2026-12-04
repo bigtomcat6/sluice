@@ -13,7 +13,12 @@ func (chatCodec) decodeRequest(body []byte, ctx *requestContext) (*Request, erro
 	if err != nil {
 		return nil, err
 	}
+	return chatCodec{}.decodeRequestTop(top, nil, ctx)
+}
+
+func (chatCodec) decodeRequestTop(top object, messages []json.RawMessage, ctx *requestContext) (*Request, error) {
 	l := ctx.losses
+	var err error
 	f := newFields(top)
 	req := &Request{}
 	if raw, ok := f.take("model"); ok {
@@ -53,9 +58,11 @@ func (chatCodec) decodeRequest(body []byte, ctx *requestContext) (*Request, erro
 	if !ok {
 		return nil, invalidf("messages is required")
 	}
-	messages, err := decodeArray(rawMessages, "messages")
-	if err != nil {
-		return nil, err
+	if messages == nil {
+		messages, err = decodeArray(rawMessages, "messages")
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(messages) == 0 {
 		return nil, invalidf("messages must not be empty")

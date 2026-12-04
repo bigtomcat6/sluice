@@ -30,8 +30,8 @@ func checkDocument(raw []byte, limit int64) error {
 	if int64(len(raw)) > limit {
 		return errorf(CodeTooLarge, "body exceeds the size limit")
 	}
-	if !utf8.Valid(raw) || !jsonstrict.ValidUnicode(raw) {
-		return errorf(CodeInvalidJSON, "body is not valid UTF-8")
+	if err := checkUnicode(raw); err != nil {
+		return err
 	}
 	if err := jsonstrict.CheckNoDuplicateKeys(raw); err != nil {
 		if errors.Is(err, jsonstrict.ErrDuplicateKey) {
@@ -40,6 +40,30 @@ func checkDocument(raw []byte, limit int64) error {
 		return errorf(CodeInvalidJSON, "body fails strict JSON validation")
 	}
 	return nil
+}
+
+// checkUnicode is the encoding half of the strict document boundary: bytes
+// must be valid UTF-8 and every escaped UTF-16 unit must pair. A validator that
+// already proved size and duplicate keys still runs it before it may hand the
+// exact bytes to a snapshot, so the snapshot never stands in for an unproven
+// document.
+func checkUnicode(raw []byte) error {
+	if !utf8.Valid(raw) || !jsonstrict.ValidUnicode(raw) {
+		return errorf(CodeInvalidJSON, "body is not valid UTF-8")
+	}
+	return nil
+}
+
+// CheckDocumentWithin applies the complete strict document boundary to bytes a
+// validator has not proven at this bound: size, UTF-8 and paired escapes,
+// duplicate keys at every depth, and the fixed structural budgets. It is the
+// exported form of the scan NewRequestSnapshot performs, for a caller that
+// already decoded the top-level object and must not decode it again.
+func CheckDocumentWithin(body []byte, limit int64) error {
+	if limit <= 0 {
+		limit = maxRequestBytes
+	}
+	return checkDocument(body, limit)
 }
 
 // object is one decoded JSON object whose values stay raw until a codec asks

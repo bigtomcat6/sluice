@@ -400,6 +400,13 @@ func inspectChatMedia(top object) (MediaSummary, error) {
 	if err != nil {
 		return MediaSummary{}, err
 	}
+	return inspectChatMessages(messages)
+}
+
+// inspectChatMessages counts exact Chat media slots over messages decoded once
+// by a request-level snapshot or the media audit. Values stay raw.
+func inspectChatMessages(messages []json.RawMessage) (MediaSummary, error) {
+	var summary MediaSummary
 	for _, rawMessage := range messages {
 		message, err := decodeObject(rawMessage, "message")
 		if err != nil {

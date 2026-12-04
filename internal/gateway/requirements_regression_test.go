@@ -135,6 +135,9 @@ func TestFreezeRequestBudgetRejectsMalformedExplicitValues(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := capacityRequest(t, tc.body)
+			if req.RequestSnapshot() == nil {
+				t.Fatal("validator did not attach a matching Chat snapshot")
+			}
 			_, err := FreezeRequestBudget(req, 1000)
 			e := capacityError(t, err, tc.code)
 			if e.Code == CodeInvalidRequest && e.reason != reasonOutputLimit {
@@ -150,6 +153,41 @@ func TestFreezeRequestBudgetRejectsMalformedExplicitValues(t *testing.T) {
 	missing := capacityRequest(t, `{"model":"route","messages":[{"role":"user","content":"x"}]}`)
 	if _, err := FreezeRequestBudget(missing, 0); err == nil {
 		t.Fatal("absent client budget with no published output admitted")
+	}
+}
+
+// FreezeRequestBudget reads the two Chat token members from the validator's
+// immutable snapshot only while it still describes the exact request body. A
+// rewritten body falls back to its own bytes, and client precedence is
+// unchanged.
+func TestFreezeRequestBudgetUsesMatchingChatSnapshotOnly(t *testing.T) {
+	body := `{"model":"route","max_tokens":100,"messages":[{"role":"user","content":"x"}]}`
+	req := capacityRequest(t, body)
+	if req.RequestSnapshot() == nil {
+		t.Fatal("validator did not attach a matching Chat snapshot")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 100 {
+		t.Fatalf("snapshot client budget=%+v err=%v", budget, err)
+	}
+
+	// A same-length field rewrite must not borrow the original snapshot's
+	// values; the exact bytes are decoded again.
+	rewritten := strings.Replace(body, `"max_tokens":100`, `"max_tokens":200`, 1)
+	req.Body = json.RawMessage(rewritten)
+	if req.RequestSnapshot() != nil {
+		t.Fatal("snapshot accepted a rewritten body")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 200 {
+		t.Fatalf("rewritten body budget=%+v err=%v", budget, err)
+	}
+
+	// An absent client token keeps the published output precedence.
+	req = capacityRequest(t, `{"model":"route","messages":[{"role":"user","content":"x"}]}`)
+	if req.RequestSnapshot() == nil {
+		t.Fatal("validator did not attach a matching Chat snapshot")
+	}
+	if budget, err := FreezeRequestBudget(req, 1000); err != nil || budget.Output != 1000 {
+		t.Fatalf("snapshot absent token budget=%+v err=%v", budget, err)
 	}
 }
 
@@ -394,6 +432,51 @@ func TestCheckCandidateBodyUsesFinalDecodedContent(t *testing.T) {
 	}
 	if _, err := CheckCandidateBody(nil, exact, RequestBudget{Output: 100}); err == nil {
 		t.Fatal("empty final body admitted")
+	}
+}
+
+func TestCheckCandidateBodyNativeEffectiveDecode(t *testing.T) {
+	body := []byte(`{"model":"wire-model","max_output_tokens":100,"input":"abcdefgh","reasoning":{"effort":"medium"}}`)
+	route := capacityRoute("openai-responses", 118, 100)
+	fit, err := CheckCandidateBodyWithin(body, route, RequestBudget{Output: 100}, 1024)
+	if err != nil || !fit.InputKnown || fit.Input != 18 || !fit.Fits() {
+		t.Fatalf("native fit at the exact context boundary: %+v %v", fit, err)
+	}
+}
+
+func TestCheckCandidateBodyMemoKeepsExactBytesAndBound(t *testing.T) {
+	body := []byte(`{"max_tokens":100,"messages":[{"role":"user","content":"masked"}]}`)
+	cache := protocol.NewRequestAuditCache()
+	const limit = 1024
+	if err := AuditInstanceBodyWithinCache(cache, protocol.OpenAIChat, body, limit); err != nil {
+		t.Fatal(err)
+	}
+	route, budget := capacityRoute("openai-compatible", 200, 100), RequestBudget{Output: 100}
+	if fit, err := CheckCandidateBodyWithinCache(cache, bytes.Clone(body), route, budget, limit); err != nil || !fit.Fits() {
+		t.Fatalf("identical body failed fit: %+v %v", fit, err)
+	}
+	_, err := CheckCandidateBodyWithinCache(cache, body, route, budget, int64(len(body)-1))
+	capacityError(t, err, CodeBodyTooLarge)
+	rewritten := bytes.Replace(body, []byte(`masked`), []byte(`\ud800`), 1)
+	_, err = CheckCandidateBodyWithinCache(cache, rewritten, route, budget, limit)
+	capacityError(t, err, CodeInvalidRequest)
+	newOutput := bytes.Replace(body, []byte(`100`), []byte(`101`), 1)
+	_, err = CheckCandidateBodyWithinCache(cache, newOutput, route, budget, limit)
+	if e := capacityError(t, err, CodeInvalidRequest); e.reason != reasonOutputBudgetChanged {
+		t.Fatalf("rewritten output lost its budget-change refusal: %v", err)
+	}
+}
+
+func TestCheckCandidateBodyNativeDefaultEstimateBound(t *testing.T) {
+	// An omitted limit keeps the codec's smaller default for the advisory
+	// estimate, even though the frozen budget check uses the gateway hard cap.
+	body := []byte(`{"model":"wire-model","max_output_tokens":100,"input":"` + strings.Repeat("x", 8<<20) + `"}`)
+	route := capacityRoute("openai-responses", 200, 100)
+	if fit, err := CheckCandidateBody(body, route, RequestBudget{Output: 100}); err != nil || fit.InputKnown || !fit.Fits() {
+		t.Fatalf("unbounded-call advisory estimate: %+v %v", fit, err)
+	}
+	if fit, err := CheckCandidateBodyWithin(body, route, RequestBudget{Output: 100}, int64(len(body))); err != nil || !fit.InputKnown || fit.Mismatch != MismatchContextEstimate {
+		t.Fatalf("explicitly bounded advisory estimate: %+v %v", fit, err)
 	}
 }
 

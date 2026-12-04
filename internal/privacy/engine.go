@@ -258,7 +258,7 @@ func (e *Engine) MaskProtocolJSON(ctx context.Context, p Policy, scope Scope, id
 	// Audit the final body before the Enabled early return or provider
 	// exemption can bypass the media permission. This also runs when detection
 	// is disabled: media still requires the frozen opt-in.
-	opaqueMedia, sealedReasoning, err := inspectRequestPrivacy(p, id, body, limits.HardCapLimit())
+	opaqueMedia, sealedReasoning, err := inspectRequestPrivacyCached(protocol.RequestAuditCacheFrom(ctx), p, id, body, limits.HardCapLimit())
 	if err != nil {
 		return prep, err
 	}

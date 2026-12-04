@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"math"
 	"sluice/internal/config"
@@ -72,28 +73,47 @@ type CandidateEvaluation struct {
 }
 
 func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, error) {
-	id := req.Protocol
-	if id == "" {
-		id = protocol.OpenAIChat
-	}
-	if err := AuditInstanceBodyWithin(id, req.Body, req.bodyLimits().HardCapLimit()); err != nil {
+	id, limit := sourceProtocol(req), req.bodyLimits().HardCapLimit()
+	if err := AuditInstanceBodyWithinCache(req.audit, id, req.Body, limit); err != nil {
 		return RequestBudget{}, err
 	}
+	var snapshot *protocol.RequestSnapshot
 	if id == protocol.OpenAIChat {
-		top, err := decodeTopLevel(req.Body)
-		if err != nil {
-			return RequestBudget{}, err
+		snapshot = req.RequestSnapshot()
+	}
+	budget, _, err := freezeAuditedBudget(id, req.Body, limit, published, snapshot)
+	return budget, err
+}
+
+// freezeAuditedBudget requires an instance media audit of these exact bytes at
+// limit. Native codecs also return their decoded request for the same-body fit.
+// A snapshot that describes these exact bytes supplies the two Chat
+// output-limit members without decoding the top level again; nil or a
+// non-Chat snapshot keeps the original exact-bytes parse.
+func freezeAuditedBudget(id protocol.ID, body []byte, limit, published int64, snapshot *protocol.RequestSnapshot) (RequestBudget, *protocol.Request, error) {
+	var decoded *protocol.Request
+	if id == protocol.OpenAIChat {
+		var maxTokens, maxCompletionTokens json.RawMessage
+		if snapshot != nil {
+			maxTokens, maxCompletionTokens = snapshot.ChatOutputLimits()
+		} else {
+			top, err := decodeTopLevel(body)
+			if err != nil {
+				return RequestBudget{}, nil, err
+			}
+			maxTokens, maxCompletionTokens = top["max_tokens"], top["max_completion_tokens"]
 		}
 		found := false
-		for _, key := range []string{"max_tokens", "max_completion_tokens"} {
-			if raw, ok := top[key]; ok {
-				if found {
-					return RequestBudget{}, errf(CodeConflictingTokens, "output token limits conflict")
-				}
-				found = true
-				if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
-					return RequestBudget{}, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
-				}
+		for _, raw := range []json.RawMessage{maxTokens, maxCompletionTokens} {
+			if raw == nil {
+				continue
+			}
+			if found {
+				return RequestBudget{}, nil, errf(CodeConflictingTokens, "output token limits conflict")
+			}
+			found = true
+			if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
+				return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
 			}
 		}
 	} else {
@@ -101,18 +121,19 @@ func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, 
 		// and replaced by the selected conversion, so an exact source spelling
 		// the codec does not yet know (Messages output_config) must not fail
 		// this preflight.
-		decoded, err := decodeBudgetRequest(id, req.Body, req.bodyLimits().HardCapLimit())
+		var err error
+		decoded, err = decodeBudgetRequest(id, body, limit)
 		if err != nil {
-			return RequestBudget{}, selectedProtocolError(err)
+			return RequestBudget{}, nil, selectedProtocolError(err)
 		}
 		if decoded.MaxTokens != nil {
 			published = *decoded.MaxTokens
 		}
 	}
 	if published < 1 {
-		return RequestBudget{}, errf(CodeInvalidRequest, "the route publishes no output limit")
+		return RequestBudget{}, nil, errf(CodeInvalidRequest, "the route publishes no output limit")
 	}
-	return RequestBudget{published}, nil
+	return RequestBudget{published}, decoded, nil
 }
 
 // AuditInstanceBody is applied before conversion and again to the final privacy body.
@@ -130,11 +151,24 @@ func AuditInstanceBody(id protocol.ID, body []byte) error {
 // whether an image candidate is eligible is decided per frozen route by
 // EvaluateCandidate.
 func AuditInstanceBodyWithin(id protocol.ID, body []byte, limit int64) error {
-	_, err := auditInstanceMediaWithin(id, body, limit)
+	return AuditInstanceBodyWithinCache(nil, id, body, limit)
+}
+
+// AuditInstanceBodyWithinCache applies the same instance-media audit with an
+// optional request-local memo for identical bytes and bound.
+func AuditInstanceBodyWithinCache(cache *protocol.RequestAuditCache, id protocol.ID, body []byte, limit int64) error {
+	_, err := auditInstanceMediaWithinCache(cache, id, body, limit)
 	return err
 }
 
 func auditInstanceMediaWithin(id protocol.ID, body []byte, limit int64) (protocol.MediaSummary, error) {
+	return auditInstanceMediaWithinCache(nil, id, body, limit)
+}
+
+// auditInstanceMediaWithinCache is auditInstanceMediaWithin with an optional
+// request-local audit memo. It audits only the exact bytes it is given, so a
+// final privacy body is never replaced by a source-body verdict.
+func auditInstanceMediaWithinCache(cache *protocol.RequestAuditCache, id protocol.ID, body []byte, limit int64) (protocol.MediaSummary, error) {
 	if limit <= 0 {
 		limit = config.MaxRequestBodyBytes
 	}
@@ -142,7 +176,7 @@ func auditInstanceMediaWithin(id protocol.ID, body []byte, limit int64) (protoco
 	if !ok || d.Family != protocol.FamilyConversation {
 		return protocol.MediaSummary{}, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
 	}
-	m, err := selectedMedia(id, body, limit)
+	m, err := selectedMediaCached(cache, id, body, limit)
 	if err != nil {
 		return protocol.MediaSummary{}, err
 	}
@@ -186,8 +220,23 @@ func FrozenImageRefusedError() *Error {
 // image. Instance overlays cannot introduce media, so this one bounded
 // inspection is enough to decide whether image capability filtering applies.
 func RequestHasImages(req ValidatedRequest) (bool, error) {
+	return RequestHasImagesCached(req.audit, req)
+}
+
+// RequestHasImagesCached is RequestHasImages with an optional request-local
+// audit memo. The validator's immutable snapshot is preferred when it covers
+// these exact bytes, so the request's one media walk is reused instead of
+// parsing the source again; otherwise the same exact-bytes inspection runs.
+func RequestHasImagesCached(cache *protocol.RequestAuditCache, req ValidatedRequest) (bool, error) {
 	id := sourceProtocol(req)
-	media, err := protocol.InspectRequestMediaWithin(id, req.Body, req.bodyLimits().HardCapLimit())
+	if snapshot := req.RequestSnapshot(); snapshot != nil {
+		media, err := snapshot.Media()
+		if err != nil {
+			return false, gatewayMediaError(err)
+		}
+		return media.Images > 0, nil
+	}
+	media, err := cache.InspectMedia(id, req.Body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return false, gatewayMediaError(err)
 	}
@@ -207,6 +256,10 @@ func evaluateCandidate(req ValidatedRequest, route configured.Route, budget Requ
 }
 
 func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
+	return evaluateSelectedCandidateCache(req.audit, req, route, budget, selected, err)
+}
+
+func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, budget RequestBudget, selected SelectedRequest, err error) (CandidateEvaluation, error) {
 	if err == errCandidateTools {
 		return CandidateEvaluation{NeedsTools: true}, nil
 	}
@@ -217,7 +270,7 @@ func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, bud
 	if !ok {
 		return CandidateEvaluation{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
 	}
-	media, err := auditInstanceMediaWithin(id, selected.Body, req.bodyLimits().HardCapLimit())
+	media, err := auditInstanceMediaWithinCache(cache, id, selected.Body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return CandidateEvaluation{}, err
 	}
@@ -230,7 +283,7 @@ func evaluateSelectedCandidate(req ValidatedRequest, route configured.Route, bud
 	if err != nil {
 		return CandidateEvaluation{}, err
 	}
-	fit, err := CheckCandidateBodyWithin(selected.Body, route, budget, req.bodyLimits().HardCapLimit())
+	fit, err := CheckCandidateBodyWithinCache(cache, selected.Body, route, budget, req.bodyLimits().HardCapLimit())
 	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking}, err
 }
 
@@ -303,7 +356,7 @@ func candidateSourceCapabilities(req ValidatedRequest, route configured.Route, p
 	if err != nil {
 		return false, false, err
 	}
-	media, err := protocol.InspectRequestMediaWithin(id, body, req.bodyLimits().HardCapLimit())
+	media, err := req.audit.InspectMedia(id, body, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return false, false, gatewayMediaError(err)
 	}
@@ -326,11 +379,15 @@ func CandidateSourceNeedsTools(req ValidatedRequest, route configured.Route) (bo
 }
 
 func checkCandidateSourceTools(req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
+	return checkCandidateSourceToolsCached(req.audit, req, route, body, err)
+}
+
+func checkCandidateSourceToolsCached(cache *protocol.RequestAuditCache, req ValidatedRequest, route configured.Route, body json.RawMessage, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
 	id := sourceProtocol(req)
-	if err := AuditInstanceBodyWithin(id, body, req.bodyLimits().HardCapLimit()); err != nil {
+	if err := AuditInstanceBodyWithinCache(cache, id, body, req.bodyLimits().HardCapLimit()); err != nil {
 		return false, err
 	}
 	return selectedSourceNeedsTools(req, route, id, body)
@@ -338,14 +395,14 @@ func checkCandidateSourceTools(req ValidatedRequest, route configured.Route, bod
 
 var errCandidateTools = errf(CodeUnsupportedFeature, "the selected instance does not support tools")
 
-func checkSelectedSource(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage, strict bool) error {
+func checkSelectedSource(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage, strict bool, preflight *candidateSourceScratch) error {
 	limit := req.bodyLimits().HardCapLimit()
 	if strict {
-		if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+		if err := AuditInstanceBodyWithinCache(req.audit, id, body, limit); err != nil {
 			return err
 		}
 	} else if route.Capabilities != nil {
-		media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+		media, err := req.audit.InspectMedia(id, body, limit)
 		if err != nil {
 			return gatewayMediaError(err)
 		}
@@ -354,9 +411,15 @@ func checkSelectedSource(req ValidatedRequest, route configured.Route, id protoc
 		}
 	}
 	if route.Capabilities != nil {
-		tools, err := selectedSourceNeedsTools(req, route, id, body)
-		if err != nil {
-			return err
+		var tools bool
+		if preflight != nil && preflight.strippedLen == len(body) && preflight.strippedHash == sha256.Sum256(body) {
+			tools = preflight.needs
+		} else {
+			var err error
+			tools, err = selectedSourceNeedsTools(req, route, id, body)
+			if err != nil {
+				return err
+			}
 		}
 		if tools && !route.Capabilities.Tools {
 			return errCandidateTools
@@ -384,6 +447,13 @@ func selectedSourceNeedsTools(req ValidatedRequest, route configured.Route, id p
 // CheckRouteBodyCapabilitiesWithin gates the final outgoing body, including
 // changes made by conversion, preparation and privacy.
 func CheckRouteBodyCapabilitiesWithin(route configured.Route, body []byte, limit int64) error {
+	return CheckRouteBodyCapabilitiesWithinCache(nil, route, body, limit)
+}
+
+// CheckRouteBodyCapabilitiesWithinCache is CheckRouteBodyCapabilitiesWithin
+// with an optional request-local audit memo. It still audits only the exact
+// final bytes and the route's frozen declarations.
+func CheckRouteBodyCapabilitiesWithinCache(cache *protocol.RequestAuditCache, route configured.Route, body []byte, limit int64) error {
 	if route.Capabilities == nil {
 		return nil // Policy-only routes have no selected instance.
 	}
@@ -401,7 +471,7 @@ func CheckRouteBodyCapabilitiesWithin(route configured.Route, body []byte, limit
 	if d.Family == protocol.FamilyDecision {
 		return nil
 	}
-	media, err := protocol.InspectRequestMediaWithin(id, body, limit)
+	media, err := cache.InspectMedia(id, body, limit)
 	if err != nil {
 		return gatewayMediaError(err)
 	}
@@ -480,6 +550,12 @@ func CheckCandidateBody(body []byte, route configured.Route, b RequestBudget) (F
 // CheckCandidateBodyWithin is CheckCandidateBody with the admitted decoded
 // bound. A zero limit keeps the production hard cap.
 func CheckCandidateBodyWithin(body []byte, route configured.Route, b RequestBudget, limit int64) (FitCheck, error) {
+	return CheckCandidateBodyWithinCache(nil, body, route, b, limit)
+}
+
+// CheckCandidateBodyWithinCache shares exact-body media inspections with
+// admission and dispatch without changing the fit check's gate order.
+func CheckCandidateBodyWithinCache(cache *protocol.RequestAuditCache, body []byte, route configured.Route, b RequestBudget, limit int64) (FitCheck, error) {
 	if err := checkCapacityInputs(route, b); err != nil {
 		return FitCheck{}, err
 	}
@@ -490,19 +566,32 @@ func CheckCandidateBodyWithin(body []byte, route configured.Route, b RequestBudg
 	if !ok {
 		return FitCheck{}, errf(CodeInvalidRequest, "selected protocol is unavailable")
 	}
-	if err := AuditInstanceBodyWithin(id, body, limit); err != nil {
+	budgetLimit := (requestbudget.Limits{HardCap: limit}).HardCapLimit()
+	if err := AuditInstanceBodyWithinCache(cache, id, body, budgetLimit); err != nil {
 		return FitCheck{}, err
 	}
-	limits := requestbudget.Limits{HardCap: limit}.Normalized()
-	body = stripInternalCarryInclude(id, body)
-	actual, err := FreezeRequestBudget(ValidatedRequest{Protocol: id, Body: body, Limits: limits}, b.Output)
+	stripped := stripInternalCarryInclude(id, body)
+	if !bytes.Equal(body, stripped) {
+		if err := AuditInstanceBodyWithinCache(cache, id, stripped, budgetLimit); err != nil {
+			return FitCheck{}, err
+		}
+	}
+	actual, decoded, err := freezeAuditedBudget(id, stripped, budgetLimit, b.Output, nil)
 	if err != nil {
 		return FitCheck{}, err
 	}
 	if actual.Output != b.Output {
 		return FitCheck{}, &Error{Code: CodeInvalidRequest, Detail: "the frozen output budget changed", reason: reasonOutputBudgetChanged}
 	}
-	input, known := estimateInputWithin(id, body, limit)
+	var input int64
+	var known bool
+	if decoded != nil && limit == budgetLimit {
+		input, known = estimateDecodedInput(decoded), true
+	} else {
+		// A zero bound still means the smaller protocol default for the
+		// advisory estimate; it cannot borrow a wider budget decode.
+		input, known = estimateInputWithin(id, stripped, limit)
+	}
 	fit := FitCheck{Input: input, InputKnown: known, Budget: b}
 	if b.Output > route.Limit.Output {
 		fit.Mismatch = MismatchOutputBudget

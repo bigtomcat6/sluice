@@ -76,7 +76,7 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 		// never describe a conversation turn, tool history or session, and the
 		// wire has no streaming variant. new_turn labels decision bookkeeping
 		// only; decision identity stays outside this validator.
-		return newValidatedNative(id, model, false, raw, "new_turn", limits), nil
+		return newValidatedNative(id, model, false, raw, "new_turn", limits, top), nil
 	}
 
 	top, err := decodeTopLevel(raw)
@@ -97,7 +97,7 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 		if err != nil {
 			return ValidatedRequest{}, err
 		}
-		return newValidatedNative(id, rc.EndpointID, rc.Stream, raw, turn, limits), nil
+		return newValidatedNative(id, rc.EndpointID, rc.Stream, raw, turn, limits, top), nil
 	}
 
 	model, err := nativeRouteModel(top)
@@ -125,7 +125,7 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 	if err != nil {
 		return ValidatedRequest{}, err
 	}
-	return newValidatedNative(id, model, stream, raw, turn, limits), nil
+	return newValidatedNative(id, model, stream, raw, turn, limits, top), nil
 }
 
 // nativeSystemOneError maps the native profile's fixed categories onto the
@@ -166,7 +166,12 @@ func validateNativeDocument(raw []byte, limits requestbudget.Limits) error {
 	return nil
 }
 
-func newValidatedNative(id protocol.ID, model string, stream bool, raw []byte, turn string, limits requestbudget.Limits) ValidatedRequest {
+func newValidatedNative(id protocol.ID, model string, stream bool, raw []byte, turn string, limits requestbudget.Limits, top map[string]json.RawMessage) ValidatedRequest {
+	// validateNativeDocument already proved size, UTF-8, escaped Unicode and
+	// duplicate keys for these exact bytes, and top came from that same decode,
+	// so the snapshot constructor cannot refuse them. A nil snapshot would only
+	// disable reuse and keep the complete path.
+	snapshot, _ := protocol.NewValidatedRequestSnapshot(id, raw, limits.HardCapLimit(), top, nil)
 	return ValidatedRequest{
 		Model:    model,
 		Stream:   stream,
@@ -174,6 +179,8 @@ func newValidatedNative(id protocol.ID, model string, stream bool, raw []byte, t
 		TurnKind: turn,
 		Protocol: id,
 		Limits:   limits,
+		snapshot: snapshot,
+		audit:    snapshot.NewAuditCache(),
 	}
 }
 

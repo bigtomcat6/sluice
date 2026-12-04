@@ -272,6 +272,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 		// treating a missing v6 config field as Chat.
 		request.Protocol = rc.Protocol
 	}
+	ctx = protocol.WithRequestAuditCache(ctx, request.AuditCache())
 	facts.turn = request.TurnKind
 	rc.EndpointID = request.Model
 	if _, exists := d.runtime.Load().Graph().Endpoint(rc.EndpointID); !exists {

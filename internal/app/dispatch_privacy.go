@@ -59,6 +59,12 @@ func (w *privacyStatusWriter) FlushError() error {
 }
 
 func (d *Dispatcher) beginPrivacy(ctx context.Context, w http.ResponseWriter, sel *session.RequestSelection) (context.Context, http.ResponseWriter, func(error) error) {
+	// Every audit in this request compares the exact bytes it is handed against
+	// this memo, so a masked or failover-rewritten body is never replaced by an
+	// earlier body's verdict. It is attached even when no privacy service exists.
+	if protocol.RequestAuditCacheFrom(ctx) == nil {
+		ctx = protocol.WithRequestAuditCache(ctx, protocol.NewRequestAuditCache())
+	}
 	if d.privacyService == nil {
 		return ctx, w, func(err error) error { return err }
 	}
