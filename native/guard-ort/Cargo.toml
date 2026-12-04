@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
 publish = false
-description = "CPU-only ONNX Runtime logits helper for the AstrLink Guard token classifier"
+description = "ONNX Runtime logits helper for the AstrLink Guard token classifier"
 
 [[bin]]
 name = "guard-ort"
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31", "coreml"] }
 
 [profile.release]
 debug = false

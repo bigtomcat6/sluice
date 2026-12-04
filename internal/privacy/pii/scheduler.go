@@ -2,6 +2,7 @@ package pii
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -516,6 +517,24 @@ func (q *jobQueue) detachStale(epoch uint64) []*findJob {
 	q.requests = kept
 	q.mu.Unlock()
 	return stale
+}
+
+// detachFP16 removes retired trial jobs before the scheduler can adopt any
+// shared results on their behalf. The backend holds its admission lock.
+func (q *jobQueue) detachFP16() []*findJob {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var retired []*findJob
+	remove := func(job *findJob) bool {
+		if !job.engine.experimentalFP16() {
+			return false
+		}
+		retired = append(retired, job)
+		return true
+	}
+	q.requests = slices.DeleteFunc(q.requests, remove)
+	q.previews = slices.DeleteFunc(q.previews, remove)
+	return retired
 }
 
 // failAll removes every waiting job and reports it as failed with the same

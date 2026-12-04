@@ -103,6 +103,11 @@ func (b *GuardBackend) FindCached(ctx context.Context, texts []string, expected 
 		return result, nil
 	}
 	engine, _ := b.requestEngine(ctx)
+	if engine.experimentalFP16() {
+		// The trial has no persistent result cache and must never read the
+		// signed INT8 namespace as if it were its own.
+		return result, nil
+	}
 	cache := b.engineCache(engine)
 	if cache == nil {
 		// A cache-only lookup never creates the optional cache or starts a

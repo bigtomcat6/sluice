@@ -187,6 +187,52 @@ func TestInferRejectsInvalidWindow(t *testing.T) {
 	}
 }
 
+// The experimental flag is sent only by StartFP16. A helper expecting it must
+// reject the settled Start path, and a helper expecting the settled argument set
+// must reject the extra flag: that is how an older helper fails safely instead
+// of looking like FP16 success.
+func TestStartFP16PassesOnlyTheExperimentalFlag(t *testing.T) {
+	helper, dylib, modelDir := helperFixture(t, "fp16-check")
+	p, err := StartFP16(context.Background(), helper, dylib, modelDir, 2)
+	if err != nil {
+		t.Fatalf("fp16 start rejected: %v", err)
+	}
+	p.Close()
+
+	helper, dylib, modelDir = helperFixture(t, "check")
+	if _, err := StartFP16(context.Background(), helper, dylib, modelDir, 2); err == nil {
+		t.Fatal("fp16 start accepted the settled argument set")
+	}
+	helper, dylib, modelDir = helperFixture(t, "fp16-check")
+	if _, err := Start(context.Background(), helper, dylib, modelDir, 2); err == nil {
+		t.Fatal("settled start accepted the experimental argument set")
+	}
+}
+
+// The CoreML cold budget applies only to StartFP16; the settled INT8 ready
+// bound and every caller deadline remain unchanged.
+func TestStartFP16UsesExperimentalColdBudgetOnly(t *testing.T) {
+	previous := readyTimeout
+	previousFP16 := readyTimeoutFP16
+	readyTimeout = 100 * time.Millisecond
+	readyTimeoutFP16 = 2 * time.Second
+	t.Cleanup(func() {
+		readyTimeout = previous
+		readyTimeoutFP16 = previousFP16
+	})
+	helper, dylib, modelDir := helperFixture(t, "late-hello")
+	p, err := StartFP16(context.Background(), helper, dylib, modelDir, 2)
+	if p != nil {
+		p.Close()
+	}
+	if err != nil {
+		t.Fatalf("fp16 cold budget rejected a late hello: %v", err)
+	}
+	if _, err := Start(context.Background(), helper, dylib, modelDir, 2); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("settled start did not keep its ready bound: %v", err)
+	}
+}
+
 func TestStartRejectsFixedNamesAndThreads(t *testing.T) {
 	helper, dylib, modelDir := helperFixture(t, "ok")
 	otherHelper := filepath.Join(filepath.Dir(helper), "other")
