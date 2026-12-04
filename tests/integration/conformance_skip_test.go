@@ -393,3 +393,5 @@ func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 		})
 	}
 }
+
+// M1 rehearsal: path-aware verification Go lane.
