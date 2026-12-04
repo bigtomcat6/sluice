@@ -143,7 +143,7 @@ func TestServeUpgradeDurabilityWarningIsNotCleanReady(t *testing.T) {
 		if code != ExitUnavailable {
 			t.Fatalf("exit code = %d, want %d", code, ExitUnavailable)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(coreWaitBudget(5 * time.Second)):
 		t.Fatal("core stayed up after an unconfirmed router commit")
 	}
 	if output := stderr.String(); !strings.Contains(output, "committed but its durability is unconfirmed") {

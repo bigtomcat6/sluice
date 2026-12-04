@@ -518,7 +518,7 @@ func TestPrimaryWorkerConfiguredServeStartupFailureJoins(t *testing.T) {
 		// first selection write; the deferred startup unwind must still join it.
 		select {
 		case <-saveEntered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(coreWaitBudget(2 * time.Second)):
 			t.Error("worker never started before producer failure")
 		}
 		return nil, errors.New("synthetic producer failure")
@@ -527,7 +527,7 @@ func TestPrimaryWorkerConfiguredServeStartupFailureJoins(t *testing.T) {
 	go func() { done <- r.run(context.Background()) }()
 	select {
 	case <-saveEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(coreWaitBudget(2 * time.Second)):
 		t.Fatal("worker never reached its in-flight selection write")
 	}
 	select {
@@ -541,19 +541,24 @@ func TestPrimaryWorkerConfiguredServeStartupFailureJoins(t *testing.T) {
 		if code != ExitUnavailable {
 			t.Fatalf("startup failure exit = %d %s", code, stderr.String())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(coreWaitBudget(5 * time.Second)):
 		t.Fatal("startup failure did not join the worker")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if _, err := ownedStore.LoadEndpointSelection(ctx, "chat"); err == nil {
+	closed, closedCancel := context.WithTimeout(context.Background(), coreWaitBudget(time.Second))
+	if _, err := ownedStore.LoadEndpointSelection(closed, "chat"); err == nil {
 		t.Fatal("startup failure left the store open")
 	}
+	closedCancel()
 	st, err := store.Open(filepath.Join(stateDir, platform.DatabaseName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	// Budget the post-open read after store.Open: migration/open itself can
+	// take several seconds under -race on a loaded host, so the read must not
+	// share the 1 s window with it.
+	ctx, cancel := context.WithTimeout(context.Background(), coreWaitBudget(time.Second))
+	defer cancel()
 	row, err := st.LoadEndpointSelection(ctx, "chat")
 	if err != nil || row.ProviderID != "a" {
 		t.Fatalf("joined worker write was lost: %+v, %v", row, err)
