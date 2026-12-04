@@ -9,9 +9,47 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"strings"
+	"testing"
 
 	"sluice/internal/protocol"
 )
+
+func TestProtocolConformanceErrorPairComparesHTTPJSON(t *testing.T) {
+	whole := conformanceErrorOutcome{
+		status: http.StatusBadGateway,
+		header: http.Header{"Content-Type": {"application/json"}},
+		raw:    []byte(`{"error":{"code":"stream_failed","message":"fixed message"},"request_id":"00000000000000000000000000000001"}`),
+	}
+	for _, tc := range []struct {
+		name, wholeBody, framedBody string
+		wantDiff                    bool
+	}{
+		{"different request ID and field order", "", `{"request_id":"00000000000000000000000000000002", "error":{"message":"fixed message", "code":"stream_failed"}}`, false},
+		{"different message", "", `{"error":{"code":"stream_failed","message":"other message"},"request_id":"00000000000000000000000000000002"}`, true},
+		{"extra property", "", `{"error":{"code":"stream_failed","message":"fixed message","id":"extra"},"request_id":"00000000000000000000000000000002"}`, true},
+		{"missing request ID", "", `{"error":{"code":"stream_failed","message":"fixed message"}}`, true},
+		{"different nested request ID", `{"error":{"code":"stream_failed","request_id":"00000000000000000000000000000001"}}`, `{"error":{"code":"stream_failed","request_id":"00000000000000000000000000000002"}}`, false},
+		{"different non-generated ID property", `{"error":{"code":"stream_failed","id":"one"}}`, `{"error":{"code":"stream_failed","id":"two"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			whole := whole
+			if tc.wholeBody != "" {
+				whole.raw = []byte(tc.wholeBody)
+			}
+			framed := whole
+			framed.raw = []byte(tc.framedBody)
+			err := compareConformanceErrorPair(t, protocol.OpenAIChat, whole, framed)
+			if tc.wantDiff {
+				if err == nil || !strings.Contains(err.Error(), "changed the client JSON error") {
+					t.Fatalf("want a JSON body mismatch, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("volatile request IDs and object member order must not cause a mismatch: %v", err)
+			}
+		})
+	}
+}
 
 type protocolReadMode uint8
 

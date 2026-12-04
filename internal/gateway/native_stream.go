@@ -165,6 +165,9 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 				return r.nativeProcessFailure(encoder, err)
 			}
 			if feedErr != nil {
+				if r.streamInterrupted() {
+					return r.readFailure(nil)
+				}
 				if nativeStreamUpstreamFailed(feedErr) {
 					// Never scan a network-read tail: only the decoder's actual
 					// failing frame may supply finite upstream evidence.

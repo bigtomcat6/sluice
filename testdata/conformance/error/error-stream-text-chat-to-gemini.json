@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-stream-text-chat-to-gemini",
+  "description": "An openai-chat upstream failure after text preserves the text and emits a gemini SSE error regardless of read boundaries.",
+  "upstream": "openai-chat",
+  "client": "gemini",
+  "upstream_model": "wire-large",
+  "stream": true,
+  "upstream_status": 200,
+  "client_body": {
+    "contents": [{"role": "user", "parts": [{"text": "user beta Ω"}]}],
+    "generationConfig": {"maxOutputTokens": 128}
+  },
+  "upstream_body": "data: {\"id\":\"chatcmpl-up\",\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed text\"},\"finish_reason\":null}]}\n\ndata: {\"error\":{\"code\":429,\"message\":\"conformance-private-stream\"}}\n\n",
+  "expect": {
+    "status": 200,
+    "text": "streamed text",
+    "wire_status": "INTERNAL",
+    "message_nonempty": true,
+    "forbidden_substrings": ["conformance-private"],
+    "terminal_absent": true,
+    "allow_read_error": true
+  }
+}
