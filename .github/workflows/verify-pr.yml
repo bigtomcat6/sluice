@@ -4,9 +4,10 @@ name: verify-pr
 # candidates.
 #
 # Pull requests: opened, new commits, reopened, and leaving draft all run the
-# two checks in verify.yml from this same commit, and drafts are not filtered
-# out. There is no base-branch or same-repository filter. The checks therefore
-# appear on the pull request itself, where `gh pr checks` can watch them.
+# verification jobs in verify.yml from this same commit, and drafts are not
+# filtered out. There is no base-branch, path or same-repository filter. The
+# checks therefore appear on the pull request itself, where `gh pr checks` can
+# watch them; the required check is the `verify / conformance` summary.
 #
 # GitHub runs a pull_request workflow from the pull request's test merge commit,
 # which combines the base and the head, not merely from the base branch, so the
@@ -21,7 +22,10 @@ name: verify-pr
 # The branch is created first and then updated to the candidate commit; only
 # that update push (`created == false`) runs the checks, and those runs are the
 # ones MergeSpan waits for before it squash-merges. The check names are the same
-# as on the pull request, and `.github/mergespan.toml` lists them.
+# as on the pull request, and `.github/mergespan.toml` requires the summary.
+# For the bootstrap pull request that switches the queue to that summary, the
+# old fast name is unchanged and a temporary old integration name passes only
+# when the summary succeeds.
 
 on:
   pull_request:

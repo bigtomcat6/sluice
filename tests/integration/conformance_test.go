@@ -22,14 +22,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"sluice/internal/protocol"
 )
 
 const (
-	conformanceFormat      = 1
-	conformanceRoot        = "../../testdata/conformance"
-	providerKeyPlaceholder = "{{provider_key}}"
+	conformanceFormat       = 1
+	conformanceRoot         = "../../testdata/conformance"
+	conformanceGoSkipPath   = conformanceRoot + "/unimplemented-go.json"
+	conformanceRustSkipPath = conformanceRoot + "/unimplemented-rust.json"
+	providerKeyPlaceholder  = "{{provider_key}}"
 )
 
 var (
@@ -40,11 +43,16 @@ var (
 )
 
 type conformanceCase struct {
-	kind     string
-	id       string
-	request  *conformanceRequestCase
-	response *conformanceResponseCase
-	error    *conformanceErrorCase
+	kind        string
+	id          string
+	format      int
+	description string
+	path        string
+	raw         []byte
+	skipReason  string
+	request     *conformanceRequestCase
+	response    *conformanceResponseCase
+	error       *conformanceErrorCase
 }
 
 type conformanceRequestCase struct {
@@ -144,10 +152,13 @@ type conformanceErrorExpect struct {
 // documented real-Core loopback harness. It never calls an internal codec to
 // build an expectation.
 func TestProtocolConformanceFixtures(t *testing.T) {
-	cases := loadConformanceCases(t)
+	cases := loadConformanceReplayCases(t)
 	for _, c := range cases {
 		c := c
 		t.Run(c.kind+"/"+c.id, func(t *testing.T) {
+			if c.skipReason != "" {
+				t.Skipf("unimplemented in Go: %s", c.skipReason)
+			}
 			switch c.kind {
 			case "request":
 				runConformanceRequest(t, c.request)
@@ -162,12 +173,21 @@ func TestProtocolConformanceFixtures(t *testing.T) {
 	}
 }
 
-// loadConformanceCases strictly decodes every fixture and rejects unknown keys,
-// wrong versions, duplicate IDs and inert values before the Core can act on it.
-func loadConformanceCases(t testing.TB) []conformanceCase {
+// conformanceTestFatal is the part of testing.TB used by strict fixture
+// validation. Narrowing it lets tests prove an unlisted deferred fixture fails
+// without failing the parent test.
+type conformanceTestFatal interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
+// loadConformanceInventory validates every source fixture's stable header and
+// file layout before any skip is applied. Format versions and protocol IDs are
+// not resolved here: a deferred fixture may name a later version or a protocol
+// this runner does not know yet, as long as its manifest entry is exact.
+func loadConformanceInventory(t testing.TB) []conformanceCase {
 	t.Helper()
-	var all []conformanceCase
-	seen := map[string]bool{}
+	var sources []conformanceFixtureSource
 	for _, kind := range []string{"request", "response", "error"} {
 		dir := filepath.Join(conformanceRoot, kind)
 		entries, err := os.ReadDir(dir)
@@ -183,73 +203,371 @@ func loadConformanceCases(t testing.TB) []conformanceCase {
 			if err != nil {
 				t.Fatalf("read conformance fixture %s: %v", path, err)
 			}
-			header, err := conformanceHeaderOf(raw)
-			if err != nil {
-				t.Fatalf("conformance fixture %s: %v", path, err)
-			}
-			if header.format != conformanceFormat {
-				t.Fatalf("conformance fixture %s: format=%d want %d", path, header.format, conformanceFormat)
-			}
-			if header.kind != kind {
-				t.Fatalf("conformance fixture %s: kind=%q in %s directory", path, header.kind, kind)
-			}
-			var c conformanceCase
-			c.kind, c.id = kind, header.id
-			switch kind {
-			case "request":
-				var request conformanceRequestCase
-				decodeConformance(t, path, raw, &request)
-				validateConformanceRequest(t, path, request)
-				c.request = &request
-			case "response":
-				var response conformanceResponseCase
-				decodeConformance(t, path, raw, &response)
-				validateConformanceResponse(t, path, response)
-				c.response = &response
-			case "error":
-				var errorCase conformanceErrorCase
-				decodeConformance(t, path, raw, &errorCase)
-				validateConformanceError(t, path, errorCase)
-				c.error = &errorCase
-			}
-			if !conformanceIDRE.MatchString(c.id) {
-				t.Fatalf("conformance fixture %s: invalid id %q", path, c.id)
-			}
-			if seen[c.id] {
-				t.Fatalf("conformance fixture %s: duplicate id %q", path, c.id)
-			}
-			seen[c.id] = true
-			all = append(all, c)
+			sources = append(sources, conformanceFixtureSource{path: path, kind: kind, raw: raw})
 		}
 	}
-	if len(all) == 0 {
-		t.Fatal("no conformance fixtures")
+	all, err := inventoryConformanceFixtures(sources)
+	if err != nil {
+		t.Fatalf("conformance inventory: %v", err)
 	}
 	return all
 }
 
+type conformanceFixtureSource struct {
+	path string
+	kind string
+	raw  []byte
+}
+
+// inventoryConformanceFixtures parses only the stable header of each source.
+// Malformed JSON, missing header fields, a positive format, directory layout,
+// canonical IDs, descriptions and duplicate IDs are all checked here, including
+// for fixtures that are later skipped.
+func inventoryConformanceFixtures(sources []conformanceFixtureSource) ([]conformanceCase, error) {
+	var all []conformanceCase
+	seen := map[string]string{}
+	for _, source := range sources {
+		if !conformanceKinds[source.kind] {
+			return nil, fmt.Errorf("conformance fixture %s: unknown directory kind %q", source.path, source.kind)
+		}
+		header, err := conformanceHeaderOf(source.raw)
+		if err != nil {
+			return nil, fmt.Errorf("conformance fixture %s: %v", source.path, err)
+		}
+		if header.format < 1 {
+			return nil, fmt.Errorf("conformance fixture %s: format=%d must be positive", source.path, header.format)
+		}
+		if header.kind != source.kind {
+			return nil, fmt.Errorf("conformance fixture %s: kind=%q in %s directory", source.path, header.kind, source.kind)
+		}
+		if !conformanceIDRE.MatchString(header.id) {
+			return nil, fmt.Errorf("conformance fixture %s: invalid id %q", source.path, header.id)
+		}
+		if strings.TrimSpace(header.description) == "" {
+			return nil, fmt.Errorf("conformance fixture %s: description is required", source.path)
+		}
+		if previous, duplicate := seen[header.id]; duplicate {
+			return nil, fmt.Errorf("conformance fixture %s: duplicate id %q (already in %s)", source.path, header.id, previous)
+		}
+		seen[header.id] = source.path
+		all = append(all, conformanceCase{
+			kind:        source.kind,
+			id:          header.id,
+			format:      header.format,
+			description: header.description,
+			path:        source.path,
+			raw:         source.raw,
+		})
+	}
+	if len(all) == 0 {
+		return nil, fmt.Errorf("no conformance fixtures")
+	}
+	return all, nil
+}
+
+// loadConformanceReplayCases inventories the complete corpus first, validates
+// both skip manifests against that inventory, then strictly decodes only the
+// cases the Go manifest does not defer. Skipped rows retain their exact reason
+// so the replay can report them.
+func loadConformanceReplayCases(t testing.TB) []conformanceCase {
+	t.Helper()
+	inventory := loadConformanceInventory(t)
+	goManifest, err := os.ReadFile(conformanceGoSkipPath)
+	if err != nil {
+		t.Fatalf("read Go conformance skip manifest: %v", err)
+	}
+	rustManifest, err := os.ReadFile(conformanceRustSkipPath)
+	if err != nil {
+		t.Fatalf("read Rust conformance skip manifest: %v", err)
+	}
+	cases, err := prepareConformanceReplay(t, inventory, goManifest, rustManifest)
+	if err != nil {
+		t.Fatalf("conformance replay setup: %v", err)
+	}
+	return cases
+}
+
+// prepareConformanceReplay validates the manifests and strict-decodes every
+// executable case. A listed deferred case is never strict-decoded; an unlisted
+// case with a future version, unknown protocol or unknown field fails normally.
+func prepareConformanceReplay(t conformanceTestFatal, inventory []conformanceCase, goManifest, rustManifest []byte) ([]conformanceCase, error) {
+	cases, err := conformanceSkipPlan(inventory, goManifest, rustManifest)
+	if err != nil {
+		return nil, err
+	}
+	for i := range cases {
+		if cases[i].skipReason != "" {
+			continue
+		}
+		validateConformanceExecutable(t, &cases[i])
+	}
+	return cases, nil
+}
+
+// conformanceSkipPlan validates exact skip IDs against the complete inventory
+// and applies only the Go skip list. Rust entries are checked for fixture
+// integrity but never remove a case from this Go replay.
+func conformanceSkipPlan(all []conformanceCase, goManifest, rustManifest []byte) ([]conformanceCase, error) {
+	known := make(map[string]bool, len(all))
+	for _, c := range all {
+		known[c.id] = true
+	}
+	goReasons, err := parseConformanceSkips("Go", goManifest, known)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := parseConformanceSkips("Rust", rustManifest, known); err != nil {
+		return nil, err
+	}
+	for i := range all {
+		all[i].skipReason = goReasons[all[i].id]
+	}
+	return all, nil
+}
+
+func validateConformanceExecutable(t conformanceTestFatal, c *conformanceCase) {
+	t.Helper()
+	switch c.kind {
+	case "request":
+		var request conformanceRequestCase
+		decodeConformance(t, c.path, c.raw, &request)
+		validateConformanceRequest(t, c.path, request)
+		c.request = &request
+	case "response":
+		var response conformanceResponseCase
+		decodeConformance(t, c.path, c.raw, &response)
+		validateConformanceResponse(t, c.path, response)
+		c.response = &response
+	case "error":
+		var errorCase conformanceErrorCase
+		decodeConformance(t, c.path, c.raw, &errorCase)
+		validateConformanceError(t, c.path, errorCase)
+		c.error = &errorCase
+	default:
+		t.Fatalf("conformance fixture %s: unknown kind %q", c.path, c.kind)
+	}
+}
+
+type conformanceSkipEntry struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
+// parseConformanceSkips strictly decodes one language's skip manifest. JSON
+// null would otherwise decode to an empty slice and look like an empty skip
+// list, so it is rejected explicitly. IDs must be one existing fixture ID;
+// wildcards, globs, paths, duplicates and empty IDs are setup errors.
+func parseConformanceSkips(language string, raw []byte, known map[string]bool) (map[string]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("%s skip manifest is empty", language)
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%s skip manifest must be a JSON array, not null", language)
+	}
+	entries, err := decodeConformanceArray(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s skip manifest: %v", language, err)
+	}
+	reasons := make(map[string]string, len(entries))
+	for i, rawEntry := range entries {
+		values, err := decodeConformanceObject(rawEntry)
+		if err != nil {
+			return nil, fmt.Errorf("%s skip manifest entry %d: %v", language, i, err)
+		}
+		for key := range values {
+			if key != "id" && key != "reason" {
+				return nil, fmt.Errorf("%s skip manifest entry %d: unknown field %q", language, i, key)
+			}
+		}
+		var entry conformanceSkipEntry
+		if raw, ok := values["id"]; ok {
+			if err := json.Unmarshal(raw, &entry.ID); err != nil {
+				return nil, fmt.Errorf("%s skip manifest entry %d: id: %v", language, i, err)
+			}
+		}
+		if raw, ok := values["reason"]; ok {
+			if err := json.Unmarshal(raw, &entry.Reason); err != nil {
+				return nil, fmt.Errorf("%s skip manifest entry %d: reason: %v", language, i, err)
+			}
+		}
+		if entry.ID == "" {
+			return nil, fmt.Errorf("%s skip manifest entry %d: id is required", language, i)
+		}
+		if !conformanceIDRE.MatchString(entry.ID) {
+			return nil, fmt.Errorf("%s skip manifest entry %d: id %q must be one exact fixture id, not a wildcard", language, i, entry.ID)
+		}
+		if !known[entry.ID] {
+			return nil, fmt.Errorf("%s skip manifest entry %d: id %q is not a conformance fixture", language, i, entry.ID)
+		}
+		if strings.TrimSpace(entry.Reason) == "" {
+			return nil, fmt.Errorf("%s skip manifest entry %d (%s): reason is required", language, i, entry.ID)
+		}
+		if _, duplicate := reasons[entry.ID]; duplicate {
+			return nil, fmt.Errorf("%s skip manifest entry %d: duplicate id %q", language, i, entry.ID)
+		}
+		reasons[entry.ID] = entry.Reason
+	}
+	return reasons, nil
+}
+
+func readConformanceSkipManifest(path, language string, known map[string]bool) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s conformance skip manifest %s: %w", language, path, err)
+	}
+	reasons, err := parseConformanceSkips(language, raw, known)
+	if err != nil {
+		return nil, fmt.Errorf("%s conformance skip manifest %s: %w", language, path, err)
+	}
+	return reasons, nil
+}
+
 type conformanceHeader struct {
-	format int
-	kind   string
-	id     string
+	format      int
+	kind        string
+	id          string
+	description string
+}
+
+// decodeConformanceObject reads one JSON object into its top-level raw values.
+// Invalid UTF-8, duplicate keys, a non-object root and trailing data are
+// rejected so ambiguous JSON cannot choose a header or manifest field by key
+// order or case.
+func decodeConformanceObject(raw []byte) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("invalid UTF-8")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("must be a JSON object")
+	}
+	values := map[string]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return nil, fmt.Errorf("object key is not a string")
+		}
+		if _, duplicate := values[key]; duplicate {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		values[key] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("trailing data")
+	}
+	return values, nil
+}
+
+// decodeConformanceArray reads one JSON array of raw elements. The caller then
+// applies the same exact-key rule to each object element.
+func decodeConformanceArray(raw []byte) ([]json.RawMessage, error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("invalid UTF-8")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("must be a JSON array")
+	}
+	var entries []json.RawMessage
+	for decoder.More() {
+		var entry json.RawMessage
+		if err := decoder.Decode(&entry); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("trailing data")
+	}
+	return entries, nil
 }
 
 func conformanceHeaderOf(raw []byte) (conformanceHeader, error) {
-	var header struct {
-		Format *int    `json:"format"`
-		Kind   *string `json:"kind"`
-		ID     *string `json:"id"`
-	}
-	if err := json.Unmarshal(raw, &header); err != nil {
+	values, err := decodeConformanceObject(raw)
+	if err != nil {
 		return conformanceHeader{}, err
 	}
-	if header.Format == nil || header.Kind == nil || header.ID == nil {
-		return conformanceHeader{}, fmt.Errorf("format, kind and id are required")
+	for key := range values {
+		for _, canonical := range []string{"format", "kind", "id", "description"} {
+			if key != canonical && strings.EqualFold(key, canonical) {
+				return conformanceHeader{}, fmt.Errorf("header key %q must be written exactly as %q", key, canonical)
+			}
+		}
 	}
-	return conformanceHeader{format: *header.Format, kind: *header.Kind, id: *header.ID}, nil
+	var format *int
+	if raw, ok := values["format"]; ok {
+		if err := json.Unmarshal(raw, &format); err != nil {
+			return conformanceHeader{}, fmt.Errorf("format: %v", err)
+		}
+	}
+	var kind *string
+	if raw, ok := values["kind"]; ok {
+		if err := json.Unmarshal(raw, &kind); err != nil {
+			return conformanceHeader{}, fmt.Errorf("kind: %v", err)
+		}
+	}
+	var id *string
+	if raw, ok := values["id"]; ok {
+		if err := json.Unmarshal(raw, &id); err != nil {
+			return conformanceHeader{}, fmt.Errorf("id: %v", err)
+		}
+	}
+	var description *string
+	if raw, ok := values["description"]; ok {
+		if err := json.Unmarshal(raw, &description); err != nil {
+			return conformanceHeader{}, fmt.Errorf("description: %v", err)
+		}
+	}
+	var missing []string
+	if format == nil {
+		missing = append(missing, "format")
+	}
+	if kind == nil {
+		missing = append(missing, "kind")
+	}
+	if id == nil {
+		missing = append(missing, "id")
+	}
+	if description == nil {
+		missing = append(missing, "description")
+	}
+	if len(missing) != 0 {
+		return conformanceHeader{}, fmt.Errorf("missing required header field(s): %s", strings.Join(missing, ", "))
+	}
+	return conformanceHeader{
+		format:      *format,
+		kind:        *kind,
+		id:          *id,
+		description: *description,
+	}, nil
 }
 
-func decodeConformance(t testing.TB, path string, raw []byte, target any) {
+func decodeConformance(t conformanceTestFatal, path string, raw []byte, target any) {
 	t.Helper()
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -262,7 +580,7 @@ func decodeConformance(t testing.TB, path string, raw []byte, target any) {
 	}
 }
 
-func validateConformanceProtocol(t testing.TB, path, field string, id protocol.ID) {
+func validateConformanceProtocol(t conformanceTestFatal, path, field string, id protocol.ID) {
 	t.Helper()
 	parsed, err := protocol.Parse(string(id))
 	if err != nil {
@@ -273,7 +591,7 @@ func validateConformanceProtocol(t testing.TB, path, field string, id protocol.I
 	}
 }
 
-func validateConformanceCommon(t testing.TB, path string, format int, kind, id, description string) {
+func validateConformanceCommon(t conformanceTestFatal, path string, format int, kind, id, description string) {
 	t.Helper()
 	if format != conformanceFormat {
 		t.Fatalf("conformance fixture %s: format=%d want %d", path, format, conformanceFormat)
@@ -289,7 +607,7 @@ func validateConformanceCommon(t testing.TB, path string, format int, kind, id, 
 	}
 }
 
-func validateConformanceBody(t testing.TB, path, field string, body json.RawMessage) {
+func validateConformanceBody(t conformanceTestFatal, path, field string, body json.RawMessage) {
 	t.Helper()
 	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(body) {
 		t.Fatalf("conformance fixture %s: %s must be valid JSON", path, field)
@@ -299,7 +617,7 @@ func validateConformanceBody(t testing.TB, path, field string, body json.RawMess
 	}
 }
 
-func validateConformanceRequest(t testing.TB, path string, c conformanceRequestCase) {
+func validateConformanceRequest(t conformanceTestFatal, path string, c conformanceRequestCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
 	validateConformanceProtocol(t, path, "inbound", c.Inbound)
@@ -327,7 +645,7 @@ func validateConformanceRequest(t testing.TB, path string, c conformanceRequestC
 	validateConformanceBody(t, path, "expect.body", c.Expect.Body)
 }
 
-func validateConformanceAbsentHeaders(t testing.TB, path string, present map[string]string, absent []string) {
+func validateConformanceAbsentHeaders(t conformanceTestFatal, path string, present map[string]string, absent []string) {
 	t.Helper()
 	if err := conformanceAbsentHeadersError(present, absent); err != nil {
 		t.Fatalf("conformance fixture %s: %v", path, err)
@@ -358,7 +676,7 @@ func conformanceUnexpectedHeader(header http.Header, name string) bool {
 	return len(header.Values(name)) != 0
 }
 
-func validateConformanceResponse(t testing.TB, path string, c conformanceResponseCase) {
+func validateConformanceResponse(t conformanceTestFatal, path string, c conformanceResponseCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
 	validateConformanceProtocol(t, path, "upstream", c.Upstream)
@@ -394,7 +712,7 @@ func validateConformanceResponse(t testing.TB, path string, c conformanceRespons
 	}
 }
 
-func validateConformanceToolCalls(t testing.TB, path string, calls []conformanceToolCall) {
+func validateConformanceToolCalls(t conformanceTestFatal, path string, calls []conformanceToolCall) {
 	t.Helper()
 	for i, call := range calls {
 		if call.Name == "" {
@@ -406,7 +724,7 @@ func validateConformanceToolCalls(t testing.TB, path string, calls []conformance
 	}
 }
 
-func validateConformanceUsage(t testing.TB, path string, usage *conformanceUsageExpect) {
+func validateConformanceUsage(t conformanceTestFatal, path string, usage *conformanceUsageExpect) {
 	t.Helper()
 	if usage == nil {
 		return
@@ -421,7 +739,7 @@ func validateConformanceUsage(t testing.TB, path string, usage *conformanceUsage
 	}
 }
 
-func validateConformanceError(t testing.TB, path string, c conformanceErrorCase) {
+func validateConformanceError(t conformanceTestFatal, path string, c conformanceErrorCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
 	validateConformanceProtocol(t, path, "upstream", c.Upstream)
@@ -1395,13 +1713,21 @@ func canonicalConformanceJSON(t *testing.T, value any) string {
 
 // TestProtocolConformanceCoverage keeps the first-batch coverage explicit:
 // every conversation protocol appears in both directions, and the suite keeps
-// streaming, tools, cached usage and error cases.
+// streaming, tools, cached usage and error cases. Deferred Go skips are visible
+// but not counted; they cannot hide an executable fixture from coverage.
 func TestProtocolConformanceCoverage(t *testing.T) {
-	cases := loadConformanceCases(t)
+	cases := loadConformanceReplayCases(t)
 	requests, responses, errors := map[protocol.ID]bool{}, map[protocol.ID]bool{}, map[protocol.ID]bool{}
 	streamErrorOrigins, streamErrorClients := map[protocol.ID]bool{}, map[protocol.ID]bool{}
-	var streamRequests, streamResponses, toolRequests, toolResponses, cached, errorCases int
+	var streamRequests, streamResponses, toolRequests, toolResponses, cached, errorCases, deferred int
 	for _, c := range cases {
+		if c.skipReason != "" {
+			deferred++
+			continue
+		}
+		if c.request == nil && c.response == nil && c.error == nil {
+			t.Fatalf("conformance fixture %s was neither validated nor deferred", c.id)
+		}
 		switch c.kind {
 		case "request":
 			requests[c.request.Inbound] = true
@@ -1433,6 +1759,9 @@ func TestProtocolConformanceCoverage(t *testing.T) {
 			}
 			errorCases++
 		}
+	}
+	if deferred > 0 {
+		t.Logf("coverage excludes %d Go-deferred fixture(s)", deferred)
 	}
 	for _, desc := range protocolConversationDescriptors() {
 		id := desc.ID

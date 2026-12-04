@@ -11,8 +11,11 @@ calling internal conversion entry points.
 
 ## Version and layout
 
-Every file starts with `"format": 1`. A loader must reject another version or
-an unknown top-level field. Files live in three directories:
+Every executable fixture starts with `"format": 1`. Before a case is replayed,
+the loader must reject another version or an unknown top-level field. A fixture
+listed exactly in the executing language's skip manifest is only inventoried by
+its stable header until that entry is removed; see "Language skip manifests".
+Files live in three directories:
 
 | Directory | Purpose |
 | --- | --- |
@@ -20,11 +23,78 @@ an unknown top-level field. Files live in three directories:
 | `response/` | Upstream JSON or raw stream -> client response, usage, terminal |
 | `error/` | Upstream rejection, HTTP 200 error envelope, malformed/truncated response -> client error |
 
+Only direct `.json` files in these directories are fixtures; nested directories
+remain ignored as they were before M1. The two skip manifests are the only
+root-level JSON exceptions.
+
 Common fields are `format`, `kind` (matching the directory), `id` (unique,
 lowercase `[a-z0-9._-]`), `description`, and `upstream_model`. `upstream_model`
 is the route's provider wire model, written to the routing document before the
 Core boots; it is not hardcoded by the runner. Synthetic client bodies use the
 public route model `build`.
+
+## Language skip manifests
+
+Fixtures are written before every language can replay them. A language that does
+not implement a fixture yet records that fact in its own manifest:
+
+- `testdata/conformance/unimplemented-go.json`
+- `testdata/conformance/unimplemented-rust.json`
+
+Both files are always present. An empty skip list is exactly `[]`. The exact
+schema is a JSON array of objects with only these two fields:
+
+```json
+[
+  {
+    "id": "response-same-openai-chat-text",
+    "reason": "Rust response replay is not implemented yet"
+  }
+]
+```
+
+- `id` is one complete fixture ID from `request/`, `response/` or `error/`. It
+  must match exactly, including case. Wildcards, glob patterns, paths, prefixes,
+  suffixes, empty IDs and duplicate IDs are rejected.
+- `reason` is a non-blank explanation. A missing, `null` or whitespace-only
+  reason is rejected.
+- Object keys are case-sensitive and may appear at most once. A duplicate key,
+  including a repeated `id` or `reason`, a case alias such as `ID`, invalid
+  UTF-8, trailing data, a JSON `null` root and a missing manifest are rejected.
+
+The complete fixture corpus is inventoried by its stable header (`format`,
+`kind`, `id` and `description`) before either manifest is read. Inventory
+validation still rejects malformed JSON, duplicate or case-mismatched header
+keys, invalid UTF-8, missing or non-positive common header fields, invalid IDs,
+blank descriptions, wrong directory layout and duplicate IDs, including for
+deferred fixtures. A malformed header is fatal even when the fixture is listed
+in a skip manifest. Each manifest is then checked against that complete
+inventory, so a stale entry cannot reference an unknown or removed fixture.
+
+A deferred fixture may carry a later format version, a not-yet-registered
+protocol ID or fields from a later schema; strict decoding and full schema
+validation wait until its skip entry is removed. A fixture that is not listed in
+the executing language's manifest always goes through the current strict
+validation and fails normally if its version, protocol or fields do not match.
+A fixture listed only in the other language's manifest is therefore still
+strict-validated. Only a language's own manifest removes cases from its replay.
+The Go runner validates both files and applies only `unimplemented-go.json`; the
+Rust runner applies only `unimplemented-rust.json`.
+
+### Fixture-first workflow
+
+1. Add the fixture and its independently derived expectation first, and run the
+   language being changed against it.
+2. If that language cannot replay the new case yet, add exactly that fixture ID
+   and a concrete reason to its skip manifest. While deferred, the fixture may
+   use a later schema or a protocol the runner does not register yet, because
+   only its stable header is validated. Keep it in the shared corpus and
+   available to the other language and to coverage checks.
+3. Remove the skip entry in the same change that implements the behavior. Do not
+   delete, weaken or rewrite the fixture to make an implementation pass.
+4. Never use a wildcard or a directory-level skip. A skipped fixture is still
+   part of the corpus; its ID must stay in the inventory and its header must stay
+   valid.
 
 ## Request fixtures
 
@@ -96,9 +166,10 @@ message text:
   If the streaming request fails before commit with a non-200 status, the
   error expectations still apply to the HTTP JSON error envelope.
 
-The corpus remains format 1 with no new top-level fields. Existing fixtures
-keep their meaning; format-1 runners predating the new committed-error cases
-need to support those stream assertions to replay the expanded corpus.
+These additions keep the executable corpus at format 1 and add no top-level
+fields. Existing fixtures keep their meaning; format-1 runners predating the new
+committed-error cases need to support those stream assertions to replay the
+expanded corpus.
 
 ### Streaming read boundaries
 
@@ -125,8 +196,10 @@ relay preserves the cancellation and emits no later in-stream error.
 
 ## Adding a case
 
-1. Add one JSON file under the matching directory with a new unique `id`,
-   `"format": 1`, synthetic input and the independently written expectation.
+1. Add one JSON file under the matching directory with a new unique `id`, a
+   valid header, synthetic input and the independently written expectation. Use
+   `"format": 1` for a case the current runners execute; a deferred future
+   schema is allowed only through the skip-manifest workflow above.
 2. Run `go test ./tests/integration -run 'TestProtocolConformance' -count=1`
    while iterating, then `go run ./scripts/verify integration` before delivery.
    The integration entry and the existing `verify-pr` workflow already include

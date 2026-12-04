@@ -20,14 +20,15 @@
   merge, installation, or release.
 - Merging to `main` uses the MergeSpan merge queue (GitHub App `mergespan`).
   Every push to a pull request, whatever its base (`opened`, `synchronize`,
-  `reopened`, `ready_for_review`, drafts included), runs the two verification
-  jobs from `.github/workflows/verify-pr.yml` on the pull request's test merge
-  commit; run `gh pr checks <N>` and wait for both to pass. Never run
+  `reopened`, `ready_for_review`, drafts included), runs the verification
+  workflow from `.github/workflows/verify-pr.yml` on the pull request's test
+  merge commit; run `gh pr checks <N>` and wait for the required
+  `verify / conformance` summary to pass. Never run
   `gh pr merge` or `gh pr merge --auto`. Only label a ready pull request: when
   the head is final and green, add the `queue` label
   (`gh pr edit <N> --add-label queue`); `urgent` moves it to the front. Do not
   sync merely because the branch is behind: MergeSpan builds latest `main` plus
-  the pull request on a `mergespan/queue/<N>` branch, runs the same two checks
+  the pull request on a `mergespan/queue/<N>` branch, runs the same checks
   there, and squash-merges the pull request when they pass. It never pushes to
   the pull request branch. A push to a queued pull request takes it out of the
   queue; add the label back only when the new head is green and final. Watch
@@ -39,6 +40,26 @@
   flaky check is a bug to fix. For a conflict, merge current `main` only to
   resolve it, push, and re-add the label. `@mergespan help` lists the comment
   commands. Agents that have the `mergespan-pr` skill follow it.
+- CI gate: `.github/mergespan.toml` requires only `verify / conformance`, the
+  summary job in `.github/workflows/verify.yml`. It runs after changed-path
+  detection and always runs; skipped tracks are allowed, but a selected job's
+  failure, cancellation, or missing result fails the summary closed. The
+  bootstrap pull request is still evaluated against the previous required-check
+  list: `verify / fast (...)` is unchanged, and a temporary
+  `verify / integration (...)` alias passes only when `verify / conformance`
+  succeeds. The actual integration job has a distinct display name. Remove the
+  alias and restore the old integration name after the new gate is on `main`.
+- Changed-path selection: pull requests diff `merge-base(base.sha, head.sha)..head.sha`;
+  MergeSpan queue candidates diff `event.before..github.sha`, treating
+  `event.before` as the queue-branch base. Both sides of a rename are compared,
+  so a rename across Go/Rust boundaries runs both tracks. Any `.go` file outside
+  the explicit Rust roots (`crates/`, `.cargo/`, `apps/gui/src-tauri/`) is
+  Go-only, including root and `tests/` Go files; root
+  `Cargo.toml`/`Cargo.lock`/`rust-toolchain`/
+  `rust-toolchain.toml` and non-Go `crates/` changes run Rust and skip heavy
+  Go, while Go source under `crates/` runs both; mixed, shared conformance/
+  config/workflow changes, empty diffs, unknown/new paths, and undeterminable
+  diffs run both.
 - Workflow exception: every job in this repository runs on GitHub-hosted
   runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
   `build-macos` producer in `.github/workflows/release-macos.yml`, which uses
@@ -225,6 +246,7 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
 | Frontend production build | `apps/gui` | `bun run build` |
 | Native Rust behavior | `apps/gui/src-tauri` | `cargo test` |
 | Rust lint / formatting | `apps/gui/src-tauri` | `cargo clippy -- -D warnings` and `cargo fmt --check` |
+| Shared Rust workspace (fmt, clippy, test) | repository root | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --all-targets --locked` |
 
 - Read `scripts/verify/main.go` for entry coverage. `fast` is not the GUI suite;
   `platform` is not complete native package acceptance. Run additional script or
