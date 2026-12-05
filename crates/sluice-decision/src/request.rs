@@ -3,6 +3,15 @@
 use crate::json::{JsonDoc, Node, NodeKind, Out};
 use crate::model::{CodecError, Protocol, TargetRoute, TranslatedRequest};
 
+const OPENAI_REQUEST_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "questions",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "safety_identifier",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuestionKind {
     Binary,
@@ -172,6 +181,7 @@ fn validate_same_wire_shape(target: &TargetRoute<'_>, root: &Node) -> Result<(),
             validate_native_map(root, target, &["model", "state", "questions", "assets"])
         }
         Protocol::OpenAiDecisions => {
+            reject_unknown(root, OPENAI_REQUEST_FIELDS)?;
             if root.get("input").is_none() {
                 return Err(CodecError::invalid_body());
             }
@@ -253,7 +263,23 @@ fn validate_native_map(
             }
         }
         match kind {
-            Some("noul" | "score") => {}
+            Some("noul") => {}
+            Some("score") => {
+                let criteria = criteria
+                    .and_then(Node::as_array)
+                    .ok_or_else(CodecError::invalid_body)?;
+                if criteria.is_empty()
+                    || (target.protocol == Protocol::SystemOne && criteria.len() > 10)
+                    || criteria.iter().any(|entry| {
+                        !matches!(
+                            entry.kind(),
+                            NodeKind::String(_) | NodeKind::Object(_) | NodeKind::Array(_)
+                        )
+                    })
+                {
+                    return Err(CodecError::invalid_body());
+                }
+            }
             Some("choice") => {
                 let criteria = criteria
                     .and_then(Node::as_object)
@@ -713,17 +739,7 @@ fn parse_gemini_text_block(members: &[(String, Node)]) -> Result<String, CodecEr
 }
 
 fn parse_openai_source(doc: &JsonDoc<'_>, root: &Node) -> Result<PortableRequest, CodecError> {
-    reject_unknown(
-        root,
-        &[
-            "model",
-            "input",
-            "questions",
-            "prompt_cache_key",
-            "prompt_cache_options",
-            "safety_identifier",
-        ],
-    )?;
+    reject_unknown(root, OPENAI_REQUEST_FIELDS)?;
     for native in [
         "prompt_cache_key",
         "prompt_cache_options",
@@ -1663,6 +1679,47 @@ mod tests {
             assert_eq!(err.status, 400);
             assert_eq!(err.code, ErrorCode::InvalidBody);
         }
+    }
+
+    #[test]
+    fn native_score_requires_an_ordered_criteria_array() {
+        for protocol in [Protocol::SystemOne, Protocol::OpenRouterDecisions] {
+            let route = TargetRoute::new(protocol, "wire-model");
+            for criteria in [
+                "",
+                r#","criteria":{}"#,
+                r#","criteria":[]"#,
+                r#","criteria":[null]"#,
+            ] {
+                let body = format!(
+                    r#"{{"model":"build","state":"evidence","questions":{{"rating":{{"type":"score"{criteria}}}}}}}"#
+                );
+                assert_eq!(
+                    translate_request(protocol, body.as_bytes(), &route).unwrap_err(),
+                    CodecError::invalid_body()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_system_one_score_respects_its_rubric_width() {
+        let body = br#"{"model":"build","state":"evidence","questions":{"rating":{"type":"score","criteria":["a","b","c","d","e","f","g","h","i","j","k"]}}}"#;
+        let route = TargetRoute::new(Protocol::SystemOne, "wire-model");
+        assert_eq!(
+            translate_request(Protocol::SystemOne, body, &route).unwrap_err(),
+            CodecError::invalid_body()
+        );
+    }
+
+    #[test]
+    fn native_openai_rejects_fields_outside_the_decision_envelope() {
+        let body = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}],"tools":[]}"#;
+        let route = TargetRoute::new(Protocol::OpenAiDecisions, "wire-model");
+        assert_eq!(
+            translate_request(Protocol::OpenAiDecisions, body, &route).unwrap_err(),
+            CodecError::unsupported()
+        );
     }
 
     #[test]

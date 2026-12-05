@@ -132,7 +132,7 @@ pub(crate) fn translate_response(
     }
 
     let usage = emit_usage(upstream, client, &parsed.usage)?;
-    let model = response_model(&parsed, target)?;
+    let model = response_model(upstream, &parsed, target)?;
     let answers = emit_answers(client, &expected, &parsed.answers, target)?;
     let mut members = Vec::new();
     if client != Protocol::GeminiDecisions {
@@ -152,13 +152,18 @@ pub(crate) fn translate_response(
 }
 
 fn response_model(
+    upstream: Protocol,
     parsed: &ParsedResponse,
     target: &TargetRoute<'_>,
 ) -> Result<Option<String>, CodecError> {
     if let Some(model) = &parsed.model {
         return Ok(Some(model.clone()));
     }
-    if target.capabilities.exact_model {
+    if upstream == Protocol::GeminiDecisions
+        && target.protocol == upstream
+        && target.capabilities.exact_model
+        && !target.model.is_empty()
+    {
         return Ok(Some(target.model.to_owned()));
     }
     Err(CodecError::upstream_failed())
@@ -1266,29 +1271,23 @@ fn decimal_equal(left: &str, right: &str) -> bool {
     }
 }
 
-fn decimal_less_than_half(value: &Decimal) -> bool {
-    if value.digits == "0" {
-        return true;
-    }
+fn decimal_less_than_half(value: &Decimal) -> Option<bool> {
     if value.exponent >= 0 {
-        return false;
+        return Some(value.digits == "0");
     }
-    let Some(shift) = value
-        .exponent
-        .checked_neg()
-        .and_then(|v| usize::try_from(v).ok())
-    else {
-        return false;
-    };
+    let shift = usize::try_from(value.exponent.checked_neg()?).ok()?;
+    if shift > MAX_DECIMAL_SCALE {
+        return None;
+    }
     let length = value.digits.len();
     if length < shift {
-        return true;
+        return Some(true);
     }
     if length > shift {
-        return false;
+        return Some(false);
     }
     let threshold = format!("5{}", "0".repeat(shift - 1));
-    value.digits.as_str() < threshold.as_str()
+    Some(value.digits.as_str() < threshold.as_str())
 }
 
 fn decimal_complement_one(value: &Decimal) -> Option<String> {
@@ -1355,7 +1354,7 @@ fn subtract_from_power_of_ten(digits: &str, scale: usize) -> Option<String> {
 /// `max(noul, 1 - noul)` as an exact decimal string.
 fn binary_confidence(noul: &Number) -> Result<String, CodecError> {
     let value = parse_decimal(&noul.raw).ok_or_else(CodecError::upstream_failed)?;
-    if decimal_less_than_half(&value) {
+    if decimal_less_than_half(&value).ok_or_else(CodecError::upstream_failed)? {
         decimal_complement_one(&value).ok_or_else(CodecError::upstream_failed)
     } else {
         Ok(noul.raw.clone())
@@ -1780,6 +1779,30 @@ mod tests {
     }
 
     #[test]
+    fn binary_confidence_fails_closed_when_decimal_scale_is_unsupported() {
+        let client =
+            br#"{"model":"build","state":"evidence","questions":{"check":{"type":"noul"}}}"#;
+        let route = TargetRoute::new(Protocol::OpenRouterDecisions, "wire-model");
+        for tiny in ["1e-9223372036854775808", "1e-4097"] {
+            let upstream = format!(
+                r#"{{"model":"wire-model","answers":{{"check":{{"type":"noul","noul":{tiny},"confidence":{tiny}}}}}}}"#
+            );
+            assert_eq!(
+                translate_response(
+                    Protocol::OpenRouterDecisions,
+                    upstream.as_bytes(),
+                    Protocol::SystemOne,
+                    client,
+                    &route,
+                )
+                .unwrap_err(),
+                CodecError::upstream_failed(),
+                "decimal scale in {tiny}"
+            );
+        }
+    }
+
+    #[test]
     fn openai_binary_probability_becomes_exact_gemini_confidence() {
         let client = br#"{"model":"build","input":"evidence","questions":{"check":{"type":"noul","instructions":"Check it"}}}"#;
         let upstream = format!(
@@ -1837,6 +1860,26 @@ mod tests {
                 ..Capabilities::default()
             },
         );
+        for invalid_pin in [
+            target(
+                Protocol::OpenRouterDecisions,
+                "router-model",
+                pinned.capabilities,
+            ),
+            target(Protocol::GeminiDecisions, "", pinned.capabilities),
+        ] {
+            assert_eq!(
+                translate_response(
+                    Protocol::GeminiDecisions,
+                    upstream,
+                    Protocol::SystemOne,
+                    client,
+                    &invalid_pin,
+                )
+                .unwrap_err(),
+                CodecError::upstream_failed()
+            );
+        }
         let translated = translate_response(
             Protocol::GeminiDecisions,
             upstream,
@@ -1850,6 +1893,30 @@ mod tests {
             doc.root().get("model").and_then(Node::as_str),
             Some("gemini-decision-1")
         );
+    }
+
+    #[test]
+    fn model_less_openrouter_cannot_use_a_serving_pin() {
+        let client =
+            br#"{"model":"build","state":"evidence","questions":{"check":{"type":"noul"}}}"#;
+        let upstream = br#"{"answers":{"check":{"type":"noul","noul":0.75}}}"#;
+        for protocol in [Protocol::OpenRouterDecisions, Protocol::GeminiDecisions] {
+            let pinned = TargetRoute::new(protocol, "wire-model").with_capabilities(Capabilities {
+                exact_model: true,
+                ..Capabilities::default()
+            });
+            assert_eq!(
+                translate_response(
+                    Protocol::OpenRouterDecisions,
+                    upstream,
+                    Protocol::SystemOne,
+                    client,
+                    &pinned,
+                )
+                .unwrap_err(),
+                CodecError::upstream_failed()
+            );
+        }
     }
 
     #[test]
