@@ -1,0 +1,45 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-tool-history",
+  "description": "Ordered OpenAI function evidence, JSON-text arguments, and tool metadata cannot become Gemini text blocks.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": [
+      {
+        "role": "user",
+        "content": "The shipment arrived with a damaged label."
+      },
+      {
+        "type": "function_call",
+        "name": "sample_lookup",
+        "call_id": "call_sample",
+        "id": "fc_sample",
+        "status": "completed",
+        "namespace": "fixture",
+        "arguments": "{\"label\":\"B\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_sample",
+        "output": "Label recorded."
+      }
+    ],
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

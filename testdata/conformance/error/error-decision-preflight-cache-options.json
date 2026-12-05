@@ -1,0 +1,31 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-cache-options",
+  "description": "Explicit OpenAI cache key and TTL have no equivalent Gemini control.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      }
+    ],
+    "prompt_cache_key": "sample-cache",
+    "prompt_cache_options": {
+      "mode": "explicit",
+      "ttl": "30m"
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

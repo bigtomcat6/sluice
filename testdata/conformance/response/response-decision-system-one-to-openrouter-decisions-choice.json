@@ -1,0 +1,49 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-system-one-to-openrouter-decisions-choice",
+  "description": "The TypeSafe schema choice example keeps its choice, confidence and exact distribution; non-observed cache/cost are absent.",
+  "upstream": "system-one",
+  "client": "openrouter-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "I was charged twice for my subscription this month. Please refund the extra charge.",
+    "questions": {
+      "tone": {
+        "type": "choice",
+        "instructions": "What is the tone of this message?",
+        "criteria": {
+          "angry": "An upset or hostile message",
+          "calm": "A neutral or polite message",
+          "excited": "An enthusiastic or eager message"
+        }
+      }
+    }
+  },
+  "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"tone\":{\"type\":\"choice\",\"choice\":\"calm\",\"confidence\":0.7,\"probabilities\":{\"angry\":0.15,\"calm\":0.8,\"excited\":0.05}}},\"usage\":{\"input_tokens\":120,\"output_tokens\":12}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "jev-latest",
+      "answers": {
+        "tone": {
+          "type": "choice",
+          "choice": "calm",
+          "confidence": 0.7,
+          "probabilities": {
+            "angry": 0.15,
+            "calm": 0.8,
+            "excited": 0.05
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 12
+      }
+    }
+  }
+}

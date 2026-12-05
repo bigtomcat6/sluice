@@ -1,1 +1,302 @@
-[]
+[
+  {
+    "id": "error-decision-gemini-decisions-to-openai-decisions-usage",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-gemini-decisions-to-openrouter-decisions-feedback",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-gemini-decisions-to-system-one-answer-name",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-gemini-decisions-to-system-one-safety",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-openai-decisions-to-system-one-refusal",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-openrouter-decisions-to-gemini-decisions-confidence",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-openrouter-decisions-to-openai-decisions-usage",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-openrouter-decisions-to-system-one-429",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-openrouter-decisions-to-system-one-provenance",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-binary-criteria",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-binary-criteria-gemini",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-cache-breakpoint",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-cache-options",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-duplicate-choice-values",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-duplicate-map-key",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-duplicate-openai-name",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-image-capability",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-input-json-gemini",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-invalid-media-mime",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-invalid-question-name",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-missing-openai-name",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-one-choice-option",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-question-image",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-role-history",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-routing-metadata",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-safety-identifier",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-score-description",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-score-width",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-stream-field",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-tool-history",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-typed-boolean-choice",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-preflight-unsupported-box",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-same-system-one-422",
+    "reason": "native System One Go path is separately offline replayable, but the shared Go runner lacks the decision protocol"
+  },
+  {
+    "id": "error-decision-system-one-to-gemini-decisions-output",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "error-decision-system-one-to-openai-decisions-usage",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-gemini-decisions-to-openai-decisions-inline-png",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-gemini-decisions-to-openai-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-gemini-decisions-to-openrouter-decisions-binary-criteria",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-gemini-decisions-to-openrouter-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-gemini-decisions-to-system-one-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openai-decisions-to-gemini-decisions-inline-png",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openai-decisions-to-gemini-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openai-decisions-to-openrouter-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openai-decisions-to-system-one-inline-png",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openai-decisions-to-system-one-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openrouter-decisions-to-gemini-decisions-binary-criteria",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openrouter-decisions-to-gemini-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openrouter-decisions-to-openai-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openrouter-decisions-to-system-one-binary-criteria",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-openrouter-decisions-to-system-one-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-gemini-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-openai-decisions-history-cache",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-openai-decisions-instruction-input-json",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-openai-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-openrouter-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-same-system-one-text",
+    "reason": "native System One Go path is separately offline replayable, but the shared Go runner lacks the decision protocol"
+  },
+  {
+    "id": "request-decision-system-one-to-gemini-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-system-one-to-openai-decisions-input-json",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-system-one-to-openai-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-system-one-to-openrouter-decisions-binary-criteria",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "request-decision-system-one-to-openrouter-decisions-text",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-gemini-decisions-to-openrouter-decisions-noul",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-gemini-decisions-to-system-one-noul",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openai-decisions-to-gemini-decisions-predicate",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openai-decisions-to-openrouter-decisions-predicate",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openai-decisions-to-openrouter-decisions-refusal",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openai-decisions-to-system-one-predicate",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openai-decisions-to-system-one-score",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-openrouter-decisions-to-system-one-mixed",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-same-gemini-decisions-noul",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-same-openai-decisions-predicate",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-same-openrouter-decisions-mixed",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-same-system-one-choice",
+    "reason": "native System One Go path is separately offline replayable, but the shared Go runner lacks the decision protocol"
+  },
+  {
+    "id": "response-decision-system-one-to-openrouter-decisions-box",
+    "reason": "decision conversion is not implemented in Go"
+  },
+  {
+    "id": "response-decision-system-one-to-openrouter-decisions-choice",
+    "reason": "decision conversion is not implemented in Go"
+  }
+]

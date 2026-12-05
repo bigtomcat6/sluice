@@ -1,0 +1,54 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-openai-decisions-to-system-one-score",
+  "description": "Convert documented OpenAI score entries to exact zero-based probability and legend maps; do not replace the separate confidence.",
+  "upstream": "openai-decisions",
+  "client": "system-one",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "A workaround is available.",
+    "questions": {
+      "severity": {
+        "type": "score",
+        "instructions": "Rate the severity.",
+        "criteria": [
+          "Cosmetic",
+          "Workaround available",
+          "Fully blocked"
+        ]
+      }
+    }
+  },
+  "upstream_body": "{\"model\":\"gpt-6-luna\",\"answers\":[{\"type\":\"score\",\"name\":\"severity\",\"score\":1.1,\"probabilities\":[{\"value\":0,\"label\":\"Cosmetic\",\"probability\":0.1},{\"value\":1,\"label\":\"Workaround available\",\"probability\":0.7},{\"value\":2,\"label\":\"Fully blocked\",\"probability\":0.2}],\"confidence\":0.55}],\"usage\":{\"input_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":42}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "gpt-6-luna",
+      "answers": {
+        "severity": {
+          "type": "score",
+          "score": 1.1,
+          "confidence": 0.55,
+          "legend": {
+            "0": "Cosmetic",
+            "1": "Workaround available",
+            "2": "Fully blocked"
+          },
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.7,
+            "2": 0.2
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 42,
+        "output_tokens": 0
+      }
+    }
+  }
+}

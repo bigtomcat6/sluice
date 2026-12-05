@@ -1,0 +1,36 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-duplicate-choice-values",
+  "description": "Do not overwrite a duplicate choice value with the later description.",
+  "upstream": "openrouter-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "team",
+        "instructions": "Which team?",
+        "choices": [
+          {
+            "value": "billing",
+            "description": "Payments"
+          },
+          {
+            "value": "billing",
+            "description": "Refunds"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_body",
+    "upstream_sends": 0
+  }
+}

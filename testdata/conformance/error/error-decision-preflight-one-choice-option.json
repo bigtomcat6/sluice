@@ -1,0 +1,28 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-one-choice-option",
+  "description": "A one-option System One choice does not meet the OpenAI requirement of at least two choices.",
+  "upstream": "openai-decisions",
+  "client": "system-one",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "team": {
+        "type": "choice",
+        "instructions": "Which team?",
+        "criteria": {
+          "billing": "Payments"
+        }
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

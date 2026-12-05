@@ -1,0 +1,38 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-score-width",
+  "description": "A valid eleven-level Gemini rubric exceeds the TypeSafe score limit of ten.",
+  "upstream": "system-one",
+  "client": "gemini-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": {
+      "severity": {
+        "type": "score",
+        "instructions": "Rate the problem.",
+        "criteria": [
+          "Level 0",
+          "Level 1",
+          "Level 2",
+          "Level 3",
+          "Level 4",
+          "Level 5",
+          "Level 6",
+          "Level 7",
+          "Level 8",
+          "Level 9",
+          "Level 10"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-cache-breakpoint",
+  "description": "A cache-marked input part must not be flattened into unmarked System One state.",
+  "upstream": "system-one",
+  "client": "openai-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "The shipment arrived with a damaged label.",
+            "prompt_cache_breakpoint": {
+              "mode": "explicit"
+            }
+          }
+        ]
+      }
+    ],
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

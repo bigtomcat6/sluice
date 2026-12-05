@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-same-openai-decisions-instruction-input-json",
+  "description": "Preserve input_json inside question instructions; this is distinct from message-content input_json, which is user-role only.",
+  "inbound": "openai-decisions",
+  "target": "openai-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The order shows two identical charges.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "duplicate_charge",
+        "instructions": [
+          {
+            "type": "input_text",
+            "text": "Evaluate the order evidence."
+          },
+          {
+            "type": "input_json",
+            "data": {
+              "charges": [
+                49,
+                49
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gpt-6-luna",
+      "input": "The order shows two identical charges.",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "duplicate_charge",
+          "instructions": [
+            {
+              "type": "input_text",
+              "text": "Evaluate the order evidence."
+            },
+            {
+              "type": "input_json",
+              "data": {
+                "charges": [
+                  49,
+                  49
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
