@@ -150,7 +150,7 @@ func runDecisionResponse(t *testing.T, c *conformanceResponseCase) {
 	if got := header.Get("Content-Type"); got != c.Expect.ContentType {
 		t.Fatalf("client Content-Type=%q want %q", got, c.Expect.ContentType)
 	}
-	requireConformanceJSON(t, "client body", raw, c.Expect.Body)
+	requireExactConformanceJSON(t, "client body", raw, c.Expect.Body)
 }
 
 func runDecisionError(t *testing.T, c *conformanceErrorCase) {

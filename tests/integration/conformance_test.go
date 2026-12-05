@@ -343,6 +343,9 @@ func conformanceSkipPlan(all []conformanceCase, goManifest, rustManifest []byte)
 
 func validateConformanceExecutable(t conformanceTestFatal, c *conformanceCase) {
 	t.Helper()
+	if c.format == 2 && (c.kind == "response" || c.kind == "error") {
+		validateExactFormatTwoFixture(t, c)
+	}
 	switch c.kind {
 	case "request":
 		var request conformanceRequestCase
@@ -361,6 +364,45 @@ func validateConformanceExecutable(t conformanceTestFatal, c *conformanceCase) {
 		c.error = &errorCase
 	default:
 		t.Fatalf("conformance fixture %s: unknown kind %q", c.path, c.kind)
+	}
+}
+
+// validateExactFormatTwoFixture strictly parses a format-2 fixture and enforces
+// the shape rules that typed decoding cannot express: duplicate members at any
+// depth and trailing tokens are errors, expect.body is an object, and a
+// preflight case omits the upstream fields even when a typed zero or empty value
+// would look harmless.
+func validateExactFormatTwoFixture(t conformanceTestFatal, c *conformanceCase) {
+	t.Helper()
+	root, err := parseExactConformanceJSON(c.raw)
+	if err != nil {
+		t.Fatalf("conformance fixture %s: %v", c.path, err)
+	}
+	if root.kind != exactJSONObject {
+		t.Fatalf("conformance fixture %s: must be a JSON object", c.path)
+	}
+	expect, ok := root.object["expect"]
+	if !ok || expect.kind != exactJSONObject {
+		t.Fatalf("conformance fixture %s: expect must be a JSON object", c.path)
+	}
+	switch c.kind {
+	case "response":
+		body, ok := expect.object["body"]
+		if !ok {
+			t.Fatalf("conformance fixture %s: format 2 responses require expect.body", c.path)
+		}
+		if body.kind != exactJSONObject {
+			t.Fatalf("conformance fixture %s: format 2 expect.body must be a JSON object", c.path)
+		}
+	case "error":
+		for _, field := range []string{"upstream_status", "upstream_body"} {
+			if _, present := root.object[field]; present {
+				t.Fatalf("conformance fixture %s: a format 2 preflight case omits upstream_status and upstream_body", c.path)
+			}
+			if _, present := expect.object[field]; present {
+				t.Fatalf("conformance fixture %s: a format 2 preflight case omits upstream_status and upstream_body", c.path)
+			}
+		}
 	}
 }
 
@@ -666,6 +708,17 @@ func validateConformanceBody(t conformanceTestFatal, path, field string, body js
 	}
 }
 
+func validateExactConformanceObject(t conformanceTestFatal, path, field string, body json.RawMessage) {
+	t.Helper()
+	value, err := parseExactConformanceJSON(body)
+	if err != nil {
+		t.Fatalf("conformance fixture %s: %s is not exact JSON: %v", path, field, err)
+	}
+	if value.kind != exactJSONObject {
+		t.Fatalf("conformance fixture %s: %s must be a JSON object", path, field)
+	}
+}
+
 func validateConformanceRequest(t conformanceTestFatal, path string, c conformanceRequestCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
@@ -743,6 +796,7 @@ func validateConformanceResponse(t conformanceTestFatal, path string, c conforma
 		if upFamily != protocol.FamilyDecision || c.Stream || len(c.Expect.Body) == 0 || c.Expect.Response != nil {
 			t.Fatalf("conformance fixture %s: format 2 response requires one non-stream decision body", path)
 		}
+		validateExactConformanceObject(t, path, "expect.body", c.Expect.Body)
 	} else if upFamily == protocol.FamilyDecision {
 		t.Fatalf("conformance fixture %s: decision response uses format 2", path)
 	}
@@ -1762,6 +1816,21 @@ func requireConformanceJSON(t *testing.T, field string, got, want []byte) {
 		gotValue, _ := decodeConformanceJSON(got)
 		wantValue, _ := decodeConformanceJSON(want)
 		t.Fatalf("%s differs:\n got %s\nwant %s", field, canonicalConformanceJSON(t, normalizeConformanceJSONStrings(gotValue)), canonicalConformanceJSON(t, normalizeConformanceJSONStrings(wantValue)))
+	}
+}
+
+// requireExactConformanceJSON compares a complete format-2 client value: no
+// projections, no member normalisation, exact array order and JSON types, and
+// lossless numeric equality. Duplicate members or trailing tokens in either
+// document are load failures, not differences.
+func requireExactConformanceJSON(t *testing.T, field string, got, want []byte) {
+	t.Helper()
+	differences, err := exactConformanceJSONDifferences(got, want)
+	if err != nil {
+		t.Fatalf("%s: %v\n got %s\nwant %s", field, err, got, want)
+	}
+	if len(differences) != 0 {
+		t.Fatalf("%s differs:\n%s\n got %s\nwant %s", field, strings.Join(differences, "\n"), got, want)
 	}
 }
 
