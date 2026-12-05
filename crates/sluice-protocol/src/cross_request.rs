@@ -277,6 +277,10 @@ pub fn decode_request(
 ) -> Result<RequestIr, AdapterError> {
     let model = snapshot.model().unwrap_or_default();
     let mut ir = RequestIr::from_source(stream, model);
+    if from == Protocol::OpenAiResponses {
+        validate_responses_profile(&|key| snapshot.raw_field(key), responses_stream(snapshot))
+            .map_err(AdapterError::invalid_admission)?;
+    }
     ensure_supported_top_level(from, snapshot)?;
     match from {
         Protocol::OpenAiChat => decode_chat(snapshot, &mut ir)?,
@@ -334,38 +338,78 @@ pub fn passthrough_responses(
     upstream_model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
-    for key in ["previous_response_id", "conversation", "prompt"] {
-        if snapshot.raw_value(key).is_some() {
+    let stream = responses_stream(snapshot);
+    validate_responses_profile(&|key| snapshot.raw_field(key), stream)
+        .map_err(AdapterError::invalid_admission)?;
+    if upstream_model.is_empty() {
+        return Err(AdapterError::new("upstream model is required").invalid_admission());
+    }
+    if !overrides.is_empty() {
+        // Validate only entries that will be written, including native fields
+        // without a cross-wire equivalent. They are raw JSON, not fragments.
+        for (key, raw) in
+            overrides
+                .iter()
+                .chain(overrides.defaults_iter().filter(|(key, _)| {
+                    overrides.get(key).is_none() && snapshot.raw_field(key).is_none()
+                }))
+        {
+            if key != "model" && strict_json_value(raw).is_err() {
+                return Err(AdapterError::new("invalid Responses body overlay").invalid_admission());
+            }
+        }
+        validate_responses_profile(
+            &|key| {
+                overrides
+                    .get(key)
+                    .or_else(|| snapshot.raw_field(key))
+                    .or_else(|| overrides.default_value(key))
+            },
+            stream,
+        )
+        .map_err(AdapterError::invalid_admission)?;
+    }
+
+    let mut effective = overrides.clone();
+    if effective.default_value("store").is_none() {
+        effective.insert_default("store", "false".to_owned());
+    }
+    Ok(snapshot.rewrite_with(upstream_model, &effective))
+}
+
+fn responses_stream(snapshot: &RequestSnapshot<'_>) -> bool {
+    // RequestSnapshot already validated the inbound stream flag.
+    snapshot.raw_field("stream") == Some("true")
+}
+
+fn validate_responses_profile<'a>(
+    field: &impl Fn(&str) -> Option<&'a str>,
+    stream: bool,
+) -> Result<(), AdapterError> {
+    let read = |key| field(key).map(|raw| parse_json_value(raw, key)).transpose();
+    for key in [
+        "previous_response_id",
+        "conversation",
+        "prompt",
+        "item_reference",
+    ] {
+        if field(key).is_some() {
             return Err(AdapterError::new(
                 "stateful Responses requests cannot be passed through",
             ));
         }
     }
-    if snapshot.raw_value("item_reference").is_some() {
-        return Err(AdapterError::new(
-            "stateful Responses requests cannot be passed through",
-        ));
+    if let Some(store) = read("store")? {
+        as_bool(&store, "store")?;
     }
-    if let Some(raw) = snapshot.raw_value("store") {
-        if raw_is_null(raw) {
-            return Err(AdapterError::new("store must be a boolean"));
-        }
-        as_bool(&json_from_raw(raw, "store")?, "store")?;
-    }
-    if let Some(raw) = snapshot.raw_value("background") {
-        if raw_is_null(raw) || as_bool(&json_from_raw(raw, "background")?, "background")? {
+    if let Some(background) = read("background")? {
+        if as_bool(&background, "background")? {
             return Err(AdapterError::new(
                 "background Responses requests cannot be passed through",
             ));
         }
     }
-    if let Some(raw) = snapshot.raw_value("include") {
-        if raw_is_null(raw) {
-            return Err(AdapterError::new(
-                "include only supports reasoning.encrypted_content",
-            ));
-        }
-        let include = json_from_raw(raw, "include")?;
+    if let Some(include) = read("include")? {
         for entry in as_array(&include, "include")? {
             if as_str(entry, "include entry")? != "reasoning.encrypted_content" {
                 return Err(AdapterError::new(
@@ -374,21 +418,133 @@ pub fn passthrough_responses(
             }
         }
     }
-    if let Some(raw) = snapshot.raw_value("input") {
-        if let Ok(Value::Array(items)) = json_from_raw(raw, "input") {
-            for raw_item in &items {
-                if raw_item.get("type").and_then(Value::as_str) == Some("item_reference") {
-                    return Err(AdapterError::new(
-                        "stateful Responses requests cannot be passed through",
-                    ));
-                }
+    let actual_stream = read("stream")?
+        .as_ref()
+        .map(|value| as_bool(value, "stream"))
+        .transpose()?
+        .unwrap_or(false);
+    if actual_stream != stream {
+        return Err(AdapterError::new(
+            "Responses stream mode does not match the frozen mode",
+        ));
+    }
+    if let Some(options) = read("stream_options")? {
+        let options = as_object(&options, "stream_options")?;
+        ensure_only(options, &["include_obfuscation"], "stream_options")?;
+        if let Some(value) = options.get("include_obfuscation") {
+            as_bool(value, "stream_options include_obfuscation")?;
+            if !stream {
+                return Err(AdapterError::new("stream_options requires streaming"));
             }
         }
     }
+    let input = read("input")?.ok_or_else(|| AdapterError::new("input is required"))?;
+    validate_responses_turn(&input)
+}
 
-    let mut effective = overrides.clone();
-    effective.insert_default("store", "false".to_owned());
-    Ok(snapshot.rewrite_with(upstream_model, &effective))
+fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
+    if input.is_string() {
+        return Ok(());
+    }
+    let items = as_array(input, "input")?;
+    if items.is_empty() {
+        return Err(AdapterError::new("input must not be empty"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = std::collections::BTreeSet::new();
+    let unresolved = || AdapterError::new("tool results are unresolved");
+    for item in items {
+        let item = as_object(item, "input item")?;
+        let kind = match member(item, "type") {
+            Some(kind) => as_str(kind, "input item type")?,
+            None => "",
+        };
+        match kind {
+            "message" | "" if kind == "message" || item.contains_key("role") => {
+                if !pending.is_empty() {
+                    return Err(unresolved());
+                }
+                if !matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("user" | "assistant" | "system" | "developer")
+                ) {
+                    return Err(AdapterError::new("message role is not supported"));
+                }
+                validate_native_responses_content(item.get("content"))?;
+            }
+            "reasoning" => {
+                if !pending.is_empty() {
+                    return Err(unresolved());
+                }
+            }
+            "function_call" => {
+                let id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| AdapterError::new("function call id is required"))?;
+                if item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    || !seen.insert(id)
+                {
+                    return Err(AdapterError::new(
+                        "tool call requires a name and a unique id",
+                    ));
+                }
+                if item
+                    .get("arguments")
+                    .is_some_and(|value| !value.is_string())
+                {
+                    return Err(AdapterError::new(
+                        "function call arguments must be a string",
+                    ));
+                }
+                pending.insert(id);
+            }
+            "function_call_output" => {
+                if !item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| pending.remove(id))
+                {
+                    return Err(AdapterError::new(
+                        "tool result matches no outstanding tool call",
+                    ));
+                }
+                validate_native_responses_content(item.get("output"))?;
+            }
+            "item_reference" => {
+                return Err(AdapterError::new(
+                    "stateful Responses requests cannot be passed through",
+                ))
+            }
+            _ => return Err(AdapterError::new("input contains an unsupported item type")),
+        }
+    }
+    if !pending.is_empty() {
+        return Err(unresolved());
+    }
+    Ok(())
+}
+
+fn validate_native_responses_content(content: Option<&Value>) -> Result<(), AdapterError> {
+    if !content.is_some_and(|value| {
+        value.is_string()
+            || value.as_array().is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    part.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| !kind.is_empty())
+                })
+            })
+    }) {
+        return Err(AdapterError::new(
+            "Responses content must be a string or an array of typed parts",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3363,7 +3519,10 @@ mod tests {
             });
             let responses = json!({
                 "model": "build", "max_output_tokens": 8,
-                "input": [{"type": "function_call", "call_id": "call_a", "name": "f", "arguments": arguments}]
+                "input": [
+                    {"type": "function_call", "call_id": "call_a", "name": "f", "arguments": arguments},
+                    {"type": "function_call_output", "call_id": "call_a", "output": "ok"}
+                ]
             });
             for (body, source, string_target) in [
                 (chat, Protocol::OpenAiChat, Protocol::OpenAiResponses),
@@ -3657,6 +3816,69 @@ mod tests {
             .expect("an omitted store is a stateless default");
         let actual: Value = serde_json::from_slice(&encoded).expect("encoded JSON");
         assert_eq!(actual["store"], json!(false));
+    }
+
+    #[test]
+    fn stateless_responses_validates_the_effective_turn_and_controls() {
+        let raw = r#"{"model":"build","stream":true,"input":[ {"role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png"}]} ],"metadata":{ "id" : "keep" }}"#;
+        let (snapshot, _, stream) =
+            RequestSnapshot::parse(raw.as_bytes(), Protocol::OpenAiResponses).unwrap();
+        for (field, value) in [
+            ("input", "null"),
+            ("input", "{}"),
+            ("input", "[]"),
+            ("input", "[1]"),
+            ("input", r#"[{"role":"assistant","content":7}]"#),
+            (
+                "input",
+                r#"[{"type":"function_call_output","call_id":"x","output":"orphan"}]"#,
+            ),
+            (
+                "input",
+                r#"[{"type":"item_reference","id":"account-bound"}]"#,
+            ),
+            ("previous_response_id", "null"),
+            ("conversation", "null"),
+            ("prompt", "null"),
+            ("item_reference", "null"),
+            ("store", "null"),
+            ("background", "true"),
+            ("include", r#"["reasoning.summary"]"#),
+            ("stream", "false"),
+            ("stream_options", r#"{"include_obfuscation":"yes"}"#),
+            ("metadata", "not-json"),
+        ] {
+            let mut overrides = BodyOverrides::new();
+            overrides.insert(field, value.into());
+            assert!(
+                passthrough_responses(&snapshot, "wire", &overrides).is_err(),
+                "{field}={value}"
+            );
+        }
+        let mut defaults = BodyOverrides::new();
+        defaults.insert_default("background", "true".into());
+        assert!(passthrough_responses(&snapshot, "wire", &defaults).is_err());
+
+        let encoded = passthrough_responses(&snapshot, "wire", &BodyOverrides::new()).unwrap();
+        let encoded = std::str::from_utf8(&encoded).unwrap();
+        for field in ["input", "metadata"] {
+            assert!(encoded.contains(snapshot.raw_field(field).unwrap()));
+        }
+        assert!(
+            !decode_request(Protocol::OpenAiResponses, &snapshot, stream)
+                .unwrap_err()
+                .is_invalid_admission()
+        );
+        let (invalid, _, _) =
+            RequestSnapshot::parse(br#"{"model":"build"}"#, Protocol::OpenAiResponses).unwrap();
+        assert!(
+            passthrough_responses(&invalid, "wire", &BodyOverrides::new())
+                .unwrap_err()
+                .is_invalid_admission()
+        );
+        assert!(decode_request(Protocol::OpenAiResponses, &invalid, false)
+            .unwrap_err()
+            .is_invalid_admission());
     }
 
     #[test]

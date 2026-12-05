@@ -70,6 +70,7 @@ impl AuthKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdapterErrorKind {
+    InvalidAdmission,
     /// A malformed, unsupported or otherwise invalid protocol shape.
     Protocol,
     /// A bounded interleaving buffer could not accept more retained bytes.
@@ -103,6 +104,16 @@ impl AdapterError {
 
     pub fn is_interleave_buffer_overflow(&self) -> bool {
         self.kind == AdapterErrorKind::InterleaveBufferOverflow
+    }
+
+    pub(crate) fn invalid_admission(mut self) -> Self {
+        self.kind = AdapterErrorKind::InvalidAdmission;
+        self
+    }
+
+    /// The Responses request failed native admission, not just cross-wire conversion.
+    pub fn is_invalid_admission(&self) -> bool {
+        self.kind == AdapterErrorKind::InvalidAdmission
     }
 }
 

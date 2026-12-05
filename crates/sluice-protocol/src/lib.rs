@@ -12,6 +12,7 @@ pub mod cross_stream;
 pub mod error_map;
 pub mod observer;
 pub mod protocol;
+pub mod responses_relay;
 pub mod snapshot;
 pub mod sse;
 pub mod usage;
@@ -21,8 +22,8 @@ pub use adapter::{
     Capabilities, DeclarativeAdapter, Outcome, UpstreamResponse,
 };
 pub use error_map::{
-    ClientError, DefaultErrorMapping, ErrorContext, ErrorMapping, FailureOrigin,
-    ImportedErrorMapping,
+    render_http_error, render_stream_error, ClientError, DefaultErrorMapping, ErrorContext,
+    ErrorMapping, FailureOrigin, HttpErrorResponse, ImportedErrorMapping,
 };
 pub use observer::{observe_bytes, BodyKind, UsageObserver};
 pub use protocol::Protocol;
