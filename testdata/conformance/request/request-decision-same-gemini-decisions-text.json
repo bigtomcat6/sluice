@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-same-gemini-decisions-text",
+  "description": "Native JSON text profile: preserve question values and replace only the model with the configured wire name.",
+  "inbound": "gemini-decisions",
+  "target": "gemini-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The sample label is marked B.\nKeep the trailing space. ",
+    "questions": {
+      "a_check": {
+        "type": "noul",
+        "instructions": "Is the label marked B?"
+      },
+      "m_rating": {
+        "type": "score",
+        "instructions": "How legible is the label?",
+        "criteria": [
+          "Unreadable",
+          "Legible"
+        ]
+      },
+      "z_route": {
+        "type": "choice",
+        "instructions": "Which mark appears?",
+        "criteria": {
+          "A": "First letter",
+          "B": "Second letter"
+        }
+      }
+    }
+  },
+  "expect": {
+    "path": "/v1beta/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gemini-decision-1",
+      "input": "The sample label is marked B.\nKeep the trailing space. ",
+      "questions": {
+        "a_check": {
+          "type": "noul",
+          "instructions": "Is the label marked B?"
+        },
+        "m_rating": {
+          "type": "score",
+          "instructions": "How legible is the label?",
+          "criteria": [
+            "Unreadable",
+            "Legible"
+          ]
+        },
+        "z_route": {
+          "type": "choice",
+          "instructions": "Which mark appears?",
+          "criteria": {
+            "A": "First letter",
+            "B": "Second letter"
+          }
+        }
+      }
+    }
+  }
+}

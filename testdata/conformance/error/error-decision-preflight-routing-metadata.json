@@ -1,0 +1,33 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-routing-metadata",
+  "description": "OpenRouter provider choice and trace metadata cannot be silently ignored or supplied to OpenAI.",
+  "upstream": "openai-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    },
+    "provider": {
+      "allow_fallbacks": false
+    },
+    "trace": {
+      "trace_name": "fixture"
+    },
+    "session_id": "sample-session",
+    "user": "sample-user"
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

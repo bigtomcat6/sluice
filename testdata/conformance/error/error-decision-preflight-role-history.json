@@ -1,0 +1,44 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-role-history",
+  "description": "Developer and assistant message roles and refusal evidence cannot be collapsed to state text.",
+  "upstream": "system-one",
+  "client": "openai-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": [
+      {
+        "role": "developer",
+        "content": "Use the evidence."
+      },
+      {
+        "role": "user",
+        "content": "The shipment arrived with a damaged label."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "refusal",
+            "refusal": "No observation."
+          }
+        ]
+      }
+    ],
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

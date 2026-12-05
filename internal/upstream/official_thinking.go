@@ -49,6 +49,22 @@ func IsOfficialTarget(route configured.Route, target protocol.ID) bool {
 	return official
 }
 
+// IsOfficialTableTarget reports whether the route's exact address and wire model
+// select an official table row. Those models may legally choose not to think, so
+// a normal zero-reasoning answer is not evidence that thinking was swallowed.
+func IsOfficialTableTarget(route configured.Route) bool {
+	target := protocol.OpenAIChat
+	if route.API != "" {
+		id, ok := configured.ProtocolForAPI(route.API)
+		if !ok {
+			return false
+		}
+		target = id
+	}
+	_, known, official := officialTarget(route, target)
+	return official && known
+}
+
 // OfficialSendRequirement applies the official model table's default when the
 // effective intent is absent. ok is false for a non-official target, whose
 // requirement stays with its existing generic derivation.

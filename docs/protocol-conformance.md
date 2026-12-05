@@ -11,10 +11,12 @@ calling internal conversion entry points.
 
 ## Version and layout
 
-Every executable fixture starts with `"format": 1`. Before a case is replayed,
+Every executable fixture starts with `"format"`; format 1 is the normal version.
+Before a case is replayed,
 the loader must reject another version or an unknown top-level field. A fixture
 listed exactly in the executing language's skip manifest is only inventoried by
 its stable header until that entry is removed; see "Language skip manifests".
+The scoped decision format 2 is described under "Format 2 (decision corpus)".
 Files live in three directories:
 
 | Directory | Purpose |
@@ -193,6 +195,92 @@ or abort. A prefix with no committable client data keeps the pre-commit error
 envelope. The legacy same-protocol Chat relay keeps its existing ordered-frame
 abort behavior. If the request is cancelled while delivering the prefix, the
 relay preserves the cancellation and emits no later in-stream error.
+
+## Format 2 (decision corpus)
+
+The decision conformance fixtures under `testdata/conformance/` use a scoped
+format 2 for selected non-streaming response and error (preflight) cases. The
+common fixture header and layout are unchanged. Use format 1 for requests and
+ordinary HTTP errors, including new protocol IDs while Go defers them.
+`stream: false` is a fixture property, not a field to inject into the vendor
+body. Exact-ID Go skips record missing replay support, not passing vendor or
+conversion tests.
+
+Format 2 is restricted to two non-streaming assertions:
+
+- **`kind: response`:** same fields as format 1 except use `expect.body` (a
+  JSON object) in place of `expect.response`, with `expect.status` and
+  `expect.content_type`. Compare full client JSON structurally: exact object
+  member sets, ordered arrays, same JSON types, and lossless numeric value
+  comparison. No omitted fields are wildcards and no generated values may be
+  silently normalized. `upstream_body` is still raw wire text.
+- **`kind: error`, preflight:** retain `upstream`, `client`, `upstream_model`,
+  `stream: false`, and `client_body`, omit `upstream_status` and
+  `upstream_body`; require `expect.status`, `expect.error_code`, and
+  `expect.upstream_sends: 0`. The harness must observe no upstream send, not
+  simulate one with status 0. `client_body` is a JSON object, or a JSON string
+  whose decoded bytes are the raw request body when testing ill-formed or
+  duplicate-key JSON. The string itself must not be sent as a JSON value.
+
+A format-2 runner must strictly validate the case shape and reject unknown
+fields. Keep new fields out of format 1; defer cases by exact ID until a
+runner supports the requisite wire and assertion, and remove the corresponding
+skip in the change that adds replay support.
+
+### Exact format-2 comparison
+
+The Rust runner compares the complete decoded client JSON value, never a
+projected subset. Object member sets must be identical, arrays keep their order,
+JSON types must match, and numbers compare by exact decimal value without a
+floating-point round-trip: `1`, `1.0` and `1e0` are equal, while `0.1` and
+`0.10000000000000001` are not. A number whose canonical form would exceed the
+runner's signed 64-bit exponent range is rejected as a load or comparison error,
+never wrapped or approximated. Missing members are not wildcards, and generated
+identifiers, timestamps or model aliases are not normalized away. A case that
+cannot state an exact value must be deferred by exact ID instead.
+
+The preflight path is routed through request translation first. Its rejection is
+observed before a dispatch record or send exists, so `expect.upstream_sends: 0`
+counts real attempts and is never a synthesized status-0 response. A 2xx upstream
+body, including a documented HTTP-200 safety block, goes through response
+translation and must fail closed; a non-2xx reply goes through error
+classification.
+
+### Trusted per-fixture decision setup
+
+Decision conversion needs target facts that the vendor body cannot prove:
+whether the selected route independently accepts image media, structured
+state/instructions/criteria, or box questions, and whether its model is the exact
+pinned serving model. The Rust runner trusts none of these by default. The only
+source is the strict, exact-ID manifest
+`testdata/conformance/setup/decision-routes.json`:
+
+```json
+{
+  "format": 1,
+  "fixtures": {
+    "<fixture-id>": {
+      "images": true,
+      "structured": false,
+      "boxes": false,
+      "gemini_serving_model": "gemini-decision-1"
+    }
+  }
+}
+```
+
+- The map key is one complete fixture ID. Unknown IDs, deferred IDs, empty
+  entries, unknown fields and duplicate keys are setup errors.
+- Omitted flags default to `false`; there is no family-, directory-, model- or
+  protocol-wide grant.
+- `gemini_serving_model` sets the exact-model fact and must equal the fixture's
+  `upstream_model`. It is never read from `expect.body` or inferred from an alias.
+- The file lives in `setup/`, not in `request/`, `response/` or `error/`, so it
+  is not a fixture and cannot be replayed as one.
+
+Capabilities are never derived from a protocol name, a model string or the
+expected output. A fixture that needs a grant the documentation does not justify
+must stay deferred rather than widening the setup implicitly.
 
 ## Adding a case
 

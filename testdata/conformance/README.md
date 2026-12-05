@@ -1,0 +1,158 @@
+# Decision fixture sources
+
+See [Decision protocol conformance](../../docs/decision-protocols.md) for the
+field mappings, reject policy and format-2 shapes, and [Protocol conformance
+fixtures](../../docs/protocol-conformance.md) for shared layout and replay.
+
+| Fixture family | Official documentation |
+| --- | --- |
+| `system-one` | [TypeSafe OpenAPI][system] |
+| `openai-decisions` | [OpenAI guide][openai-guide] and [create reference][openai-api] |
+| `gemini-decisions` | [Gemini guide][gemini-guide], [response models][gemini-api], [create reference][gemini-create] |
+| `openrouter-decisions` | [OpenRouter guide][or-guide], [schema][or-schema], [create OpenAPI][or-api] |
+
+For `request-decision-<client>-to-<upstream>-*`, the two IDs identify the
+request sources; for `response-decision-<upstream>-to-<client>-*` and
+`error-decision-<upstream>-to-<client>-*`, they identify the reverse wire
+path. `same` marks native fixtures. `preflight` fixtures name the client and
+selected target in their JSON; they have no vendor response by design.
+
+## Per-ID source index
+
+Each row names the official document that anchors the fixture's vendor shape.
+Cross-wire expectations are independently written conversions of those shapes;
+where a reference gives only a partial example, the offline envelope combines
+documented fields and is not presented as a verbatim vendor response.
+
+### Request fixtures
+
+| Fixture ID | Source |
+| --- | --- |
+| `request-decision-gemini-decisions-to-openai-decisions-inline-png` | [Gemini create][gemini-create] image input; [OpenAI create][openai-api] `input_image` |
+| `request-decision-gemini-decisions-to-openai-decisions-text` | [Gemini create][gemini-create]; [OpenAI create][openai-api] |
+| `request-decision-gemini-decisions-to-openrouter-decisions-binary-criteria` | [Gemini create][gemini-create] `true_description`/`false_description`; [OpenRouter schema][or-schema] `criteria` |
+| `request-decision-gemini-decisions-to-openrouter-decisions-text` | [Gemini create][gemini-create]; [OpenRouter schema][or-schema] |
+| `request-decision-gemini-decisions-to-system-one-text` | [Gemini create][gemini-create]; [TypeSafe OpenAPI][system] |
+| `request-decision-openai-decisions-to-gemini-decisions-inline-png` | [OpenAI create][openai-api] `input_image`; [Gemini create][gemini-create] image input |
+| `request-decision-openai-decisions-to-gemini-decisions-text` | [OpenAI create][openai-api]; [Gemini create][gemini-create] |
+| `request-decision-openai-decisions-to-openrouter-decisions-text` | [OpenAI create][openai-api]; [OpenRouter schema][or-schema] |
+| `request-decision-openai-decisions-to-system-one-inline-png` | [OpenAI create][openai-api] `input_image`; [TypeSafe OpenAPI][system] assets |
+| `request-decision-openai-decisions-to-system-one-text` | [OpenAI create][openai-api]; [TypeSafe OpenAPI][system] |
+| `request-decision-openrouter-decisions-to-gemini-decisions-binary-criteria` | [OpenRouter schema][or-schema] `criteria`; [Gemini create][gemini-create] `true_description`/`false_description` |
+| `request-decision-openrouter-decisions-to-gemini-decisions-text` | [OpenRouter schema][or-schema]; [Gemini create][gemini-create] |
+| `request-decision-openrouter-decisions-to-openai-decisions-text` | [OpenRouter schema][or-schema]; [OpenAI create][openai-api] |
+| `request-decision-openrouter-decisions-to-system-one-binary-criteria` | [OpenRouter schema][or-schema]; [TypeSafe OpenAPI][system] |
+| `request-decision-openrouter-decisions-to-system-one-text` | [OpenRouter schema][or-schema]; [TypeSafe OpenAPI][system] |
+| `request-decision-same-gemini-decisions-text` | [Gemini create][gemini-create] |
+| `request-decision-same-openai-decisions-history-cache` | [OpenAI guide][openai-guide] typed history, `input_json` and caching; [OpenAI create][openai-api] |
+| `request-decision-same-openai-decisions-instruction-input-json` | [OpenAI create][openai-api] question instructions |
+| `request-decision-same-openai-decisions-text` | [OpenAI create][openai-api] |
+| `request-decision-same-openrouter-decisions-text` | [OpenRouter schema][or-schema] |
+| `request-decision-same-system-one-text` | [TypeSafe OpenAPI][system] |
+| `request-decision-system-one-to-gemini-decisions-text` | [TypeSafe OpenAPI][system]; [Gemini create][gemini-create] |
+| `request-decision-system-one-to-openai-decisions-input-json` | [TypeSafe OpenAPI][system]; [OpenAI guide][openai-guide] `input_json` |
+| `request-decision-system-one-to-openai-decisions-text` | [TypeSafe OpenAPI][system]; [OpenAI create][openai-api] |
+| `request-decision-system-one-to-openrouter-decisions-binary-criteria` | [TypeSafe OpenAPI][system]; [OpenRouter schema][or-schema] |
+| `request-decision-system-one-to-openrouter-decisions-text` | [TypeSafe OpenAPI][system]; [OpenRouter schema][or-schema] |
+
+### Response fixtures
+
+| Fixture ID | Source |
+| --- | --- |
+| `response-decision-gemini-decisions-to-openrouter-decisions-noul` | [Gemini create][gemini-create] noul usage example; [OpenRouter schema][or-schema] |
+| `response-decision-gemini-decisions-to-system-one-noul` | [Gemini create][gemini-create] noul usage example; [TypeSafe OpenAPI][system] |
+| `response-decision-openai-decisions-to-gemini-decisions-predicate` | [OpenAI create][openai-api] predicate; [Gemini create][gemini-create] |
+| `response-decision-openai-decisions-to-openrouter-decisions-predicate` | [OpenAI create][openai-api]; [OpenRouter schema][or-schema] |
+| `response-decision-openai-decisions-to-openrouter-decisions-refusal` | [OpenAI create][openai-api] named refusal; [OpenRouter schema][or-schema] |
+| `response-decision-openai-decisions-to-system-one-predicate` | [OpenAI create][openai-api]; [TypeSafe OpenAPI][system] |
+| `response-decision-openai-decisions-to-system-one-score` | [OpenAI create][openai-api] score example; [TypeSafe OpenAPI][system] |
+| `response-decision-openrouter-decisions-to-system-one-mixed` | [OpenRouter schema][or-schema] mixed answers; [TypeSafe OpenAPI][system] |
+| `response-decision-same-gemini-decisions-noul` | [Gemini create][gemini-create] |
+| `response-decision-same-openai-decisions-predicate` | [OpenAI create][openai-api] |
+| `response-decision-same-openrouter-decisions-mixed` | [OpenRouter schema][or-schema] |
+| `response-decision-same-system-one-choice` | [TypeSafe OpenAPI][system] choice example |
+| `response-decision-system-one-to-openrouter-decisions-box` | [TypeSafe OpenAPI][system] box example; [OpenRouter schema][or-schema] |
+| `response-decision-system-one-to-openrouter-decisions-choice` | [TypeSafe OpenAPI][system] choice example; [OpenRouter schema][or-schema] |
+
+### Error fixtures
+
+| Fixture ID | Source |
+| --- | --- |
+| `error-decision-gemini-decisions-to-openai-decisions-usage` | [Gemini create][gemini-create] usage; [OpenAI create][openai-api] usage |
+| `error-decision-gemini-decisions-to-openrouter-decisions-feedback` | [Gemini create][gemini-create] `prompt_feedback`; [OpenRouter schema][or-schema] |
+| `error-decision-gemini-decisions-to-system-one-answer-name` | [Gemini create][gemini-create] answers map; [TypeSafe OpenAPI][system] |
+| `error-decision-gemini-decisions-to-system-one-safety` | [Gemini guide][gemini-guide] HTTP 400 safety; [TypeSafe OpenAPI][system] |
+| `error-decision-openai-decisions-to-system-one-refusal` | [OpenAI create][openai-api] refusal; [TypeSafe OpenAPI][system] |
+| `error-decision-openrouter-decisions-to-gemini-decisions-confidence` | [OpenRouter schema][or-schema] confidence; [Gemini create][gemini-create] |
+| `error-decision-openrouter-decisions-to-openai-decisions-usage` | [OpenRouter schema][or-schema] usage; [OpenAI create][openai-api] |
+| `error-decision-openrouter-decisions-to-system-one-429` | [OpenRouter create OpenAPI][or-api] rate limit; [TypeSafe OpenAPI][system] |
+| `error-decision-openrouter-decisions-to-system-one-provenance` | [OpenRouter schema][or-schema] `id`, `provider`, `usage.cost`; [TypeSafe OpenAPI][system] |
+| `error-decision-preflight-binary-criteria-gemini` | [OpenRouter schema][or-schema] structured `criteria`; [Gemini create][gemini-create] string descriptions |
+| `error-decision-preflight-binary-criteria` | [TypeSafe OpenAPI][system] noul criteria; [OpenAI create][openai-api] predicate |
+| `error-decision-preflight-cache-breakpoint` | [OpenAI create][openai-api] `prompt_cache_breakpoint`; [TypeSafe OpenAPI][system] |
+| `error-decision-preflight-cache-options` | [OpenAI create][openai-api] cache key/options; [Gemini create][gemini-create] |
+| `error-decision-preflight-duplicate-choice-values` | [OpenAI create][openai-api] choice values; [OpenRouter schema][or-schema] |
+| `error-decision-preflight-duplicate-map-key` | [TypeSafe OpenAPI][system] map questions; [OpenRouter schema][or-schema] |
+| `error-decision-preflight-duplicate-openai-name` | [OpenAI create][openai-api] question `name`; [TypeSafe OpenAPI][system] map |
+| `error-decision-preflight-image-capability` | [OpenAI create][openai-api] image part; [TypeSafe OpenAPI][system] assets and danger-zone header |
+| `error-decision-preflight-input-json-gemini` | [OpenAI guide][openai-guide] user `input_json`; [Gemini create][gemini-create] input |
+| `error-decision-preflight-invalid-media-mime` | [Gemini response models][gemini-api] media types |
+| `error-decision-preflight-invalid-question-name` | [Gemini create][gemini-create] key limits; [TypeSafe OpenAPI][system] |
+| `error-decision-preflight-missing-openai-name` | [OpenAI create][openai-api] optional `name`; [Gemini create][gemini-create] keyed questions |
+| `error-decision-preflight-one-choice-option` | [TypeSafe OpenAPI][system] choice width; [OpenAI create][openai-api] 2–255 choices |
+| `error-decision-preflight-question-image` | [OpenAI create][openai-api] question instruction image; [Gemini create][gemini-create] text-only instructions |
+| `error-decision-preflight-role-history` | [OpenAI guide][openai-guide] conversation history; [TypeSafe OpenAPI][system] `state` |
+| `error-decision-preflight-routing-metadata` | [OpenRouter schema][or-schema] `provider`, `trace`, `session_id`, `user`; [OpenAI create][openai-api] |
+| `error-decision-preflight-safety-identifier` | [OpenAI create][openai-api] `safety_identifier`; [OpenRouter schema][or-schema] |
+| `error-decision-preflight-score-description` | [OpenAI create][openai-api] level label/description; [Gemini create][gemini-create] string criteria |
+| `error-decision-preflight-score-width` | [Gemini create][gemini-create] 2–255 criteria; [TypeSafe OpenAPI][system] score limit |
+| `error-decision-preflight-stream-field` | All four decision references: one JSON request and one complete JSON result, no stream field |
+| `error-decision-preflight-tool-history` | [OpenAI guide][openai-guide] function calls and outputs; [Gemini create][gemini-create] |
+| `error-decision-preflight-typed-boolean-choice` | [OpenAI create][openai-api] typed choice value; [TypeSafe OpenAPI][system] string criteria |
+| `error-decision-preflight-unsupported-box` | [OpenRouter schema][or-schema] box; [Gemini response models][gemini-api] |
+| `error-decision-same-system-one-422` | [TypeSafe OpenAPI][system] validation detail |
+| `error-decision-system-one-to-gemini-decisions-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output example |
+| `error-decision-system-one-to-openai-decisions-usage` | [TypeSafe OpenAPI][system] usage; [OpenAI create][openai-api] |
+
+The fixture variants use these published shapes and examples:
+
+- `same-system-one-choice`, `system-one-to-openrouter-decisions-box`, and
+  `same-system-one-422`: TypeSafe OpenAPI's choice and box results and
+  validation-detail example. Inline PNG cases reuse the published box image.
+  The 422 fixture keeps the native `upstream_rejected` category observed by
+  the runtime replay.
+- `*-predicate`, `*-score`, `*-refusal`, `*-history-cache`, and cache preflights:
+  OpenAI's create result, score example, named refusal variant, and the guide's
+  typed history, `input_json` and caching sections. `input_json` inside question
+  instructions is distinct from message-content `input_json`, which the guide
+  limits to the user role. Where a reference gives a partial example, complete
+  offline envelopes combine documented fields; they are not presented as
+  verbatim responses.
+- Gemini `*-noul`, `*-safety`, and `*-feedback`: the create reference's noul
+  example, the guide's HTTP 400 safety JSON, and the separate `PromptFeedback`
+  shape. HTTP 200 on the feedback case exercises the mock success-envelope
+  path; it is not asserted to be the only vendor status for `prompt_feedback`.
+  Gemini noul `true_description`/`false_description` are optional strings and
+  map reversibly to System One/OpenRouter textual guidance; structured guidance
+  is rejected. A nonzero output counter cannot be advertised on Gemini.
+- OpenRouter `*-mixed`, `*-provenance`, and `*-429`: the create OpenAPI's mixed
+  answers, response metadata/usage and rate-limit JSON. Synthetic generation ID
+  replaces the example's identifier. Observed `id`, `provider`, and
+  `usage.cost` are not dropped on a foreign wire: the mixed success upstream
+  body carries none, and the provenance case fails closed.
+
+The files contain offline inputs, documented upstream shapes, and independent
+translation expectations. They are not captured live traffic or claims about
+what probability a provider actually returns. A route model named `build` is
+synthetic; documented upstream model strings are wire values only. No vendor
+endpoint is used for replay. Unrelated conversation fixtures are unchanged.
+
+[system]: https://docs.typesafe.ai/api/system-one.md
+[openai-guide]: https://developers.openai.com/api/docs/guides/decisions.md
+[openai-api]: https://developers.openai.com/api/reference/resources/decisions/methods/create
+[gemini-guide]: https://aistudio.google.com/docs/decisions-api
+[gemini-api]: https://aistudio.google.com/api-reference/decisions.md
+[gemini-create]: https://aistudio.google.com/api-reference/decisions/create-decision.md
+[or-guide]: https://openrouter.ai/docs/guides/features/decisions.md
+[or-schema]: https://openrouter.ai/docs/guides/features/decisions-schema.md
+[or-api]: https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-request.md

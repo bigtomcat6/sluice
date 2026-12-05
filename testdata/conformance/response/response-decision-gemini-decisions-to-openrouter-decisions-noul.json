@@ -1,0 +1,39 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-gemini-decisions-to-openrouter-decisions-noul",
+  "description": "Gemini create reference noul reply: preserve actual output zero, never create an absent cache counter, and omit unsupported modality splits.",
+  "upstream": "gemini-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "I was charged twice for the same subscription.",
+    "questions": {
+      "needs_billing_refund": {
+        "type": "noul",
+        "instructions": "Does this request need a billing refund?"
+      }
+    }
+  },
+  "upstream_body": "{\"answers\":{\"needs_billing_refund\":{\"type\":\"noul\",\"confidence\":0.97,\"noul\":0.97}},\"usage\":{\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":152}],\"total_input_tokens\":152,\"total_output_tokens\":0,\"total_tokens\":152}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "gemini-decision-1",
+      "answers": {
+        "needs_billing_refund": {
+          "type": "noul",
+          "noul": 0.97,
+          "confidence": 0.97
+        }
+      },
+      "usage": {
+        "input_tokens": 152,
+        "output_tokens": 0
+      }
+    }
+  }
+}
