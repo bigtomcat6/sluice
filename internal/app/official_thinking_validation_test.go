@@ -1,6 +1,7 @@
 package app
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -37,6 +38,41 @@ func TestOfficialTableTargetZeroReasoningNeverBlocks(t *testing.T) {
 	capture.mu.Unlock()
 	if sends != 5 {
 		t.Fatalf("official zero turns sent %d requests, want 5", sends)
+	}
+}
+
+// TestOfficialChatRefusalOnlyZeroReasoningIsDelivered pins the refusal edge:
+// a legal Chat refusal has answer text but no content and no reasoning, so it
+// must still count as a normal official answer instead of a 502.
+func TestOfficialChatRefusalOnlyZeroReasoningIsDelivered(t *testing.T) {
+	const refusalBody = `{"choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"cannot comply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":6,"completion_tokens_details":{"reasoning_tokens":0}}}`
+	const refusalWire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"cannot comply\"}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n" +
+		"data: [DONE]\n\n"
+	for _, stream := range []bool{false, true} {
+		name := "nonstream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			d, _ := thinkingLegacyDispatcher(t, 1, []thinkingTarget{{
+				id: "official", baseURL: appOfficialBase, upstream: "gpt-6.2-sol",
+			}}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if stream {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(refusalWire))}, nil
+				}
+				return hotResponse(http.StatusOK, refusalBody), nil
+			}))
+			w, err := thinkingDispatch(d, "official-refusal-"+name, string(knownChatBody(stream, `"reasoning_effort":"high"`)))
+			if err != nil || w.Code != http.StatusOK {
+				t.Fatalf("status=%d err=%v body=%s", w.Code, err, w.Body)
+			}
+			if !strings.Contains(w.Body.String(), "cannot comply") || stream && !strings.Contains(w.Body.String(), "[DONE]") {
+				t.Fatalf("refusal was not delivered: %s", w.Body)
+			}
+			waitCompletionIdle(t, d.queue)
+		})
 	}
 }
 
