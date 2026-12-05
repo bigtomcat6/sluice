@@ -362,10 +362,15 @@ export function projectLive(s: Snapshot, o: LiveOptions): LiveView {
   const records = new Map(s.sessions.map(x => [sessionKey(x), x])), knownInflight = new Map<string, number>(), seenInflight = new Set<string>();
   const providerTtl = new Map(s.providers.map(p => [p.id, p.cache_ttl_seconds]));
   // A target's in-flight count uses the same observed window as the link
-  // counts: each known request once, plus a session's unreported remainder on
-  // the target and endpoint that session is currently bound to. Keeping the
+  // counts, but attributes only requests that name their active target. A null
+  // active_provider means the request has not been sent anywhere yet, so it
+  // stays out of every target card while the link counts still include it. A
+  // session's unreported remainder is not attributed to its bound target either:
+  // the binding only says where this turn would go, not where its running
+  // requests already are, so that remainder may be on any target. Keeping the
   // endpoint lets a link filter show the same scope on both sides. Zero is only
-  // provable when this distribution adds up to Core's authoritative total.
+  // provable when no remainder is missing and the target-attributed plus
+  // undispatched known requests add up to Core's authoritative total.
   const routeInflight = new Map<string, number>();
   const routeInflightKey = (endpoint: string, pair: string) => `${endpoint}\u0000${pair}`;
   const addRouteInflight = (endpoint: string, pair: string, count: number) => {
@@ -373,16 +378,20 @@ export function projectLive(s: Snapshot, o: LiveOptions): LiveView {
     const key = routeInflightKey(endpoint, pair);
     routeInflight.set(key, (routeInflight.get(key) ?? 0) + count);
   };
+  let undispatchedInflight = 0;
   for (const r of inflight) {
     if (seenInflight.has(r.request_id)) continue;
     seenInflight.add(r.request_id);
     const key = `${r.endpoint}|${r.session_hash}`;
     knownInflight.set(key, (knownInflight.get(key) ?? 0) + 1);
-    addRouteInflight(r.endpoint, pairKey(r.provider, r.model), 1);
+    if (r.active_provider) addRouteInflight(r.endpoint, pairKey(r.active_provider, r.model), 1);
+    else undispatchedInflight++;
   }
   const inflightFor = (key: string) => Math.max(records.get(key)?.inflight_requests ?? 0, knownInflight.get(key) ?? 0);
-  for (const [key, record] of records) addRouteInflight(record.endpoint, pairKey(record.provider, record.model), Math.max(0, record.inflight_requests - (knownInflight.get(key) ?? 0)));
-  const observedInflight = sum([...routeInflight.values()], n => n);
+  const targetInflightTotal = sum([...routeInflight.values()], n => n);
+  // Remainder requests are observed by their session but have no target claim;
+  // unlike an undispatched request, they may already be sending on some target.
+  const unobservedInflight = sum([...records], ([key, record]) => Math.max(0, record.inflight_requests - (knownInflight.get(key) ?? 0)));
   const targetInflight = (pair: string) => sum([...routeInflight], ([key, count]) => {
     const split = key.indexOf("\u0000");
     return split >= 0 && key.slice(split + 1) === pair && visible(key.slice(0, split)) ? count : 0;
@@ -436,7 +445,7 @@ export function projectLive(s: Snapshot, o: LiveOptions): LiveView {
   const ready = s.data_state === "ready";
   // Zero in-flight is only an idle claim when the observed target distribution
   // still accounts for Core's authoritative total.
-  const exactInflight = ready && (countScope === "complete" || observedInflight === s.status.inflight_requests);
+  const exactInflight = ready && unobservedInflight === 0 && targetInflightTotal + undispatchedInflight === s.status.inflight_requests;
   const activity = lastActivity(s, requests, clock), recentlyActive = (at: number) => clock - at <= ACTIVE_MS;
   const retired = [...allSessions, ...inflight, ...requests.filter(r => recentlyActive(activity.get(`${r.endpoint}|${pairKey(r.provider, r.model)}`) ?? 0))].filter(x => !pairs.has(pairKey(x.provider, x.model))).sort((a, b) => cmp(pairKey(a.provider, a.model), pairKey(b.provider, b.model)));
   for (const x of retired) pairs.set(pairKey(x.provider, x.model), { provider: x.provider, model: x.model, retired: true });
