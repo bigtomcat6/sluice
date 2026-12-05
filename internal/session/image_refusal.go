@@ -39,17 +39,19 @@ func (e *imageEvidence) seedLocked(view *configured.View) {
 	if view != nil && view.Graph() != nil {
 		for _, provider := range view.Graph().Providers() {
 			for local, model := range provider.Models {
-				wire, ok := learnedKeyForParts(provider.ID, provider.BaseURL, model.WireModel, provider.API, provider.ThinkingStyle)
-				if !ok {
-					continue
+				for _, api := range declaredProtocolAPIs(provider) {
+					wire, ok := learnedKeyForParts(provider.ID, provider.BaseURL, model.WireModel, api, provider.ThinkingStyle)
+					if !ok {
+						continue
+					}
+					key := imageTargetKey{learnedTargetKey: wire, model: local}
+					gen := e.generation[key]
+					if gen == 0 {
+						e.next++
+						gen = e.next
+					}
+					active[key] = gen
 				}
-				key := imageTargetKey{learnedTargetKey: wire, model: local}
-				gen := e.generation[key]
-				if gen == 0 {
-					e.next++
-					gen = e.next
-				}
-				active[key] = gen
 			}
 		}
 	}

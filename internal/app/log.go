@@ -43,6 +43,10 @@ type requestFacts struct {
 	thinkingVerification                                                              string
 	elapsedDurationFallback                                                           bool
 	upstreamStatus, errorCode, duration, ttft, prompt, cached, output                 any
+	// upstreamProtocols records the actual wire protocol of each real send in
+	// this request, in attempt order. It is bounded by the durable attempt
+	// count and carries no body, credential or model value.
+	upstreamProtocols []string
 }
 
 func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) (context.Context, *requestFacts, func()) {
@@ -81,6 +85,9 @@ func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) 
 			// never contains a client key or value.
 			args = append(args, "conversion_losses", facts.conversionLosses)
 		}
+		if len(facts.upstreamProtocols) > 0 {
+			args = append(args, "upstream_protocols", facts.upstreamProtocols)
+		}
 		if facts.thinkingVerification != "" {
 			args = append(args, "thinking_verification", facts.thinkingVerification)
 		}
@@ -106,6 +113,15 @@ func (f *requestFacts) selectRequest(s *session.RequestSelection) {
 	f.model = s.Route.UpstreamModel
 	f.decision = s.Decision
 	f.generation = strconv.FormatInt(s.Current.Generation, 10)
+}
+
+// recordUpstreamProtocol appends one actual send's wire protocol. The list is
+// per logical request and never inferred from later configuration.
+func (f *requestFacts) recordUpstreamProtocol(id string) {
+	if f == nil || id == "" {
+		return
+	}
+	f.upstreamProtocols = append(f.upstreamProtocols, id)
 }
 
 // recordConversionLosses adds fixed labels once per logical request, only for

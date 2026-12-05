@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-anthropic-messages-to-openai-responses-document-text",
+  "description": "anthropic-messages request with an explicit text document converts to the openai-responses input_file wire (stream=false).",
+  "inbound": "anthropic-messages",
+  "target": "openai-responses",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "read this document"
+          },
+          {
+            "type": "document",
+            "source": {
+              "type": "text",
+              "media_type": "text/plain",
+              "data": "synthetic plain text document"
+            }
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/responses",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "read this document"
+            },
+            {
+              "type": "input_file",
+              "file_data": "data:text/plain;base64,c3ludGhldGljIHBsYWluIHRleHQgZG9jdW1lbnQ="
+            }
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "max_output_tokens": 128,
+      "stream": false,
+      "store": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

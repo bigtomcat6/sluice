@@ -164,10 +164,33 @@ func configuredTargetKeys(view *configured.View) map[learnedTargetKey]struct{} {
 	}
 	for _, provider := range view.Graph().Providers() {
 		for _, model := range provider.Models {
-			if key, ok := learnedKeyForParts(provider.ID, provider.BaseURL, model.WireModel, provider.API, provider.ThinkingStyle); ok {
-				out[key] = struct{}{}
+			for _, api := range declaredProtocolAPIs(provider) {
+				if key, ok := learnedKeyForParts(provider.ID, provider.BaseURL, model.WireModel, api, provider.ThinkingStyle); ok {
+					out[key] = struct{}{}
+				}
 			}
 		}
+	}
+	return out
+}
+
+// declaredProtocolAPIs lists the provider's preferred and additional compiled
+// API spellings. Learned evidence is keyed by wire, so each declared protocol
+// seeds its own target identity.
+func declaredProtocolAPIs(provider configured.ProviderSpec) []string {
+	out := make([]string, 0, 1+len(provider.AdditionalProtocols))
+	seen := map[string]bool{}
+	if provider.API != "" {
+		out = append(out, provider.API)
+		seen[provider.API] = true
+	}
+	for _, id := range provider.AdditionalProtocols {
+		api, ok := configured.APIForProtocol(id)
+		if !ok || seen[api] {
+			continue
+		}
+		seen[api] = true
+		out = append(out, api)
 	}
 	return out
 }

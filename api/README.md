@@ -27,8 +27,10 @@ attempt memory, never control output or durable metadata.
   once explicit instance semantics are saved. Every provider carries exactly one
   required canonical `protocol`: `openai-chat`, `openai-responses`,
   `anthropic-messages`, `gemini`, `ollama` or `system-one`. This saved provider
-  field is the sole writable protocol authority; public models, routes, auth,
-  request bodies and the read-only snapshot API are not a second switch.
+  field is the preferred protocol and the only primary-protocol authority;
+  optional `additional_protocols` may declare the same account also serves other
+  conversation wires. Public models, routes, auth, request bodies and the
+  read-only snapshot API are not another switch.
 - `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini` and `ollama`
   are conversation protocols and convert into each other. `system-one` is a
   decision protocol: it never converts to or from a conversation, has no stream
@@ -66,6 +68,25 @@ attempt memory, never control output or durable metadata.
   renumbered. Router JSON v6/v7, server TOML schema 4, control API v3 and the
   current SQLite schema 015 are separate version namespaces; this protocol
   configuration feature adds no SQLite migration of its own.
+- A custom conversation provider may carry an optional `additional_protocols`
+  list. It declares that the same base URL, credential and account-wide limits
+  also serve those wires. The list has at most four distinct canonical
+  conversation protocols (`openai-chat`, `openai-responses`,
+  `anthropic-messages`, `gemini`, `ollama`); it never repeats the primary,
+  never contains `system-one`, and is refused on a preset provider. Omission on
+  PUT keeps the saved list, an explicit empty array clears it, and an empty or
+  absent list is omitted from GET, snapshots and `router.json`. A request
+  freezes one wire per candidate before credentials or capacity: a declared
+  inbound protocol wins, an official OpenAI Chat table model that cannot carry
+  tools switches to Responses only when Responses is declared, and otherwise
+  the preferred `protocol` is used. A provider model may set optional
+  `responses_only: true` to select Responses ahead of a matching inbound
+  protocol; omission on PUT preserves it, false clears it, and a provider that
+  does not declare Responses rejects it. Concurrency, rates, cooldowns, quota,
+  accounting and account identity stay shared. The request log records the
+  inbound `protocol` and each send's `upstream_protocols`. A provider without
+  the field keeps its exact previous document, GET and snapshot shape; an older
+  Core rejects a document that opts in.
 - `system_one_upstream_format` is optional in a saved System One provider and
   in control config GET/PUT. The only value is `cloudflare-workers-ai`, which
   opts the provider into Cloudflare's `/ai/run` request and response envelope.
