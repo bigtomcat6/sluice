@@ -43,7 +43,7 @@ func captureHealthGateSnapshot(t *testing.T, h *Tracker) healthGateSnapshot {
 		clone.classes = make(map[upstream.FailureClass]*classState, len(e.classes))
 		for class, state := range e.classes {
 			classClone := *state
-			classClone.terminals = append([]time.Time(nil), state.terminals...)
+			classClone.terminals = append([]terminalEvidence(nil), state.terminals...)
 			clone.classes[class] = &classClone
 		}
 		if e.status != nil {

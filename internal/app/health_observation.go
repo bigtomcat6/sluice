@@ -130,9 +130,9 @@ func localHealthExit(result gateway.RelayResult) bool {
 	return false
 }
 
-func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter, clientDigest, sessionDigest string, ordinary400 bool) {
+func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter, clientDigest, sessionDigest string, ordinary400 bool) *health.Corroboration {
 	if ticket == nil {
-		return
+		return nil
 	}
 	var ttft *int64
 	if result.FirstSemanticAt != nil {
@@ -168,7 +168,7 @@ func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter,
 			Penalty:  upstream.PenaltyT30,
 		}
 	}
-	ticket.Finish(health.Result{
+	return ticket.Finish(health.Result{
 		Status:          result.UpstreamStatus,
 		ErrorCode:       result.ErrorCode,
 		RetryAfter:      retryAfter,
@@ -184,7 +184,7 @@ func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter,
 	})
 }
 
-func (d *Dispatcher) finishHealth(ctx context.Context, ticket *health.Ticket, result gateway.RelayResult, retryAfter, sessionValue string, ordinary400 bool) {
+func (d *Dispatcher) finishHealth(ctx context.Context, ticket *health.Ticket, result gateway.RelayResult, retryAfter, sessionValue string, ordinary400 bool) *health.Corroboration {
 	d.syncHealthConfig()
 	clientDigest := ""
 	sessionDigest := ""
@@ -196,7 +196,7 @@ func (d *Dispatcher) finishHealth(ctx context.Context, ticket *health.Ticket, re
 			sessionDigest = d.health.SessionDigest(sessionValue)
 		}
 	}
-	finishHealth(ticket, result, retryAfter, clientDigest, sessionDigest, ordinary400)
+	return finishHealth(ticket, result, retryAfter, clientDigest, sessionDigest, ordinary400)
 }
 
 // beginStrictClientEvidence captures the exact active generation without
