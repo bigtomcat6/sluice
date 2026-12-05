@@ -1,0 +1,11 @@
+[package]
+name = "sluice-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Rust replay for the language-neutral Sluice conformance corpus"
+# This crate is a test harness, never a published library.
+publish = false
+
+[dependencies]
+sluice-decision = { path = "../sluice-decision" }

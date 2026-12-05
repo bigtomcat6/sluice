@@ -1,6 +1,74 @@
 [
   {
+    "id": "request-cross-anthropic-messages-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-tool-history",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-ollama-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-tool-history",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-gemini-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-ollama-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
     "id": "request-cross-openai-chat-to-openai-responses-hints",
+    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-tool-history",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-hints",
     "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
   },
   {
@@ -8,11 +76,403 @@
     "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
   },
   {
-    "id": "request-cross-openai-responses-to-anthropic-messages-hints",
-    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+    "id": "request-cross-openai-responses-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-tool-history",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-anthropic-messages-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-anthropic-messages-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-anthropic-messages-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-ollama-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-ollama-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-ollama-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
   {
     "id": "request-same-openai-chat-hints",
     "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  },
+  {
+    "id": "request-same-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-openai-responses-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-openai-responses-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-openai-responses-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-anthropic-messages-same",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-anthropic-messages-to-openai-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-gemini-same",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-gemini-to-openai-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-openai-chat-same",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cache-up-openai-chat-to-anthropic-messages",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-anthropic-messages-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-anthropic-messages-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-anthropic-messages-to-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-gemini-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-gemini-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-ollama-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-ollama-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-anthropic-messages-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-anthropic-messages-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-anthropic-messages-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-gemini-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-gemini-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-ollama-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-ollama-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-openai-responses-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-openai-responses-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-chat-to-openai-responses-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-responses-to-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-responses-to-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-cross-up-openai-responses-to-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-anthropic-messages-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-anthropic-messages-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-anthropic-messages-tools-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-anthropic-messages-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-gemini-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-gemini-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-gemini-tools-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-gemini-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-ollama-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-ollama-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-ollama-tools-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-ollama-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-chat-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-chat-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-chat-tools-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-chat-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-responses-text-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-responses-text",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-responses-tools-stream",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "response-same-openai-responses-tools",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-cross-chat-to-messages-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-cross-messages-to-chat-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-http200-error-envelope-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-anthropic-messages-400",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-anthropic-messages-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-anthropic-messages-429",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-anthropic-messages-500",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-gemini-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-gemini-429-retry-after",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-gemini-429",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-gemini-500",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-ollama-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-ollama-429",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-ollama-500",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-400",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-422",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-429-retry-after",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-429",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-chat-500",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-responses-401",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-responses-429",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-responses-500",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-error-chat-to-messages",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-chat-to-gemini",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-chat-to-messages",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-chat-to-ollama",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-chat-to-responses",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-gemini-to-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-messages-to-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-ollama-to-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-stream-text-responses-to-chat",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-truncated-stream-chat-to-messages",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-unmapped-finish-messages",
+    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   }
 ]
