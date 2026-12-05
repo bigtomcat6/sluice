@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
 	"sluice/internal/upstream"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -166,12 +167,12 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 		}
 		seen[provider] = true
 		spec, ok := graph.InstanceModelSpec(provider, modelID)
-		if ok && spec.Tools {
+		if ok && spec.Tools && request.Protocol != protocol.OpenAIResponses {
 			out = append(out, provider)
 			continue
 		}
 		if provider == start {
-			if !startNeedsTools {
+			if !startNeedsTools || spec.Tools {
 				out = append(out, provider)
 			}
 			continue

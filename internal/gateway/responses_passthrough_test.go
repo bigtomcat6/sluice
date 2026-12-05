@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"sluice/internal/configured"
@@ -260,6 +261,18 @@ func TestResponsesPassthroughStreamRejectsUnsupportedBareCRFraming(t *testing.T)
 	}
 }
 
+func TestResponsesPassthroughStreamRejectsLeadingBOM(t *testing.T) {
+	body := append([]byte("\ufeff: synthetic prelude\n\n"), readResponsesStreamFixture(t)...)
+	w := httptest.NewRecorder()
+	result, err := Relay(context.Background(), w, nativeStreamResponse(t, protocol.OpenAIResponses, body, true), RelayOptions{
+		RequestID: testRequestID, ProviderID: "test-responses", ExpectedStream: true,
+		ClientProtocol: protocol.OpenAIResponses, UpstreamProtocol: protocol.OpenAIResponses,
+	})
+	if err == nil || result.ErrorCode != CodeUpstreamProtocolMismatch || bytes.Contains(w.Body.Bytes(), []byte("synthetic prelude")) {
+		t.Fatalf("unsupported initial BOM reached the client: result=%+v err=%v", result, err)
+	}
+}
+
 func TestResponsesPassthroughStreamWithholdsTerminalOnTrailingData(t *testing.T) {
 	body := append(readResponsesStreamFixture(t), []byte("event: error\ndata: {\"type\":\"error\",\"message\":\"SYNTHETIC_PRIVATE_ERROR\"}\n\n")...)
 	w := httptest.NewRecorder()
@@ -413,5 +426,19 @@ func TestResponsesAuditBodyKeepsRawValuesAndBoundsCopy(t *testing.T) {
 		}
 	} else {
 		t.Fatal("oversize audit body was built")
+	}
+}
+
+func TestResponsesAuditBodyBoundsEscapedKeys(t *testing.T) {
+	for _, body := range []string{
+		`{"input":"hi","` + strings.Repeat("\u2028", 64) + `":0}`,
+		`{"input":[{"role":"assistant","content":[{"type":"output_text","text":"hi","logprobs":[],"` + strings.Repeat("\u2029", 64) + `":0}]}]}`,
+	} {
+		out, err := responsesAuditBody([]byte(body), int64(len(body)))
+		if err != nil {
+			wantSelectedCode(t, err, CodeBodyTooLarge)
+		} else if len(out) > len(body) {
+			t.Fatalf("projection expanded %d-byte input to %d bytes", len(body), len(out))
+		}
 	}
 }

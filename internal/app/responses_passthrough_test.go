@@ -123,3 +123,27 @@ func TestResponsesPassthroughFailoverKeepsCooldownAndQuotaGate(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesPassthroughSkipsIncompatibleFallbackAfter429(t *testing.T) {
+	d, st := attemptDispatcher(t, 2, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "b.invalid" {
+			t.Fatal("incompatible Chat fallback was sent")
+		}
+		if r.URL.Host == "c.invalid" {
+			return hotResponse(http.StatusOK, `{"id":"resp_fallback","object":"response","status":"completed","model":"wire","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fallback"}]}]}`), nil
+		}
+		resp := hotResponse(http.StatusTooManyRequests, `{"error":{"code":"rate_limit_exceeded","message":"synthetic"}}`)
+		resp.Header.Set("Retry-After", "30")
+		return resp, nil
+	}))
+	protocolProvider(t, d, map[string]protocol.ID{"fake": protocol.OpenAIResponses, "c": protocol.OpenAIResponses})
+	w, err := dispatchResponses(d, `{"model":"build","input":"synthetic turn","include":["reasoning.encrypted_content"]}`)
+	if err != nil || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":"resp_fallback"`) {
+		t.Fatalf("compatible fallback lost: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+	}
+	waitCompletionIdle(t, d.queue)
+	detail, err := st.ReadHistoryDetail(context.Background(), requestIDOne())
+	if err != nil || len(detail.Attempts) != 2 || detail.Attempts[0].Provider != "fake" || detail.Attempts[1].Provider != "c" {
+		t.Fatalf("unexpected attempt history: %+v err=%v", detail.Attempts, err)
+	}
+}

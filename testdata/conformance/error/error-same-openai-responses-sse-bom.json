@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-same-openai-responses-sse-bom",
+  "description": "A raw Responses stream with an unsupported leading byte-order mark fails before committing any upstream frames.",
+  "upstream": "openai-responses",
+  "client": "openai-responses",
+  "stream": true,
+  "upstream_status": 200,
+  "upstream_model": "wire-large",
+  "client_body": {"model": "build", "input": "hello", "stream": true},
+  "upstream_body": "\uFEFF: conformance-private-prelude\n\nevent: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_synthetic\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"wire-large\",\"output\":[]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[]}}\n\n",
+  "expect": {
+    "status": 502,
+    "error_code": "upstream_protocol_mismatch",
+    "forbidden_substrings": ["conformance-private-prelude"]
+  }
+}

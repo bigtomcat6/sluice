@@ -165,6 +165,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	// Only the raw path needs exact framing bytes; feed the same decoder one
 	// complete SSE frame at a time, leaving all semantic validation in it.
 	var scanner *eventScanner
+	firstWireFrame := true
 	if rawResponses {
 		scanner = newEventScanner(reader, MaxSSEEventBytes, nil)
 		scanner.keepBlank = true
@@ -179,15 +180,6 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 			var ev Event
 			ev, readErr = scanner.next()
 			chunk = ev.Raw
-			if readErr == nil && hasBareCR(chunk) {
-				// A bare CR would split this frame for an SSE client while the
-				// scanner kept it as one line, so a frame the decoder never
-				// validated could reach the client. Refuse instead of forwarding.
-				return r.nativeStreamFailure(encoder, &protocol.Error{
-					Code:   protocol.CodeStreamProtocol,
-					Detail: "raw Responses stream uses an unsupported bare CR line ending",
-				})
-			}
 		} else {
 			var n int
 			n, readErr = reader.Read(buffer)
@@ -197,6 +189,12 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 			return r.readFailure(readErr)
 		}
 		if len(chunk) > 0 {
+			if rawResponses && (hasBareCR(chunk) || firstWireFrame && bytes.HasPrefix(chunk, []byte("\ufeff"))) {
+				// Clients recognize bare CR and strip an initial BOM; the decoder
+				// does neither. Do not forward differently interpreted frames.
+				return r.nativeStreamFailure(encoder, &protocol.Error{Code: protocol.CodeStreamProtocol})
+			}
+			firstWireFrame = false
 			frames, feedErr := decoder.Feed(chunk)
 			if rawResponses && len(frames) != 0 {
 				if clean := withoutResponsesDiagnostics(frames[0].Native, true); clean != nil {

@@ -2,10 +2,12 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"sluice/internal/configured"
+	"sluice/internal/gateway"
 	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 )
@@ -38,7 +40,7 @@ func TestInstanceResponsesIncludeSkipsOnlyIncompatibleChatFallback(t *testing.T)
 
 // The legacy capability filter must also skip only the incompatible fallback.
 func TestLegacyResponsesIncludeSkipsOnlyIncompatibleChatFallback(t *testing.T) {
-	in := legacyCapabilityInput(true, false)
+	in := legacyCapabilityInput(true, true)
 	in.Providers[0].API = "openai-responses"
 	r := hotNew(t, NewRuntime(capacityView(t, in, strings.Repeat("f", 64))), hotStoreReturn(t))
 	request := protocolNativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
@@ -55,5 +57,20 @@ func TestLegacyResponsesIncludeSkipsOnlyIncompatibleChatFallback(t *testing.T) {
 	}
 	if got := legacyProviders(sel); len(got) != 1 || got[0] != "a" {
 		t.Fatalf("incompatible legacy fallback stayed frozen: %v", got)
+	}
+}
+
+func TestLegacyResponsesFallbackDoesNotSkipInvalidSource(t *testing.T) {
+	in := legacyCapabilityInput(true, true)
+	in.Providers[0].API = "openai-responses"
+	model := in.Providers[1].Models["deepseek"]
+	model.Body = map[string]json.RawMessage{"vendor_unsupported": json.RawMessage(`true`)}
+	in.Providers[1].Models["deepseek"] = model
+	r := hotNew(t, NewRuntime(capacityView(t, in, strings.Repeat("f", 64))), hotStoreReturn(t))
+	request := protocolNativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
+		`{"model":"deepseek","input":"hi","include":["reasoning.encrypted_content"]}`)
+	_, _, err := r.Begin(context.Background(), "deepseek", strings.Repeat("a", 64), request, hotTime)
+	if err == nil || gateway.IsCandidateIncompatible(err) {
+		t.Fatalf("invalid source overlay treated as candidate-only incompatibility: %v", err)
 	}
 }

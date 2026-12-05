@@ -1,4 +1,5 @@
 [
+  {"id": "error-same-openai-responses-sse-bom", "reason": "Rust Responses passthrough framing validation is not implemented yet"},
   {"id": "request-same-openai-responses-encrypted-replay", "reason": "Rust Responses passthrough request assembly is not implemented yet"},
   {"id": "response-same-openai-responses-encrypted-usage", "reason": "Rust Responses passthrough relay and usage normalization are not implemented yet"}
 ]

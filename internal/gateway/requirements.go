@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"math"
 	"sluice/internal/config"
 	"sluice/internal/configured"
@@ -444,7 +445,25 @@ func checkSelectedSource(req ValidatedRequest, route configured.Route, id protoc
 
 func selectedSourceNeedsTools(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage) (bool, error) {
 	if id == protocol.OpenAIResponses && !rawResponsesCandidate(req, route) {
-		return decodedBodyNeedsTools(body, id, protocol.RequestOptions{Model: route.UpstreamModel, Stream: req.Stream}, req.bodyLimits().HardCapLimit())
+		limit := req.bodyLimits().HardCapLimit()
+		options := protocol.RequestOptions{Model: route.UpstreamModel, Stream: req.Stream}
+		needs, err := decodedBodyNeedsTools(body, id, options, limit)
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Code != CodeUnsupportedFeature {
+			return needs, err
+		}
+		// A strict conversion refusal is candidate-only only if these same
+		// overlaid bytes are valid for the stateless native profile.
+		top, topErr := decodeTopLevel(body)
+		if topErr != nil || upstream.ValidateResponsesStateless(top) != nil ||
+			upstream.ValidateNativeBodyWithin(id, body, req.Stream, limit) != nil {
+			return false, err
+		}
+		options.Strict = true
+		if _, auditErr := requestBodyNeedsToolsWithin(body, id, options, limit); auditErr != nil {
+			return false, auditErr
+		}
+		return false, &Error{Code: refusal.Code, Detail: refusal.Detail, reason: reasonCandidateIncompatible}
 	}
 	if id == protocol.OpenAIChat {
 		top, err := decodeTopLevel(body)
@@ -778,6 +797,36 @@ func encodeRawArray(values []json.RawMessage) json.RawMessage {
 	return out.Bytes()
 }
 
+// An audit object has only removed members or smaller values. Make that bound
+// explicit before encoding any key: JSON escapes even literal U+2028/U+2029.
+func encodeAuditObject(top map[string]json.RawMessage, limit int) (json.RawMessage, error) {
+	remaining := limit - 2 - max(0, len(top)-1) // braces and commas
+	tooLarge := func() error { return errf(CodeBodyTooLarge, "the selected request exceeds the size limit") }
+	for key, value := range top {
+		remaining -= 3 + len(value) // quotes and colon
+		if remaining < 0 {
+			return nil, tooLarge()
+		}
+		for _, r := range key {
+			switch {
+			case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+				remaining -= 2
+			case r < 0x20 || r == '\u2028' || r == '\u2029':
+				remaining -= 6
+			default:
+				remaining -= utf8.RuneLen(r)
+			}
+			if remaining < 0 {
+				return nil, tooLarge()
+			}
+		}
+	}
+	if remaining < 0 {
+		return nil, tooLarge()
+	}
+	return encodeRawObject(top), nil
+}
+
 // responsesAuditBody omits only native-only hints and harmless replay
 // bookkeeping for capability/context checks. The actual request is not
 // modified, and cross-protocol conversion never sees this projection. The
@@ -801,12 +850,15 @@ func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(top[key], &object) == nil && object[member] != nil {
 			delete(object, member)
-			top[key] = encodeRawObject(object)
+			top[key], err = encodeAuditObject(object, len(top[key]))
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	var items []json.RawMessage
 	if json.Unmarshal(top["input"], &items) != nil {
-		return encodeRawObject(top), nil // The codec validates the original input shape.
+		return encodeAuditObject(top, len(body)) // The codec validates the original input shape.
 	}
 	for i, rawItem := range items {
 		var item map[string]json.RawMessage
@@ -830,9 +882,12 @@ func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
 			if json.Unmarshal(item["content"], &content) == nil && content != nil {
 				for j, rawPart := range content {
 					var part map[string]json.RawMessage
-					if json.Unmarshal(rawPart, &part) == nil && string(part["type"]) == `"output_text"` {
+					if json.Unmarshal(rawPart, &part) == nil && string(part["type"]) == `"output_text"` && part["logprobs"] != nil {
 						delete(part, "logprobs")
-						content[j] = encodeRawObject(part)
+						content[j], err = encodeAuditObject(part, len(rawPart))
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 				item["content"] = encodeRawArray(content)
@@ -840,10 +895,13 @@ func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
 		default:
 			continue
 		}
-		items[i] = encodeRawObject(item)
+		items[i], err = encodeAuditObject(item, len(rawItem))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if items != nil {
 		top["input"] = encodeRawArray(items)
 	}
-	return encodeRawObject(top), nil
+	return encodeAuditObject(top, len(body))
 }
