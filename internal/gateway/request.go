@@ -321,13 +321,6 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 	if _, err := responsesTurn(top); err != nil {
 		return SelectedRequest{}, err
 	}
-	needsTools, err := responsesBodyNeedsTools(top)
-	if err != nil {
-		return SelectedRequest{}, err
-	}
-	if needsTools && route.Capabilities != nil && !route.Capabilities.Tools {
-		return SelectedRequest{}, errCandidateTools
-	}
 	if output != nil {
 		top["max_output_tokens"] = json.RawMessage(strconv.FormatInt(*output, 10))
 		body = encodeRawObject(top)
@@ -350,6 +343,13 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 	}
 	if media.Images > 0 && route.Capabilities != nil && !route.Capabilities.Images {
 		return SelectedRequest{}, errf(CodeUnsupportedContent, "the selected instance does not support images")
+	}
+	needsTools, err := requestBodyNeedsToolsWithin(body, protocol.OpenAIResponses, protocol.RequestOptions{}, limits.HardCapLimit())
+	if err != nil {
+		return SelectedRequest{}, err
+	}
+	if needsTools && route.Capabilities != nil && !route.Capabilities.Tools {
+		return SelectedRequest{}, errCandidateTools
 	}
 	return SelectedRequest{Body: body, Thinking: requirement}, nil
 }

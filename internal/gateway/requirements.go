@@ -519,11 +519,11 @@ func requestBodyNeedsTools(body []byte, id protocol.ID, options protocol.Request
 
 func requestBodyNeedsToolsWithin(body []byte, id protocol.ID, options protocol.RequestOptions, limit int64) (bool, error) {
 	if id == protocol.OpenAIResponses {
-		top, err := decodeTopLevel(body)
+		var err error
+		body, err = responsesAuditBody(body)
 		if err != nil {
-			return false, errf(CodeInvalidRequest, "selected tool history is invalid")
+			return false, err
 		}
-		return responsesBodyNeedsTools(top)
 	}
 	if id == protocol.OpenAIChat {
 		needs, err := protocol.ChatBodyNeedsTools(body)
@@ -643,27 +643,11 @@ func estimateInputWithin(id protocol.ID, body []byte, limit int64) (int64, bool)
 	// the codec does not model must only make the estimate unknown, not alter
 	// the admitted request.
 	if id == protocol.OpenAIResponses {
-		// Only the advisory estimate sees this projection. Conversion must
-		// still reject fields the target cannot represent.
-		top, err := decodeTopLevel(body)
+		var err error
+		body, err = responsesAuditBody(body)
 		if err != nil {
 			return 0, false
 		}
-		for _, key := range []string{"include", "prompt_cache_key", "service_tier", "metadata", "user", "safety_identifier"} {
-			delete(top, key)
-		}
-		for key, member := range map[string]string{"reasoning": "summary", "text": "verbosity"} {
-			var object map[string]json.RawMessage
-			if json.Unmarshal(top[key], &object) == nil && object[member] != nil {
-				delete(object, member)
-				if len(object) == 0 {
-					delete(top, key)
-				} else {
-					top[key] = encodeRawObject(object)
-				}
-			}
-		}
-		body = encodeRawObject(top)
 	}
 	req, err := decodeBudgetRequest(id, body, limit)
 	if err != nil {
@@ -766,55 +750,64 @@ func encodeRawObject(top map[string]json.RawMessage) json.RawMessage {
 	return out.Bytes()
 }
 
-// responsesBodyNeedsTools reports tool declarations or function-call history
-// from the raw Responses body. It reads only the two owning locations, so an
-// informational member the conversion codec does not model yet cannot make the
-// instance capability check fail.
-func responsesBodyNeedsTools(top map[string]json.RawMessage) (bool, error) {
-	// Hosted tools can depend on provider-owned resources. Keep the existing
-	// function-only boundary without asking the conversion codec to rebuild them.
-	type tool struct{ Type string }
-	functionOnly := errf(CodeUnsupportedFeature, "only client function tools are supported")
-	if choice := bytes.TrimSpace(top["tool_choice"]); len(choice) > 0 && choice[0] == '{' {
-		var selected tool
-		if json.Unmarshal(choice, &selected) != nil || selected.Type != "function" {
-			return false, functionOnly
-		}
+// responsesAuditBody omits only native-only hints and harmless replay
+// bookkeeping for capability/context checks. The actual request is not
+// modified, and cross-protocol conversion never sees this projection.
+func responsesAuditBody(body []byte) ([]byte, error) {
+	top, err := decodeTopLevel(body)
+	if err != nil {
+		return nil, err
 	}
-	if raw, exists := top["tools"]; exists && !isNull(raw) {
-		var tools []tool
-		if json.Unmarshal(raw, &tools) != nil {
-			return false, errf(CodeInvalidRequest, "selected tool history is invalid")
-		}
-		for _, t := range tools {
-			if t.Type != "function" {
-				return false, functionOnly
-			}
-		}
-		if len(tools) > 0 {
-			return true, nil
-		}
+	for _, key := range []string{"include", "prompt_cache_key", "service_tier", "metadata", "user", "safety_identifier"} {
+		delete(top, key)
 	}
-	raw, exists := top["input"]
-	if !exists || isNull(raw) {
-		return false, nil
-	}
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '"' {
-		return false, nil
+	for key, member := range map[string]string{"reasoning": "summary", "text": "verbosity"} {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(top[key], &object) == nil && object[member] != nil {
+			delete(object, member)
+			top[key] = encodeRawObject(object)
+		}
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(raw, &items) != nil {
-		return false, errf(CodeInvalidRequest, "selected tool history is invalid")
+	if json.Unmarshal(top["input"], &items) != nil {
+		return encodeRawObject(top), nil // The codec validates the original input shape.
 	}
-	for _, rawItem := range items {
+	for i, rawItem := range items {
 		var item map[string]json.RawMessage
 		if json.Unmarshal(rawItem, &item) != nil {
 			continue
 		}
-		var kind string
-		if json.Unmarshal(item["type"], &kind) == nil && (kind == "function_call" || kind == "function_call_output") {
-			return true, nil
+		var kind, role string
+		_ = json.Unmarshal(item["type"], &kind)
+		_ = json.Unmarshal(item["role"], &role)
+		switch {
+		case kind == "function_call":
+			if string(bytes.TrimSpace(item["async"])) == "false" {
+				delete(item, "async")
+			}
+			var caller map[string]json.RawMessage
+			if json.Unmarshal(item["caller"], &caller) == nil && len(caller) == 1 && string(caller["type"]) == `"direct"` {
+				delete(item, "caller")
+			}
+		case (kind == "message" || kind == "") && role == "assistant":
+			var content []json.RawMessage
+			if json.Unmarshal(item["content"], &content) == nil && content != nil {
+				for j, rawPart := range content {
+					var part map[string]json.RawMessage
+					if json.Unmarshal(rawPart, &part) == nil && string(part["type"]) == `"output_text"` {
+						delete(part, "logprobs")
+						content[j] = encodeRawObject(part)
+					}
+				}
+				item["content"], _ = json.Marshal(content)
+			}
+		default:
+			continue
 		}
+		items[i] = encodeRawObject(item)
 	}
-	return false, nil
+	if items != nil {
+		top["input"], _ = json.Marshal(items)
+	}
+	return encodeRawObject(top), nil
 }
