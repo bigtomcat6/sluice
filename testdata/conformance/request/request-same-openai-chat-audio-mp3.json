@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-chat-audio-mp3",
+  "description": "openai-chat request carries one inline MP3 input_audio to the openai-chat upstream wire (stream=false).",
+  "inbound": "openai-chat",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "transcribe this audio"
+          },
+          {
+            "type": "input_audio",
+            "input_audio": {
+              "data": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMQAAAAAAAAAAAAAA/+M4wAAAAAAAAAAAAEluZm8AAAAPAAAABQAAAkAAgICAgICAgICAgICAgICAgICAgKCgoKCgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4ODg4P//////////////////////////AAAAAExhdmM2Mi4yOAAAAAAAAAAAAAAAACQEUAAAAAAAAAJAYJ2/bAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+MYxAAK+I7FuUMAAqoFKLbQHd3d3P4iIifu7u//1wMDA3NQQOIg+D78EHXf4Y4DfpDHLv5zp93SJoc4WcQ3/GVEJRyhC3+D/+MYxA8QmUKQAZRQAG8H6ge5ABlxEnAPiYDmR1gd6mHvgGgCQCorCKC6//IR6KpEPh8ab//5CgNCUJA1/4lOg1UA/6JFzcZv/+MYxAcOGS6MoZU4APzInCgLkimAZNRgjyJaBhZSi5yIA2wAwQ2hWP/xsAwsDgqT//88nJoAHf+NA8d/+U0qHACl2AA8z/6q/+MYxAkOsJq1ucYQAb+iRJKnNqq3zMzzSIBAIBIkSJxI6KCuBQV2QK4KCvCgrwUK8FFdBRXhQrwo7wp/xf+aTEFNRTMuMTAw/+MYxAkAAANIAAAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+              "format": "mp3"
+            }
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "transcribe this audio"
+            },
+            {
+              "type": "input_audio",
+              "input_audio": {
+                "data": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMQAAAAAAAAAAAAAA/+M4wAAAAAAAAAAAAEluZm8AAAAPAAAABQAAAkAAgICAgICAgICAgICAgICAgICAgKCgoKCgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4ODg4P//////////////////////////AAAAAExhdmM2Mi4yOAAAAAAAAAAAAAAAACQEUAAAAAAAAAJAYJ2/bAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+MYxAAK+I7FuUMAAqoFKLbQHd3d3P4iIifu7u//1wMDA3NQQOIg+D78EHXf4Y4DfpDHLv5zp93SJoc4WcQ3/GVEJRyhC3+D/+MYxA8QmUKQAZRQAG8H6ge5ABlxEnAPiYDmR1gd6mHvgGgCQCorCKC6//IR6KpEPh8ab//5CgNCUJA1/4lOg1UA/6JFzcZv/+MYxAcOGS6MoZU4APzInCgLkimAZNRgjyJaBhZSi5yIA2wAwQ2hWP/xsAwsDgqT//88nJoAHf+NA8d/+U0qHACl2AA8z/6q/+MYxAkOsJq1ucYQAb+iRJKnNqq3zMzzSIBAIBIkSJxI6KCuBQV2QK4KCvCgrwUK8FFdBRXhQrwo7wp/xf+aTEFNRTMuMTAw/+MYxAkAAANIAAAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+                "format": "mp3"
+              }
+            }
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

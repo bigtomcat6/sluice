@@ -350,5 +350,121 @@
   {
     "id": "request-same-openai-responses-image-url",
     "reason": "the imported pure conversation crate rejects Responses remote input_image during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-chat-audio-wav",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-chat-audio-mp3",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-chat-document-audio",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-responses-document-text",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-responses-document-docx",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-openai-responses-document-url",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-same-gemini-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-audio-wav",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-audio-mp3",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-audio-mpeg",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-same-gemini-video-mp4",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-chat-to-gemini-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-chat-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-gemini-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-responses-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-gemini-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-gemini-to-anthropic-messages-document-pdf",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-text",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-text",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-url",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-url",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
   }
 ]
