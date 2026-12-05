@@ -804,6 +804,22 @@ type Restorer struct {
 	closed       bool
 }
 
+// CanRestore reports whether this request's lease holds any mapping that
+// restoration could apply. A restorer that can never restore must not force a
+// native relay to rebuild an unchanged payload. A nil restorer has nothing to
+// restore; a closed or unavailable handle reports true so the strict path fails
+// closed instead of silently skipping restoration.
+func (r *Restorer) CanRestore() bool {
+	if r == nil {
+		return false
+	}
+	if r.lease == nil {
+		return true
+	}
+	mappings := r.lease.snapshotMappings()
+	return mappings == nil || len(mappings) != 0
+}
+
 func (r *Restorer) String() string {
 	if r == nil || r.lease == nil {
 		return "privacy.Restorer{uninitialized}"

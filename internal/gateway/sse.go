@@ -221,3 +221,16 @@ func trimLineEnding(line []byte) []byte {
 }
 
 func isBlankLine(line []byte) bool { return len(trimLineEnding(line)) == 0 }
+
+// hasBareCR reports a CR that is not part of a CRLF line ending. This scanner
+// and the protocol framer split lines on LF only, so a bare CR is data here but
+// a line terminator to an SSE client. The raw Responses relay forwards validated
+// frame bytes, and the two framings must agree before those bytes are sent.
+func hasBareCR(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' && (i+1 == len(raw) || raw[i+1] != '\n') {
+			return true
+		}
+	}
+	return false
+}

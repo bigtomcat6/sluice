@@ -10,8 +10,14 @@ import (
 )
 
 func (r *relayRun) rawResponsesRelay() bool {
-	return r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses &&
-		r.restorer == nil && r.carry == nil
+	if r.clientID != protocol.OpenAIResponses || r.upstreamID != protocol.OpenAIResponses || r.carry != nil {
+		return false
+	}
+	// The raw path is safe whenever restoration cannot change any byte. A
+	// restorer may still be non-nil after privacy preparation with no mapping,
+	// and rebuilding equivalent JSON would lose the upstream's exact IDs and
+	// event bytes for no benefit.
+	return r.restorer == nil || !r.restorer.CanRestore()
 }
 
 // nativeNonStream relays one complete native response through the audited
@@ -76,12 +82,22 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		if restoreErr != nil {
 			return r.failPrivacy()
 		}
-		var encodeErr error
-		out, _, encodeErr = protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
-		if encodeErr != nil {
-			return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+		if len(counts) == 0 && r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses {
+			// Same-protocol restoration found nothing to replace, so the
+			// validated upstream bytes already are the exact client
+			// representation. Keep them instead of rebuilding equivalent JSON
+			// with new identifiers.
+			if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+				out = clean
+			}
+		} else {
+			var encodeErr error
+			out, _, encodeErr = protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
+			if encodeErr != nil {
+				return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+			}
+			restoredCounts = counts
 		}
-		restoredCounts = counts
 	}
 	if int64(len(out)) > MaxNonStreamResponseBytes {
 		return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")

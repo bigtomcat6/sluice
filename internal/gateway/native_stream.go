@@ -179,6 +179,15 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 			var ev Event
 			ev, readErr = scanner.next()
 			chunk = ev.Raw
+			if readErr == nil && hasBareCR(chunk) {
+				// A bare CR would split this frame for an SSE client while the
+				// scanner kept it as one line, so a frame the decoder never
+				// validated could reach the client. Refuse instead of forwarding.
+				return r.nativeStreamFailure(encoder, &protocol.Error{
+					Code:   protocol.CodeStreamProtocol,
+					Detail: "raw Responses stream uses an unsupported bare CR line ending",
+				})
+			}
 		} else {
 			var n int
 			n, readErr = reader.Read(buffer)

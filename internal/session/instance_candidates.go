@@ -149,6 +149,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 	var initial configured.Route
 	var selected gateway.SelectedRequest
 	var thinkingBlocked *upstream.ThinkingUnsupportedError
+	var representationBlocked error
 	outputBlocked, capabilityBlocked := false, false
 	imageEligible := false
 	fastAdmission := false
@@ -176,6 +177,14 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		}
 		needsTools, err := gateway.CandidateSourceNeedsToolsReuse(cache, request, item.Route)
 		if err != nil {
+			if gateway.IsCandidateIncompatible(err) {
+				// This target cannot represent the source request; skip only it so
+				// an incompatible fallback cannot abort an eligible primary.
+				if representationBlocked == nil {
+					representationBlocked = err
+				}
+				continue
+			}
 			return nil, configured.Route{}, err
 		}
 		if needsTools && !item.Spec.Tools {
@@ -197,6 +206,12 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 			if refusal := thinkingRefusal(err); refusal != nil {
 				if thinkingBlocked == nil {
 					thinkingBlocked = refusal
+				}
+				continue
+			}
+			if gateway.IsCandidateIncompatible(err) {
+				if representationBlocked == nil {
+					representationBlocked = err
 				}
 				continue
 			}
@@ -267,6 +282,9 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		// reason keeps that reason's established terminal.
 		if thinkingBlocked != nil && !outputBlocked && !capabilityBlocked {
 			return nil, configured.Route{}, thinkingBlocked
+		}
+		if representationBlocked != nil && !outputBlocked && !capabilityBlocked {
+			return nil, configured.Route{}, representationBlocked
 		}
 		if capabilityBlocked && !outputBlocked {
 			return nil, configured.Route{}, &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "no declared instance supports the complete request"}

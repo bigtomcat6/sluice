@@ -277,7 +277,7 @@ func selectedProtocolError(err error) error {
 	if errors.As(err, &conversion) {
 		switch conversion.Code {
 		case protocol.CodeUnsupported:
-			return &Error{Code: CodeUnsupportedFeature, Detail: "the selected target cannot represent the request"}
+			return &Error{Code: CodeUnsupportedFeature, Detail: "the selected target cannot represent the request", reason: reasonCandidateIncompatible}
 		case protocol.CodeInvalidToolCallID:
 			return &Error{Code: CodeInvalidToolHistory, Detail: "the selected request has an invalid tool history"}
 		case protocol.CodeMissingMaxTokens:

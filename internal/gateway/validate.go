@@ -57,6 +57,11 @@ const (
 	reasonNoImageCandidate
 	reasonFrozenImageUnsupported
 	reasonFrozenImageRefused
+	// reasonCandidateIncompatible marks a target that cannot represent this
+	// source request at all (for example a Responses-only member on a
+	// conversion target). Admission may skip that frozen candidate; it is not
+	// a global request validation failure.
+	reasonCandidateIncompatible
 )
 
 // SafeReason returns only fixed allowlisted text, or empty for other failures.
@@ -98,6 +103,14 @@ func (e *Error) Error() string { return e.Code + ": " + e.Detail }
 func (e *Error) Is(target error) bool {
 	other, ok := target.(*Error)
 	return ok && e.Code == other.Code && e.Detail == other.Detail
+}
+
+// IsCandidateIncompatible reports a target that cannot represent the source
+// request. Admission skips only that frozen candidate; a malformed or globally
+// invalid request keeps its own terminal error.
+func IsCandidateIncompatible(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.reason == reasonCandidateIncompatible
 }
 
 func errf(code, format string, args ...any) *Error {

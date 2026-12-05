@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"testing"
@@ -188,6 +189,7 @@ func TestResponsesPassthroughNonStreamKeepsUpstreamBytes(t *testing.T) {
 // names and encrypted reasoning payloads.
 func TestResponsesPassthroughStreamKeepsUpstreamBytes(t *testing.T) {
 	upstreamBody := bytes.Replace(readResponsesStreamFixture(t), []byte(`"input_transformations":[{"id":"rs_prior_stream","action":"removed","reason":"organization_mismatch","type":"reasoning"}],`), nil, 1)
+	upstreamBody = bytes.Replace(upstreamBody, []byte(`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}`), []byte(`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}`), 1)
 	upstreamBody = bytes.ReplaceAll(upstreamBody, []byte("\n"), []byte("\r\n"))
 	upstreamBody = append([]byte("\r\n: upstream comment\r\n\r\n"), upstreamBody...)
 	upstreamBody = append(upstreamBody, []byte(": trailing comment\r\n\r\n")...)
@@ -206,7 +208,9 @@ func TestResponsesPassthroughStreamKeepsUpstreamBytes(t *testing.T) {
 		t.Fatalf("raw stream changed:\n got=%s\nwant=%s", recorder.Body.Bytes(), upstreamBody)
 	}
 	if result.Usage == nil || result.Usage.Usage.PromptTokens == nil || *result.Usage.Usage.PromptTokens != 11 ||
-		result.Usage.Usage.OutputTokens == nil || *result.Usage.Usage.OutputTokens != 7 {
+		result.Usage.Usage.OutputTokens == nil || *result.Usage.Usage.OutputTokens != 7 ||
+		result.Usage.Usage.CachedTokens == nil || *result.Usage.Usage.CachedTokens != 3 ||
+		result.Usage.Usage.ReasoningTokens == nil || *result.Usage.Usage.ReasoningTokens != 2 {
 		t.Fatalf("usage=%+v", result.Usage)
 	}
 	if !result.BusinessSuccess || result.FirstSemanticAt == nil {
@@ -233,6 +237,27 @@ func readResponsesStreamFixture(t *testing.T) []byte {
 		t.Fatalf("read Responses stream fixture: %v", err)
 	}
 	return body
+}
+
+// TestResponsesPassthroughStreamRejectsUnsupportedBareCRFraming proves the raw
+// relay never forwards a frame whose bare-CR lines the scanner kept together but
+// an SSE client would split. Without the gate the injected data event bypasses
+// the decoder and its diagnostic sanitizer.
+func TestResponsesPassthroughStreamRejectsUnsupportedBareCRFraming(t *testing.T) {
+	body := []byte("event: response.created\n" +
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_bare_cr","object":"response","created_at":1,"status":"in_progress","model":"wire-model","output":[]}}` + "\n" +
+		": keep\r\rdata: " + `{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_bare_cr","output_index":0,"content_index":0,"delta":"SYNTHETIC_BARE_CR_PRIVATE"}` + "\n\n")
+	w := httptest.NewRecorder()
+	result, err := Relay(context.Background(), w, nativeStreamResponse(t, protocol.OpenAIResponses, body, false), RelayOptions{
+		RequestID: testRequestID, ProviderID: "test-responses", ExpectedStream: true,
+		ClientProtocol: protocol.OpenAIResponses, UpstreamProtocol: protocol.OpenAIResponses,
+	})
+	if err == nil || result.ErrorCode != CodeUpstreamProtocolMismatch {
+		t.Fatalf("bare-CR framing was accepted: result=%+v err=%v", result, err)
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("SYNTHETIC_BARE_CR_PRIVATE")) {
+		t.Fatalf("unvalidated bare-CR frame reached the client: %s", w.Body.Bytes())
+	}
 }
 
 func TestResponsesPassthroughStreamWithholdsTerminalOnTrailingData(t *testing.T) {
@@ -279,6 +304,62 @@ func TestResponsesPassthroughStreamRestoresPrivacy(t *testing.T) {
 // TestResponsesPassthroughToolDetectionIgnoresInformationalMembers proves the
 // instance tool capability check still runs with a client include member that
 // the conversion codec has not yet been taught.
+// TestResponsesPassthroughNonStreamKeepsUpstreamBytesWithEmptyRestorer proves a
+// privacy restorer that holds no mapping does not force the raw Responses body
+// through decode/encode: identifiers and byte shape stay exactly upstream.
+func TestResponsesPassthroughNonStreamKeepsUpstreamBytesWithEmptyRestorer(t *testing.T) {
+	fixture := newPrivacyWordFixture(t)
+	if fixture.restorer.CanRestore() {
+		t.Fatal("fixture with no masked value reported restoration potential")
+	}
+	upstreamBody := []byte(`{"id":"resp_raw_empty","object":"response","created_at":1,"status":"completed","model":"wire-model",` +
+		`"output":[{"type":"reasoning","id":"rs_raw_empty","summary":[],"encrypted_content":"SYNTHETIC_ENCRYPTED"},` +
+		`{"type":"message","id":"msg_raw_empty","role":"assistant","status":"completed","content":[{"type":"output_text","text":"matrix Ω"}]}],` +
+		`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+	recorder := httptest.NewRecorder()
+	result, err := Relay(context.Background(), recorder, jsonResponse(upstreamBody), RelayOptions{
+		RequestID:        testRequestID,
+		ProviderID:       "official-responses",
+		ExpectedStream:   false,
+		ClientProtocol:   protocol.OpenAIResponses,
+		UpstreamProtocol: protocol.OpenAIResponses,
+		PrivacyRestorer:  fixture.restorer,
+	})
+	if err != nil || result.TerminalState != TerminalCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), upstreamBody) {
+		t.Fatalf("empty restorer rebuilt an unchanged body:\n got=%s\nwant=%s", recorder.Body.Bytes(), upstreamBody)
+	}
+}
+
+// TestResponsesPassthroughStreamKeepsUpstreamBytesWithEmptyRestorer proves the
+// same for SSE framing: event names and encrypted payloads are not re-encoded
+// merely because a restorer handle exists.
+func TestResponsesPassthroughStreamKeepsUpstreamBytesWithEmptyRestorer(t *testing.T) {
+	fixture := newPrivacyWordFixture(t)
+	upstreamBody := bytes.Replace(readResponsesStreamFixture(t), []byte(`"input_transformations":[{"id":"rs_prior_stream","action":"removed","reason":"organization_mismatch","type":"reasoning"}],`), nil, 1)
+	upstreamBody = bytes.Replace(upstreamBody, []byte(`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}`), []byte(`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}`), 1)
+	upstreamBody = bytes.ReplaceAll(upstreamBody, []byte("\n"), []byte("\r\n"))
+	upstreamBody = append([]byte("\r\n: upstream comment\r\n\r\n"), upstreamBody...)
+	upstreamBody = append(upstreamBody, []byte(": trailing comment\r\n\r\n")...)
+	recorder := httptest.NewRecorder()
+	result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, upstreamBody, false), RelayOptions{
+		RequestID:        testRequestID,
+		ProviderID:       "official-responses",
+		ExpectedStream:   true,
+		ClientProtocol:   protocol.OpenAIResponses,
+		UpstreamProtocol: protocol.OpenAIResponses,
+		PrivacyRestorer:  fixture.restorer,
+	})
+	if err != nil || result.TerminalState != TerminalCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), upstreamBody) {
+		t.Fatalf("empty restorer rebuilt an unchanged stream:\n got=%s\nwant=%s", recorder.Body.Bytes(), upstreamBody)
+	}
+}
+
 func TestResponsesPassthroughToolDetectionIgnoresInformationalMembers(t *testing.T) {
 	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, responsesPassthroughRequest)
 	needs, err := requestBodyNeedsToolsWithin(req.Body, protocol.OpenAIResponses, protocol.RequestOptions{}, req.bodyLimits().HardCapLimit())
@@ -298,5 +379,39 @@ func TestResponsesPassthroughBudgetFreezeIgnoresInformationalMembers(t *testing.
 	}
 	if budget.Output != 4321 {
 		t.Fatalf("budget=%d want 4321", budget.Output)
+	}
+}
+
+// TestResponsesAuditBodyKeepsRawValuesAndBoundsCopy proves the capability
+// projection neither HTML-escapes client values nor builds a copy before the
+// admitted size bound applies.
+func TestResponsesAuditBodyKeepsRawValuesAndBoundsCopy(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"type":"message","role":"assistant","content":[` +
+		`{"type":"output_text","text":"a < b & c > d","logprobs":[]}]}],` +
+		`"include":["reasoning.encrypted_content"]}`)
+	out, err := responsesAuditBody(body, int64(len(body))+64)
+	if err != nil {
+		t.Fatalf("audit body: %v", err)
+	}
+	if !bytes.Contains(out, []byte(`"text":"a < b & c > d"`)) {
+		t.Fatalf("raw value was rewritten: %s", out)
+	}
+	if bytes.Contains(out, []byte(`\u003c`)) || bytes.Contains(out, []byte(`\u0026`)) || bytes.Contains(out, []byte(`\u003e`)) {
+		t.Fatalf("audit body HTML-escaped raw values: %s", out)
+	}
+	if bytes.Contains(out, []byte(`"include"`)) || bytes.Contains(out, []byte(`"logprobs"`)) {
+		t.Fatalf("audit body kept an omitted member: %s", out)
+	}
+	if int64(len(out)) > int64(len(body))+64 {
+		t.Fatalf("audit copy grew beyond its bound: body=%d out=%d", len(body), len(out))
+	}
+
+	if _, err := responsesAuditBody(body, int64(len(body))-1); err != nil {
+		var ge *Error
+		if !errors.As(err, &ge) || ge.Code != CodeBodyTooLarge {
+			t.Fatalf("oversize audit body err=%v", err)
+		}
+	} else {
+		t.Fatal("oversize audit body was built")
 	}
 }

@@ -520,7 +520,7 @@ func requestBodyNeedsTools(body []byte, id protocol.ID, options protocol.Request
 func requestBodyNeedsToolsWithin(body []byte, id protocol.ID, options protocol.RequestOptions, limit int64) (bool, error) {
 	if id == protocol.OpenAIResponses {
 		var err error
-		body, err = responsesAuditBody(body)
+		body, err = responsesAuditBody(body, limit)
 		if err != nil {
 			return false, err
 		}
@@ -644,7 +644,7 @@ func estimateInputWithin(id protocol.ID, body []byte, limit int64) (int64, bool)
 	// the admitted request.
 	if id == protocol.OpenAIResponses {
 		var err error
-		body, err = responsesAuditBody(body)
+		body, err = responsesAuditBody(body, limit)
 		if err != nil {
 			return 0, false
 		}
@@ -741,8 +741,7 @@ func encodeRawObject(top map[string]json.RawMessage) json.RawMessage {
 		if i > 0 {
 			out.WriteByte(',')
 		}
-		key, _ := json.Marshal(k)
-		out.Write(key)
+		out.Write(encodeRawString(k))
 		out.WriteByte(':')
 		out.Write(top[k])
 	}
@@ -750,10 +749,47 @@ func encodeRawObject(top map[string]json.RawMessage) json.RawMessage {
 	return out.Bytes()
 }
 
+// encodeRawString quotes one object key without HTML escaping. The standard
+// json.Marshal would rewrite <, > and &, which both grows an audit copy and
+// changes a client-visible value the capability check must observe exactly.
+func encodeRawString(value string) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err != nil {
+		return []byte(`""`)
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+}
+
+// encodeRawArray rebuilds a JSON array from already-validated element bytes.
+// Elements are written verbatim so no value is re-escaped or expanded before
+// the size limit applies.
+func encodeRawArray(values []json.RawMessage) json.RawMessage {
+	var out bytes.Buffer
+	out.WriteByte('[')
+	for i, value := range values {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(value)
+	}
+	out.WriteByte(']')
+	return out.Bytes()
+}
+
 // responsesAuditBody omits only native-only hints and harmless replay
 // bookkeeping for capability/context checks. The actual request is not
-// modified, and cross-protocol conversion never sees this projection.
-func responsesAuditBody(body []byte) ([]byte, error) {
+// modified, and cross-protocol conversion never sees this projection. The
+// admitted limit is checked before any copy is built; raw member values are
+// kept verbatim so the projection cannot expand or rewrite them.
+func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		limit = config.MaxRequestBodyBytes
+	}
+	if int64(len(body)) > limit {
+		return nil, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
 	top, err := decodeTopLevel(body)
 	if err != nil {
 		return nil, err
@@ -799,7 +835,7 @@ func responsesAuditBody(body []byte) ([]byte, error) {
 						content[j] = encodeRawObject(part)
 					}
 				}
-				item["content"], _ = json.Marshal(content)
+				item["content"] = encodeRawArray(content)
 			}
 		default:
 			continue
@@ -807,7 +843,7 @@ func responsesAuditBody(body []byte) ([]byte, error) {
 		items[i] = encodeRawObject(item)
 	}
 	if items != nil {
-		top["input"], _ = json.Marshal(items)
+		top["input"] = encodeRawArray(items)
 	}
 	return encodeRawObject(top), nil
 }

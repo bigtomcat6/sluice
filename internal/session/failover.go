@@ -184,6 +184,11 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 		}
 		needsTools, _, err := gateway.CandidateSourceCapabilities(request, route)
 		if err != nil {
+			if gateway.IsCandidateIncompatible(err) {
+				// This fallback cannot represent the source request at all; skip
+				// only it instead of failing the whole frozen plan.
+				continue
+			}
 			return nil, err
 		}
 		if !needsTools || spec.Tools {
