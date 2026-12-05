@@ -253,9 +253,10 @@ rejects the feature.
 Private `router.json` is version 6 for a saved legacy document and version 7
 once explicit model-instance semantics are saved. Every provider carries exactly
 one canonical `protocol` (`openai-chat`, `openai-responses`,
-`anthropic-messages`, `gemini`, `ollama` or `system-one`), which is the sole
-writable protocol authority; public models, routes, auth and request bodies do
-not carry a second switch. This build describes its router-document format
+`anthropic-messages`, `gemini`, `ollama` or `system-one`), which is the
+preferred protocol and the only primary-protocol authority; an optional
+`additional_protocols` list may declare other wires on the same account. Public
+models, routes, auth and request bodies do not carry a second switch. This build describes its router-document format
 identity as `router-json-v7+system-one-v1+key-enc-v1+routing-ext-v1`; raising the accepted document version
 does not rewrite a v6 file at startup, and version 7 is written only by an
 explicit save carrying instance semantics. The separate one-time provider-key
@@ -276,6 +277,26 @@ non-Chat provider uses `preset:null` with an explicit base, and Chat-only
 Provider catalog discovery remains an explicit GUI action over saved Chat providers
 only; other protocols report unsupported and send no discovery request, and
 discovery never selects or adds a route.
+
+A custom provider may add an optional `additional_protocols` list to declare
+that the same base URL, credential and account-wide limits also serve other
+conversation protocols. The list is at most four distinct canonical
+conversation protocols, never `system-one`, the primary, or a preset provider;
+omitting it preserves the saved list on PUT, an explicit empty array clears it,
+and an absent list never appears on disk, in GET or in a snapshot. A request
+freezes one wire for each candidate before credentials or capacity: a declared
+inbound protocol wins and relays natively, an official OpenAI Chat table model
+whose Chat wire rejects tools switches to Responses only when that protocol is
+declared, and every other target converts to the provider's preferred protocol. A
+provider model may set optional `responses_only: true` to force Responses
+ahead of a matching inbound protocol; omission on PUT keeps it, false clears it,
+and a provider that does not declare Responses rejects it.
+Changing which protocol the provider prefers does not revoke an admitted send
+whose frozen wire is still declared. Concurrency, rate limits, cooldowns, quota
+spending, accounting and provider identity stay shared; there is no second
+account. The request log records the inbound protocol and each real send's
+`upstream_protocols`. An older Core does not read a document that opts into this
+field, so keep the single-protocol spelling until every reader is upgraded.
 
 Startup upgrades and the recovery boundary are described under
 [routing policy](#routing-policy-v5-lists-groups-and-schedules-current-source-unreleased).

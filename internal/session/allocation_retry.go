@@ -182,6 +182,22 @@ func (r *Router) BeginAllocationRetry(ctx context.Context, sel *RequestSelection
 		return nil, "", sessionErr("provider_not_in_endpoint", "the frozen target is unavailable")
 	}
 	route = p.imageCapabilities.apply(route)
+	// Reapply the same admission-frozen wire the first send used. The target
+	// fence above already proved the live provider still declares it; a
+	// target reached only through a later allocation path has no entry yet and
+	// selects once here, before any credential, capacity or attempt work.
+	if wire, recorded := p.frozenWire(wireKey(provider, route.ModelID)); recorded {
+		wired, ok := route.WithWireProtocol(wire)
+		if !ok {
+			return nil, "", sessionErr(CodeConfigConflict, "the frozen target protocol changed")
+		}
+		route = wired
+	} else {
+		route, err = selectRouteWire(p.wires, p.original, route)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	selected, err := gateway.ValidateSelectedRequestResult(p.original, route)
 	if err != nil {
 		return nil, "", err

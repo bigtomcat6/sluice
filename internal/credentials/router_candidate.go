@@ -77,6 +77,14 @@ func cloneRouterPrice(value *RouterPrice) *RouterPrice {
 	return &cloned
 }
 
+func cloneRouterBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
 func BuildRouterCandidate(current RouterDocument, models []RouterModel, providers []RouterProvider, links []RouterLink, schedules *[]routepolicy.Schedule, groups *[]routepolicy.Group, maxConcurrent *int, exclusive ...*bool) (RouterDocument, error) {
 	return BuildRouterCandidateExt(current, models, providers, links, schedules, groups, maxConcurrent, RouterCandidateExtras{}, exclusive...)
 }
@@ -247,6 +255,11 @@ func BuildRouterCandidateExt(current RouterDocument, models []RouterModel, provi
 		} else if *p.AmdDailyPtsLimit == 0 {
 			p.AmdDailyPtsLimit = nil
 		}
+		// Additional protocols preserve presence: nil keeps the saved list,
+		// an explicit empty slice clears it, and a non-empty slice replaces it.
+		if p.AdditionalProtocols == nil && old != nil {
+			p.AdditionalProtocols = slices.Clone(old.AdditionalProtocols)
+		}
 		// The control wire does not carry capacity limits. Preserve the private
 		// document's limits by identity only: the same provider ID, and within it
 		// the same public model ID. Limits never follow array position, an
@@ -268,6 +281,14 @@ func BuildRouterCandidateExt(current RouterDocument, models []RouterModel, provi
 						}
 						if p.Models[j].Spec == nil {
 							p.Models[j].Spec = oldModel.Spec
+						}
+						// responses_only preserves presence: omission keeps
+						// the saved requirement, and explicit false clears
+						// it so a failed requirement never persists.
+						if p.Models[j].ResponsesOnly == nil {
+							p.Models[j].ResponsesOnly = cloneRouterBool(oldModel.ResponsesOnly)
+						} else if !*p.Models[j].ResponsesOnly {
+							p.Models[j].ResponsesOnly = nil
 						}
 						// The same presence rule applies to the imported
 						// catalog snapshot: an omitted object keeps the saved

@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +18,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/health"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 	"sluice/internal/session"
 	"sluice/internal/store"
@@ -211,6 +216,101 @@ func TestAllocationWaitExitRaces(t *testing.T) {
 			t.Fatalf("N1 capacity full wrote an attempt: %+v", row)
 		}
 	})
+}
+
+func TestAllocationWaitFreezesEffectiveWireAcrossPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		keep   protocol.ID
+		rotate bool
+		wantOK bool
+	}{
+		{name: "preferred Chat removed", keep: protocol.OpenAIResponses, wantOK: true},
+		{name: "effective Responses removed", keep: protocol.OpenAIChat},
+		{name: "credential rotated", keep: protocol.OpenAIResponses, rotate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groups := []routepolicy.Group{{ID: "pool", Name: "Pool", Kind: routepolicy.KindAllocation, Mode: "sequential", Members: []routepolicy.Card{{Provider: "a"}}}}
+			doc := allocationAppDocument([]routepolicy.Card{{Group: "pool"}}, groups, 1)
+			doc.Providers[0].AdditionalProtocols = []protocol.ID{protocol.OpenAIResponses}
+			limit := 1
+			doc.Providers[0].Limits = &credentials.RouterLimits{Concurrency: &limit}
+			f := newAllocationAppFixture(t, doc, 30*time.Second)
+			chatEntered, releaseChat := make(chan struct{}), make(chan struct{})
+			var entered sync.Once
+			f.transport.set(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/v1/chat/completions":
+					entered.Do(func() { close(chatEntered) })
+					select {
+					case <-releaseChat:
+						return hotResponse(http.StatusOK, hotOK), nil
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				case "/v1/responses":
+					return selectedResponsesFixture(true, false, ""), nil
+				default:
+					return nil, errors.New("unexpected fake upstream path")
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var dispatched sync.WaitGroup
+			defer func() { cancel(); dispatched.Wait() }()
+			dispatch := func(id string, source configured.RequestContext, body string) <-chan allocationDispatchResult {
+				done := make(chan allocationDispatchResult, 1)
+				dispatched.Go(func() {
+					w := httptest.NewRecorder()
+					err := f.d.DispatchRequest(ctx, w, source, http.Header{"X-Session-Id": {id}}, json.RawMessage(body))
+					done <- allocationDispatchResult{w: w, err: err}
+				})
+				return done
+			}
+			chat := dispatch("held-chat", configured.RequestContext{Resource: "chat", Protocol: protocol.OpenAIChat}, `{"model":"build","messages":[{"role":"user","content":"hold Chat"}]}`)
+			select {
+			case <-chatEntered:
+			case result := <-chat:
+				t.Fatalf("Chat did not reach the upstream: %v", result.err)
+			case <-ctx.Done():
+				t.Fatal("Chat did not acquire capacity")
+			}
+			responses := dispatch("queued-responses", configured.RequestContext{Resource: "responses", Protocol: protocol.OpenAIResponses}, `{"model":"build","input":"wait for Chat"}`)
+			f.waitCapacityWaiter()
+			f.waitAllocationLiveState("queued-responses", "waiting_capacity")
+			before := f.d.router.AllocationPublication()
+			if err := f.publishAllocationDocument(ctx, func(doc *credentials.RouterDocument) {
+				p := &doc.Providers[0]
+				p.Protocol, p.AdditionalProtocols = tc.keep, []protocol.ID{}
+				if tc.rotate {
+					p.Auth = credentials.RouterAuth{Type: credentials.AuthTypeAPI, Key: "ROTATED_SYNTHETIC_KEY"}
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if after := f.d.router.AllocationPublication(); !slices.Equal(before.Epochs, after.Epochs) {
+				t.Fatalf("wire/credential edit changed allocation epochs: %v -> %v", before.Epochs, after.Epochs)
+			}
+			if tc.wantOK {
+				close(releaseChat)
+			}
+			result := <-responses
+			if tc.wantOK {
+				if result.err != nil || result.w.Code != http.StatusOK || !strings.Contains(result.w.Body.String(), "resp_fake") || f.transport.count("a.invalid") != 2 {
+					t.Fatalf("retained Responses wire: status=%d err=%v sends=%d", result.w.Code, result.err, f.transport.count("a.invalid"))
+				}
+			} else {
+				var appErr *Error
+				if !errors.As(result.err, &appErr) || appErr.Code != "config_changed" || result.w.Code != http.StatusServiceUnavailable || f.transport.count("a.invalid") != 1 {
+					t.Fatalf("invalidated Responses wire: status=%d err=%v sends=%d", result.w.Code, result.err, f.transport.count("a.invalid"))
+				}
+				close(releaseChat)
+			}
+			if result := <-chat; result.err != nil || result.w.Code != http.StatusOK {
+				t.Fatalf("held Chat: status=%d err=%v", result.w.Code, result.err)
+			}
+			f.requireNoCapacityLeak()
+		})
+	}
 }
 
 // TestAllocationWaitCapacityHelper pins the C4 helper boundary directly: a

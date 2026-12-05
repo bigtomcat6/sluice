@@ -49,6 +49,7 @@ type routerProviderJSON struct {
 	UpstreamStream          string                `json:"upstream_stream,omitempty"`
 	Billing                 *RouterBilling        `json:"billing,omitempty"`
 	SystemOneUpstreamFormat string                `json:"system_one_upstream_format,omitempty"`
+	AdditionalProtocols     []protocol.ID         `json:"additional_protocols,omitempty"`
 }
 
 type routerDocumentJSON struct {
@@ -94,6 +95,9 @@ func marshalRouterProviders(version int, providers []RouterProvider) []routerPro
 			UpstreamStream:          p.UpstreamStream,
 			Billing:                 p.Billing,
 			SystemOneUpstreamFormat: p.SystemOneUpstreamFormat,
+		}
+		if version >= RouterVersionCurrent && len(p.AdditionalProtocols) > 0 {
+			out[i].AdditionalProtocols = slices.Clone(p.AdditionalProtocols)
 		}
 		if version >= RouterVersionCurrent && p.Protocol != "" {
 			id := p.Protocol
@@ -192,6 +196,7 @@ func (d *RouterDocument) UnmarshalJSON(raw []byte) error {
 				UpstreamStream:          p.UpstreamStream,
 				Billing:                 p.Billing,
 				SystemOneUpstreamFormat: p.SystemOneUpstreamFormat,
+				AdditionalProtocols:     p.AdditionalProtocols,
 			}
 		}
 	}
