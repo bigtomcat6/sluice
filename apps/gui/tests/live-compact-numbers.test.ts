@@ -74,6 +74,7 @@ describe("live routing compact stats", () => {
   it("compacts capacity rates, observed request count, queue and truncation totals", async () => {
     const s = liveFixture();
     s.status.inflight_requests = 1000; s.sessions[0]!.inflight_requests = 1000;
+    s.recent_requests = Array.from({ length: 1000 }, (_, i) => request(i + 1, { session_hash: s.sessions[0]!.session_hash, status: "inflight", finished_at: null, active_provider: "a" }));
     const scope: CapacityScope = {
       provider: "a", model: null,
       concurrency: { limit: 2000, in_flight: 1000, strong_holds: 1000, weak_holds: 1000 },

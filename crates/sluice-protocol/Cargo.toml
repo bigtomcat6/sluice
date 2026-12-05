@@ -2,5 +2,18 @@
 name = "sluice-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.85"
+description = "Sluice protocol layer: request snapshot, SSE encode/decode, usage extraction, adapter trait"
 license.workspace = true
-description = "Shared, language-neutral protocol conformance types for Sluice"
+publish = false
+
+[lib]
+name = "sluice_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+bytes = "1"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }

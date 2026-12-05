@@ -1,4 +1,7 @@
-use sluice_conformance::runner::{self, EXPECTED_CONVERSATION_CASES, EXPECTED_DECISION_CASES};
+use sluice_conformance::runner::{
+    self, EXPECTED_CONVERSATION_CASES, EXPECTED_CONVERSATION_EXECUTED,
+    EXPECTED_CONVERSATION_SKIPPED, EXPECTED_DECISION_CASES,
+};
 
 #[test]
 fn decision_corpus_replays_exactly() {
@@ -18,10 +21,9 @@ fn decision_corpus_replays_exactly() {
         "replayed decision cases: {:?}",
         report.executed
     );
-    assert_eq!(
-        report.skipped.len(),
-        EXPECTED_CONVERSATION_CASES,
-        "deferred conversation cases: {:?}",
+    assert!(
+        report.skipped.is_empty(),
+        "decision cases must not be deferred: {:?}",
         report.skipped.keys().collect::<Vec<_>>()
     );
 
@@ -48,8 +50,8 @@ fn rust_manifest_is_the_exact_conversation_deferral() {
     let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
     assert_eq!(
         loaded.rust_skip.len(),
-        EXPECTED_CONVERSATION_CASES,
-        "the Rust manifest must defer exactly the conversation corpus"
+        EXPECTED_CONVERSATION_SKIPPED,
+        "the Rust manifest must defer exactly the unsupported conversation cases"
     );
     for (id, reason) in &loaded.rust_skip {
         assert!(!reason.trim().is_empty(), "{id}: blank skip reason");
@@ -58,6 +60,37 @@ fn rust_manifest_is_the_exact_conversation_deferral() {
             "{id}: a deferred fixture must not receive decision setup grants"
         );
     }
+}
+
+#[test]
+fn conversation_corpus_replays_exactly() {
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let report = runner::replay_conversations(&loaded);
+    assert!(
+        report.failures.is_empty(),
+        "{} conversation failure(s) across {} replayed and {} deferred cases:\n{}",
+        report.failures.len(),
+        report.executed.len(),
+        report.skipped.len(),
+        report.failures.join("\n")
+    );
+    assert_eq!(
+        report.executed.len(),
+        EXPECTED_CONVERSATION_EXECUTED,
+        "replayed conversation cases: {:?}",
+        report.executed
+    );
+    assert_eq!(
+        report.skipped.len(),
+        EXPECTED_CONVERSATION_SKIPPED,
+        "deferred conversation cases: {:?}",
+        report.skipped.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        report.executed.len() + report.skipped.len(),
+        EXPECTED_CONVERSATION_CASES,
+        "the conversation partition must cover the whole conversation corpus"
+    );
 }
 
 #[test]

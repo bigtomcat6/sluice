@@ -1,0 +1,15 @@
+[package]
+name = "sluice-route"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+description = "Sluice route-selection primitives: circuit breaker, rendezvous hashing, EWMA and weighted sampling"
+license.workspace = true
+publish = false
+
+[lib]
+name = "sluice_route"
+path = "src/lib.rs"
+
+[dependencies]
+sha2 = "0.10"

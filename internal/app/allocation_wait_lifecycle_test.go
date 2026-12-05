@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sluice/internal/capacity"
@@ -931,7 +932,9 @@ func TestAllocationWait429FirstAuthorityCheck(t *testing.T) {
 func TestAllocationWaitPhaseGuardRace(t *testing.T) {
 	for _, kind := range []string{"capacity", "429"} {
 		for _, outcome := range []string{"pending then valid", "pending on running wait", "ready before guard returns", "stable invalid", "invalid after successful guard", "pending cancel", "pending deadline"} {
-			t.Run(kind+"/"+outcome, func(t *testing.T) {
+			// Keep the scenario in one closure so the pending-to-ready 429
+			// case below can reuse it inside a synctest bubble.
+			run := func(t *testing.T) {
 				pubEntered, pubRelease := make(chan struct{}), make(chan struct{})
 				var block atomic.Bool
 				var enteredOnce, releaseOnce sync.Once
@@ -1149,6 +1152,17 @@ func TestAllocationWaitPhaseGuardRace(t *testing.T) {
 				if f.transport.count("a.invalid") != 0 || f.transport.count("b.invalid") != 0 {
 					t.Fatal("wait helper sent an upstream request")
 				}
+			}
+			t.Run(kind+"/"+outcome, func(t *testing.T) {
+				if kind == "429" && outcome == "pending then valid" {
+					// The stale pending guard error is returned before the
+					// publication settles. A fake clock keeps that ordering
+					// from losing to real publication I/O on a loaded host
+					// before the wait's original 200ms timer fires.
+					synctest.Test(t, run)
+					return
+				}
+				run(t)
 			})
 		}
 	}
