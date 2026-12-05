@@ -1,5 +1,6 @@
 name: verify
 
+# TEMPORARY cache-restore probe: comment-only change so changed-path detection selects every job; delete with the scratch branch.
 # Reusable verification entries for the Router Core, the read-only TUI, the
 # configuration/verifier scripts, the Vue GUI and the shared Rust crates. This
 # workflow is callable only: verify-pr.yml is the pull_request and MergeSpan
