@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"sluice/internal/gateway"
 	"sluice/internal/session"
 	"sluice/internal/store"
+	"sluice/internal/upstream"
 )
 
 func newRequestLogger(stderr io.Writer) *slog.Logger {
@@ -29,6 +31,8 @@ type requestLogKey struct{}
 type requestFacts struct {
 	reasoningCarry                                                                    string
 	requestID, endpoint, session, turn, provider, model, decision, generation, status string
+	protocol                                                                          string
+	errorField                                                                        string
 	queueWait                                                                         int64
 	capacityWait                                                                      int64
 	chatShape                                                                         *gateway.ChatShapeDiagnostic
@@ -55,7 +59,7 @@ func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) 
 		if facts.duration == nil && (facts.requestID == "" || facts.elapsedDurationFallback) {
 			facts.duration = time.Since(started).Milliseconds()
 		}
-		args := []any{"request_id", facts.requestID, "endpoint", facts.endpoint, "session", facts.session, "turn", facts.turn, "provider", facts.provider, "upstream_model", facts.model, "decision", facts.decision, "selection_generation", facts.generation, "status", facts.status, "upstream_status", facts.upstreamStatus, "error_code", facts.errorCode, "duration_ms", facts.duration, "queue_wait_ms", facts.queueWait, "capacity_wait_ms", facts.capacityWait, "ttft_ms", facts.ttft, "prompt_tokens", facts.prompt, "cached_tokens", facts.cached, "output_tokens", facts.output}
+		args := []any{"request_id", facts.requestID, "endpoint", facts.endpoint, "session", facts.session, "turn", facts.turn, "protocol", facts.protocol, "provider", facts.provider, "upstream_model", facts.model, "decision", facts.decision, "selection_generation", facts.generation, "status", facts.status, "upstream_status", facts.upstreamStatus, "error_code", facts.errorCode, "error_field", facts.errorField, "duration_ms", facts.duration, "queue_wait_ms", facts.queueWait, "capacity_wait_ms", facts.capacityWait, "ttft_ms", facts.ttft, "prompt_tokens", facts.prompt, "cached_tokens", facts.cached, "output_tokens", facts.output}
 		if shape := facts.chatShape; shape != nil {
 			// Only finite structural facts are logged. Reason/field/stage are
 			// fixed enum values; indices and booleans are safe numbers/state.
@@ -119,6 +123,30 @@ func (f *requestFacts) complete(c store.Completion) {
 	if c.ErrorCode != nil {
 		f.errorCode = *c.ErrorCode
 	}
+}
+
+// beginError records one admission failure. A field-shaped conversion refusal
+// also names its safe field; every other failure leaves error_field empty.
+func (f *requestFacts) beginError(err error, code string) {
+	f.errorCode = code
+	if field := errorFieldOf(err); field != "" {
+		f.errorField = field
+	}
+}
+
+// errorFieldOf returns the safe request field carried by a field-shaped local
+// refusal. Gateway conversion errors and typed thinking refusals are the only
+// sources; their values come from fixed tables.
+func errorFieldOf(err error) string {
+	var ge *gateway.Error
+	if errors.As(err, &ge) {
+		return ge.SafeField()
+	}
+	var thinking *upstream.ThinkingUnsupportedError
+	if errors.As(err, &thinking) {
+		return thinking.Field
+	}
+	return ""
 }
 
 // Unwrap preserves ResponseController flushing/deadline support for the relay.

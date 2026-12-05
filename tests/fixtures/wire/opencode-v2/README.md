@@ -18,9 +18,16 @@ metadata is supplied as the session history would.
 | responses-tool-followup.json | same | accepted; assistant text + tool history |
 | responses-commentary-tool-followup.json | same | accepted; assistant text before calls |
 | responses-text-followup.json | same | accepted; plain multi-turn text |
-| responses-default-include.json | include omitted | rejected (encrypted reasoning include) |
-| responses-include-without-compatibility.json | include: [] only | rejected (prompt_cache_key) |
+| responses-default-include.json | include omitted | accepted; Core keeps the encrypted-reasoning hint |
+| responses-include-without-compatibility.json | include: [] only | accepted; Core keeps the prompt cache key hint |
+| responses-variant-hints.json | real opencode 2.2.7 isolated capture, `xhigh-low` variant | accepted; top-level `reasoning_effort`/`verbosity` map to the Responses hints |
 
-The two rejected files prove the generated provider settings remove exactly the
-fields the stateless codec refuses. `tests/integration/opencode_v2_builder_test.go`
-decodes all of them with the real codec.
+`responses-variant-hints.json` is a sanitized field-for-field capture from
+opencode 2.2.7 (`opencode run --standalone`, synthetic prompt, dummy key,
+loopback stub) rather than builder output. Task A accepts all of these hint
+shapes on the Go Responses path, so the two former rejections now prove the
+builder output is no longer refused. The v2 fragment
+still writes `include: []` and `supportsPromptCacheKey: false` until the
+OpenCode integration change restores them. `tests/integration/opencode_v2_builder_test.go`
+decodes all of them with the real codec, and
+`tests/integration/openai_hint_capture_test.go` covers the capture directly.

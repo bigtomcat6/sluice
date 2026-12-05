@@ -136,8 +136,39 @@ func (chatCodec) decodeRequestTop(top object, messages []json.RawMessage, ctx *r
 		}
 		req.Reasoning = &Reasoning{Effort: effort}
 	}
+	if req.Verbosity, err = takeString(f, "verbosity"); err != nil {
+		return nil, err
+	}
+	if raw, ok := f.take("textVerbosity"); ok && !isNull(raw) {
+		value, verr := decodeString(raw, "textVerbosity")
+		if verr != nil {
+			return nil, verr
+		}
+		if req.Verbosity != nil && *req.Verbosity != value {
+			return nil, invalidf("verbosity and textVerbosity conflict")
+		}
+		req.Verbosity = &value
+	}
+	if req.PromptCacheKey, err = takeString(f, "prompt_cache_key"); err != nil {
+		return nil, err
+	}
+	if req.SafetyIdentifier, err = takeString(f, "safety_identifier"); err != nil {
+		return nil, err
+	}
+	if req.User, err = takeString(f, "user"); err != nil {
+		return nil, err
+	}
+	if req.Metadata, err = takeObject(f, "metadata"); err != nil {
+		return nil, err
+	}
+	if req.ServiceTier, err = takeString(f, "service_tier"); err != nil {
+		return nil, err
+	}
+	if req.Store, err = takeStrictBool(f, "store"); err != nil {
+		return nil, err
+	}
 	if keys := f.rest(); len(keys) > 0 {
-		return nil, unsupportedf("request contains an unsupported field")
+		return nil, unsupportedRestf(f, "request")
 	}
 	return req, nil
 }
@@ -872,6 +903,40 @@ func (chatCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error
 		default:
 			out.set("thinking", obj().set("type", "enabled"))
 		}
+	}
+	if req.ReasoningSummary != nil {
+		// Chat has no reasoning summary member; the hint is dropped.
+		l.note(LossHintField)
+	}
+	if req.IncludeEncrypted {
+		// Chat has no include member; the requested reasoning output stays a
+		// hint for OpenAI Responses and is dropped here.
+		l.note(LossHintField)
+	}
+	if req.ClientMetadata != nil {
+		// Codex's Responses client_metadata has no Chat member.
+		l.note(LossHintField)
+	}
+	if req.Verbosity != nil {
+		out.set("verbosity", *req.Verbosity)
+	}
+	if req.PromptCacheKey != nil {
+		out.set("prompt_cache_key", *req.PromptCacheKey)
+	}
+	if req.SafetyIdentifier != nil {
+		out.set("safety_identifier", *req.SafetyIdentifier)
+	}
+	if req.User != nil {
+		out.set("user", *req.User)
+	}
+	if req.Metadata != nil {
+		out.set("metadata", req.Metadata)
+	}
+	if req.ServiceTier != nil {
+		out.set("service_tier", *req.ServiceTier)
+	}
+	if req.Store != nil {
+		out.set("store", *req.Store)
 	}
 	out.set("stream", req.Stream)
 	if req.Stream {

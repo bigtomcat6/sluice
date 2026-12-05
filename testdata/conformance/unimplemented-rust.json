@@ -1,1 +1,18 @@
-[]
+[
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-hints",
+    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-hints",
+    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-hints",
+    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  },
+  {
+    "id": "request-same-openai-chat-hints",
+    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+  }
+]

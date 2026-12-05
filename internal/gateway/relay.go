@@ -190,6 +190,10 @@ type RelayResult struct {
 	StartedAt        time.Time
 	FinishedAt       time.Time
 	ErrorCode        string
+	// ErrorField is the safe request field of a field-shaped local refusal.
+	// It is memory-only: it is logged and never persisted with completion
+	// telemetry.
+	ErrorField string `json:"-"`
 	// Diagnostic is the fixed local cause of the terminal failure. It is a
 	// closed token chosen by the failing branch, never an upstream error code,
 	// type, message or observed error value. Empty means this relay assigned no

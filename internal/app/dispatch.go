@@ -263,7 +263,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 	}
 	if err != nil {
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 	}
 	if request.Protocol == "" {
@@ -295,7 +295,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 	}
 	if err != nil {
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		// The caller was already authenticated at the data edge; an invalid
 		// session header is an ordinary admission refusal with no attempt.
 		d.capturePrehistoryRejection("", status)
@@ -305,7 +305,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 	ctx, err = d.admitReasoningCarry(ctx, &request, rc.EndpointID, header, "")
 	if err != nil {
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 	}
 	// Observation-only: an unknown/duplicate/invalid header leaves the request
@@ -327,7 +327,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 			allocationEntry, err = d.allocationEntry(ctx, view.Graph(), rc.EndpointID, hash, request, receipt)
 			if err != nil {
 				status, code := classifyBeginError(err)
-				facts.errorCode = code
+				facts.beginError(err, code)
 				return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 			}
 		}
@@ -354,7 +354,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 					return d.failClient(w, rc.Protocol, appErr.Status, appErr.Code, appErr.RequestID, appErr.Message)
 				}
 				status, code := classifyBeginError(beginErr)
-				facts.errorCode = code
+				facts.beginError(beginErr, code)
 				return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(beginErr, code))
 			}
 			facts.selectRequest(sel)
@@ -366,7 +366,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 		}
 		if err := d.waitFinalizePending(ctx, rc.EndpointID, hash); err != nil {
 			status, code := classifyBeginError(err)
-			facts.errorCode = code
+			facts.beginError(err, code)
 			return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 		}
 		sel, _, err := d.router.BeginClientSession(ctx, rc.EndpointID, hash, request, receipt, clientSession)
@@ -376,7 +376,7 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 				continue
 			}
 			status, code := classifyBeginError(err)
-			facts.errorCode = code
+			facts.beginError(err, code)
 			if code == "link_not_found" {
 				return d.failClient(w, rc.Protocol, status, code, "", linkNotFoundMessage(rc.EndpointID))
 			}

@@ -124,7 +124,7 @@ func (d *Dispatcher) DispatchManaged(ctx context.Context, w http.ResponseWriter,
 	}
 	if err != nil {
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 	}
 	if request.Protocol == "" {
@@ -152,7 +152,7 @@ func (d *Dispatcher) DispatchManaged(ctx context.Context, w http.ResponseWriter,
 	ctx, err = d.admitReasoningCarry(ctx, &request, rc.EndpointID, header, hash)
 	if err != nil {
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 	}
 	d.syncHealthConfig()
@@ -165,7 +165,7 @@ func (d *Dispatcher) DispatchManaged(ctx context.Context, w http.ResponseWriter,
 			return d.failClient(w, rc.Protocol, appErr.Status, appErr.Code, appErr.RequestID, appErr.Message)
 		}
 		status, code := classifyBeginError(err)
-		facts.errorCode = code
+		facts.beginError(err, code)
 		return d.failClient(w, rc.Protocol, status, code, "", beginErrorMessage(err, code))
 	}
 	facts.selectRequest(sel)

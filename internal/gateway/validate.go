@@ -42,6 +42,10 @@ type Error struct {
 	Code   string
 	Detail string
 	reason validationReason
+	// field and clientMessage are set only for a field-shaped conversion
+	// refusal. Both come from fixed package-owned text.
+	field         string
+	clientMessage string
 }
 
 // A reason refines presentation only, never the existing external code. Detail
@@ -57,6 +61,7 @@ const (
 	reasonNoImageCandidate
 	reasonFrozenImageUnsupported
 	reasonFrozenImageRefused
+	reasonUnsupportedField
 )
 
 // SafeReason returns only fixed allowlisted text, or empty for other failures.
@@ -78,6 +83,8 @@ func (e *Error) SafeReason() string {
 		return "the frozen instance does not support images"
 	case reasonFrozenImageRefused:
 		return "the frozen instance was recorded as unable to read images"
+	case reasonUnsupportedField:
+		return e.clientMessage
 	}
 	switch e.Code {
 	case CodeCarryState:
@@ -91,6 +98,16 @@ func (e *Error) SafeReason() string {
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Detail }
+
+// SafeField names the request field of a field-shaped conversion refusal, from
+// the protocol package's fixed table. It is empty for every other failure and
+// for an unknown field, whose client key is never echoed.
+func (e *Error) SafeField() string {
+	if e.reason != reasonUnsupportedField {
+		return ""
+	}
+	return e.field
+}
 
 // Is lets a caller identify one fixed local refusal (for example the
 // image-incapable candidate sentinel) by its stable category and diagnostic

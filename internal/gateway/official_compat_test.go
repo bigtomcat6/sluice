@@ -164,11 +164,15 @@ func TestOfficialResponsesToChatStoreFalse(t *testing.T) {
 	}
 
 	body := `{"model":"client","input":"hi","stream":false,"store":true}`
-	if _, err := ValidateSelectedRequestResult(
+	selected, err := ValidateSelectedRequestResult(
 		officialGatewayRequest(protocol.OpenAIResponses, body),
 		officialGatewayRoute("openai-compatible", "gpt-5.4", "follow"),
-	); err == nil {
-		t.Fatal("store:true was accepted")
+	)
+	if err != nil {
+		t.Fatalf("store:true was refused before the official stateless policy: %v", err)
+	}
+	if raw := officialGatewayBody(t, selected.Body)["store"]; string(raw) != "false" {
+		t.Fatalf("official Chat target store = %s, want the documented stateless false", raw)
 	}
 
 	// Chat to Chat keeps its own store-free bytes unchanged.

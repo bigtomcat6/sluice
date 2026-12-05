@@ -619,11 +619,12 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	finish := func(result gateway.RelayResult, route *configured.Route, state string, failed bool, suggestion string) error {
 		return finishWith(result, route, state, failed, suggestion, false)
 	}
-	localMessageWithRetry := func(status int, code, message, suggestion string) error {
+	localMessageWithRetry := func(status int, code, message, field, suggestion string) error {
 		if gate.Terminal() {
 			status, code, message, suggestion = http.StatusOK, gateway.CodeDownstreamWriteFailed, "", ""
+			field = ""
 		}
-		result := gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code, ClientMessage: message}
+		result := gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code, ClientMessage: message, ErrorField: field}
 		if code == gateway.CodeCancelled {
 			result.TerminalState = gateway.TerminalCancelled
 		}
@@ -636,7 +637,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		return finish(result, nil, "failed", true, suggestion)
 	}
 	localMessage := func(status int, code, message string) error {
-		return localMessageWithRetry(status, code, message, "")
+		return localMessageWithRetry(status, code, message, "", "")
+	}
+	localErrorMessage := func(status int, code string, err error) error {
+		return localMessageWithRetry(status, code, beginErrorMessage(err, code), errorFieldOf(err), "")
 	}
 	local := func(status int, code string) error {
 		return localMessage(status, code, "")
@@ -698,11 +702,11 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		}
 		status, code := classifyBeginError(err)
 		if instance && code == gateway.CodeInvalidRequest {
-			return localMessage(status, code, beginErrorMessage(err, code))
+			return localErrorMessage(status, code, err)
 		}
 		if refusal := thinkingRefusalOf(err); refusal != nil {
 			// Safe metadata only: the exact target and the control field.
-			return localMessage(status, code, beginErrorMessage(err, code))
+			return localErrorMessage(status, code, err)
 		}
 		return local(status, code)
 	}
@@ -1157,7 +1161,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 						return finishLastReal()
 					}
 					if thinkingFirstRefusal != nil && allThinkingSkipped() {
-						return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+						return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 					}
 					if allocationProvision != nil && cursorTargets == 0 && ordinal == 0 &&
 						sel.AttemptLimit() == 1 && !bypassHealth &&
@@ -1188,7 +1192,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					var validation *gateway.Error
 					var thinking *upstream.ThinkingUnsupportedError
 					if errors.As(step.err, &validation) || errors.As(step.err, &thinking) {
-						return localMessage(status, terminal, beginErrorMessage(step.err, terminal))
+						return localErrorMessage(status, terminal, step.err)
 					}
 					return local(status, terminal)
 				}
@@ -1221,7 +1225,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					// Every frozen candidate refused the request locally and no
 					// real send happened. Report the first refusal's safe target
 					// and field instead of a cooling terminal.
-					return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+					return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 				}
 				retryAfter = "30"
 				return finish(gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: http.StatusServiceUnavailable, ErrorCode: "failover_all_cooling"}, nil, "all_cooling", true, retryAfter)
@@ -1338,7 +1342,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					d.queue.MarkTelemetryDegraded()
 					return local(503, "store_unavailable")
 				}
-				return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+				return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 			}
 			if e := flushSkips(); e != nil && !errors.Is(e, store.ErrSkipLimit) {
 				if root.Err() != nil {
@@ -1366,7 +1370,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				if e := quotaRefusalFence(); e != nil {
 					return e
 				}
-				return localMessageWithRetry(frozenQuotaErr.Status, frozenQuotaErr.Code, frozenQuotaErr.Message, localRetryAfter(frozenQuotaErr))
+				return localMessageWithRetry(frozenQuotaErr.Status, frozenQuotaErr.Code, frozenQuotaErr.Message, "", localRetryAfter(frozenQuotaErr))
 			}
 			if len(fullThisPass) > 0 {
 				// Only this final pass's full set drives the local 429. A stale
@@ -2402,7 +2406,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					return finishLastReal()
 				}
 			}
-			return localMessageWithRetry(quotaErr.Status, quotaErr.Code, quotaErr.Message, localRetryAfter(quotaErr))
+			return localMessageWithRetry(quotaErr.Status, quotaErr.Code, quotaErr.Message, "", localRetryAfter(quotaErr))
 		} else if probe != nil {
 			quotaProbe = probe
 		}
@@ -3240,6 +3244,9 @@ func (d *Dispatcher) finishFailover(ctx context.Context, w http.ResponseWriter, 
 	clientTicket(ctx).Finish(c.Status)
 	if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
 		facts.complete(c)
+		if result.ErrorField != "" {
+			facts.errorField = result.ErrorField
+		}
 		// Structural attribution is memory-only: it is logged here and never enters
 		// the durable completion.
 		facts.chatShape = result.ChatShape
