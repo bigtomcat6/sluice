@@ -35,6 +35,12 @@ func (r *Router) filterThinkingCapabilities(request gateway.ValidatedRequest, gr
 			continue
 		}
 		candidate = frozen.imageCapabilities.apply(candidate)
+		// Use the wire this candidate will actually send on. A target that only
+		// declares the inbound protocol through its additional list is still
+		// judged on that wire, never on a stale preferred spelling.
+		if wired, ok := frozen.applyWire(candidate); ok {
+			candidate = wired
+		}
 		selected, err := gateway.ValidateSelectedRequestResult(request, candidate)
 		if err == nil {
 			if _, refusal := r.SelectEligibleSend(candidate, selected, fences...); refusal != nil {
@@ -70,6 +76,10 @@ func (r *Router) filterThinkingCapabilities(request gateway.ValidatedRequest, gr
 			return sessionErr("provider_not_in_endpoint", "selected provider is not an endpoint upstream")
 		}
 		*route = frozen.imageCapabilities.apply(rebound)
+		// A rebind must keep the wire already frozen for that candidate.
+		if wired, ok := frozen.applyWire(*route); ok {
+			*route = wired
+		}
 		frozen.initialProvider = rebound.ProviderID
 	}
 	if frozen.hot != "" && !slices.Contains(kept, frozen.hot) {

@@ -254,14 +254,19 @@ func (d *Dispatcher) preferDifferentHost(providers []configured.Upstream, index 
 }
 
 func (d *Dispatcher) isDraining() bool { return d.draining != nil && d.draining() }
-func (d *Dispatcher) failureClassifier(sel *session.RequestSelection, provider string) upstream.FailureClassifier {
+
+// failureClassifier binds the frozen saved provider facts to the exact wire
+// spelling this attempt sends. A declared alternative must classify its own
+// protocol's error vocabulary, not the provider's preferred one.
+func (d *Dispatcher) failureClassifier(sel *session.RequestSelection, route configured.Route) upstream.FailureClassifier {
 	if sel == nil {
 		return upstream.FailureClassifier{}
 	}
-	p, ok := sel.FrozenProvider(provider)
+	p, ok := sel.FrozenProvider(route.ProviderID)
 	if !ok {
 		return upstream.FailureClassifier{}
 	}
+	p.API, p.BaseURL, p.SystemOneUpstreamFormat = route.API, route.BaseURL, route.SystemOneUpstreamFormat
 	return upstream.NewFailureClassifier(p)
 }
 func (d *Dispatcher) candidateGuard(sel *session.RequestSelection, ticket **health.Ticket) func(configured.Route, string, uint64) error {
@@ -285,6 +290,8 @@ func (d *Dispatcher) candidateGuard(sel *session.RequestSelection, ticket **heal
 		current, exists := currentView.Graph().Provider(route.ProviderID)
 		currentRoute, err := currentView.Graph().RouteTarget(sel.Route.EndpointID, route.ProviderID, route.ModelID)
 		if !exists || err != nil || !configured.SameTarget(route, currentRoute) {
+			// SameTarget compares the frozen wire against the live declaration,
+			// so a preference change that still declares it is not a change.
 			return &Error{Code: "config_changed", Status: http.StatusServiceUnavailable}
 		}
 		p = current
@@ -2033,7 +2040,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			finishCapacity(otherTicket, capacity.Finish{})
 			delete(granted, other)
 		}
-		classifier := d.failureClassifier(sel, lease.Route.ProviderID)
+		// Classify with the wire this attempt actually froze. The provider's
+		// saved preferred protocol may differ from a declared alternative.
+		classifier := d.failureClassifier(sel, lease.Route)
 		if root.Err() != nil || d.isDraining() || !gate.CanSwitch() || !d.router.AttemptAllowed(sel) || !d.router.AttemptTargetAllowed(sel, lease.Route.ProviderID, lease.Route.ModelID) {
 			code, status := gateway.CodeCancelled, 499
 			if root.Err() == nil {
@@ -2516,6 +2525,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		}
 		// The capacity admission becomes a send at the last possible instant,
 		// immediately before the transport call.
+		if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
+			facts.recordUpstreamProtocol(string(upstreamProtocol))
+		}
 		thinkingAttempt := d.router.CaptureThinkingAttempt(lease.Route, lease.ThinkingRequirement)
 		options.VerifyThinking = func(observation gateway.ThinkingObservation, normal bool) bool {
 			return d.router.VerifyThinking(thinkingAttempt, observation, normal)

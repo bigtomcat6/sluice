@@ -353,6 +353,12 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 	if err != nil {
 		return nil, err
 	}
+	// The initial capacity wait fences the request's wire, not the provider's
+	// preference. Select it from the frozen request and view before queueing.
+	startRoute, err = selectRouteWire(nil, request, startRoute)
+	if err != nil {
+		return nil, err
+	}
 	id, err := r.newID()
 	if err != nil {
 		return nil, sessionErr(CodeInternal, "a local request id could not be generated")
@@ -2170,6 +2176,13 @@ func (r *Router) allocationRouteThinkingRefusal(request gateway.ValidatedRequest
 	// refusal and this exact target's memory-only learned unknown-field refusal;
 	// both are the same typed pre-send skip at every allocation entry.
 	request.Limits.Hold = nil
+	// The pre-check must judge the same wire the allocation leaf would send.
+	// A candidate that only declares the inbound protocol through its
+	// additional list is not wrongly blocked by its preferred spelling.
+	route, err := selectRouteWire(nil, request, route)
+	if err != nil {
+		return thinkingRefusal(err)
+	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {
 		return thinkingRefusal(err)
@@ -3802,7 +3815,11 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		return nil, "", err
 	}
 	graph := view.Graph()
-	route, err := graph.Route(endpoint, chosen.provider)
+	useStart := !late && chosen.provider == a.startRoute.ProviderID
+	route := a.startRoute
+	if !useStart {
+		route, err = graph.Route(endpoint, chosen.provider)
+	}
 	if err != nil || route.ModelID != publicModel {
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen allocation target is unavailable")
 	}
@@ -3812,6 +3829,19 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		// Returning the same typed refusal here keeps a manually supplied or
 		// stale pick from reading a credential or writing a binding.
 		return nil, "", refusal
+	}
+	// Carry the start wire through the capacity wait. A different leaf uses
+	// the frozen declaration, not the current provider preference.
+	wires := make(map[configured.Upstream]protocol.ID)
+	if !useStart {
+		route, err = selectRouteWire(wires, request, route)
+		if err != nil {
+			return nil, "", err
+		}
+	} else if request.Protocol != protocol.SystemOne {
+		if wire, ok := route.WireProtocol(); ok {
+			wires[wireKey(route.ProviderID, route.ModelID)] = wire
+		}
 	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {
@@ -3979,6 +4009,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		hot, hotExpiresAtMS = r.hotProviderInfo(state, graph, route.ModelID)
 	}
 	frozen := freezeAttempts(request, route, plan, ep.Attempts, graph, hot, hotExpiresAtMS, a.images)
+	frozen.wires = wires
 	frozen.initialKey, frozen.initialOrder = key, order
 	frozen.eligibility = a.eligibility
 	a.mu.Lock()

@@ -11,6 +11,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 )
 
 // answeredRecord is the in-memory memory of the last successful answer. The
@@ -219,9 +220,17 @@ func (r *Router) StrictSelection(hash string, route configured.Route, request ga
 		return nil, nil, err
 	}
 	request.Body = append(json.RawMessage(nil), request.Body...)
+	// The strict claim bound only the account; this turn already selected one
+	// effective wire. Record it so every later capacity, credential and send
+	// fence judges the declaration the turn will actually use.
+	wires := make(map[configured.Upstream]protocol.ID, 1)
+	if wire, ok := route.WireProtocol(); ok {
+		wires[wireKey(route.ProviderID, route.ModelID)] = wire
+	}
 	frozen := &failoverRequest{
 		original: request, limit: 1, initialProvider: route.ProviderID,
 		started: map[string]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]),
+		wires: wires,
 	}
 	sel := &RequestSelection{
 		failover: frozen, Route: route, ClientProtocol: request.Protocol,

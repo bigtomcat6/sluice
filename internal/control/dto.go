@@ -102,7 +102,11 @@ type ProviderConfig struct {
 	Name             string  `json:"name"`
 	API              string  `json:"api"`
 	CredentialSource string  `json:"credential_source"`
-	CredentialState  string  `json:"credential_state,omitempty"`
+	// AdditionalProtocols is the additive multi-protocol declaration. It is
+	// omitted for every single-protocol provider so older consumers and
+	// snapshots keep their exact shape.
+	AdditionalProtocols []string `json:"additional_protocols,omitempty"`
+	CredentialState     string   `json:"credential_state,omitempty"`
 	// QuotaFrozenUntil is the additive account-wide quota freeze horizon for
 	// this provider's current provider/origin/credential identity. It is
 	// present only while one confirmed runtime freeze actively blocks the
@@ -120,6 +124,9 @@ type ModelConfig struct {
 	// effective capability plus refreshed upstream evidence. An older producer
 	// omits it entirely.
 	Capabilities *ModelCapabilities `json:"capabilities,omitempty"`
+	// ResponsesOnly is the saved model-scope routing requirement. It is omitted
+	// when false so a single-protocol snapshot keeps its previous shape.
+	ResponsesOnly bool `json:"responses_only,omitempty"`
 }
 
 // ModelCapabilities is the provider-detail capability projection. Images is

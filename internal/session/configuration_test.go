@@ -57,13 +57,13 @@ func c2Compile(path string, doc credentials.RouterDocument, revision string) (*c
 		if digest == "" {
 			digest = p.Auth.Ref + "|" + p.Auth.Env
 		}
-		spec := configured.ProviderSpec{ID: p.ID, Name: p.ID, API: api, BaseURL: p.BaseURL, Credential: credentials.Ref{Kind: credentials.KindManagedLocal, Path: path, ProviderID: p.ID}, CredentialDigest: digest, CacheTTLSeconds: ttl, Models: map[string]configured.ModelSpec{}}
+		spec := configured.ProviderSpec{ID: p.ID, Name: p.ID, API: api, BaseURL: p.BaseURL, Credential: credentials.Ref{Kind: credentials.KindManagedLocal, Path: path, ProviderID: p.ID}, CredentialDigest: digest, CacheTTLSeconds: ttl, Models: map[string]configured.ModelSpec{}, AdditionalProtocols: append([]protocol.ID(nil), p.AdditionalProtocols...)}
 		for _, m := range p.Models {
 			for _, def := range doc.Models {
 				if def.ID == m.Model {
 					effective, _ := doc.EffectiveInstanceSpec(p.ID, m.Model)
 					limit := configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}
-					spec.Models[m.Model] = configured.ModelSpec{WireModel: m.Upstream, Limit: limit, ImageSetting: credentials.ImageSetting(def.Capabilities, m.Spec), Spec: &configured.InstanceSpec{Limit: limit, Tools: effective.Tools, Images: effective.Images, Reasoning: effective.Reasoning}}
+					spec.Models[m.Model] = configured.ModelSpec{WireModel: m.Upstream, Limit: limit, ImageSetting: credentials.ImageSetting(def.Capabilities, m.Spec), Spec: &configured.InstanceSpec{Limit: limit, Tools: effective.Tools, Images: effective.Images, Reasoning: effective.Reasoning}, ResponsesOnly: m.EffectiveResponsesOnly()}
 				}
 			}
 		}

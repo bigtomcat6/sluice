@@ -86,6 +86,10 @@ type failoverRequest struct {
 	// dispatcher capacity selection. A fixed target and an ordinary instance
 	// route leave this nil.
 	instanceAllocation []InstanceAllocationGroup
+	// wires is the admission-frozen effective wire protocol per exact target.
+	// It is written only while admission builds the plan and read afterwards,
+	// so it never follows a live preference change.
+	wires map[configured.Upstream]protocol.ID
 }
 
 type frozenImages map[configured.Upstream]bool
@@ -147,7 +151,7 @@ func freezeAttempts(request gateway.ValidatedRequest, initial configured.Route, 
 	} else {
 		hotExpiresAtMS = 0
 	}
-	return &failoverRequest{original: request, candidates: ids, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts, initialProvider: initial.ProviderID, hot: hotProvider, hotExpiresAtMS: hotExpiresAtMS, started: map[string]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), imageCapabilities: images}
+	return &failoverRequest{original: request, candidates: ids, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts, initialProvider: initial.ProviderID, hot: hotProvider, hotExpiresAtMS: hotExpiresAtMS, started: map[string]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), imageCapabilities: images, wires: make(map[configured.Upstream]protocol.ID)}
 }
 
 func attemptBudget(attempts int) int64 {
@@ -184,7 +188,16 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 			// capability check never adds one.
 			continue
 		}
-		needsTools, _, err := gateway.CandidateSourceCapabilities(request, route)
+		// Judge a declared native wire directly; only a candidate that must
+		// convert keeps the conversion capability audit on its preferred
+		// spelling.
+		capabilityRoute := route
+		if source := request.Protocol; source != "" && source != protocol.SystemOne {
+			if wire, ok := route.WithWireProtocol(source); ok {
+				capabilityRoute = wire
+			}
+		}
+		needsTools, _, err := gateway.CandidateSourceCapabilities(request, capabilityRoute)
 		if err != nil {
 			if gateway.IsCandidateIncompatible(err) {
 				// This fallback cannot represent the source request at all; skip
@@ -207,7 +220,15 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 // set.
 func filterLegacyCapabilities(request gateway.ValidatedRequest, graph *configured.Graph, endpointID string, route *configured.Route, frozen *failoverRequest, allowRebind bool) error {
 	// Image rejection must precede any tool-based selection of another target.
-	needsTools, err := gateway.PreflightLegacySource(request, *route)
+	// A declared inbound wire is judged natively; converting the start point
+	// first would refuse content the actual send can carry.
+	preflightRoute := *route
+	if source := request.Protocol; source != "" && source != protocol.SystemOne {
+		if wire, ok := route.WithWireProtocol(source); ok {
+			preflightRoute = wire
+		}
+	}
+	needsTools, err := gateway.PreflightLegacySource(request, preflightRoute)
 	if err != nil {
 		return err
 	}
@@ -327,6 +348,14 @@ func (r *Router) attemptTargetAllowedLocked(sel *RequestSelection, provider stri
 	}
 	if err != nil {
 		return false
+	}
+	// A multi-protocol request is fenced by the wire it froze still being
+	// declared, not by the provider's live preferred spelling. SameTarget
+	// applies that declaration rule to the frozen route's wire spelling.
+	if wire, ok := sel.failover.frozenWire(wireKey(provider, model)); ok {
+		if wired, declared := frozenRoute.WithWireProtocol(wire); declared {
+			frozenRoute = wired
+		}
 	}
 	return configured.SameTarget(frozenRoute, currentRoute)
 }
@@ -468,6 +497,22 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen target changed")
 	}
 	route = p.imageCapabilities.apply(route)
+	// Reapply the admission-frozen wire. The declaration fence above already
+	// proved the live provider still declares it. A target reached only through
+	// a later allocation path has no entry yet; select it now, before any
+	// credential read, from the same deterministic rule.
+	if wire, recorded := p.frozenWire(wireKey(provider, target.Model)); recorded {
+		wired, ok := route.WithWireProtocol(wire)
+		if !ok {
+			return nil, "", sessionErr(CodeConfigConflict, "the frozen target protocol changed")
+		}
+		route = wired
+	} else {
+		route, e = selectRouteWire(p.wires, p.original, route)
+		if e != nil {
+			return nil, "", e
+		}
+	}
 	spec, ok := sel.frozenView.Graph().InstanceModelSpec(provider, target.Model)
 	if !ok {
 		return nil, "", sessionErr(CodeInternal, "the frozen target is unavailable")

@@ -864,6 +864,10 @@ func validateConformanceError(t conformanceTestFatal, path string, c conformance
 func runConformanceRequest(t *testing.T, c *conformanceRequestCase) {
 	t.Helper()
 	f := newProtocolCoreWithModel(t, c.Inbound, c.Target, c.UpstreamModel)
+	// A media fixture states a complete synthetic request, so the replay grants
+	// the trial permission only when the body actually carries media. Masking
+	// stays at its default (disabled); the permission is the sole change.
+	conformanceAllowMediaForBody(t, f, c.Inbound, c.ClientBody)
 	// The request fixture asserts the upstream wire; the Core still needs a
 	// valid response in the target protocol so the real relay completes.
 	tools := bytes.Contains(c.ClientBody, []byte(`"tools"`))
@@ -899,6 +903,32 @@ func runConformanceRequest(t *testing.T, c *conformanceRequestCase) {
 	if bytes.Contains(send.Body, []byte(protocolDataToken)) || bytes.Contains(send.Body, []byte(protocolControlToken)) {
 		t.Fatalf("upstream body leaked a local token")
 	}
+}
+
+// conformanceAllowMediaForBody grants the explicit opaque-media trial
+// permission for a fixture whose synthetic client body carries media. The
+// default privacy policy denies media, so a positive media fixture cannot be
+// replayed through the real Core without this published setting. A body with no
+// media leaves the policy untouched.
+func conformanceAllowMediaForBody(t *testing.T, f *protocolCoreFixture, inbound protocol.ID, body json.RawMessage) {
+	t.Helper()
+	probe := body
+	if inbound == protocol.OpenAIChat {
+		// The real Chat admission moves tool-result images into a user message
+		// before the media check. Apply the same transformation to the detection
+		// copy so a tool-only image also grants the trial permission.
+		if normalized, _, err := protocol.NormalizeChatToolImagesWithin(body, 0); err == nil {
+			probe = normalized
+		}
+	}
+	summary, err := protocol.InspectRequestMedia(inbound, probe)
+	if err != nil {
+		return
+	}
+	if summary.Images+summary.Documents+summary.Audio+summary.Video == 0 {
+		return
+	}
+	protocolMediaPrivacy(t, f, false, true, nil)
 }
 
 func runConformanceResponse(t *testing.T, c *conformanceResponseCase) {
