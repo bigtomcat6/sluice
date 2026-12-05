@@ -201,6 +201,19 @@ func (c *capacityClock) timerCount() int {
 	return n
 }
 
+// TestCapacityClockWaitArmedSurvivesStaleDrain pins the observation contract
+// deterministically: after() has fully published its registration (including
+// the armed edge by the old helper), a stale drain consumes that only edge, and
+// waitArmed must still observe the live timer. Against the old edge-only helper
+// this blocks and fails; it cannot depend on a scheduling race.
+func TestCapacityClockWaitArmedSurvivesStaleDrain(t *testing.T) {
+	clock := newCapacityClock(time.Unix(433500, 0))
+	stop := clock.after(time.Second, func() {})
+	defer stop()
+	clock.drainArmed()
+	clock.waitArmed(t)
+}
+
 func capacityRouterPath() string { return filepath.Join(os.Getenv("HOME"), "router.json") }
 
 // capacityLimitPublisher wraps the existing compileCandidate seam so a test
@@ -1633,10 +1646,6 @@ func TestCapacityWaitConfigChange(t *testing.T) {
 	f.limitConcurrency("fake", 1)
 	occupant := f.occupy("o1", "fake", 1)
 	done := f.dispatchAsync(context.Background(), "s1")
-	// Force the CI interleaving: the dispatch registers its wait and arms the
-	// clock before the stale-notification drain. waitArmed must observe the
-	// live registration itself, not only the drained edge signal.
-	f.clock.waitForTimerAfter(t, f.clock.now())
 	f.clock.drainArmed()
 	f.clock.waitArmed(t)
 	f.publish(func(doc *credentials.RouterDocument) { doc.Links = nil })
