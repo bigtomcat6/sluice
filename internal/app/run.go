@@ -20,6 +20,7 @@ import (
 	"sluice/internal/control"
 	"sluice/internal/coreruntime"
 	"sluice/internal/credentials"
+	"sluice/internal/decisions"
 	"sluice/internal/platform"
 	"sluice/internal/privacy"
 )
@@ -124,6 +125,9 @@ type cliDeps struct {
 	// migrateLegacyPaths. It is set only by productionCLIDeps; a nil value keeps
 	// the preflight unavailable instead of falling back to the default layout.
 	resolveMigrationPreflight func(context.Context) (migrationPreflightReceipt, error)
+	// verifyDecisionABI is the Core startup ABI check. A nil seam performs no
+	// check, which keeps in-package tests independent of the linked library.
+	verifyDecisionABI func() error
 }
 
 // productionCLIDeps returns the real OS paths, the fixed provider endpoints and
@@ -138,6 +142,7 @@ func productionCLIDeps() cliDeps {
 		resolveRuntimePaths:       productionRuntimePaths,
 		migrateLegacyPaths:        migrateLegacyDefaultPaths,
 		resolveMigrationPreflight: migrationPreflight,
+		verifyDecisionABI:         decisions.Verify,
 	}
 }
 
@@ -208,6 +213,12 @@ func runWithDeps(ctx context.Context, args []string, stdout, stderr io.Writer, d
 	}
 	if deps.resolveRuntimePaths == nil {
 		deps.resolveRuntimePaths = productionRuntimePaths
+	}
+	if deps.verifyDecisionABI != nil {
+		if err := deps.verifyDecisionABI(); err != nil {
+			fmt.Fprintln(stderr, err)
+			return ExitInput
+		}
 	}
 
 	global := flag.NewFlagSet("router", flag.ContinueOnError)

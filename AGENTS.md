@@ -236,7 +236,7 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
 
 | Change / check | Working directory | Command |
 | --- | --- | --- |
-| Focused Go package | repository root | `go test ./internal/<package> -count=1` |
+| Focused Go package | repository root | `go run ./scripts/build-ffi --target <host> && go test ./internal/<package> -count=1` (the Core has no pure-Go fallback, so build the Rust static library first) |
 | Core + pure TUI baseline | repository root | `go run ./scripts/verify fast` |
 | Offline Core integration | repository root | `go run ./scripts/verify integration` |
 | Concurrency / lifecycle | repository root | `go run ./scripts/verify race` (internal + anchored integration concurrency/lifecycle allowlist) |

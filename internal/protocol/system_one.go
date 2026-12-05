@@ -329,3 +329,8 @@ func systemOneError(info ErrorInfo) []byte {
 		set("message", info.Message)))
 	return body
 }
+
+// decisionError is the shared decision-client error envelope.
+func decisionError(info ErrorInfo) []byte {
+	return systemOneError(info)
+}

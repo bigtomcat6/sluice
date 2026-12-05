@@ -1,6 +1,8 @@
-// Package protocol holds the five conversation wire protocols the router
-// supports, the shared representation used to convert between them, and the
-// System One decision protocol's native request and answer validation.
+// Package protocol holds the conversation wire protocols the router supports,
+// the shared representation used to convert between them, and the four
+// decision protocols' wire identities. Only System One keeps its existing
+// native Go decision profile; the other decision wires are translated through
+// the Rust decision codecs.
 //
 // System One is not a conversation: it never enters the shared representation,
 // a conversation request or response encoder, or a stream codec.
@@ -27,7 +29,21 @@ const (
 	Ollama ID = "ollama"
 	// SystemOne is the System One decision API, POST {base}/systemone.
 	SystemOne ID = "system-one"
+	// OpenAIDecisions is the OpenAI Decisions API, POST {base}/decisions.
+	OpenAIDecisions ID = "openai-decisions"
+	// GeminiDecisions is the Gemini Decisions API, POST {base}/decisions.
+	GeminiDecisions ID = "gemini-decisions"
+	// OpenRouterDecisions is the OpenRouter Decisions API, POST {base}/alpha/decisions.
+	OpenRouterDecisions ID = "openrouter-decisions"
 )
+
+// IsDecision reports whether id belongs to the decision family. The family is
+// the authority for protocol pairing; an individual ID is never inferred from a
+// body, model, host or header.
+func IsDecision(id ID) bool {
+	descriptor, ok := Lookup(id)
+	return ok && descriptor.Family == FamilyDecision
+}
 
 // Family groups protocols that can participate in the same kind of exchange.
 type Family string
@@ -112,6 +128,24 @@ var registry = []Descriptor{
 		StreamFraming: FramingNone,
 		AuthHeader:    "Authorization", AuthPrefix: "Bearer ",
 		BaseExample: "https://api.typesafe.ai/v1",
+	},
+	{
+		ID: OpenAIDecisions, Name: "OpenAI decisions", Family: FamilyDecision,
+		StreamFraming: FramingNone,
+		AuthHeader:    "Authorization", AuthPrefix: "Bearer ",
+		BaseExample: "https://api.openai.com/v1",
+	},
+	{
+		ID: GeminiDecisions, Name: "Gemini decisions", Family: FamilyDecision,
+		StreamFraming: FramingNone,
+		AuthHeader:    "x-goog-api-key",
+		BaseExample:   "https://generativelanguage.googleapis.com/v1beta",
+	},
+	{
+		ID: OpenRouterDecisions, Name: "OpenRouter decisions", Family: FamilyDecision,
+		StreamFraming: FramingNone,
+		AuthHeader:    "Authorization", AuthPrefix: "Bearer ",
+		BaseExample: "https://openrouter.ai/api",
 	},
 }
 

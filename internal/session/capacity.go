@@ -225,7 +225,7 @@ func (r *Router) StrictSelection(hash string, route configured.Route, request ga
 	}
 	sel := &RequestSelection{
 		failover: frozen, Route: route, ClientProtocol: request.Protocol,
-		SessionHMAC: hash, StartedAt: now, Body: selected.Body, ThinkingRequirement: selected.Thinking,
+		SessionHMAC: hash, StartedAt: now, Body: selected.Body, ClientBody: append(json.RawMessage(nil), request.Body...), ThinkingRequirement: selected.Thinking,
 		ConversionLossy: selected.Lossy, state: state, eligibility: eligibility,
 	}
 	return sel, func() { r.release(state) }, nil

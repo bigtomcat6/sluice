@@ -93,6 +93,8 @@ type conformanceResponseExpect struct {
 	Status      int                            `json:"status"`
 	ContentType string                         `json:"content_type"`
 	Response    *conformanceResponseViewExpect `json:"response"`
+	// Body is the exact format-2 decision client object.
+	Body json.RawMessage `json:"body,omitempty"`
 }
 
 type conformanceResponseViewExpect struct {
@@ -146,6 +148,8 @@ type conformanceErrorExpect struct {
 	StreamErrorCode     string   `json:"stream_error_code,omitempty"`
 	AllowReadError      bool     `json:"allow_read_error,omitempty"`
 	TerminalAbsent      bool     `json:"terminal_absent,omitempty"`
+	// UpstreamSends is present only on format-2 decision preflight cases.
+	UpstreamSends *int `json:"upstream_sends,omitempty"`
 }
 
 // TestProtocolConformanceFixtures replays every versioned fixture through the
@@ -161,10 +165,22 @@ func TestProtocolConformanceFixtures(t *testing.T) {
 			}
 			switch c.kind {
 			case "request":
+				if protocol.IsDecision(c.request.Inbound) {
+					runDecisionRequest(t, c.request)
+					return
+				}
 				runConformanceRequest(t, c.request)
 			case "response":
+				if protocol.IsDecision(c.response.Upstream) {
+					runDecisionResponse(t, c.response)
+					return
+				}
 				runConformanceResponse(t, c.response)
 			case "error":
+				if protocol.IsDecision(c.error.Upstream) {
+					runDecisionError(t, c.error)
+					return
+				}
 				runConformanceError(t, c.error)
 			default:
 				t.Fatalf("unknown conformance kind %q", c.kind)
@@ -580,21 +596,21 @@ func decodeConformance(t conformanceTestFatal, path string, raw []byte, target a
 	}
 }
 
-func validateConformanceProtocol(t conformanceTestFatal, path, field string, id protocol.ID) {
+func validateConformanceProtocol(t conformanceTestFatal, path, field string, id protocol.ID, family protocol.Family) {
 	t.Helper()
 	parsed, err := protocol.Parse(string(id))
 	if err != nil {
 		t.Fatalf("conformance fixture %s: %s=%q: %v", path, field, id, err)
 	}
-	if descriptor, ok := protocol.Lookup(parsed); !ok || descriptor.Family != protocol.FamilyConversation {
-		t.Fatalf("conformance fixture %s: %s=%q is not a conversation protocol", path, field, id)
+	if descriptor, ok := protocol.Lookup(parsed); !ok || descriptor.Family != family {
+		t.Fatalf("conformance fixture %s: %s=%q is not a %s protocol", path, field, id, family)
 	}
 }
 
 func validateConformanceCommon(t conformanceTestFatal, path string, format int, kind, id, description string) {
 	t.Helper()
-	if format != conformanceFormat {
-		t.Fatalf("conformance fixture %s: format=%d want %d", path, format, conformanceFormat)
+	if format != 1 && format != 2 {
+		t.Fatalf("conformance fixture %s: format=%d is not 1 or 2", path, format)
 	}
 	if !conformanceKinds[kind] {
 		t.Fatalf("conformance fixture %s: kind=%q", path, kind)
@@ -605,6 +621,39 @@ func validateConformanceCommon(t conformanceTestFatal, path string, format int, 
 	if strings.TrimSpace(description) == "" {
 		t.Fatalf("conformance fixture %s: description is required", path)
 	}
+}
+
+// validateDecisionClientBody accepts the format-2 rule: an object, or a JSON
+// string whose decoded bytes are the raw request body.
+func validateDecisionClientBody(t conformanceTestFatal, path string, raw json.RawMessage) {
+	t.Helper()
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		t.Fatalf("conformance fixture %s: client_body must be valid JSON", path)
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil || text == "" {
+			t.Fatalf("conformance fixture %s: client_body string must decode to non-empty bytes", path)
+		}
+		return
+	}
+	if trimmed[0] != '{' {
+		t.Fatalf("conformance fixture %s: client_body must be a JSON object or string", path)
+	}
+}
+
+func conformanceProtocolFamily(t conformanceTestFatal, path, field string, id protocol.ID) protocol.Family {
+	t.Helper()
+	parsed, err := protocol.Parse(string(id))
+	if err != nil {
+		t.Fatalf("conformance fixture %s: %s=%q: %v", path, field, id, err)
+	}
+	descriptor, ok := protocol.Lookup(parsed)
+	if !ok {
+		t.Fatalf("conformance fixture %s: %s=%q is not registered", path, field, id)
+	}
+	return descriptor.Family
 }
 
 func validateConformanceBody(t conformanceTestFatal, path, field string, body json.RawMessage) {
@@ -620,8 +669,14 @@ func validateConformanceBody(t conformanceTestFatal, path, field string, body js
 func validateConformanceRequest(t conformanceTestFatal, path string, c conformanceRequestCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
-	validateConformanceProtocol(t, path, "inbound", c.Inbound)
-	validateConformanceProtocol(t, path, "target", c.Target)
+	if c.Format != 1 {
+		t.Fatalf("conformance fixture %s: request format=%d want 1", path, c.Format)
+	}
+	inFamily := conformanceProtocolFamily(t, path, "inbound", c.Inbound)
+	targetFamily := conformanceProtocolFamily(t, path, "target", c.Target)
+	if inFamily != targetFamily {
+		t.Fatalf("conformance fixture %s: inbound/target cross families", path)
+	}
 	if c.UpstreamModel == "" {
 		t.Fatalf("conformance fixture %s: upstream_model is required", path)
 	}
@@ -679,8 +734,18 @@ func conformanceUnexpectedHeader(header http.Header, name string) bool {
 func validateConformanceResponse(t conformanceTestFatal, path string, c conformanceResponseCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
-	validateConformanceProtocol(t, path, "upstream", c.Upstream)
-	validateConformanceProtocol(t, path, "client", c.Client)
+	upFamily := conformanceProtocolFamily(t, path, "upstream", c.Upstream)
+	clientFamily := conformanceProtocolFamily(t, path, "client", c.Client)
+	if upFamily != clientFamily {
+		t.Fatalf("conformance fixture %s: upstream/client cross families", path)
+	}
+	if c.Format == 2 {
+		if upFamily != protocol.FamilyDecision || c.Stream || len(c.Expect.Body) == 0 || c.Expect.Response != nil {
+			t.Fatalf("conformance fixture %s: format 2 response requires one non-stream decision body", path)
+		}
+	} else if upFamily == protocol.FamilyDecision {
+		t.Fatalf("conformance fixture %s: decision response uses format 2", path)
+	}
 	if c.UpstreamModel == "" {
 		t.Fatalf("conformance fixture %s: upstream_model is required", path)
 	}
@@ -698,6 +763,9 @@ func validateConformanceResponse(t conformanceTestFatal, path string, c conforma
 	}
 	if c.Expect.ContentType == "" {
 		t.Fatalf("conformance fixture %s: expect.content_type is required", path)
+	}
+	if c.Format == 2 {
+		return
 	}
 	if c.Expect.Response == nil {
 		t.Fatalf("conformance fixture %s: expect.response is required", path)
@@ -742,22 +810,36 @@ func validateConformanceUsage(t conformanceTestFatal, path string, usage *confor
 func validateConformanceError(t conformanceTestFatal, path string, c conformanceErrorCase) {
 	t.Helper()
 	validateConformanceCommon(t, path, c.Format, c.Kind, c.ID, c.Description)
-	validateConformanceProtocol(t, path, "upstream", c.Upstream)
-	validateConformanceProtocol(t, path, "client", c.Client)
+	upFamily := conformanceProtocolFamily(t, path, "upstream", c.Upstream)
+	clientFamily := conformanceProtocolFamily(t, path, "client", c.Client)
+	if upFamily != clientFamily {
+		t.Fatalf("conformance fixture %s: upstream/client cross families", path)
+	}
 	if c.UpstreamModel == "" {
 		t.Fatalf("conformance fixture %s: upstream_model is required", path)
 	}
-	validateConformanceBody(t, path, "client_body", c.ClientBody)
-	if c.UpstreamBody == "" {
-		t.Fatalf("conformance fixture %s: upstream_body is required", path)
+	if c.Format == 2 {
+		validateDecisionClientBody(t, path, c.ClientBody)
+	} else {
+		validateConformanceBody(t, path, "client_body", c.ClientBody)
 	}
-	if c.Stream {
-		if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
-			t.Fatalf("conformance fixture %s: upstream_body is not strict SSE: %v", path, err)
+	if c.Format == 2 {
+		if upFamily != protocol.FamilyDecision || c.Stream || c.Expect.UpstreamSends == nil || *c.Expect.UpstreamSends != 0 ||
+			c.UpstreamStatus != 0 || c.UpstreamBody != "" || c.Expect.ErrorCode == "" {
+			t.Fatalf("conformance fixture %s: format 2 preflight requires one non-stream decision refusal and upstream_sends: 0", path)
 		}
-	}
-	if c.UpstreamStatus < 100 || c.UpstreamStatus > 599 {
-		t.Fatalf("conformance fixture %s: upstream_status=%d", path, c.UpstreamStatus)
+	} else {
+		if c.UpstreamBody == "" {
+			t.Fatalf("conformance fixture %s: upstream_body is required", path)
+		}
+		if c.Stream {
+			if err := validateConformanceSSE([]byte(c.UpstreamBody), c.Upstream); err != nil {
+				t.Fatalf("conformance fixture %s: upstream_body is not strict SSE: %v", path, err)
+			}
+		}
+		if c.UpstreamStatus < 100 || c.UpstreamStatus > 599 {
+			t.Fatalf("conformance fixture %s: upstream_status=%d", path, c.UpstreamStatus)
+		}
 	}
 	if c.Expect.Status < 100 || c.Expect.Status > 599 {
 		t.Fatalf("conformance fixture %s: expect.status=%d", path, c.Expect.Status)
@@ -1192,6 +1274,16 @@ func conformanceErrorEnvelopeOf(t *testing.T, id protocol.ID, raw []byte) confor
 	errorRaw, ok := top["error"]
 	if !ok {
 		t.Fatalf("%s client error has no error member: %s", id, raw)
+	}
+	if protocol.IsDecision(id) {
+		var object struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(errorRaw, &object) != nil {
+			t.Fatalf("%s decision error shape: %s", id, raw)
+		}
+		return conformanceErrorView{code: object.Code, message: object.Message}
 	}
 	switch id {
 	case protocol.Ollama:
@@ -1743,6 +1835,9 @@ func TestProtocolConformanceCoverage(t *testing.T) {
 			responses[c.response.Client] = true
 			if c.response.Stream {
 				streamResponses++
+			}
+			if c.response.Format == 2 {
+				continue
 			}
 			if strings.TrimSpace(c.response.Expect.Response.Text) == "" && len(c.response.Expect.Response.ToolCalls) > 0 {
 				toolResponses++

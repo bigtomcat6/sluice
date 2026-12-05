@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"sluice/scripts/pkgbuild"
+	"sluice/scripts/rustlib"
 )
 
 const modulePath = "sluice"
@@ -169,7 +170,15 @@ func run() error {
 	}
 
 	corePath := filepath.Join(staging, target.CoreBinaryName())
-	if err := buildCore(repoRoot, target, corePath, *version, *commit, *buildDate); err != nil {
+	rustTarget, rustErr := rustlib.ParseTarget(target.OS + "/" + target.Arch)
+	if rustErr != nil {
+		return rustErr
+	}
+	rustLib, err := rustlib.Build(rustlib.Options{RepoRoot: repoRoot, Target: rustTarget, AllowUnpinned: os.Getenv("SLUICE_RUST_ALLOW_UNPINNED") == "1", Stdout: os.Stdout, Stderr: os.Stderr})
+	if err != nil {
+		return err
+	}
+	if err := buildCore(repoRoot, target, corePath, rustLib, *version, *commit, *buildDate); err != nil {
 		return err
 	}
 	coreChecksum, err := pkgbuild.ChecksumFile(corePath)
@@ -269,9 +278,11 @@ func run() error {
 	return nil
 }
 
-// buildCore compiles the Core with CGO disabled for the exact target and the
-// frozen app.Version/Commit/BuildDate ldflags.
-func buildCore(repoRoot string, target pkgbuild.Target, outPath, version, commit, buildDate string) error {
+// buildCore links the Core against the already-built Rust static library with
+// CGO enabled. There is no pure-Go fallback: a missing archive is a hard build
+// error from rustlib before this function runs.
+func buildCore(repoRoot string, target pkgbuild.Target, outPath, rustLib, version, commit, buildDate string) error {
+	_ = rustLib // the cgo directive links the per-target archive by its stable path
 	if err := validateReleaseIdentity(version, commit); err != nil {
 		return err
 	}
@@ -281,11 +292,15 @@ func buildCore(repoRoot string, target pkgbuild.Target, outPath, version, commit
 	}
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags="+ldflags, "-o", outPath, "./cmd/sluice")
 	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"CGO_ENABLED=0",
-		"GOOS="+target.OS,
-		"GOARCH="+target.Arch,
-	)
+	env := []string{
+		"CGO_ENABLED=1",
+		"GOOS=" + target.OS,
+		"GOARCH=" + target.Arch,
+	}
+	if target.OS == "darwin" {
+		env = append(env, "MACOSX_DEPLOYMENT_TARGET=26.0")
+	}
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

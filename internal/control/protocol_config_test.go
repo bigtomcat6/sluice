@@ -31,8 +31,8 @@ func TestConfigV6ContractEnums(t *testing.T) {
 		}
 		return out
 	}
-	protocols := make([]string, 0, 6)
-	apis := make([]string, 0, 6)
+	protocols := make([]string, 0, 9)
+	apis := make([]string, 0, 9)
 	for _, descriptor := range protocol.All() {
 		api, ok := configured.APIForProtocol(descriptor.ID)
 		if !ok {
@@ -41,11 +41,11 @@ func TestConfigV6ContractEnums(t *testing.T) {
 		protocols = append(protocols, string(descriptor.ID))
 		apis = append(apis, api)
 	}
-	wantProtocols := []string{"openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"}
+	wantProtocols := []string{"openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"}
 	if !slices.Equal(protocols, wantProtocols) {
 		t.Fatalf("protocol.All()=%v want=%v", protocols, wantProtocols)
 	}
-	wantAPIs := []string{"openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"}
+	wantAPIs := []string{"openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"}
 	if !slices.Equal(apis, wantAPIs) {
 		t.Fatalf("compiled APIs=%v want=%v", apis, wantAPIs)
 	}

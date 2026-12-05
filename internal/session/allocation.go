@@ -3975,7 +3975,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 	ep, _ := graph.Endpoint(endpoint)
 	hot := ""
 	hotExpiresAtMS := int64(0)
-	if request.Protocol != protocol.SystemOne {
+	if !protocol.IsDecision(request.Protocol) {
 		hot, hotExpiresAtMS = r.hotProviderInfo(state, graph, route.ModelID)
 	}
 	frozen := freezeAttempts(request, route, plan, ep.Attempts, graph, hot, hotExpiresAtMS, a.images)
@@ -3990,7 +3990,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current,
 		SessionHMAC: hash, RequestID: requestID, TurnKind: request.TurnKind,
 		Decision: "new_session", StartedAt: receipt, Seq: seq,
-		Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: done, state: state, cell: cell,
+		Body: selected.Body, ClientBody: request.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: done, state: state, cell: cell,
 		allocationFacts: facts, allocationRules: allocationRuleIdentities(view, endpoint),
 		allocation: run, eligibility: a.eligibility,
 	}, key, nil

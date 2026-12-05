@@ -360,7 +360,20 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
         test_env[key]=str(cache)
     test_env['ROUTER_BUN']=str(tools['bun_root'])
     test_env['CGO_ENABLED']='1'
+    test_env['MACOSX_DEPLOYMENT_TARGET']='26.0'
     test_env.pop('GOOS',None);test_env.pop('GOARCH',None)
+    # Every Go gate now links the Rust decision library. Build it with the same
+    # pinned toolchain the release uses before the first gate, never via an
+    # ambient rustc.
+    rust_ffi_failed=False
+    try:
+        with (work/'rust-ffi-build.log').open('w') as stream:
+            _run_logged([str(tools['go']),'run','./scripts/build-ffi','--target','darwin/arm64',
+                         '--cargo',str(tools['cargo']),'--rustc',str(tools['rust'])],
+                        cwd=repo,env=test_env,stdout=stream,umask=0o022)
+    except subprocess.CalledProcessError:
+        rust_ffi_failed=True
+        print('release_gate rust-ffi FAIL',flush=True)
     plan=_gate_plan(repo,tools)
     gates=[];failures=[]
     for name in MACOS_REGRESSION_GATES:
@@ -397,6 +410,8 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
         gates.append({'name':name,'exit':0,'source':'executed'})
         print('release_gate '+name+' PASS',flush=True)
     if evidence is not None:evidence.check_source()
+    if rust_ffi_failed and not failures:
+        failures.append('rust-ffi')
     if failures:
         summary={'status':'failed','commit':env.get('ROUTER_COMMIT'),
                  'source_clean':True,'gates':gates}
@@ -432,9 +447,15 @@ def build_app(repo: Path, identity, output: Path, build_number: str) -> Path:
     env.update(PATH=str(tools['node'].parent)+':'+str(tools['rust'].parent)+':'+str(tools['go'].parent)+':'+str(tools['bun_gui'].parent)+':'+env.get('PATH',''),
                CARGO_TARGET_DIR=str(output/'cargo-target'), MACOSX_DEPLOYMENT_TARGET='26.0',
                ROUTER_VERSION=identity.version, ROUTER_COMMIT=identity.commit,
-               CGO_ENABLED='0',GOOS='darwin',GOARCH='arm64')
+               CGO_ENABLED='1',GOOS='darwin',GOARCH='arm64')
     # Cargo uses its pinned binary directly (no rustup proxy or host toolchain selection).
     env['RUSTC'] = str(tools['rust'])
+    # Build the static decision library before any Go compile; the Core has no
+    # pure-Go fallback. rustlib also pins MACOSX_DEPLOYMENT_TARGET and remaps
+    # source paths so no build-host path enters the Core.
+    subprocess.run([str(tools['go']),'run','./scripts/build-ffi','--target','darwin/arm64',
+                    '--cargo',str(tools['cargo']),'--rustc',str(tools['rust'])],
+                   cwd=repo,env=env,check=True)
     subprocess.run([str(tools['bun_root']),'install','--frozen-lockfile'],cwd=repo,env=env,check=True)
     gui = repo/'apps/gui'
     subprocess.run([str(tools['bun_gui']),'install','--frozen-lockfile'],cwd=gui,env=env,check=True)

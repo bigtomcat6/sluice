@@ -201,7 +201,8 @@ relay preserves the cancellation and emits no later in-stream error.
 The decision conformance fixtures under `testdata/conformance/` use a scoped
 format 2 for selected non-streaming response and error (preflight) cases. The
 common fixture header and layout are unchanged. Use format 1 for requests and
-ordinary HTTP errors, including new protocol IDs while Go defers them.
+ordinary HTTP errors. Both the Go Core replay and the Rust runner now support
+the scoped format-2 decision response and preflight assertions.
 `stream: false` is a fixture property, not a field to inject into the vendor
 body. Exact-ID Go skips record missing replay support, not passing vendor or
 conversion tests.
@@ -229,7 +230,7 @@ skip in the change that adds replay support.
 
 ### Exact format-2 comparison
 
-The Rust runner compares the complete decoded client JSON value, never a
+Both runners compare the complete decoded client JSON value, never a
 projected subset. Object member sets must be identical, arrays keep their order,
 JSON types must match, and numbers compare by exact decimal value without a
 floating-point round-trip: `1`, `1.0` and `1e0` are equal, while `0.1` and
@@ -251,7 +252,7 @@ classification.
 Decision conversion needs target facts that the vendor body cannot prove:
 whether the selected route independently accepts image media, structured
 state/instructions/criteria, or box questions, and whether its model is the exact
-pinned serving model. The Rust runner trusts none of these by default. The only
+pinned serving model. Neither runner trusts any of these by default. The only
 source is the strict, exact-ID manifest
 `testdata/conformance/setup/decision-routes.json`:
 

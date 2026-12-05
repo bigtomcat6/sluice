@@ -202,6 +202,9 @@ var protocolAPIs = [...]struct {
 	{protocol.Gemini, "gemini"},
 	{protocol.Ollama, "ollama"},
 	{protocol.SystemOne, "system-one"},
+	{protocol.OpenAIDecisions, "openai-decisions"},
+	{protocol.GeminiDecisions, "gemini-decisions"},
+	{protocol.OpenRouterDecisions, "openrouter-decisions"},
 }
 
 // graphFieldPath escapes untrusted IDs/keys, never values or source lines.

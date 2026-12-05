@@ -40,6 +40,20 @@ const (
 	protocolSecurityNative    = "security-native-sentinel"
 )
 
+func protocolDecisionRequest(in protocol.ID) []byte {
+	switch in {
+	case protocol.SystemOne:
+		return systemOneQuestions(protocolSecuritySentinel)
+	case protocol.OpenAIDecisions:
+		return []byte(`{"model":"build","input":"task","questions":[{"type":"predicate","name":"q","instructions":"?"}]}`)
+	case protocol.GeminiDecisions:
+		return []byte(`{"model":"build","input":"task","questions":{"q":{"type":"noul","instructions":"?"}}}`)
+	case protocol.OpenRouterDecisions:
+		return []byte(`{"model":"build","state":"task","questions":{"q":{"type":"noul","instructions":"?"}}}`)
+	}
+	return nil
+}
+
 func TestProtocolCoreSecurity(t *testing.T) {
 	t.Run("data_carriers", func(t *testing.T) {
 		f := newProtocolCore(t, protocol.OpenAIChat, protocol.OpenAIChat)
@@ -95,11 +109,11 @@ func TestProtocolCoreSecurity(t *testing.T) {
 				base := protocolSecurityBaseHeaders(in, protocolSecuritySession)
 				body := protocolTextRequest(in, false)
 				path := protocolRoutes(in, false)
-				if in == protocol.SystemOne {
+				if protocol.IsDecision(in) {
 					// Exercise the decision entry itself, not an empty path with a
 					// conversation body that no entry can serve.
-					body = systemOneQuestions(protocolSecuritySentinel)
-					path = systemOneNativeEntry
+					body = protocolDecisionRequest(in)
+					path = protocolRoutes(in, false)
 				}
 				nativeName := "x-api-key"
 				if in == protocol.Gemini {
@@ -476,8 +490,8 @@ func TestProtocolCoreSecurity(t *testing.T) {
 					// The decision entry's request shape has no messages array;
 					// its own profile rejects the same routing-override members.
 					fixture := protocolTextRequest(in, false)
-					if in == protocol.SystemOne {
-						fixture = systemOneQuestions(protocolSecuritySentinel)
+					if protocol.IsDecision(in) {
+						fixture = protocolDecisionRequest(in)
 					}
 					if err := json.Unmarshal(fixture, &body); err != nil {
 						t.Fatal(err)
@@ -503,8 +517,8 @@ func TestProtocolCoreSecurity(t *testing.T) {
 				t.Run(string(in), func(t *testing.T) {
 					var body map[string]any
 					fixture := protocolTextRequest(in, false)
-					if in == protocol.SystemOne {
-						fixture = systemOneQuestions(protocolSecuritySentinel)
+					if protocol.IsDecision(in) {
+						fixture = protocolDecisionRequest(in)
 					}
 					if err := json.Unmarshal(fixture, &body); err != nil {
 						t.Fatal(err)
@@ -521,7 +535,7 @@ func TestProtocolCoreSecurity(t *testing.T) {
 						header.Set("Authorization", "Bearer "+protocolDataToken)
 					}
 					if in == protocol.OpenAIChat {
-						// The legacy Chat raw seam validates the route id after
+						// The legacy Chat raw seam resolves the route id after
 						// admission, so an unknown id is a safe 404, never a
 						// client-selected origin.
 						status = http.StatusNotFound

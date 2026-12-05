@@ -230,6 +230,9 @@ jobs:
     if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CGO_ENABLED: "1"
+      RUSTUP_TOOLCHAIN: "1.94.0"
     steps:
       - name: Check out the commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
@@ -255,6 +258,23 @@ jobs:
             || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }
           printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
           "$go_bin" version
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - name: Cache Rust static-library dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/rust-lib/linux-amd64/cargo-target
+          key: rust-ffi-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - name: Build decision static library
+        run: go run ./scripts/build-ffi --target linux/amd64
       - name: Install pinned Bun toolchain
         shell: bash
         env:
@@ -291,11 +311,6 @@ jobs:
           GOFLAGS: -timeout=30m
           ROUTER_BUN_TEST_TIMEOUT_MS: "20000"
         run: go run ./scripts/verify fast
-      # Linux runners cannot run the darwin-only code, so at least compile it.
-      # This used to be a separate `platform` job; folding it in keeps one
-      # hosted job per pull request.
-      - name: Cross-build darwin/amd64
-        run: CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./...
       # The GUI suite lives in this job, not in `verify fast`, which release
       # flows also run. vue-tsc and vitest need Node; the hosted image already
       # provides it on PATH.
@@ -308,12 +323,63 @@ jobs:
           node --version
           bun run check
 
+  darwin_amd64:
+    name: darwin amd64 (native Core link)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "1"
+      RUSTUP_TOOLCHAIN: "1.94.0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Install pinned Go toolchain
+        shell: bash
+        env:
+          GO_ARCHIVE: go1.25.14.darwin-amd64.tar.gz
+          GO_ARCHIVE_SHA256: b09087a67d5792a8b0fcbf74212d62560c94ac8a8fd750ff920d8cb5f1e20118
+          GO_VERSION: go1.25.14
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/$GO_ARCHIVE"
+          curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f -- "$archive"
+          go_bin="$RUNNER_TEMP/go/bin/go"
+          [ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \
+            || { printf '::error::unpacked Go is not %s\n' "$GO_VERSION"; exit 1; }
+          [ "$("$go_bin" env GOTOOLCHAIN)" = local ] \
+            || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          "$go_bin" version
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - name: Build decision static library
+        run: go run ./scripts/build-ffi --target darwin/amd64
+      - name: Build the native Core and link check
+        run: |
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go test ./internal/decisions -count=1
+
   integration:
     name: integration suite (offline full-Core fault/security)
     needs: changes
     if: needs.changes.outputs.run_go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
+      RUSTUP_TOOLCHAIN: "1.94.0"
     steps:
       - name: Check out the commit with full history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
@@ -324,6 +390,15 @@ jobs:
         shell: bash
         env: *go-toolchain
         run: *install-go
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - name: Build decision static library
+        run: go run ./scripts/build-ffi --target linux/amd64
       - name: Integration entry
         run: go run ./scripts/verify integration
 
@@ -382,7 +457,7 @@ jobs:
 
   conformance:
     name: conformance
-    needs: [changes, fast, integration, rust]
+    needs: [changes, fast, integration, darwin_amd64, rust]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -393,6 +468,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           FAST_RESULT: ${{ needs.fast.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
+          DARWIN_AMD64_RESULT: ${{ needs.darwin_amd64.result }}
           RUST_RESULT: ${{ needs.rust.result }}
           RUN_GO: ${{ needs.changes.outputs.run_go }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
@@ -431,6 +507,7 @@ jobs:
 
           check_result fast "$FAST_RESULT" "$RUN_GO"
           check_result integration "$INTEGRATION_RESULT" "$RUN_GO"
+          check_result darwin_amd64 "$DARWIN_AMD64_RESULT" "$RUN_GO"
           check_result rust "$RUST_RESULT" "$RUN_RUST"
           printf 'conformance summary: run_go=%s run_rust=%s\n' "$RUN_GO" "$RUN_RUST"
 
