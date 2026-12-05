@@ -256,6 +256,23 @@ func (o object) optBool(key, what string) (*bool, error) {
 	return &v, nil
 }
 
+// optStrictBool keeps an explicit JSON null invalid instead of treating it as
+// an absent optional member.
+func (o object) optStrictBool(key, what string) (*bool, error) {
+	raw, ok := o[key]
+	if !ok {
+		return nil, nil
+	}
+	if isNull(raw) {
+		return nil, invalidf("%s must be a boolean", what)
+	}
+	v, err := decodeBool(raw, what)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
 func (o object) optNumber(key, what string) (json.Number, error) {
 	raw, ok := o.get(key)
 	if !ok {
@@ -309,6 +326,93 @@ func restOf(o object, known ...string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// knownRequestFields is the fixed table a field-shaped refusal may name. A key
+// outside it is reported as an unknown field, so a client-chosen extension key
+// never reaches a message or log.
+var knownRequestFields = set(
+	"model", "stream", "messages", "input", "instructions", "system", "contents",
+	"max_tokens", "max_completion_tokens", "max_output_tokens",
+	"temperature", "top_p", "top_k", "seed", "stop",
+	"presence_penalty", "frequency_penalty", "n",
+	"tools", "tool_choice", "parallel_tool_calls",
+	"response_format", "text", "reasoning", "reasoning_effort",
+	"verbosity", "textVerbosity", "prompt_cache_key", "safety_identifier", "user", "metadata",
+	"service_tier", "store", "include", "client_metadata",
+	"previous_response_id", "conversation", "prompt", "background",
+	"item_reference", "stream_options",
+)
+
+// unsupportedRestf rejects the first unconsumed member. A member in the known
+// table is named; anything else stays an unknown field with no echo.
+func unsupportedRestf(f *fields, what string) *Error {
+	for _, key := range f.rest() {
+		if knownRequestFields[key] {
+			return unsupportedFieldf(key, "%s contains an unsupported field: %s", what, key)
+		}
+	}
+	return &Error{Code: CodeUnsupported, Detail: what + " contains an unknown field", UnsupportedField: true}
+}
+
+// takeString consumes one optional string member.
+func takeString(f *fields, key string) (*string, error) {
+	raw, ok := f.take(key)
+	if !ok {
+		return nil, nil
+	}
+	value, err := decodeString(raw, key)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+// takeStrictBool consumes one optional boolean member and keeps null invalid.
+func takeStrictBool(f *fields, key string) (*bool, error) {
+	raw, ok := f.takePresent(key)
+	if !ok {
+		return nil, nil
+	}
+	if isNull(raw) {
+		return nil, invalidf("%s must be a boolean", key)
+	}
+	value, err := decodeBool(raw, key)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+// takeObject consumes one optional object member and keeps its exact bytes for
+// a same-name copy to another OpenAI protocol.
+func takeObject(f *fields, key string) (json.RawMessage, error) {
+	raw, ok := f.take(key)
+	if !ok {
+		return nil, nil
+	}
+	if firstByte(raw) != '{' {
+		return nil, invalidf("%s must be an object", key)
+	}
+	if err := checkDocument(raw, maxRequestBytes); err != nil {
+		return nil, err
+	}
+	return append(json.RawMessage(nil), raw...), nil
+}
+
+// requestHasHints reports whether a request carries guidance a non-OpenAI
+// target has no member for.
+func requestHasHints(req *Request) bool {
+	return req.Verbosity != nil || req.PromptCacheKey != nil || req.SafetyIdentifier != nil ||
+		req.User != nil || req.Metadata != nil || req.ServiceTier != nil ||
+		req.Store != nil || req.IncludeEncrypted || req.ClientMetadata != nil || req.ReasoningSummary != nil
+}
+
+// dropHints records the one loss label for every hint a target cannot carry.
+func (l *losses) dropHints(req *Request) {
+	if requestHasHints(req) {
+		l.note(LossHintField)
+	}
 }
 
 // marshal encodes without HTML escaping so converted text keeps its bytes.

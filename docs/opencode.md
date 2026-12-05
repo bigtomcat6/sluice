@@ -25,13 +25,16 @@ same conservative per-field context/output minima and route order. The URL is
 OpenAI-compatible Chat Completions. V2 defaults to the OpenAI Responses runtime,
 including text, client function tools and SSE streaming. The v2 fragment also
 sets `settings.include: []`: OpenCode's Responses runtime otherwise requests
-`reasoning.encrypted_content`, which this stateless gateway does not return.
-It also declares provider `compatibility.supportsPromptCacheKey: false`: OpenCode
-2.4.x otherwise sends the session affinity as `prompt_cache_key`
-(`packages/core/src/session/model-request.ts`), which the stateless Responses
-codec rejects. Both settings are provider-level, so they apply to every model in
-the generated entry. Existing explicit values for either setting are preserved by
-the GUI writer instead of overwritten.
+`reasoning.encrypted_content`. It also declares provider
+`compatibility.supportsPromptCacheKey: false`: OpenCode 2.4.x otherwise sends
+the session affinity as `prompt_cache_key`
+(`packages/core/src/session/model-request.ts`). Core now accepts both as
+OpenAI hint fields (see the root README protocol section), so these are
+compatibility choices retained by the current writer until the OpenCode
+integration change restores the cache and encrypted-reasoning hints. Both
+settings are provider-level, so they apply to every model in the generated
+entry. Existing explicit values for either setting are preserved by the GUI
+writer instead of overwritten.
 
 The builder's assistant text replay is accepted: a prior assistant message may
 carry the stateless `id` and `status: "completed"` fields that OpenCode 2.4.x
@@ -46,11 +49,12 @@ the frozen OpenCode 2.2.5 `model(modelID, settings)` package entrypoint with the
 generated provider settings and Core's model update (configured provider ID and
 merged provider compatibility) applied, including the session `promptCacheKey`
 and the builder's assistant replay. They are not hand-reduced requests;
-`tests/integration/opencode_v2_builder_test.go` decodes them with the real codec
-and asserts that the same builder output without the compatibility setting is
-rejected for `prompt_cache_key`. The fixture baseline remains the 2.2.5
-builder; separately, the host integration harness boots the real 2.4.2 source
-and `managed-provider.mjs` uses the 2.4.2 Responses route.
+`tests/integration/opencode_v2_builder_test.go` decodes them with the real codec.
+Since Task A accepts `include` and `prompt_cache_key` as hints, the same builder
+output without the compatibility setting also decodes; the fragment keeps the
+conservative settings until the integration change. The fixture baseline remains
+the 2.2.5 builder; separately, the host integration harness boots the real 2.4.2
+source and `managed-provider.mjs` uses the 2.4.2 Responses route.
 
 The client protocol is independent of each upstream provider's configured
 protocol. A Responses request from OpenCode can route to a Chat upstream (or
@@ -65,10 +69,16 @@ replacing it with Responses.
 New v2 output, and entries without an explicit supported runtime, default to
 Responses. V1 output is unchanged.
 
-The Responses surface remains stateless: converted requests send `store: false`.
-`store: true`, `previous_response_id`, `conversation`, `prompt`,
-`item_reference`, a non-empty `include`, `background: true` and non-empty
-`stream_options` cannot be converted and are rejected. Only client function
+The Responses surface remains stateless by default: a converted request without
+an explicit `store` sends `store: false`. The stateless hint `store` is copied
+when the client set it, and `include` is accepted only with
+`reasoning.encrypted_content`; `reasoning.summary`, `verbosity`,
+`reasoning_effort`, `prompt_cache_key`, `safety_identifier`, `user`, `metadata`,
+`service_tier` and Codex's `client_metadata` are accepted as hints and dropped
+with a loss marker by targets that have no equivalent member.
+`previous_response_id`, `conversation`, `prompt`, `item_reference`,
+`background: true` and non-empty `stream_options` still cannot be converted and
+are rejected with the field name. Only client function
 tools are converted; hosted tools are not. OpenCode's new logical
 `x-opencode-session-id` is distinct from affinity: Core keeps using its existing
 affinity headers and conflict checks for routing, and records the single native

@@ -93,9 +93,27 @@ func TestSelectedResponsesSameProtocolRetainsContextEstimate(t *testing.T) {
 func TestSelectedResponsesSameProtocolRejectsStatefulOverlay(t *testing.T) {
 	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, `{"model":"build","input":"hi"}`)
 	route := responsesPassthroughRoute()
-	route.EndpointBody = map[string]json.RawMessage{"store": json.RawMessage(`true`)}
+	route.EndpointBody = map[string]json.RawMessage{"previous_response_id": json.RawMessage(`"synthetic-reference"`)}
 	_, err := ValidateSelectedRequest(req, route)
 	wantSelectedCode(t, err, CodeUnsupportedFeature)
+	if ge := err.(*Error); ge.SafeField() != "previous_response_id" || IsCandidateIncompatible(ge) {
+		t.Fatalf("state reference lost its safe field or became a candidate-only refusal: %v", ge)
+	}
+}
+
+func TestSelectedResponsesSameProtocolStore(t *testing.T) {
+	for _, tc := range []struct{ extra, want string }{
+		{"", "false"}, {`,"store":false`, "false"}, {`,"store":true`, "true"},
+	} {
+		req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, `{"model":"build","input":"hi"`+tc.extra+`}`)
+		body, err := ValidateSelectedRequest(req, responsesPassthroughRoute())
+		if err != nil {
+			t.Fatalf("select %q: %v", tc.extra, err)
+		}
+		if got := string(decodeRawTop(t, body)["store"]); got != tc.want {
+			t.Fatalf("store for %q = %s, want %s", tc.extra, got, tc.want)
+		}
+	}
 }
 
 func TestSelectedResponsesSameProtocolRejectsHostedTools(t *testing.T) {
@@ -127,9 +145,12 @@ func TestSelectedResponsesSameProtocolRejectsStateful(t *testing.T) {
 		"previous_response_id": `{"model":"build","input":"hi","previous_response_id":"r1"}`,
 		"conversation":         `{"model":"build","input":"hi","conversation":"c1"}`,
 		"prompt":               `{"model":"build","input":"hi","prompt":{"id":"p1"}}`,
-		"store_true":           `{"model":"build","input":"hi","store":true}`,
+		"store_nonbool":        `{"model":"build","input":"hi","store":"true"}`,
+		"store_null":           `{"model":"build","input":"hi","store":null}`,
 		"background_true":      `{"model":"build","input":"hi","background":true}`,
+		"background_nonbool":   `{"model":"build","input":"hi","background":"false"}`,
 		"item_reference":       `{"model":"build","input":[{"type":"item_reference","id":"x"}]}`,
+		"item_reference_top":   `{"model":"build","input":"hi","item_reference":null}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			req, err := ValidateNativeRequest(configured.RequestContext{Protocol: protocol.OpenAIResponses}, []byte(body))
@@ -149,6 +170,21 @@ func TestSelectedResponsesSameProtocolRejectsStateful(t *testing.T) {
 func TestSelectedResponsesSameProtocolRejectsUnknownInclude(t *testing.T) {
 	wantNativeCode(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
 		`{"model":"build","input":"hi","include":["reasoning.summary_text"]}`, CodeUnsupportedFeature)
+}
+
+func TestResponsesConversionCandidateIncompatibilityKeepsSafeField(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
+		`{"model":"build","input":[{"role":"assistant","content":[{"type":"output_text","text":"prior","logprobs":[]}]},{"role":"user","content":"next"}]}`)
+	route := responsesPassthroughRoute()
+	if _, err := ValidateSelectedRequest(req, route); err != nil {
+		t.Fatalf("native replay refused: %v", err)
+	}
+	route.API = "openai-compatible"
+	_, _, err := CandidateSourceCapabilities(req, route)
+	var refusal *Error
+	if !IsCandidateIncompatible(err) || !errors.As(err, &refusal) || refusal.SafeField() != "input" || !strings.Contains(refusal.SafeReason(), "input") {
+		t.Fatalf("conversion refusal lost its typed skip or safe field: %#v", err)
+	}
 }
 
 // TestResponsesPassthroughNonStreamKeepsUpstreamBytes proves that without a

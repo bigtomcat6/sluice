@@ -8,14 +8,19 @@ import (
 	"sluice/internal/protocol"
 )
 
-// ResponsesStatefulError names one Responses member that cannot be passed
-// through because it refers to server-held state. The field name is always from
-// the fixed allowlist below, never a client value.
+// ResponsesStatefulError names a member refused by the stateless profile.
+// Field is always from the fixed list below, never a client value.
 type ResponsesStatefulError struct {
 	Field string
 }
 
 func (e *ResponsesStatefulError) Error() string {
+	switch e.Field {
+	case "store":
+		return "store must be a boolean"
+	case "include":
+		return "include only supports reasoning.encrypted_content"
+	}
 	return "stateful Responses field is not supported: " + e.Field
 }
 
@@ -23,10 +28,9 @@ func (e *ResponsesStatefulError) Error() string {
 // forward. The target still owns the stored vs returned representation.
 const responsesPassthroughInclude = "reasoning.encrypted_content"
 
-// ValidateResponsesStateless rejects the Responses members that depend on one
-// account's server-side state. A same-protocol passthrough may forward every
-// other informational member, but it must never forward a reference another
-// account cannot resolve.
+// ValidateResponsesStateless rejects account-bound references and unsupported
+// state controls. An explicit boolean store controls upstream retention, not
+// whether a later request can refer to that state through the router.
 func ValidateResponsesStateless(top map[string]json.RawMessage) error {
 	for _, field := range []string{"previous_response_id", "conversation", "prompt"} {
 		if _, exists := top[field]; exists {
@@ -35,7 +39,7 @@ func ValidateResponsesStateless(top map[string]json.RawMessage) error {
 	}
 	if raw, exists := top["store"]; exists {
 		var store bool
-		if isNull(raw) || json.Unmarshal(raw, &store) != nil || store {
+		if isNull(raw) || json.Unmarshal(raw, &store) != nil {
 			return &ResponsesStatefulError{Field: "store"}
 		}
 	}
@@ -85,7 +89,7 @@ func ValidateResponsesStateless(top map[string]json.RawMessage) error {
 
 // AssembleResponsesPassthroughWithin builds one same-protocol Responses body:
 // configured overlays and the wire model are applied, the existing thinking
-// policy is resolved, and the stateless request marker is kept without
+// policy is resolved, and absent store defaults to false without
 // decoding the request into the shared representation. Every other member keeps
 // its exact raw bytes.
 func AssembleResponsesPassthroughWithin(route configured.Route, raw json.RawMessage, limit int64) (json.RawMessage, ThinkingSendRequirement, error) {
@@ -102,8 +106,9 @@ func AssembleResponsesPassthroughWithin(route configured.Route, raw json.RawMess
 	if err := ValidateResponsesStateless(top); err != nil {
 		return nil, ThinkingSendUnset, err
 	}
-	// The existing Responses egress policy requires explicit stateless mode.
-	top["store"] = json.RawMessage("false")
+	if _, exists := top["store"]; !exists {
+		top["store"] = json.RawMessage("false")
+	}
 	top["model"] = mustJSONString(route.UpstreamModel)
 	body := marshalRawObject(top)
 

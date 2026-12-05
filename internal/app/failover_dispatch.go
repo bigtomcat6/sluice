@@ -453,6 +453,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	var last *store.AttemptOutcome
 	var lastResult gateway.RelayResult
 	var lastRealProvider, last503Hint string
+	// corroborations retains this request's candidate ordinary 400/404/5xx
+	// rejections with their dispatch ordinal and configuration generation. It is
+	// applied only if a later attempt succeeds on a different endpoint.
+	var corroborations []*health.Corroboration
 	// lastWasImage distinguishes the last real send's image refusal from an
 	// ordinary upstream failure. ordinaryResult keeps the most recent ordinary
 	// real rejection so a later image refusal cannot mask its 503/429.
@@ -619,11 +623,12 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	finish := func(result gateway.RelayResult, route *configured.Route, state string, failed bool, suggestion string) error {
 		return finishWith(result, route, state, failed, suggestion, false)
 	}
-	localMessageWithRetry := func(status int, code, message, suggestion string) error {
+	localMessageWithRetry := func(status int, code, message, field, suggestion string) error {
 		if gate.Terminal() {
 			status, code, message, suggestion = http.StatusOK, gateway.CodeDownstreamWriteFailed, "", ""
+			field = ""
 		}
-		result := gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code, ClientMessage: message}
+		result := gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code, ClientMessage: message, ErrorField: field}
 		if code == gateway.CodeCancelled {
 			result.TerminalState = gateway.TerminalCancelled
 		}
@@ -636,7 +641,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		return finish(result, nil, "failed", true, suggestion)
 	}
 	localMessage := func(status int, code, message string) error {
-		return localMessageWithRetry(status, code, message, "")
+		return localMessageWithRetry(status, code, message, "", "")
+	}
+	localErrorMessage := func(status int, code string, err error) error {
+		return localMessageWithRetry(status, code, beginErrorMessage(err, code), errorFieldOf(err), "")
 	}
 	local := func(status int, code string) error {
 		return localMessage(status, code, "")
@@ -698,11 +706,11 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		}
 		status, code := classifyBeginError(err)
 		if instance && code == gateway.CodeInvalidRequest {
-			return localMessage(status, code, beginErrorMessage(err, code))
+			return localErrorMessage(status, code, err)
 		}
 		if refusal := thinkingRefusalOf(err); refusal != nil {
 			// Safe metadata only: the exact target and the control field.
-			return localMessage(status, code, beginErrorMessage(err, code))
+			return localErrorMessage(status, code, err)
 		}
 		return local(status, code)
 	}
@@ -1157,7 +1165,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 						return finishLastReal()
 					}
 					if thinkingFirstRefusal != nil && allThinkingSkipped() {
-						return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+						return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 					}
 					if allocationProvision != nil && cursorTargets == 0 && ordinal == 0 &&
 						sel.AttemptLimit() == 1 && !bypassHealth &&
@@ -1188,7 +1196,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					var validation *gateway.Error
 					var thinking *upstream.ThinkingUnsupportedError
 					if errors.As(step.err, &validation) || errors.As(step.err, &thinking) {
-						return localMessage(status, terminal, beginErrorMessage(step.err, terminal))
+						return localErrorMessage(status, terminal, step.err)
 					}
 					return local(status, terminal)
 				}
@@ -1221,7 +1229,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					// Every frozen candidate refused the request locally and no
 					// real send happened. Report the first refusal's safe target
 					// and field instead of a cooling terminal.
-					return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+					return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 				}
 				retryAfter = "30"
 				return finish(gateway.RelayResult{CommitState: gate.State(), TerminalState: gateway.TerminalFailed, DownstreamStatus: http.StatusServiceUnavailable, ErrorCode: "failover_all_cooling"}, nil, "all_cooling", true, retryAfter)
@@ -1338,7 +1346,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					d.queue.MarkTelemetryDegraded()
 					return local(503, "store_unavailable")
 				}
-				return localMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(thinkingFirstRefusal, upstream.CodeThinkingUnsupported))
+				return localErrorMessage(http.StatusBadRequest, upstream.CodeThinkingUnsupported, thinkingFirstRefusal)
 			}
 			if e := flushSkips(); e != nil && !errors.Is(e, store.ErrSkipLimit) {
 				if root.Err() != nil {
@@ -1366,7 +1374,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				if e := quotaRefusalFence(); e != nil {
 					return e
 				}
-				return localMessageWithRetry(frozenQuotaErr.Status, frozenQuotaErr.Code, frozenQuotaErr.Message, localRetryAfter(frozenQuotaErr))
+				return localMessageWithRetry(frozenQuotaErr.Status, frozenQuotaErr.Code, frozenQuotaErr.Message, "", localRetryAfter(frozenQuotaErr))
 			}
 			if len(fullThisPass) > 0 {
 				// Only this final pass's full set drives the local 429. A stale
@@ -2402,7 +2410,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					return finishLastReal()
 				}
 			}
-			return localMessageWithRetry(quotaErr.Status, quotaErr.Code, quotaErr.Message, localRetryAfter(quotaErr))
+			return localMessageWithRetry(quotaErr.Status, quotaErr.Code, quotaErr.Message, "", localRetryAfter(quotaErr))
 		} else if probe != nil {
 			quotaProbe = probe
 		}
@@ -2495,6 +2503,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			abortWatch = watchBeforeSemantic(abortCh, attemptCommit, cancel)
 		} else {
 			options.AbortBeforeSemantic = nil
+		}
+		if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
+			facts.recordConversionLosses(lease.ConversionLossy)
 		}
 		if d.failureDiagnostics != nil && !sel.ManagedFixed() && req.URL.Scheme == "https" {
 			resp, e, tlsFailed = gateway.RoundTripWithTLSObservation(d.roundTrip, req)
@@ -2689,7 +2700,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					// An incomplete body is a neutral exit for health only.
 					healthResult.ErrorCode = gateway.CodeUpstreamReadFailed
 				}
-				d.finishHealth(ctx, ticket, healthResult, ra, sel.SessionHMAC, plain400)
+				if corroboration := d.finishHealth(ctx, ticket, healthResult, ra, sel.SessionHMAC, plain400); corroboration != nil {
+					corroborations = append(corroborations, corroboration)
+				}
 				ticket.Release()
 			}
 			// Only a complete, uncommitted non-2xx can be quota evidence. The
@@ -2946,6 +2959,18 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		// Every other terminal releases it without claiming recovery. The same
 		// success also ends this account's consecutive-failure chain.
 		success := result.TerminalState == gateway.TerminalCompleted && relayErr == nil && result.BusinessSuccess
+		if success && ticket != nil {
+			// A real success on a different endpoint proves an earlier ordinary
+			// 400/404/5xx belonged to that rejected endpoint, not the request.
+			// Each retained rejection is applied once, at its own dispatch
+			// ordinal and configuration generation.
+			successEndpoint := ticket.Endpoint()
+			for _, corroboration := range corroborations {
+				if corroboration.Endpoint() != successEndpoint {
+					corroboration.Apply()
+				}
+			}
+		}
 		d.quotaFreezeSettled(quotaProbe, success)
 		if success {
 			d.quotaFreezeSucceeded(lease.Route, key)
@@ -3240,6 +3265,9 @@ func (d *Dispatcher) finishFailover(ctx context.Context, w http.ResponseWriter, 
 	clientTicket(ctx).Finish(c.Status)
 	if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
 		facts.complete(c)
+		if result.ErrorField != "" {
+			facts.errorField = result.ErrorField
+		}
 		// Structural attribution is memory-only: it is logged here and never enters
 		// the durable completion.
 		facts.chatShape = result.ChatShape

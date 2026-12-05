@@ -96,12 +96,26 @@ returned), Gemini `fileData`, provider file IDs/URIs, output media and Google
 Code Assist, OAuth/account management, automatic decision routing and decision
 streaming are not supported. Native document input is not a general file-upload,
 download or extraction platform. System One is a separate native decision family
-described below and does not widen this conversation closure. Unknown or
-unrepresentable semantics are rejected before send rather than ignored,
-approximated or emitted as a loss-tagged request. A conversion, privacy or
-target-validation failure after admission is a local failure: it ends that
-request without another candidate or a synthetic HTTP-rejection fallback and
-does not erase an earlier real send.
+described below and does not widen this conversation closure.
+
+OpenAI hint fields are accepted instead of rejected. Chat `verbosity` maps to
+Responses `text.verbosity`, Chat `reasoning_effort` maps to Responses
+`reasoning.effort`, and `prompt_cache_key`, `safety_identifier`, `user`,
+`metadata`, `service_tier` and `store` keep the same name on both OpenAI wires.
+Responses also accepts `include` with only `reasoning.encrypted_content`,
+`reasoning.summary`, and Codex's `client_metadata`. The captured opencode v2
+spelling that places `reasoning_effort`, `verbosity` or `textVerbosity` at the
+Responses top level is read as the same hint. Messages, Gemini and Ollama have
+no equivalent member for these hints: they are dropped with a `hint_field` loss
+marker, never with a client error. Other unrepresentable semantics are still
+rejected before send rather than ignored, approximated or emitted as a
+loss-tagged request. A field-shaped refusal names the field from a fixed table;
+an unknown client key is reported only as `unknown field` and is never echoed.
+The request log records the inbound protocol, when one applies the refused
+field, and the fixed conversion loss labels such as `hint_field`. A conversion,
+privacy or target-validation failure after admission is a local failure: it
+ends that request without another candidate or a synthetic HTTP-rejection
+fallback and does not erase an earlier real send.
 
 ### 图片输入（P1 试用范围）
 
@@ -205,12 +219,16 @@ clean EOF, and Ollama `done:true`. A truncation, post-terminal business content,
 invalid UTF-8/JSON, duplicate terminal or a response Content-Type/mode mismatch
 fails without manufacturing a successful terminal or switching candidate.
 
-Responses is stateless only. It accepts the complete input history and explicit
-instructions, with `store` omitted or false; the upstream request is written with
-`store:false`. `store:true` or a non-boolean `store`, `previous_response_id`,
-`conversation`, `item_reference`, hosted prompt references, `background:true` or
-a non-boolean value are rejected before send. There are no response retrieval,
-cancellation, conversation or background-task endpoints.
+Responses is stateless by default. It accepts the complete input history and
+explicit instructions. Same-protocol requests default an omitted `store` to
+`false`; an explicit boolean `store` is preserved on OpenAI targets. `store`
+does not enable server-side continuation through the Router. A non-boolean
+`store`, `previous_response_id`, `conversation`, `prompt`, `item_reference`,
+`background:true` or a non-boolean `background`, an `include` entry other than
+`reasoning.encrypted_content`, and non-empty `stream_options` are rejected
+before send. There are no response retrieval, cancellation, conversation or
+background-task endpoints; generated response/item IDs are wire correlation
+only, not server-side history.
 
 Responses-to-Responses preserves the native request values, including
 `include: ["reasoning.encrypted_content"]`, `reasoning.summary`, `text.verbosity`,
@@ -220,8 +238,8 @@ Validated successful JSON and SSE retain the upstream bytes unless privacy
 restoration or removal of private `input_transformations` diagnostics requires a
 rewrite. Gateway keepalives and sanitized errors still apply. Clients can replay
 encrypted reasoning as part of the input history, not by referencing server-side
-state. Cross-protocol requests still
-require the conversion codec to represent the body.
+state. Cross-protocol requests still require the conversion codec to represent
+the body.
 
 Cross-protocol signed or opaque thinking/tool blocks are rejected. Within one
 protocol a signed block is preserved in that protocol's native representation
@@ -554,9 +572,11 @@ does not qualify this source, its state schema, or a newly built package.
   `--opencode-version 2` emits the native v2 `providers` map, `package` set to
   `@opencode/ai/providers/openai-compatible/responses`, and `settings` for the
   same URL and file reference. V2 adds `settings.include: []` because OpenCode's
-  Responses runtime otherwise requests unsupported encrypted reasoning, and
+  Responses runtime otherwise requests encrypted reasoning, and
   `compatibility.supportsPromptCacheKey: false` because OpenCode 2.2.5 otherwise
-  sends a `prompt_cache_key` this stateless gateway rejects; an existing explicit
+  sends a `prompt_cache_key`. Core now accepts both as documented OpenAI hints
+  (see the protocol section above), so this is a compatibility choice preserved
+  by the current writer rather than a gateway refusal; an existing explicit
   v2 Chat package, include, or compatibility value is preserved by the GUI writer
   instead of being silently switched or overwritten. In the GUI, choose v1 or v2 in
   Applications or the fragment dialog before checking, previewing, writing or

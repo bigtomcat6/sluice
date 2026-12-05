@@ -141,6 +141,10 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 type SelectedRequest struct {
 	Body     json.RawMessage
 	Thinking upstream.ThinkingSendRequirement
+	// Lossy lists the protocol package's fixed loss labels for this converted
+	// body, such as hint_field. It is diagnostic data only and never carries a
+	// client key or value.
+	Lossy []string
 }
 
 // ValidateSelectedRequest returns the effective, owned frozen body. It consumes
@@ -261,8 +265,8 @@ func RouteOverlayBytes(route configured.Route) int64 {
 	return n
 }
 
-// validateSelectedRequest keeps Chat-to-Chat on the raw assembled body and
-// converts every other source/target pair through the audited protocol codecs,
+// validateSelectedRequest keeps Chat and Responses on the raw assembled body
+// for same-protocol targets and otherwise uses the audited protocol codecs,
 // using the stream mode already frozen on the validated request.
 func validateSelectedRequest(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, source *candidateSourceScratch) (SelectedRequest, error) {
 	if checkOutputBound || output != nil {
@@ -276,11 +280,12 @@ func validateSelectedRequest(req ValidatedRequest, route configured.Route, check
 	if rawResponsesCandidate(req, route) {
 		return validateSelectedResponses(req, route, checkOutputBound, output)
 	}
-	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source)
+	var lossy []string
+	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source, &lossy)
 	if err == nil {
 		err = CheckRouteBodyCapabilitiesWithinCache(req.audit, route, body, req.bodyLimits().HardCapLimit())
 	}
-	return SelectedRequest{Body: body, Thinking: requirement}, err
+	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, err
 }
 
 func rawChatCandidate(req ValidatedRequest, route configured.Route) bool {
@@ -306,7 +311,7 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 		}
 		var stateful *upstream.ResponsesStatefulError
 		if errors.As(err, &stateful) {
-			return SelectedRequest{}, errf(CodeUnsupportedFeature, "stateful Responses field is not supported: %s", stateful.Field)
+			return SelectedRequest{}, unsupportedFieldErr(stateful.Field, stateful.Error())
 		}
 		var thinking *upstream.ThinkingUnsupportedError
 		if errors.As(err, &thinking) {

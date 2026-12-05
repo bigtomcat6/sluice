@@ -166,6 +166,27 @@ type Request struct {
 
 	Reasoning      *Reasoning
 	ResponseFormat *ResponseFormat
+
+	// Hint fields are provider guidance, not conversation semantics. OpenAI
+	// Chat and Responses copy the members they share; a target without an
+	// equivalent drops them and reports LossHintField instead of failing.
+	// Store and IncludeEncrypted still describe output behavior, so the two
+	// OpenAI protocols keep them exact.
+	Verbosity        *string
+	PromptCacheKey   *string
+	SafetyIdentifier *string
+	User             *string
+	Metadata         json.RawMessage
+	ServiceTier      *string
+	Store            *bool
+	IncludeEncrypted bool
+	// ClientMetadata is the Codex Responses client_metadata object. OpenAI
+	// Responses keeps it; Chat and every other target drop it as a hint.
+	ClientMetadata json.RawMessage
+	// ReasoningSummary is the Responses reasoning.summary hint. It is separate
+	// from a thinking intent so a summary-only request never enables thinking
+	// on a target that has no such member.
+	ReasoningSummary *string
 }
 
 // Finish is why generation ended, on a shared scale.
@@ -250,6 +271,7 @@ const (
 	LossSystemPosition    = "system_position"
 	LossSafetySettings    = "safety_settings"
 	LossIgnoredField      = "ignored_field"
+	LossHintField         = "hint_field"
 	LossUnknownField      = "unknown_field"
 	LossUnknownContent    = "unknown_content"
 	LossInvalidUsage      = "usage_invalid"

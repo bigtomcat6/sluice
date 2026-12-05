@@ -119,7 +119,9 @@ func TestOrdinary400BatchPenaltyNotSuppressedByNewerFailureFence(t *testing.T) {
 	if state.State != "cooling" || state.RetryAt == nil {
 		t.Fatalf("older qualifying 400 did not apply the batch penalty: %+v", state)
 	}
-	want := now.UTC().Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
+	// The earlier 500 already used the base Temporary rung, so this qualified
+	// batch advances to the next rung.
+	want := now.UTC().Add(60 * time.Second).UTC().Format(time.RFC3339Nano)
 	if *state.RetryAt != want {
 		t.Fatalf("ordinary 400 T30 until = %s, want %s", *state.RetryAt, want)
 	}
@@ -162,6 +164,26 @@ func TestOrdinary400BatchRecoveryRequiresSuccessNewerThanAllContributors(t *test
 	}
 }
 
+func TestOrdinary400BatchCannotReplayNewestContributorProof(t *testing.T) {
+	h, now := trackerAt(time.Unix(455000, 0))
+	h.ReplaceProviders(map[string]string{"p": "cfg"})
+	id := h.Identity("cfg", "p", "m", "k")
+	first, second, third := h.Begin(id), h.Begin(id), h.Begin(id)
+	second.Finish(ordinary400Result("b"))
+	proof := third.Finish(ordinary400Result("c"))
+	if proof == nil {
+		t.Fatal("second distinct completion did not retain proof")
+	}
+	first.Finish(ordinary400Result("a"))
+	if got := retryDuration(t, h.State(id), *now); got != 30*time.Second {
+		t.Fatalf("batch cooldown = %s, want 30s", got)
+	}
+	applied := proof.Apply() // A later success at a different endpoint proves the third dispatch.
+	if got := retryDuration(t, h.State(id), *now); got != 30*time.Second || applied {
+		t.Fatalf("batch contributor replay: applied=%t, cooldown=%s, want false and 30s", applied, got)
+	}
+}
+
 func TestOrdinary400BatchDoesNotFenceOtherTemporaryFailuresOrTheirRecovery(t *testing.T) {
 	start := time.Unix(460000, 0)
 	h, now := trackerAt(start)
@@ -179,7 +201,9 @@ func TestOrdinary400BatchDoesNotFenceOtherTemporaryFailuresOrTheirRecovery(t *te
 		Status:  http.StatusInternalServerError,
 		Failure: testFailure(upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30),
 	})
-	want := start.Add(31 * time.Second).UTC().Format(time.RFC3339Nano)
+	// The batch used the base Temporary rung, so the following 500 advances to
+	// the next rung and extends the effective cooldown.
+	want := start.Add(time.Second + 60*time.Second).UTC().Format(time.RFC3339Nano)
 	if state := h.State(id); state.State != "cooling" || state.RetryAt == nil || *state.RetryAt != want {
 		t.Fatalf("older-dispatched 500 did not extend the effective cooldown to %s: %+v", want, state)
 	}
@@ -189,6 +213,47 @@ func TestOrdinary400BatchDoesNotFenceOtherTemporaryFailuresOrTheirRecovery(t *te
 	want = start.Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
 	if state := h.State(id); state.State != "cooling" || state.RetryAt == nil || *state.RetryAt != want {
 		t.Fatalf("success newer than the 500 should clear only its cooldown, leaving the batch until %s: %+v", want, state)
+	}
+
+	*now = start.Add(31 * time.Second)
+	h.Begin(id).Finish(Result{
+		Status:  http.StatusServiceUnavailable,
+		Failure: testFailure(upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30),
+	})
+	if got := retryDuration(t, h.State(id), *now); got != time.Minute {
+		t.Fatalf("503 after surviving batch expired = %s, want 1m", got)
+	}
+}
+
+func TestOrdinary400BatchRecoveryPreservesNewerTemporaryPenalty(t *testing.T) {
+	start := time.Unix(465000, 0)
+	h, now := trackerAt(start)
+	h.ReplaceProviders(map[string]string{"p": "cfg"})
+	id := h.Identity("cfg", "p", "m", "k")
+	first, second, third := h.Begin(id), h.Begin(id), h.Begin(id)
+	success := h.Begin(id)
+	serverError := Result{
+		Status:  http.StatusServiceUnavailable,
+		Failure: testFailure(upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30),
+	}
+	h.Begin(id).Finish(serverError)
+	*now = start.Add(time.Second)
+	first.Finish(ordinary400Result("a"))
+	second.Finish(ordinary400Result("b"))
+	third.Finish(ordinary400Result("c"))
+	if got := retryDuration(t, h.State(id), *now); got != time.Minute {
+		t.Fatalf("batch after 503 = %s, want 1m", got)
+	}
+
+	*now = start.Add(2 * time.Second)
+	finishCandidateSuccess(success, upstream.FailureTemporary)
+	if got := retryDuration(t, h.State(id), *now); got != 28*time.Second {
+		t.Fatalf("recovery should clear only the batch: remaining = %s, want 28s from the 503", got)
+	}
+	*now = start.Add(31 * time.Second)
+	h.Begin(id).Finish(serverError)
+	if got := retryDuration(t, h.State(id), *now); got != time.Minute {
+		t.Fatalf("503 after surviving 503 expired = %s, want 1m", got)
 	}
 }
 

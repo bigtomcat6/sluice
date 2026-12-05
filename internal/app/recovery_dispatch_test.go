@@ -131,10 +131,11 @@ func seedCandidateAndCredentialRecovery(t *testing.T, d *Dispatcher, clock *poli
 
 // requireOriginalRecoveryScopes proves the original candidate and credential
 // owners are reusable. A leaked owner returns GateBusy even after every
-// legitimate cooling deadline has passed.
+// legitimate cooling deadline has passed. The escalation ladder caps at ten
+// minutes, so one advance past that bound is enough.
 func requireOriginalRecoveryScopes(t *testing.T, d *Dispatcher, clock *policyClock, id health.Identity) {
 	t.Helper()
-	clock.advance(61 * time.Second)
+	clock.advance(11 * time.Minute)
 	d.syncHealthConfig()
 	ticket, gate := d.health.Reserve(id, d.health.NextIdentityObservation())
 	if gate.State != health.GateAllowed || ticket == nil {

@@ -72,14 +72,15 @@ func TestOpenCodeV2GeneratedBuilderPayloadIsAccepted(t *testing.T) {
 		}
 		assertOpenCodeV2AssistantReplay(t, name, req)
 	}
-	// The same builder without the fragment's two settings still sends fields the
-	// codec must reject; this is why the generated settings exist.
+	// Task A now accepts the builder's own include and prompt_cache_key hints,
+	// so the same outputs decode even without the fragment's compatibility
+	// settings. The fragment keeps them until the OpenCode integration change.
 	for _, name := range []string{
 		"responses-default-include.json",
 		"responses-include-without-compatibility.json",
 	} {
-		if _, _, err := protocol.DecodeRequest(protocol.OpenAIResponses, openCodeV2Wire(t, name), protocol.RequestOptions{Strict: true}); err == nil {
-			t.Fatalf("%s must be rejected; the fragment settings only remove these fields", name)
+		if _, _, err := protocol.DecodeRequest(protocol.OpenAIResponses, openCodeV2Wire(t, name), protocol.RequestOptions{Strict: true}); err != nil {
+			t.Fatalf("%s rejected: %v", name, err)
 		}
 	}
 }

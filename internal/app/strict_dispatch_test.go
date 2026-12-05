@@ -873,7 +873,11 @@ func TestStrictCapacityUsesRealBodyAndSettlesCompleteUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixtureSel, fixtureRelease, err := d.router.StrictSelection(fixtureHash, fixtureRoute, validated, nil)
+	fixtureBody, err := gateway.ValidateSelectedRequest(validated, fixtureRoute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureSel, fixtureRelease, err := d.router.StrictSelection(fixtureHash, fixtureRoute, validated, gateway.SelectedRequest{Body: fixtureBody}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

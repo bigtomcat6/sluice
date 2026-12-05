@@ -175,11 +175,12 @@ func TestHealthPenaltyRenewalAndNeutral(t *testing.T) {
 	if got := *h.State(c60).RetryAt; got != c60Start.Add(time.Second+60*time.Second).UTC().Format(time.RFC3339Nano) {
 		t.Fatalf("C60 until = %s", got)
 	}
-	// A marked class renews on one later failure, without a second threshold.
+	// A marked class escalates one ladder rung on a later failure without a
+	// second threshold.
 	*now = c60Start.Add(2 * time.Minute)
 	finishFailure(h.Begin(c60), upstream.FailureUnknown402, upstream.ScopeCandidate, upstream.PenaltyC60, "")
-	if got := *h.State(c60).RetryAt; got != now.UTC().Add(60*time.Second).Format(time.RFC3339Nano) {
-		t.Fatalf("marked C60 did not renew: %s", got)
+	if got := *h.State(c60).RetryAt; got != now.UTC().Add(2*time.Minute).Format(time.RFC3339Nano) {
+		t.Fatalf("marked C60 did not escalate: %s", got)
 	}
 	// Another class cannot borrow that marker.
 	*now = c60Start.Add(4 * time.Minute)

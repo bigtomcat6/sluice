@@ -619,6 +619,7 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 		return nil, err
 	}
 	l := ctx.losses
+	ctx.losses.dropHints(req)
 	var maxTokens int64
 	switch {
 	case req.MaxTokens != nil:

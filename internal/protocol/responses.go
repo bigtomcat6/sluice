@@ -101,42 +101,51 @@ func (responsesCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 
 	for _, key := range []string{"previous_response_id", "conversation", "prompt"} {
 		if _, ok := f.takePresent(key); ok {
-			return nil, unsupportedf("stateful Responses requests cannot be converted")
+			return nil, unsupportedFieldf(key, "stateful Responses field %s cannot be converted", key)
 		}
 	}
-	if raw, ok := f.takePresent("item_reference"); ok {
-		_ = raw
-		return nil, unsupportedf("stateful Responses requests cannot be converted")
+	if _, ok := f.takePresent("item_reference"); ok {
+		return nil, unsupportedFieldf("item_reference", "stateful Responses field item_reference cannot be converted")
 	}
-	if raw, ok := f.takePresent("store"); ok {
-		store, err := decodeBool(raw, "store")
-		if err != nil || store {
-			return nil, unsupportedf("stateful Responses requests cannot be converted")
-		}
+	if req.Store, err = takeStrictBool(f, "store"); err != nil {
+		return nil, err
 	}
 	if raw, ok := f.takePresent("background"); ok {
-		background, err := decodeBool(raw, "background")
-		if err != nil || background {
-			return nil, unsupportedf("background Responses requests cannot be converted")
+		background, berr := decodeBool(raw, "background")
+		if berr != nil || background {
+			return nil, unsupportedFieldf("background", "background Responses requests cannot be converted")
 		}
 	}
 	if raw, ok := f.takePresent("include"); ok {
-		include, err := decodeArray(raw, "include")
-		if err != nil || len(include) != 0 {
-			return nil, unsupportedf("include requests cannot be converted")
+		if isNull(raw) {
+			return nil, invalidf("include must be an array")
+		}
+		include, ierr := decodeArray(raw, "include")
+		if ierr != nil {
+			return nil, ierr
+		}
+		for _, rawEntry := range include {
+			value, verr := decodeString(rawEntry, "include")
+			if verr != nil {
+				return nil, verr
+			}
+			if value != "reasoning.encrypted_content" {
+				return nil, unsupportedFieldf("include", "include only supports reasoning.encrypted_content")
+			}
+			req.IncludeEncrypted = true
 		}
 	}
 	if raw, ok := f.takePresent("stream_options"); ok {
-		options, err := decodeObject(raw, "stream_options")
-		if err != nil || len(options) != 0 {
-			return nil, unsupportedf("stream_options requests cannot be converted")
+		options, oerr := decodeObject(raw, "stream_options")
+		if oerr != nil || len(options) != 0 {
+			return nil, unsupportedFieldf("stream_options", "stream_options requests cannot be converted")
 		}
 	}
 	if err := responsesMessageFields(top, f, req, l); err != nil {
 		return nil, err
 	}
 	if keys := f.rest(); len(keys) > 0 {
-		return nil, unsupportedf("request contains an unsupported field")
+		return nil, unsupportedRestf(f, "request")
 	}
 	if err := assignToolCallIDs(req.Messages); err != nil {
 		return nil, err
@@ -217,70 +226,154 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 		return err
 	}
 	if raw, ok := f.take("reasoning"); ok {
-		if req.Reasoning, err = decodeResponsesReasoningRequest(raw); err != nil {
+		if req.Reasoning, req.ReasoningSummary, err = decodeResponsesReasoningRequest(raw); err != nil {
 			return err
 		}
 	}
 	if raw, ok := f.take("text"); ok {
-		if req.ResponseFormat, err = decodeResponsesTextRequest(raw); err != nil {
+		var verbosity *string
+		if req.ResponseFormat, verbosity, err = decodeResponsesTextRequest(raw); err != nil {
 			return err
 		}
+		req.Verbosity = verbosity
+	}
+	// opencode v2's Responses builder merges model variants into the body
+	// verbatim, so the same Chat spellings can arrive beside the native
+	// Responses members. They describe the same two hints; a disagreement is
+	// invalid instead of choosing one.
+	if raw, ok := f.take("reasoning_effort"); ok && !isNull(raw) {
+		effort, eerr := decodeString(raw, "reasoning_effort")
+		if eerr != nil {
+			return eerr
+		}
+		if effort, eerr = normalizeEffort(effort); eerr != nil {
+			return eerr
+		}
+		if req.Reasoning != nil && req.Reasoning.Effort != "" && req.Reasoning.Effort != effort {
+			return invalidf("reasoning.effort and reasoning_effort conflict")
+		}
+		if req.Reasoning == nil {
+			req.Reasoning = &Reasoning{}
+		}
+		req.Reasoning.Effort = effort
+	}
+	if raw, ok := f.take("verbosity"); ok && !isNull(raw) {
+		value, verr := decodeString(raw, "verbosity")
+		if verr != nil {
+			return verr
+		}
+		if req.Verbosity != nil && *req.Verbosity != value {
+			return invalidf("text.verbosity and verbosity conflict")
+		}
+		req.Verbosity = &value
+	}
+	if raw, ok := f.take("textVerbosity"); ok && !isNull(raw) {
+		value, verr := decodeString(raw, "textVerbosity")
+		if verr != nil {
+			return verr
+		}
+		if req.Verbosity != nil && *req.Verbosity != value {
+			return invalidf("text.verbosity and textVerbosity conflict")
+		}
+		req.Verbosity = &value
+	}
+	if req.PromptCacheKey, err = takeString(f, "prompt_cache_key"); err != nil {
+		return err
+	}
+	if req.SafetyIdentifier, err = takeString(f, "safety_identifier"); err != nil {
+		return err
+	}
+	if req.User, err = takeString(f, "user"); err != nil {
+		return err
+	}
+	if req.Metadata, err = takeObject(f, "metadata"); err != nil {
+		return err
+	}
+	if req.ClientMetadata, err = takeObject(f, "client_metadata"); err != nil {
+		return err
+	}
+	if req.ServiceTier, err = takeString(f, "service_tier"); err != nil {
+		return err
 	}
 	return nil
 }
 
-func decodeResponsesReasoningRequest(raw json.RawMessage) (*Reasoning, error) {
+func decodeResponsesReasoningRequest(raw json.RawMessage) (*Reasoning, *string, error) {
 	reasoning, err := decodeObject(raw, "reasoning")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(restOf(reasoning, "effort")) > 0 {
-		return nil, unsupportedf("reasoning options cannot be converted")
+	if len(restOf(reasoning, "effort", "summary")) > 0 {
+		return nil, nil, unsupportedFieldf("reasoning", "reasoning options cannot be converted")
 	}
 	effort, err := reasoning.str("effort", "reasoning effort")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if effort == "" {
-		return nil, nil
-	}
-	effort, err = normalizeEffort(effort)
+	summary, err := reasoning.str("summary", "reasoning summary")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &Reasoning{Effort: effort}, nil
+	var intent *Reasoning
+	if effort != "" {
+		if effort, err = normalizeEffort(effort); err != nil {
+			return nil, nil, err
+		}
+		intent = &Reasoning{Effort: effort}
+	}
+	var summaryPtr *string
+	if summary != "" {
+		summaryPtr = &summary
+	}
+	return intent, summaryPtr, nil
 }
 
-func decodeResponsesTextRequest(raw json.RawMessage) (*ResponseFormat, error) {
+func decodeResponsesTextRequest(raw json.RawMessage) (*ResponseFormat, *string, error) {
 	text, err := decodeObject(raw, "text")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(restOf(text, "format")) > 0 {
-		return nil, unsupportedf("text options cannot be converted")
+	if len(restOf(text, "format", "verbosity")) > 0 {
+		return nil, nil, unsupportedFieldf("text", "text options cannot be converted")
+	}
+	verbosity, err := text.str("verbosity", "text verbosity")
+	if err != nil {
+		return nil, nil, err
 	}
 	rawFormat, ok := text.get("format")
 	if !ok {
-		return nil, nil
+		if verbosity == "" {
+			return nil, nil, nil
+		}
+		return nil, &verbosity, nil
 	}
 	format, err := decodeObject(rawFormat, "text format")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kind, err := format.requiredStr("type", "text format type")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var out *ResponseFormat
 	switch kind {
 	case FormatText, FormatJSONObject:
 		if len(restOf(format, "type")) > 0 {
-			return nil, unsupportedf("text format contains an unsupported field")
+			return nil, nil, unsupportedFieldf("text", "text format contains an unsupported field")
 		}
-		return &ResponseFormat{Type: kind}, nil
+		out = &ResponseFormat{Type: kind}
 	case FormatJSONSchema:
-		return decodeSchemaFormat(format)
+		out, err = decodeSchemaFormat(format)
+	default:
+		return nil, nil, invalidf("text format type is not recognized")
 	}
-	return nil, invalidf("text format type is not recognized")
+	if err != nil {
+		return nil, nil, err
+	}
+	if verbosity == "" {
+		return out, nil, nil
+	}
+	return out, &verbosity, nil
 }
 
 func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
@@ -311,9 +404,11 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 		}
 		req.Messages = appendAssistantParts(req.Messages, part)
 	case "item_reference":
-		return unsupportedf("stateful Responses requests cannot be converted")
+		return unsupportedFieldf("item_reference", "stateful Responses field item_reference cannot be converted")
 	default:
-		return unsupportedf("input item type is not supported")
+		// The item type is client-chosen, so only the owning known field is
+		// named; the key itself is never echoed.
+		return unsupportedFieldf("input", "input contains an unsupported item type")
 	}
 	return nil
 }
@@ -417,7 +512,7 @@ func decodeResponsesContent(raw json.RawMessage, allowMedia bool) ([]Part, error
 		switch kind {
 		case "input_text", "output_text":
 			if len(restOf(item, "type", "text", "annotations")) > 0 {
-				return nil, unsupportedf("content part contains an unsupported field")
+				return nil, unsupportedFieldf("input", "input contains an unsupported text field")
 			}
 			if rawAnnotations, ok := item.get("annotations"); ok && !emptyArray(rawAnnotations) {
 				return nil, unsupportedf("content citations cannot be converted")
@@ -834,7 +929,7 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 			return nil, err
 		}
 		if kind != "function" {
-			return nil, unsupportedf("only client function tools can be converted")
+			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
 		}
 		tool, err := decodeToolDefinitionSchema(item, "parameters", "tool function", "type")
 		if err != nil {
@@ -929,26 +1024,65 @@ func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 			return nil, err
 		}
 	}
-	if r := req.Reasoning; r != nil {
-		switch {
-		case r.Disabled || r.Effort == "none":
-			out.set("reasoning", obj().set("effort", "none"))
-		case r.BudgetTokens != nil:
-			return nil, unsupportedf("reasoning budget has no exact Responses spelling")
-		case r.Effort != "":
-			if !responsesEfforts[r.Effort] && !(ctx.opts.AllowMaxEffort && r.Effort == "max") {
-				return nil, unsupportedf("reasoning effort has no exact Responses spelling")
+	if req.Reasoning != nil || req.ReasoningSummary != nil {
+		reasoning := obj()
+		if r := req.Reasoning; r != nil {
+			switch {
+			case r.Disabled || r.Effort == "none":
+				reasoning.set("effort", "none")
+			case r.BudgetTokens != nil:
+				return nil, unsupportedf("reasoning budget has no exact Responses spelling")
+			case r.Effort != "":
+				if !responsesEfforts[r.Effort] && !(ctx.opts.AllowMaxEffort && r.Effort == "max") {
+					return nil, unsupportedf("reasoning effort has no exact Responses spelling")
+				}
+				reasoning.set("effort", r.Effort)
+			case req.ReasoningSummary == nil:
+				return nil, unsupportedf("Responses cannot express thinking without a level")
 			}
-			out.set("reasoning", obj().set("effort", r.Effort))
-		default:
-			return nil, unsupportedf("Responses cannot express thinking without a level")
 		}
+		if req.ReasoningSummary != nil {
+			reasoning.set("summary", *req.ReasoningSummary)
+		}
+		out.set("reasoning", reasoning)
 	}
+	text := obj()
 	if req.ResponseFormat != nil {
-		out.set("text", obj().set("format", responsesFormat(*req.ResponseFormat)))
+		text.set("format", responsesFormat(*req.ResponseFormat))
+	}
+	if req.Verbosity != nil {
+		text.set("verbosity", *req.Verbosity)
+	}
+	if len(text.keys) > 0 {
+		out.set("text", text)
+	}
+	if req.PromptCacheKey != nil {
+		out.set("prompt_cache_key", *req.PromptCacheKey)
+	}
+	if req.SafetyIdentifier != nil {
+		out.set("safety_identifier", *req.SafetyIdentifier)
+	}
+	if req.User != nil {
+		out.set("user", *req.User)
+	}
+	if req.Metadata != nil {
+		out.set("metadata", req.Metadata)
+	}
+	if req.ClientMetadata != nil {
+		out.set("client_metadata", req.ClientMetadata)
+	}
+	if req.ServiceTier != nil {
+		out.set("service_tier", *req.ServiceTier)
+	}
+	if req.IncludeEncrypted {
+		out.set("include", []string{"reasoning.encrypted_content"})
 	}
 	out.set("stream", req.Stream)
-	out.set("store", false)
+	if req.Store != nil {
+		out.set("store", *req.Store)
+	} else {
+		out.set("store", false)
+	}
 	return marshal(out)
 }
 

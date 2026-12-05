@@ -81,10 +81,14 @@ type RequestSelection struct {
 	Seq                                        uint64
 	Body                                       json.RawMessage
 	ThinkingRequirement                        upstream.ThinkingSendRequirement
-	completed                                  *atomic.Bool // Shared by value copies; only a successful Begin owns completion.
-	state                                      *turnState
-	cell                                       *selectionCell
-	allocationFacts                            *AllocationFacts
+	// ConversionLossy carries the fixed conversion loss labels (for example
+	// hint_field) of the frozen body for request-log diagnostics. It never
+	// carries a client key or value and is not persisted with completion rows.
+	ConversionLossy []string
+	completed       *atomic.Bool // Shared by value copies; only a successful Begin owns completion.
+	state           *turnState
+	cell            *selectionCell
+	allocationFacts *AllocationFacts
 	// allocation is the request-local frozen fallback cursor. The confirmed
 	// path stays durable in facts/store; advancing never mutates it.
 	allocation *allocationRun
@@ -1506,7 +1510,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 	// start point may be skipped before any real send.
 	r.runtime.logicalInflight.Add(1)
 	frozen.initialKey, frozen.initialOrder = key, credentialOrder
-	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ThinkingRequirement: selected.Thinking, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
+	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
 }
 
 // validateAdmissionFamilies checks the actual frozen start point and every

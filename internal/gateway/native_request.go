@@ -115,7 +115,7 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 		if err := upstream.ValidateResponsesStateless(top); err != nil {
 			var stateful *upstream.ResponsesStatefulError
 			if errors.As(err, &stateful) {
-				return ValidatedRequest{}, errf(CodeUnsupportedFeature, "stateful Responses field is not supported: %s", stateful.Field)
+				return ValidatedRequest{}, unsupportedFieldErr(stateful.Field, stateful.Error())
 			}
 			return ValidatedRequest{}, errf(CodeInvalidRequest, "the request does not match the Responses profile")
 		}
@@ -435,8 +435,12 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
 			}
 			lastNew = false
+		case "item_reference":
+			return "", unsupportedFieldErr("item_reference", "stateful Responses field item_reference cannot be converted")
 		default:
-			return "", errf(CodeUnsupportedFeature, "input item type is not supported")
+			// The item type is client-chosen, so only the owning known field is
+			// named; the key itself is never echoed.
+			return "", unsupportedFieldErr("input", "input contains an unsupported item type")
 		}
 	}
 	if calls.pending() > 0 {

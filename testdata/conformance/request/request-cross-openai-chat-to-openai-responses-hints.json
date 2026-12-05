@@ -1,0 +1,102 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-chat-to-openai-responses-hints",
+  "description": "Captured opencode Chat shape: verbosity and the shared OpenAI hint fields convert to the Responses wire; the synthetic target has no verified reasoning row, so effort is covered by unit tests.",
+  "inbound": "openai-chat",
+  "target": "openai-responses",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "messages": [
+      {
+        "role": "user",
+        "content": "synthetic prompt"
+      }
+    ],
+    "stream": false,
+    "verbosity": "low",
+    "prompt_cache_key": "synthetic-cache-key",
+    "safety_identifier": "synthetic-safety-id",
+    "user": "synthetic-user",
+    "metadata": {
+      "synthetic": "value"
+    },
+    "service_tier": "flex",
+    "store": false,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "tool_choice": "auto"
+  },
+  "expect": {
+    "path": "/v1/responses",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "wire-large",
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "synthetic prompt"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "tool_choice": "auto",
+      "text": {
+        "verbosity": "low"
+      },
+      "prompt_cache_key": "synthetic-cache-key",
+      "safety_identifier": "synthetic-safety-id",
+      "user": "synthetic-user",
+      "metadata": {
+        "synthetic": "value"
+      },
+      "service_tier": "flex",
+      "stream": false,
+      "store": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

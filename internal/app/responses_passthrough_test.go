@@ -31,8 +31,9 @@ func TestResponsesPassthroughCapacityUsageAndPrivacy(t *testing.T) {
 		raw, err := io.ReadAll(r.Body)
 		var body struct {
 			Input []struct{ Content []struct{ Text string } }
+			Store bool
 		}
-		if err != nil || json.Unmarshal(raw, &body) != nil || len(body.Input) != 1 || len(body.Input[0].Content) != 1 || strings.Contains(string(raw), "synthetic-prompt") || !strings.Contains(string(raw), `"verbosity":"low"`) {
+		if err != nil || json.Unmarshal(raw, &body) != nil || len(body.Input) != 1 || len(body.Input[0].Content) != 1 || strings.Contains(string(raw), "synthetic-prompt") || !strings.Contains(string(raw), `"verbosity":"low"`) || !body.Store {
 			t.Fatalf("native input was not masked or preserved: %s", raw)
 		}
 		ticket, err := f.tryAcquire("probe", "fake", 1)
@@ -43,7 +44,7 @@ func TestResponsesPassthroughCapacityUsageAndPrivacy(t *testing.T) {
 		text, _ := json.Marshal(body.Input[0].Content[0].Text)
 		return hotResponse(http.StatusOK, `{"id":"resp_synthetic","object":"response","status":"completed","model":"wire","output":[{"type":"reasoning","id":"rs_synthetic","summary":[],"encrypted_content":"SYNTHETIC_SEALED"},{"type":"message","id":"msg_synthetic","role":"assistant","status":"completed","content":[{"type":"output_text","text":`+string(text)+`}]}],"usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":3},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":18}}`), nil
 	})
-	w, err := dispatchResponses(f.d, `{"model":"build","input":[{"role":"user","content":[{"type":"input_text","text":"synthetic-prompt"}]}],"include":["reasoning.encrypted_content"],"text":{"verbosity":"low"}}`)
+	w, err := dispatchResponses(f.d, `{"model":"build","input":[{"role":"user","content":[{"type":"input_text","text":"synthetic-prompt"}]}],"include":["reasoning.encrypted_content"],"text":{"verbosity":"low"},"store":true}`)
 	if err != nil || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "synthetic-prompt") || !strings.Contains(w.Body.String(), "SYNTHETIC_SEALED") {
 		t.Fatalf("privacy relay: status=%d err=%v body=%s", w.Code, err, w.Body.String())
 	}
@@ -79,7 +80,8 @@ func TestResponsesPassthroughFailoverKeepsCooldownAndQuotaGate(t *testing.T) {
 				}
 				if r.URL.Host != "b.invalid" {
 					primary++
-					if r.URL.Path != "/v1/responses" || !strings.Contains(string(raw), `"input":"synthetic turn"`) {
+					if r.URL.Path != "/v1/responses" || !strings.Contains(string(raw), `"input":"synthetic turn"`) ||
+						!strings.Contains(string(raw), `"include":["reasoning.encrypted_content"]`) || !strings.Contains(string(raw), `"store":true`) {
 						t.Fatalf("primary was not native: %s %s", r.URL, raw)
 					}
 					resp := hotResponse(http.StatusTooManyRequests, `{"error":{"code":"rate_limit_exceeded","message":"synthetic"}}`)
@@ -87,7 +89,8 @@ func TestResponsesPassthroughFailoverKeepsCooldownAndQuotaGate(t *testing.T) {
 					return resp, nil
 				}
 				backup++
-				if r.URL.Path != "/v1/chat/completions" || !strings.Contains(string(raw), `"messages":[{"role":"user","content":"synthetic turn"}]`) || strings.Contains(string(raw), `"input"`) {
+				if r.URL.Path != "/v1/chat/completions" || !strings.Contains(string(raw), `"messages":[{"role":"user","content":"synthetic turn"}]`) ||
+					strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"include"`) || !strings.Contains(string(raw), `"store":true`) {
 					t.Fatalf("backup did not convert from Responses: %s %s", r.URL.Path, raw)
 				}
 				return hotResponse(http.StatusOK, hotOK), nil
@@ -96,7 +99,7 @@ func TestResponsesPassthroughFailoverKeepsCooldownAndQuotaGate(t *testing.T) {
 			if quotaFrozen {
 				armQuotaFreezeBeforeFinalGate(t, d, 1)
 			}
-			w, err := dispatchResponses(d, `{"model":"build","input":"synthetic turn"}`)
+			w, err := dispatchResponses(d, `{"model":"build","input":"synthetic turn","include":["reasoning.encrypted_content"],"store":true}`)
 			wantPrimary := 1
 			if quotaFrozen {
 				wantPrimary = 0
@@ -137,7 +140,7 @@ func TestResponsesPassthroughSkipsIncompatibleFallbackAfter429(t *testing.T) {
 		return resp, nil
 	}))
 	protocolProvider(t, d, map[string]protocol.ID{"fake": protocol.OpenAIResponses, "c": protocol.OpenAIResponses})
-	w, err := dispatchResponses(d, `{"model":"build","input":"synthetic turn","include":["reasoning.encrypted_content"]}`)
+	w, err := dispatchResponses(d, `{"model":"build","input":[{"role":"assistant","content":[{"type":"output_text","text":"prior","logprobs":[]}]},{"role":"user","content":"synthetic turn"}]}`)
 	if err != nil || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":"resp_fallback"`) {
 		t.Fatalf("compatible fallback lost: status=%d err=%v body=%s", w.Code, err, w.Body.String())
 	}

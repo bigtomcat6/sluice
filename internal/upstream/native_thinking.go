@@ -462,30 +462,44 @@ func readChatNativeIntent(top map[string]json.RawMessage, identity ThinkingTarge
 }
 
 func readResponsesNativeIntent(top map[string]json.RawMessage, identity ThinkingTarget, allowMax bool) (*nativeIntent, error) {
-	raw, exists := top["reasoning"]
-	if !exists {
-		return nil, nil
+	if raw, exists := top["reasoning"]; exists {
+		object, ok := controlObject(raw)
+		if !ok {
+			return nil, thinkingRefusal(identity, "reasoning")
+		}
+		if rawEffort, exists := object["effort"]; exists {
+			var effort string
+			if json.Unmarshal(rawEffort, &effort) != nil {
+				return nil, thinkingRefusal(identity, "reasoning.effort")
+			}
+			if effort != "" {
+				effort, ok = normalizeSourceEffortWithin(effort, allowMax)
+				if !ok {
+					return nil, thinkingRefusal(identity, "reasoning.effort")
+				}
+				return &nativeIntent{reasoning: effortIntent(effort), field: "reasoning.effort"}, nil
+			}
+		}
 	}
-	object, ok := controlObject(raw)
-	if !ok {
-		return nil, thinkingRefusal(identity, "reasoning")
-	}
-	rawEffort, exists := object["effort"]
+	// opencode v2 merges model variants into the body verbatim, so the Chat
+	// spelling can arrive top-level on a Responses entry. It is the same
+	// intent as reasoning.effort; the native member wins when both are present.
+	raw, exists := top["reasoning_effort"]
 	if !exists {
 		return nil, nil
 	}
 	var effort string
-	if json.Unmarshal(rawEffort, &effort) != nil {
-		return nil, thinkingRefusal(identity, "reasoning.effort")
+	if json.Unmarshal(raw, &effort) != nil {
+		return nil, thinkingRefusal(identity, "reasoning_effort")
 	}
 	if effort == "" {
 		return nil, nil
 	}
-	effort, ok = normalizeSourceEffortWithin(effort, allowMax)
+	normalized, ok := normalizeSourceEffortWithin(effort, allowMax)
 	if !ok {
-		return nil, thinkingRefusal(identity, "reasoning.effort")
+		return nil, thinkingRefusal(identity, "reasoning_effort")
 	}
-	return &nativeIntent{reasoning: effortIntent(effort), field: "reasoning.effort"}, nil
+	return &nativeIntent{reasoning: effortIntent(normalized), field: "reasoning_effort"}, nil
 }
 
 func readMessagesNativeIntent(top map[string]json.RawMessage, identity ThinkingTarget) (*nativeIntent, error) {
@@ -708,6 +722,7 @@ func stripThinkingControls(source protocol.ID, top map[string]json.RawMessage) e
 		return stripChatThinkingMembers(top)
 	case protocol.OpenAIResponses:
 		stripObjectMembers(top, "reasoning", "effort")
+		delete(top, "reasoning_effort")
 	case protocol.AnthropicMessages:
 		stripObjectMembers(top, "thinking", "type", "budget_tokens")
 		stripObjectMembers(top, "output_config", "effort")

@@ -2,54 +2,53 @@ package gateway
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"sluice/internal/configured"
 	"sluice/internal/protocol"
 )
 
-// The router's private singleton include is byte-identical to a client token,
-// so only the body's provenance may decide it: a body this router assembled is
-// relieved of that member for decoding a converted output. The same member
-// remains unrepresentable when it comes from the client or an overlay on a
-// Responses request selected for a different protocol.
-func TestCrossProtocolIncludeRefusalFollowsBodyProvenance(t *testing.T) {
+// A valid include from the client or an overlay is kept on the native target
+// but reported as a lost hint on a conversion target that cannot send it.
+func TestClientIncludeIsAdmitted(t *testing.T) {
 	route := configured.Route{
 		ModelID: "build", EndpointID: "build", ProviderID: "target",
-		API: "openai-compatible", BaseURL: "https://api.openai.com/v1", UpstreamModel: "gpt-5.2",
+		API: "openai-responses", BaseURL: "https://api.openai.com/v1", UpstreamModel: "gpt-5.2",
 		Limit: configured.Limit{Context: 1_000_000, Output: 384_000},
 	}
 	const plain = `{"model":"build","stream":false,"max_output_tokens":128,"input":"hi"}`
 	const included = `{"model":"build","stream":false,"max_output_tokens":128,"input":"hi","include":["reasoning.encrypted_content"]}`
 
-	refused := func(t *testing.T, name string, request ValidatedRequest, candidate configured.Route) {
+	admitted := func(t *testing.T, name string, request ValidatedRequest, candidate configured.Route) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			if tools, _, err := CandidateSourceCapabilities(request, candidate); err == nil {
-				t.Fatalf("client include was admitted by source capabilities: tools=%v", tools)
+			if _, _, err := CandidateSourceCapabilities(request, candidate); err != nil {
+				t.Fatalf("client include was refused by source capabilities: %v", err)
 			}
-			if tools, err := PreflightLegacySource(request, candidate); err == nil {
-				t.Fatalf("client include was admitted by legacy preflight: tools=%v", tools)
+			if _, err := PreflightLegacySource(request, candidate); err != nil {
+				t.Fatalf("client include was refused by legacy preflight: %v", err)
 			}
-			if selected, err := ValidateSelectedRequestResult(request, candidate); err == nil || selected.Body != nil {
-				t.Fatalf("client include produced a selected body: %s", selected.Body)
+			selected, err := ValidateSelectedRequestResult(request, candidate)
+			if err != nil || selected.Body == nil {
+				t.Fatalf("client include produced no selected body: %v", err)
+			}
+			if top := selectedBodyTop(t, selected.Body); candidate.API == "openai-responses" {
+				if string(top["include"]) != carryInclude || len(selected.Lossy) != 0 {
+					t.Fatalf("native include changed: %s losses=%v", selected.Body, selected.Lossy)
+				}
+			} else if _, present := top["include"]; present || !slices.Equal(selected.Lossy, []string{protocol.LossHintField}) {
+				t.Fatalf("conversion did not drop include as a hint: %s losses=%v", selected.Body, selected.Lossy)
 			}
 		})
 	}
 
-	refused(t, "client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
-
-	overlay := route
-	overlay.ModelBody = map[string]json.RawMessage{"include": json.RawMessage(carryInclude)}
-	refused(t, "overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
-
-	// The ordinary stateless request without the token keeps its admitted paths.
-	plainRequest := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain)
-	if _, _, err := CandidateSourceCapabilities(plainRequest, route); err != nil {
-		t.Fatalf("plain request refused: %v", err)
-	}
-	if _, err := PreflightLegacySource(plainRequest, route); err != nil {
-		t.Fatalf("plain request refused by preflight: %v", err)
+	for _, api := range []string{"openai-responses", "openai-compatible"} {
+		route.API = api
+		admitted(t, api+"/client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
+		overlay := route
+		overlay.ModelBody = map[string]json.RawMessage{"include": json.RawMessage(carryInclude)}
+		admitted(t, api+"/overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
 	}
 }
 

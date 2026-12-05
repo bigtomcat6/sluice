@@ -25,10 +25,16 @@ const (
 	CodeInvalidToolCallID = "invalid_tool_call_id"
 )
 
-// Error is a conversion failure carrying a stable category.
+// Error is a conversion failure carrying a stable category. Field is a safe
+// name from the package's known request-field table; UnsupportedField marks a
+// field-shaped refusal so a caller may show the fixed detail to the client.
+// UnsupportedField with an empty Field means an unknown field, whose client
+// key is never echoed.
 type Error struct {
-	Code   string
-	Detail string
+	Code             string
+	Detail           string
+	Field            string
+	UnsupportedField bool
 }
 
 func (e *Error) Error() string { return "protocol " + e.Code + ": " + e.Detail }
@@ -45,4 +51,13 @@ func invalidf(format string, args ...any) *Error {
 
 func unsupportedf(format string, args ...any) *Error {
 	return errorf(CodeUnsupported, format, args...)
+}
+
+// unsupportedFieldf builds a field-shaped refusal. field must come from
+// knownRequestFields; the detail carries that fixed name only.
+func unsupportedFieldf(field, format string, args ...any) *Error {
+	e := unsupportedf(format, args...)
+	e.Field = field
+	e.UnsupportedField = true
+	return e
 }

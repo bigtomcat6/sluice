@@ -627,6 +627,7 @@ func (geminiCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 	if err := ensureRequestSignatures(Gemini, req); err != nil {
 		return nil, err
 	}
+	ctx.losses.dropHints(req)
 	var contents []any
 	for _, m := range mergeTurns(req.Messages) {
 		parts, err := geminiParts(m, ctx.losses, m.Role == RoleUser)

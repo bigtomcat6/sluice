@@ -16,7 +16,7 @@ import (
 // protocols never enter that conversion: a cross-family pair is unsupported
 // before any target assembly, and a same-family decision target keeps its raw
 // request profile.
-func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, preflight *candidateSourceScratch) (json.RawMessage, upstream.ThinkingSendRequirement, error) {
+func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, preflight *candidateSourceScratch, lossy *[]string) (json.RawMessage, upstream.ThinkingSendRequirement, error) {
 	source := req.Protocol
 	if source == "" {
 		source = protocol.OpenAIChat
@@ -94,10 +94,6 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 				top["stream"] = json.RawMessage("true")
 			}
 		}
-		if target == protocol.OpenAIResponses {
-			// The target codec never forwards stateful Responses requests.
-			top["store"] = json.RawMessage("false")
-		}
 		body = encodeRawObject(top)
 		if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
 			return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
@@ -156,9 +152,14 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	if decoded.MaxTokens != nil && (*decoded.MaxTokens < 1 || checkOutputBound && *decoded.MaxTokens > route.Limit.Output) {
 		return nil, upstream.ThinkingSendUnset, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
 	}
-	out, _, err := protocol.EncodeRequestWithin(target, decoded, options, req.bodyLimits().HardCapLimit())
+	out, losses, err := protocol.EncodeRequestWithin(target, decoded, options, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
+	}
+	if lossy != nil {
+		// Only the protocol package's fixed Loss labels are retained; the
+		// target encoder never records client keys or values here.
+		*lossy = append([]string(nil), losses...)
 	}
 	if target == protocol.OpenAIChat {
 		// The converted body must consume the same saved Chat target policy as
@@ -174,9 +175,9 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			requirement = chatRequirement
 		}
 		if source == protocol.OpenAIResponses && upstream.IsOfficialTarget(route, protocol.OpenAIChat) {
-			// The source's stateless flag has no IR member; the official target
-			// is written after overlays and the Chat target policy.
-			out, err = upstream.ApplyOfficialChatStoreFalse(out)
+			// The source's explicit store is mapped through the shared IR; only
+			// an omitted store takes the official target's stateless default.
+			out, err = upstream.ApplyOfficialChatStoreDefault(out)
 			if err != nil {
 				return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
 			}
@@ -268,7 +269,7 @@ func selectedChatAssemblyError(err error) error {
 }
 
 // selectedProtocolError maps conversion failures onto the existing stable
-// gateway categories without carrying conversion diagnostics to the client.
+// gateway categories, exposing only the protocol's fixed field diagnostics.
 func selectedProtocolError(err error) error {
 	if refusal := sizeError(err); refusal != nil {
 		return refusal
@@ -277,7 +278,13 @@ func selectedProtocolError(err error) error {
 	if errors.As(err, &conversion) {
 		switch conversion.Code {
 		case protocol.CodeUnsupported:
-			return errf(CodeUnsupportedFeature, "the selected target cannot represent the request")
+			mapped := &Error{Code: CodeUnsupportedFeature, Detail: "the selected target cannot represent the request"}
+			if conversion.UnsupportedField {
+				mapped.reason = reasonUnsupportedField
+				mapped.field = conversion.Field
+				mapped.clientMessage = conversion.Detail
+			}
+			return mapped
 		case protocol.CodeInvalidToolCallID:
 			return &Error{Code: CodeInvalidToolHistory, Detail: "the selected request has an invalid tool history"}
 		case protocol.CodeMissingMaxTokens:

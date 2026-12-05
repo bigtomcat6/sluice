@@ -298,7 +298,7 @@ func TestHotLogRealRelayFrozenFactsAndAllPrivateSurfaces(t *testing.T) {
 		t.Fatal("log guessed/current facts", event)
 	}
 	allowed := map[string]bool{}
-	for _, k := range strings.Fields("ts level msg request_id endpoint session turn provider upstream_model decision selection_generation status upstream_status error_code duration_ms queue_wait_ms capacity_wait_ms ttft_ms prompt_tokens cached_tokens output_tokens") {
+	for _, k := range strings.Fields("ts level msg request_id endpoint session turn protocol provider upstream_model decision selection_generation status upstream_status error_code error_field conversion_losses duration_ms queue_wait_ms capacity_wait_ms ttft_ms prompt_tokens cached_tokens output_tokens") {
 		allowed[k] = true
 	}
 	for k := range event {
