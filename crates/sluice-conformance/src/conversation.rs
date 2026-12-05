@@ -351,7 +351,7 @@ fn replay_stream_response(
     failures: &mut Vec<String>,
 ) {
     let preflight = preflight_client_request(case, client, upstream);
-    let mut decoder = SseDecoder::new();
+    let mut decoder = SseDecoder::new_relay();
     let events = decoder.feed_ordered(case.upstream_body.as_bytes());
     let tail = decoder.finish_framed_ordered();
     let mut translator =
@@ -500,7 +500,7 @@ fn replay_stream_error(case: &ErrorCase, upstream: Protocol, client: Protocol) -
         failures.push("format 1 stream error has no upstream body".to_owned());
         return failures;
     };
-    let mut decoder = SseDecoder::new();
+    let mut decoder = SseDecoder::new_relay();
     let events = decoder.feed_ordered(body.as_bytes());
     // Only framed events are evidence. A salvaged unterminated tail must not
     // become a real failing frame, exactly as it cannot become a terminal in a

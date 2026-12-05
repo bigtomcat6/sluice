@@ -39,7 +39,27 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
+    /// Creates a legacy decoder that accepts a leading byte-order mark as
+    /// ordinary bytes (the baseline behavior). Use [`SseDecoder::new_relay`] for
+    /// the strict relay precommit mode that rejects the BOM at its exact
+    /// position.
     pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            event: None,
+            data: String::new(),
+            data_truncated: false,
+            skip_line: false,
+            finished: false,
+            bom_checked: true,
+            bom_rejected: false,
+            truncated_events: 0,
+        }
+    }
+
+    /// Creates a strict decoder for the validated relay precommit. The decoder
+    /// rejects a leading UTF-8 byte-order mark before any frame is dispatched.
+    pub fn new_relay() -> Self {
         Self {
             pending: Vec::new(),
             event: None,
@@ -358,17 +378,35 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_byte_order_mark_is_rejected_before_any_frame_regardless_of_split() {
+    fn a_leading_byte_order_mark_is_rejected_only_by_the_relay_decoder() {
         let wire = b"\xEF\xBB\xBF: prelude\n\ndata: {\"ok\":1}\n\n".to_vec();
         for split in [wire.len(), 1, 2, 3, 4] {
-            let items = ordered(&[&wire[..split], &wire[split..]]);
+            let mut decoder = SseDecoder::new_relay();
+            let mut items = decoder.feed_ordered(&wire[..split]);
+            items.extend(decoder.feed_ordered(&wire[split..]));
             assert_eq!(
                 items,
                 vec![SseItem::LeadingBom],
                 "split at {split} must reject the BOM before dispatch"
             );
         }
-        let mut decoder = SseDecoder::new();
+        // The legacy decoder keeps its baseline behavior: the BOM is just a
+        // prefix of the first line, which is then ignored like any unknown
+        // field, and later frames still arrive.
+        for split in [wire.len(), 1, 2, 3, 4] {
+            let mut decoder = SseDecoder::new();
+            let mut items = decoder.feed_ordered(&wire[..split]);
+            items.extend(decoder.feed_ordered(&wire[split..]));
+            assert_eq!(
+                items,
+                vec![SseItem::Event(SseEvent {
+                    event: None,
+                    data: "{\"ok\":1}".to_owned(),
+                })],
+                "split at {split} must keep the legacy BOM handling"
+            );
+        }
+        let mut decoder = SseDecoder::new_relay();
         assert!(decoder.feed(b"data: {\"ok\":1}\n\n").len() == 1);
         assert_eq!(decoder.truncated_events(), 0);
     }

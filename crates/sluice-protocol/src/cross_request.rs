@@ -292,9 +292,12 @@ pub fn decode_request(
 /// Encode the IR in one of the native conversation protocols.
 ///
 /// The output is deterministic and is serialized as compact JSON. Declarative
-/// body overrides are applied last; the model, stream flag, Responses
-/// `store:false`, and Chat's `stream_options.include_usage` are structural
-/// invariants of this codec and cannot be disabled by an override.
+/// body overrides are applied last; the model and the stream flag are
+/// structural invariants of this codec and cannot be disabled by an override.
+/// A Responses target defaults an omitted `store` to `false`, but an explicit
+/// client value or override is a real retention control and is preserved. Chat
+/// always forces `stream_options.include_usage` when streaming. The OpenAI hint
+/// fields (`store` among them) have no Messages member and are omitted there.
 pub fn encode_request(
     to: Protocol,
     ir: &RequestIr,
@@ -793,17 +796,13 @@ fn decode_responses(
         ));
     }
     if let Some(raw) = snapshot.raw_value("store") {
-        let store = if raw_is_null(raw) {
-            false
-        } else {
-            as_bool(&json_from_raw(raw, "store")?, "store")?
-        };
-        if store || raw_is_null(raw) {
-            return Err(AdapterError::new(
-                "stateful Responses requests cannot be converted",
-            ));
+        // `store` is a retention control, not a state reference: an explicit
+        // boolean converts, and the two OpenAI targets keep it exact while
+        // Messages drops it with the other hints. Only `null` is invalid.
+        if raw_is_null(raw) {
+            return Err(AdapterError::new("store must be a boolean"));
         }
-        ir.store = Some(store);
+        ir.store = Some(as_bool(&json_from_raw(raw, "store")?, "store")?);
     }
     if let Some(raw) = snapshot.raw_value("background") {
         let background = if raw_is_null(raw) {
@@ -3516,7 +3515,6 @@ mod tests {
         }
 
         for body in [
-            json!({"model": "build", "input": "Q", "store": true}),
             json!({"model": "build", "input": "Q", "background": true}),
             json!({"model": "build", "input": "Q", "include": ["reasoning.summary"]}),
             json!({"model": "build", "input": "Q", "stream_options": {"include_usage": true}}),
@@ -3564,7 +3562,6 @@ mod tests {
     #[test]
     fn responses_store_and_include_are_decoded_strictly() {
         for body in [
-            json!({"model": "build", "store": true, "input": "Q"}),
             json!({"model": "build", "store": null, "input": "Q"}),
             json!({"model": "build", "include": ["reasoning.summary"], "input": "Q"}),
             json!({"model": "build", "include": null, "input": "Q"}),
@@ -3577,6 +3574,35 @@ mod tests {
                 decode_request(Protocol::OpenAiResponses, &snapshot, false).is_err(),
                 "{body}"
             );
+        }
+
+        // An explicit `store` is a retention control, not a state reference:
+        // both OpenAI targets keep it and Messages drops it as a hint.
+        let body = json!({
+            "model": "build",
+            "store": true,
+            "max_output_tokens": 128,
+            "input": "Q"
+        });
+        let ir = decode_value(body, Protocol::OpenAiResponses, false).expect("store true converts");
+        assert_eq!(ir.store, Some(true));
+        for (target, kept) in [
+            (Protocol::OpenAiResponses, true),
+            (Protocol::OpenAiChat, true),
+            (Protocol::AnthropicMessages, false),
+        ] {
+            let encoded = encode_request(target, &ir, "wire-large", &BodyOverrides::default())
+                .expect("hint target encodes");
+            let value: Value = serde_json::from_slice(&encoded).expect("JSON");
+            assert_eq!(
+                value.get("store").is_some(),
+                kept,
+                "{target:?} must {} the store hint",
+                if kept { "keep" } else { "omit" }
+            );
+            if kept {
+                assert_eq!(value["store"], json!(true), "{target:?}");
+            }
         }
 
         let body = json!({
