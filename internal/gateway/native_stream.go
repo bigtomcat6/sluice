@@ -189,6 +189,14 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 		}
 		if len(chunk) > 0 {
 			frames, feedErr := decoder.Feed(chunk)
+			if rawResponses && len(frames) != 0 {
+				if clean := withoutResponsesDiagnostics(frames[0].Native, true); clean != nil {
+					chunk = replaceDataLines(chunk, clean)
+					if len(chunk) > MaxSSEEventBytes {
+						return r.nativeStreamFailure(encoder, &protocol.Error{Code: protocol.CodeFrameTooLarge})
+					}
+				}
+			}
 			// Deliver the valid prefix the decoder already returned before acting
 			// on its error. A prefix failure (cancellation, write, restore,
 			// conversion) keeps its authority over the later decoder error, and a

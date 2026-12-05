@@ -216,10 +216,11 @@ Responses-to-Responses preserves the native request values, including
 `include: ["reasoning.encrypted_content"]`, `reasoning.summary`, `text.verbosity`,
 `prompt_cache_key` and full function-tool history. The wire model, configured
 overlays, privacy masking, thinking and output-limit policies still apply.
-Validated successful JSON and SSE retain the upstream bytes when response
-restoration is inactive; privacy restoration and sanitized error handling can
-rewrite the response. Clients can replay encrypted reasoning as part of the input
-history, not by referencing server-side state. Cross-protocol requests still
+Validated successful JSON and SSE retain the upstream bytes unless privacy
+restoration or removal of private `input_transformations` diagnostics requires a
+rewrite. Gateway keepalives and sanitized errors still apply. Clients can replay
+encrypted reasoning as part of the input history, not by referencing server-side
+state. Cross-protocol requests still
 require the conversion codec to represent the body.
 
 Cross-protocol signed or opaque thinking/tool blocks are rejected. Within one

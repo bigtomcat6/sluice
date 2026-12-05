@@ -187,7 +187,8 @@ func TestResponsesPassthroughNonStreamKeepsUpstreamBytes(t *testing.T) {
 // a response transformation is forwarded byte-for-byte, including the event:
 // names and encrypted reasoning payloads.
 func TestResponsesPassthroughStreamKeepsUpstreamBytes(t *testing.T) {
-	upstreamBody := bytes.ReplaceAll(readResponsesStreamFixture(t), []byte("\n"), []byte("\r\n"))
+	upstreamBody := bytes.Replace(readResponsesStreamFixture(t), []byte(`"input_transformations":[{"id":"rs_prior_stream","action":"removed","reason":"organization_mismatch","type":"reasoning"}],`), nil, 1)
+	upstreamBody = bytes.ReplaceAll(upstreamBody, []byte("\n"), []byte("\r\n"))
 	upstreamBody = append([]byte("\r\n: upstream comment\r\n\r\n"), upstreamBody...)
 	upstreamBody = append(upstreamBody, []byte(": trailing comment\r\n\r\n")...)
 	recorder := httptest.NewRecorder()
@@ -210,6 +211,18 @@ func TestResponsesPassthroughStreamKeepsUpstreamBytes(t *testing.T) {
 	}
 	if !result.BusinessSuccess || result.FirstSemanticAt == nil {
 		t.Fatalf("business=%v firstSemantic=%v", result.BusinessSuccess, result.FirstSemanticAt)
+	}
+}
+
+func TestResponsesPassthroughStreamKeepsTransformationDetailsPrivate(t *testing.T) {
+	upstreamBody := readResponsesStreamFixture(t)
+	// The stream profile also tolerates provider bookkeeping on start frames.
+	upstreamBody = bytes.Replace(upstreamBody, []byte(`"access_programs"`), []byte(`"input_\u0074ransformations":[{"detail":"SYNTHETIC_PRIVATE_DETAIL"}],"access_programs"`), 1)
+	result, out := responsesRelay(t, upstreamBody, true, 0)
+	if len(result.InputTransformations) != 1 || result.InputTransformations[0] != "organization_mismatch" ||
+		bytes.Contains(out, []byte("SYNTHETIC_PRIVATE_DETAIL")) || bytes.Contains(out, []byte("rs_prior_stream")) ||
+		!bytes.Contains(out, []byte("SYNTHETIC_ENCRYPTED_REASONING_STREAM")) {
+		t.Fatalf("private diagnostic not isolated: reasons=%v wire=%s", result.InputTransformations, out)
 	}
 }
 

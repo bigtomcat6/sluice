@@ -67,7 +67,11 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 
 	out := data
 	var restoredCounts map[string]uint64
-	if !r.rawResponsesRelay() {
+	if r.rawResponsesRelay() {
+		if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+			out = clean
+		}
+	} else {
 		restored, counts, restoreErr := r.restoreNativeResponse(decoded)
 		if restoreErr != nil {
 			return r.failPrivacy()
@@ -104,6 +108,31 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 	}
 	r.addPrivacyRestored(restoredCounts)
 	return r.complete()
+}
+
+// withoutResponsesDiagnostics keeps upstream transformation IDs and free text
+// private. The validated decoder already records the finite reasons separately.
+// Return nil when the validated envelope needs no rewrite.
+func withoutResponsesDiagnostics(data []byte, stream bool) []byte {
+	const key = "input_transformations"
+	var top map[string]json.RawMessage
+	_ = json.Unmarshal(data, &top) // The native decoder has validated the JSON.
+	_, changed := top[key]
+	delete(top, key)
+	if stream && top["response"] != nil {
+		var response map[string]json.RawMessage
+		if json.Unmarshal(top["response"], &response) == nil && response[key] != nil {
+			delete(response, key)
+			top["response"], _ = json.Marshal(response)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	// Compact JSON is also safe in one SSE data line.
+	clean, _ := json.Marshal(top)
+	return clean
 }
 
 func (r *relayRun) observeNativeThinking(decoded *protocol.Response) {
