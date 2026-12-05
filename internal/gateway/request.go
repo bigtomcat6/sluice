@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"unicode/utf8"
 
 	"sluice/internal/config"
@@ -272,6 +273,9 @@ func validateSelectedRequest(req ValidatedRequest, route configured.Route, check
 	if rawChatCandidate(req, route) {
 		return validateSelectedChat(req, route, checkOutputBound, output)
 	}
+	if rawResponsesCandidate(req, route) {
+		return validateSelectedResponses(req, route, checkOutputBound, output)
+	}
 	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source)
 	if err == nil {
 		err = CheckRouteBodyCapabilitiesWithinCache(req.audit, route, body, req.bodyLimits().HardCapLimit())
@@ -281,6 +285,73 @@ func validateSelectedRequest(req ValidatedRequest, route configured.Route, check
 
 func rawChatCandidate(req ValidatedRequest, route configured.Route) bool {
 	return sourceProtocol(req) == protocol.OpenAIChat && (route.API == "" || route.API == "openai-compatible")
+}
+
+// rawResponsesCandidate selects the same-protocol passthrough. Any other target
+// protocol keeps the conversion path.
+func rawResponsesCandidate(req ValidatedRequest, route configured.Route) bool {
+	return sourceProtocol(req) == protocol.OpenAIResponses && route.API == "openai-responses"
+}
+
+// validateSelectedResponses keeps the Responses body raw: overlays and the wire
+// model are applied, the existing thinking policy is resolved, and only the
+// output budget is rewritten. Stateful members were rejected at admission and
+// are checked again here because a configured overlay could add one.
+func validateSelectedResponses(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
+	limits := req.bodyLimits()
+	body, requirement, err := upstream.AssembleResponsesPassthroughWithin(route, req.Body, limits.HardCapLimit())
+	if err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return SelectedRequest{}, refusal
+		}
+		var stateful *upstream.ResponsesStatefulError
+		if errors.As(err, &stateful) {
+			return SelectedRequest{}, errf(CodeUnsupportedFeature, "stateful Responses field is not supported: %s", stateful.Field)
+		}
+		var thinking *upstream.ThinkingUnsupportedError
+		if errors.As(err, &thinking) {
+			return SelectedRequest{}, thinking
+		}
+		return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be assembled")
+	}
+	top, err := decodeTopLevel(body)
+	if err != nil {
+		return SelectedRequest{}, configuredError(err)
+	}
+	if _, err := responsesTurn(top); err != nil {
+		return SelectedRequest{}, err
+	}
+	needsTools, err := responsesBodyNeedsTools(top)
+	if err != nil {
+		return SelectedRequest{}, err
+	}
+	if needsTools && route.Capabilities != nil && !route.Capabilities.Tools {
+		return SelectedRequest{}, errCandidateTools
+	}
+	if output != nil {
+		top["max_output_tokens"] = json.RawMessage(strconv.FormatInt(*output, 10))
+		body = encodeRawObject(top)
+	}
+	if raw, exists := top["max_output_tokens"]; exists {
+		var value int64
+		if isNull(raw) || json.Unmarshal(raw, &value) != nil || value < 1 || checkOutputBound && value > route.Limit.Output {
+			return SelectedRequest{}, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
+		}
+	}
+	if err := upstream.ValidateNativeBodyWithin(protocol.OpenAIResponses, body, req.Stream, limits.HardCapLimit()); err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return SelectedRequest{}, refusal
+		}
+		return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be validated")
+	}
+	media, err := req.audit.InspectMedia(protocol.OpenAIResponses, body, limits.HardCapLimit())
+	if err != nil {
+		return SelectedRequest{}, selectedProtocolError(err)
+	}
+	if media.Images > 0 && route.Capabilities != nil && !route.Capabilities.Images {
+		return SelectedRequest{}, errf(CodeUnsupportedContent, "the selected instance does not support images")
+	}
+	return SelectedRequest{Body: body, Thinking: requirement}, nil
 }
 
 func validateSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {

@@ -72,13 +72,14 @@ func ParseSSE(r io.Reader, maxEventBytes int) ([]Event, error) {
 // eventScanner reads one SSE frame at a time from a buffered reader. It holds
 // at most one frame plus the fixed 64 KiB bufio copy buffer.
 type eventScanner struct {
-	r      *bufio.Reader
-	max    int
-	raw    []byte
-	data   []byte
-	name   string
-	id     string
-	dataOn bool
+	r         *bufio.Reader
+	max       int
+	raw       []byte
+	data      []byte
+	name      string
+	id        string
+	dataOn    bool
+	keepBlank bool
 }
 
 // newEventScanner wraps r so every successful underlying read is reported to
@@ -138,7 +139,7 @@ func (s *eventScanner) next() (Event, error) {
 			return Event{}, ErrTruncatedEvent
 		}
 		if isBlankLine(line) {
-			if lineStart == 0 {
+			if lineStart == 0 && !s.keepBlank {
 				// A delimiter with no preceding fields is not an event.
 				s.raw = s.raw[:0]
 				continue

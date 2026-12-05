@@ -209,10 +209,18 @@ Responses is stateless only. It accepts the complete input history and explicit
 instructions, with `store` omitted or false; the upstream request is written with
 `store:false`. `store:true` or a non-boolean `store`, `previous_response_id`,
 `conversation`, `item_reference`, hosted prompt references, `background:true` or
-a non-boolean value, non-empty `include`/`stream_options`, and unrepresented
-`reasoning.summary`/`verbosity` controls are rejected before send. There are no
-response retrieval, cancellation, conversation or background-task endpoints;
-generated response/item IDs are wire correlation only, not server-side history.
+a non-boolean value are rejected before send. There are no response retrieval,
+cancellation, conversation or background-task endpoints.
+
+Responses-to-Responses preserves the native request values, including
+`include: ["reasoning.encrypted_content"]`, `reasoning.summary`, `text.verbosity`,
+`prompt_cache_key` and full function-tool history. The wire model, configured
+overlays, privacy masking, thinking and output-limit policies still apply.
+Validated successful JSON and SSE retain the upstream bytes when response
+restoration is inactive; privacy restoration and sanitized error handling can
+rewrite the response. Clients can replay encrypted reasoning as part of the input
+history, not by referencing server-side state. Cross-protocol requests still
+require the conversion codec to represent the body.
 
 Cross-protocol signed or opaque thinking/tool blocks are rejected. Within one
 protocol a signed block is preserved in that protocol's native representation

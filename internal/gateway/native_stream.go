@@ -48,10 +48,16 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	buffer := make([]byte, StreamCopyBufferBytes)
 	terminal := false
 	var buffered nativeBufferedOutput
+	rawResponses := r.rawResponsesRelay()
+	// Non-data frames cannot commit a response by themselves. Keep their
+	// original bytes with the next data frame. Hold the terminal and trailing
+	// non-data frames until the decoder confirms clean EOF.
+	var rawPending []byte
 
-	process := func(frames []protocol.Frame) error {
+	process := func(frames []protocol.Frame, wire []byte) error {
 		for _, frame := range frames {
 			reasoning := false
+			semantic, text := false, false
 			if len(frame.Native) > 0 {
 				r.observeResponseModel(frame.Native)
 				if !nativeChatDoneFrame(r.upstreamID, frame) {
@@ -73,6 +79,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 					}
 				}
 				if nativeStreamEventSemantic(event) {
+					semantic = true
 					if event.Kind != protocol.EventThinking {
 						r.thinking.answerOrTool = true
 					}
@@ -80,6 +87,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 						r.recordRecovery(frame.Native)
 					}
 				}
+				text = text || nativeStreamEventAnswerText(event)
 				// Answer classification is read from the decoded upstream event
 				// before restoration or client encoding, so a tool or unsupported
 				// shape cannot be hidden by what the encoder later emits. A tool
@@ -98,6 +106,9 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 				r.answer.observe(observed)
 				if r.streamInterrupted() {
 					return errNativeInterrupted
+				}
+				if rawResponses {
+					continue
 				}
 				if r.carry != nil {
 					filtered, keep, err := r.carry.event(event)
@@ -136,6 +147,11 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 			if frame.Terminal {
 				terminal = true
 			}
+			if rawResponses && !terminal {
+				if err := r.sendNativeThinkingFrame(wire, semantic, text, &buffered); err != nil {
+					return err
+				}
+			}
 			r.observeThinking(reasoning)
 			if r.thinking.pending && r.res.Thinking == ThinkingObserved {
 				if err := r.releaseThinkingFrames(); err != nil {
@@ -146,23 +162,51 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 		return nil
 	}
 
+	// Only the raw path needs exact framing bytes; feed the same decoder one
+	// complete SSE frame at a time, leaving all semantic validation in it.
+	var scanner *eventScanner
+	if rawResponses {
+		scanner = newEventScanner(reader, MaxSSEEventBytes, nil)
+		scanner.keepBlank = true
+	}
 	for {
 		if r.streamInterrupted() {
 			return r.readFailure(nil)
 		}
-		n, readErr := reader.Read(buffer)
-		if n > 0 {
-			if r.streamInterrupted() {
-				return r.readFailure(nil)
-			}
-			frames, feedErr := decoder.Feed(buffer[:n])
+		var chunk []byte
+		var readErr error
+		if rawResponses {
+			var ev Event
+			ev, readErr = scanner.next()
+			chunk = ev.Raw
+		} else {
+			var n int
+			n, readErr = reader.Read(buffer)
+			chunk = buffer[:n]
+		}
+		if r.streamInterrupted() {
+			return r.readFailure(readErr)
+		}
+		if len(chunk) > 0 {
+			frames, feedErr := decoder.Feed(chunk)
 			// Deliver the valid prefix the decoder already returned before acting
 			// on its error. A prefix failure (cancellation, write, restore,
 			// conversion) keeps its authority over the later decoder error, and a
 			// prefix that reaches the first data frame commits exactly as it
 			// would when the frames arrive in separate reads.
-			if err := process(frames); err != nil {
+			wire := chunk
+			if rawResponses && feedErr == nil && (len(frames) == 0 || frames[0].Terminal || len(rawPending) != 0) {
+				if len(rawPending)+len(chunk) > MaxNonStreamResponseBytes {
+					return r.nativeStreamFailure(encoder, &protocol.Error{Code: protocol.CodeOutputTooLarge})
+				}
+				rawPending = append(rawPending, chunk...)
+				wire = rawPending
+			}
+			if err := process(frames, wire); err != nil {
 				return r.nativeProcessFailure(encoder, err)
+			}
+			if rawResponses && len(frames) > 0 && !terminal {
+				rawPending = nil
 			}
 			if feedErr != nil {
 				if r.streamInterrupted() {
@@ -184,6 +228,12 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 			}
 		}
 		if readErr != nil {
+			if errors.Is(readErr, ErrEventTooLarge) {
+				return r.nativeStreamFailure(encoder, &protocol.Error{Code: protocol.CodeFrameTooLarge})
+			}
+			if errors.Is(readErr, ErrTruncatedEvent) {
+				return r.nativeStreamFailure(encoder, &protocol.Error{Code: protocol.CodeStreamTruncated})
+			}
 			if errors.Is(readErr, errThinkingBufferLimit) {
 				return r.failThinkingBuffer()
 			}
@@ -204,7 +254,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 		}
 		return r.nativeStreamFailure(encoder, closeErr)
 	}
-	if err := process(frames); err != nil {
+	if err := process(frames, nil); err != nil {
 		return r.nativeProcessFailure(encoder, err)
 	}
 	if !terminal {
@@ -222,9 +272,12 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 		return r.nativeProcessFailure(encoder, err)
 	}
 
-	end, err := encoder.End()
-	if err != nil {
-		return r.nativeStreamFailure(encoder, err)
+	end := rawPending
+	if !rawResponses {
+		end, err = encoder.End()
+		if err != nil {
+			return r.nativeStreamFailure(encoder, err)
+		}
 	}
 	if len(end) > 0 {
 		if err := r.sendNativeThinkingFrame(end, false, false, &buffered); err != nil {

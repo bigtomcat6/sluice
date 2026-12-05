@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "kind": "response",
+  "id": "response-same-openai-responses-encrypted-usage",
+  "description": "Same-protocol stateless Responses delivers an answer alongside an encrypted reasoning item and reports cached and reasoning tokens.",
+  "upstream": "openai-responses",
+  "client": "openai-responses",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {"model": "build", "input": "synthetic request", "include": ["reasoning.encrypted_content"], "store": false},
+  "upstream_body": "{\"id\":\"resp_synthetic\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_synthetic\",\"summary\":[],\"encrypted_content\":\"SYNTHETIC_SEALED_REASONING\"},{\"type\":\"message\",\"id\":\"msg_synthetic\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"synthetic answer\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":2},\"total_tokens\":18}}",
+  "expect": {"status": 200, "content_type": "application/json", "response": {"model": "wire-large", "text": "synthetic answer", "finish_reason": "completed", "usage": {"input": 11, "cached": 3, "output": 7, "reasoning": 2, "total": 18}}}
+}

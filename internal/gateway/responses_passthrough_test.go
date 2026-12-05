@@ -1,0 +1,289 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"testing"
+
+	"sluice/internal/configured"
+	"sluice/internal/protocol"
+)
+
+const responsesPassthroughRequest = `{` +
+	`"model":"build",` +
+	`"instructions":"be exact",` +
+	`"input":[` +
+	`{"type":"message","role":"user","content":[{"type":"input_text","text":"keep me"}]},` +
+	`{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"x\"}"},` +
+	`{"type":"function_call_output","call_id":"call_1","output":"ok"},` +
+	`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thought"}],"encrypted_content":"SYNTHETIC_ENCRYPTED"}` +
+	`],` +
+	`"tools":[{"type":"function","name":"lookup","description":"d","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],` +
+	`"tool_choice":"auto",` +
+	`"parallel_tool_calls":true,` +
+	`"reasoning":{"effort":"high","summary":"auto"},` +
+	`"text":{"verbosity":"low"},` +
+	`"include":["reasoning.encrypted_content"],` +
+	`"store":false,` +
+	`"prompt_cache_key":"cache_1",` +
+	`"stream":true,` +
+	`"max_output_tokens":4321}`
+
+func responsesPassthroughRoute() configured.Route {
+	return configured.Route{API: "openai-responses", ModelID: "build", UpstreamModel: "wire-model",
+		Limit: configured.Limit{Output: 32000, Context: 128000}}
+}
+
+func decodeRawTop(t *testing.T, body []byte) map[string]json.RawMessage {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatalf("decode body: %v\n%s", err, body)
+	}
+	return top
+}
+
+// TestSelectedResponsesSameProtocolPreservesRawBody proves that Responses to
+// Responses keeps every value the Chat raw path would keep: only the model is
+// rewritten and the output budget is frozen at its existing value.
+func TestSelectedResponsesSameProtocolPreservesRawBody(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, responsesPassthroughRequest)
+	body, err := ValidateSelectedRequest(req, responsesPassthroughRoute())
+	if err != nil {
+		t.Fatalf("selected: %v", err)
+	}
+	got := decodeRawTop(t, body)
+	want := decodeRawTop(t, []byte(responsesPassthroughRequest))
+	want["model"] = json.RawMessage(`"wire-model"`)
+	gotJSON, _ := json.Marshal(got)
+	wantJSON, _ := json.Marshal(want)
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Fatalf("request changed beyond model:\n got=%s\nwant=%s", gotJSON, wantJSON)
+	}
+	top := decodeRawTop(t, body)
+	if string(top["model"]) != `"wire-model"` {
+		t.Fatalf("model=%s", top["model"])
+	}
+	if string(top["include"]) != `["reasoning.encrypted_content"]` {
+		t.Fatalf("include=%s", top["include"])
+	}
+	if string(top["max_output_tokens"]) != `4321` {
+		t.Fatalf("max_output_tokens=%s", top["max_output_tokens"])
+	}
+	if !bytes.Contains(top["input"], []byte(`"encrypted_content":"SYNTHETIC_ENCRYPTED"`)) {
+		t.Fatalf("encrypted reasoning changed: %s", top["input"])
+	}
+}
+
+func TestSelectedResponsesSameProtocolRetainsContextEstimate(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, responsesPassthroughRequest)
+	route := responsesPassthroughRoute()
+	route.Limit.Context = 1000
+	evaluation, err := EvaluateCandidate(req, route, RequestBudget{Output: 1000})
+	if err != nil || !evaluation.Fit.InputKnown || evaluation.Fit.Mismatch != MismatchContextEstimate {
+		t.Fatalf("fit=%+v err=%v", evaluation.Fit, err)
+	}
+}
+
+func TestSelectedResponsesSameProtocolRejectsStatefulOverlay(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, `{"model":"build","input":"hi"}`)
+	route := responsesPassthroughRoute()
+	route.EndpointBody = map[string]json.RawMessage{"store": json.RawMessage(`true`)}
+	_, err := ValidateSelectedRequest(req, route)
+	wantSelectedCode(t, err, CodeUnsupportedFeature)
+}
+
+func TestSelectedResponsesSameProtocolRejectsHostedTools(t *testing.T) {
+	for _, extra := range []string{
+		`"tools":[{"type":"file_search","vector_store_ids":["vs_synthetic"]}]`,
+		`"tool_choice":{"type":"file_search"}`,
+	} {
+		req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, `{"model":"build","input":"hi",`+extra+`}`)
+		_, err := ValidateSelectedRequest(req, responsesPassthroughRoute())
+		wantSelectedCode(t, err, CodeUnsupportedFeature)
+	}
+}
+
+func TestSelectedResponsesSameProtocolClampsOutputBudget(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
+		`{"model":"build","input":"hello","max_output_tokens":9000}`)
+	evaluation, err := EvaluateCandidate(req, responsesPassthroughRoute(), RequestBudget{Output: 1000})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	top := decodeRawTop(t, evaluation.Body)
+	if string(top["max_output_tokens"]) != `1000` {
+		t.Fatalf("max_output_tokens=%s want 1000", top["max_output_tokens"])
+	}
+}
+
+func TestSelectedResponsesSameProtocolRejectsStateful(t *testing.T) {
+	for name, body := range map[string]string{
+		"previous_response_id": `{"model":"build","input":"hi","previous_response_id":"r1"}`,
+		"conversation":         `{"model":"build","input":"hi","conversation":"c1"}`,
+		"prompt":               `{"model":"build","input":"hi","prompt":{"id":"p1"}}`,
+		"store_true":           `{"model":"build","input":"hi","store":true}`,
+		"background_true":      `{"model":"build","input":"hi","background":true}`,
+		"item_reference":       `{"model":"build","input":[{"type":"item_reference","id":"x"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, err := ValidateNativeRequest(configured.RequestContext{Protocol: protocol.OpenAIResponses}, []byte(body))
+			if err == nil {
+				if _, selectedErr := ValidateSelectedRequest(req, responsesPassthroughRoute()); selectedErr == nil {
+					t.Fatalf("stateful request admitted: %s", body)
+				} else {
+					wantSelectedCode(t, selectedErr, CodeUnsupportedFeature)
+				}
+				return
+			}
+			wantSelectedCode(t, err, CodeUnsupportedFeature)
+		})
+	}
+}
+
+func TestSelectedResponsesSameProtocolRejectsUnknownInclude(t *testing.T) {
+	wantNativeCode(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
+		`{"model":"build","input":"hi","include":["reasoning.summary_text"]}`, CodeUnsupportedFeature)
+}
+
+// TestResponsesPassthroughNonStreamKeepsUpstreamBytes proves that without a
+// response transformation the client receives the upstream body unchanged while
+// usage and the answer are still observed.
+func TestResponsesPassthroughNonStreamKeepsUpstreamBytes(t *testing.T) {
+	upstreamBody := []byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"wire-model",` +
+		`"output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"SYNTHETIC_ENCRYPTED"},` +
+		`{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"matrix Ω"}]}],` +
+		`"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":3},` +
+		`"output_tokens_details":{"reasoning_tokens":2}},"service_tier":"default","metadata":{"k":"v"}}`)
+	recorder := httptest.NewRecorder()
+	result, err := Relay(context.Background(), recorder, jsonResponse(upstreamBody), RelayOptions{
+		RequestID:        testRequestID,
+		ProviderID:       "official-responses",
+		ExpectedStream:   false,
+		ClientProtocol:   protocol.OpenAIResponses,
+		UpstreamProtocol: protocol.OpenAIResponses,
+	})
+	if err != nil || result.TerminalState != TerminalCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), upstreamBody) {
+		t.Fatalf("raw response changed:\n got=%s\nwant=%s", recorder.Body.Bytes(), upstreamBody)
+	}
+	if result.Usage == nil || result.Usage.Usage.PromptTokens == nil || *result.Usage.Usage.PromptTokens != 11 ||
+		result.Usage.Usage.OutputTokens == nil || *result.Usage.Usage.OutputTokens != 7 ||
+		result.Usage.Usage.ReasoningTokens == nil || *result.Usage.Usage.ReasoningTokens != 2 ||
+		result.Usage.Usage.CachedTokens == nil || *result.Usage.Usage.CachedTokens != 3 {
+		t.Fatalf("usage=%+v", result.Usage)
+	}
+	if !result.BusinessSuccess || result.FirstSemanticAt == nil || result.FirstTextAt != nil {
+		t.Fatalf("business=%v firstSemantic=%v", result.BusinessSuccess, result.FirstSemanticAt)
+	}
+}
+
+// TestResponsesPassthroughStreamKeepsUpstreamBytes proves that a stream without
+// a response transformation is forwarded byte-for-byte, including the event:
+// names and encrypted reasoning payloads.
+func TestResponsesPassthroughStreamKeepsUpstreamBytes(t *testing.T) {
+	upstreamBody := bytes.ReplaceAll(readResponsesStreamFixture(t), []byte("\n"), []byte("\r\n"))
+	upstreamBody = append([]byte("\r\n: upstream comment\r\n\r\n"), upstreamBody...)
+	upstreamBody = append(upstreamBody, []byte(": trailing comment\r\n\r\n")...)
+	recorder := httptest.NewRecorder()
+	result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, upstreamBody, false), RelayOptions{
+		RequestID:        testRequestID,
+		ProviderID:       "official-responses",
+		ExpectedStream:   true,
+		ClientProtocol:   protocol.OpenAIResponses,
+		UpstreamProtocol: protocol.OpenAIResponses,
+	})
+	if err != nil || result.TerminalState != TerminalCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if !bytes.Equal(recorder.Body.Bytes(), upstreamBody) {
+		t.Fatalf("raw stream changed:\n got=%s\nwant=%s", recorder.Body.Bytes(), upstreamBody)
+	}
+	if result.Usage == nil || result.Usage.Usage.PromptTokens == nil || *result.Usage.Usage.PromptTokens != 11 ||
+		result.Usage.Usage.OutputTokens == nil || *result.Usage.Usage.OutputTokens != 7 {
+		t.Fatalf("usage=%+v", result.Usage)
+	}
+	if !result.BusinessSuccess || result.FirstSemanticAt == nil {
+		t.Fatalf("business=%v firstSemantic=%v", result.BusinessSuccess, result.FirstSemanticAt)
+	}
+}
+
+func readResponsesStreamFixture(t *testing.T) []byte {
+	t.Helper()
+	body, err := os.ReadFile("../../tests/fixtures/wire/openai-responses/stream-response.sse")
+	if err != nil {
+		t.Fatalf("read Responses stream fixture: %v", err)
+	}
+	return body
+}
+
+func TestResponsesPassthroughStreamWithholdsTerminalOnTrailingData(t *testing.T) {
+	body := append(readResponsesStreamFixture(t), []byte("event: error\ndata: {\"type\":\"error\",\"message\":\"SYNTHETIC_PRIVATE_ERROR\"}\n\n")...)
+	w := httptest.NewRecorder()
+	result, err := Relay(context.Background(), w, nativeStreamResponse(t, protocol.OpenAIResponses, body, true), RelayOptions{
+		RequestID: testRequestID, ProviderID: "test-responses", ExpectedStream: true,
+		ClientProtocol: protocol.OpenAIResponses, UpstreamProtocol: protocol.OpenAIResponses,
+	})
+	if err == nil || result.ErrorCode != CodeUpstreamProtocolMismatch || result.CommitState != CommitYes ||
+		bytes.Contains(w.Body.Bytes(), []byte("event: response.completed")) || bytes.Contains(w.Body.Bytes(), []byte("SYNTHETIC_PRIVATE_ERROR")) {
+		t.Fatalf("terminal/error escaped: result=%+v err=%v body=%s", result, err, w.Body.Bytes())
+	}
+}
+
+// TestResponsesPassthroughStreamRestoresPrivacy proves the raw path is not used
+// when a response transformation is required: the privacy restorer still runs
+// and its replacement reaches the client.
+func TestResponsesPassthroughStreamRestoresPrivacy(t *testing.T) {
+	const value = "RESPONSES_PASSTHROUGH_PRIVACY_2c0f"
+	fixture := newPrivacyWordFixture(t, value)
+	replacement := fixture.replacement[value]
+	upstreamBody := bytes.ReplaceAll(readResponsesStreamFixture(t), []byte("Checking the weather."), []byte(replacement))
+	cut := len(replacement) / 2
+	upstreamBody = bytes.ReplaceAll(upstreamBody, []byte(`"delta":"Checking "`), []byte(`"delta":"`+replacement[:cut]+`"`))
+	upstreamBody = bytes.ReplaceAll(upstreamBody, []byte(`"delta":"the weather."`), []byte(`"delta":"`+replacement[cut:]+`"`))
+	recorder := httptest.NewRecorder()
+	result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, upstreamBody, false), RelayOptions{
+		RequestID:        testRequestID,
+		ProviderID:       "official-responses",
+		ExpectedStream:   true,
+		ClientProtocol:   protocol.OpenAIResponses,
+		UpstreamProtocol: protocol.OpenAIResponses,
+		PrivacyRestorer:  fixture.restorer,
+	})
+	if err != nil || result.TerminalState != TerminalCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if !bytes.Contains(recorder.Body.Bytes(), []byte(value)) || bytes.Contains(recorder.Body.Bytes(), []byte(replacement)) {
+		t.Fatalf("privacy restoration did not run: %s", recorder.Body.Bytes())
+	}
+}
+
+// TestResponsesPassthroughToolDetectionIgnoresInformationalMembers proves the
+// instance tool capability check still runs with a client include member that
+// the conversion codec has not yet been taught.
+func TestResponsesPassthroughToolDetectionIgnoresInformationalMembers(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, responsesPassthroughRequest)
+	needs, err := requestBodyNeedsToolsWithin(req.Body, protocol.OpenAIResponses, protocol.RequestOptions{}, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		t.Fatalf("tool detection: %v", err)
+	}
+	if !needs {
+		t.Fatal("tools were not detected")
+	}
+}
+
+func TestResponsesPassthroughBudgetFreezeIgnoresInformationalMembers(t *testing.T) {
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, responsesPassthroughRequest)
+	budget, err := FreezeRequestBudget(req, 32000)
+	if err != nil {
+		t.Fatalf("freeze budget: %v", err)
+	}
+	if budget.Output != 4321 {
+		t.Fatalf("budget=%d want 4321", budget.Output)
+	}
+}

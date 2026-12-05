@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "response",
   "id": "response-same-openai-responses-text-stream",
-  "description": "openai-responses upstream response converts to the openai-responses client wire (stream=true).",
+  "description": "Same-protocol Responses stream preserves the source usage fields without inventing a wire total.",
   "upstream": "openai-responses",
   "client": "openai-responses",
   "stream": true,
@@ -34,8 +34,7 @@
       "finish_reason": "completed",
       "usage": {
         "input": 11,
-        "output": 7,
-        "total": 18
+        "output": 7
       },
       "terminal": true
     }

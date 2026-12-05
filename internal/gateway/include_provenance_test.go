@@ -10,13 +10,13 @@ import (
 
 // The router's private singleton include is byte-identical to a client token,
 // so only the body's provenance may decide it: a body this router assembled is
-// relieved of that member, a client or overlay body never is. The preflight
-// helpers below read an admitted source body, so a forbidden include must stay
-// refused there before any send.
-func TestIncludeRefusalFollowsBodyProvenance(t *testing.T) {
+// relieved of that member for decoding a converted output. The same member
+// remains unrepresentable when it comes from the client or an overlay on a
+// Responses request selected for a different protocol.
+func TestCrossProtocolIncludeRefusalFollowsBodyProvenance(t *testing.T) {
 	route := configured.Route{
 		ModelID: "build", EndpointID: "build", ProviderID: "target",
-		API: "openai-responses", BaseURL: "https://api.openai.com/v1", UpstreamModel: "gpt-5.2",
+		API: "openai-compatible", BaseURL: "https://api.openai.com/v1", UpstreamModel: "gpt-5.2",
 		Limit: configured.Limit{Context: 1_000_000, Output: 384_000},
 	}
 	const plain = `{"model":"build","stream":false,"max_output_tokens":128,"input":"hi"}`

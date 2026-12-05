@@ -9,10 +9,15 @@ import (
 	"sluice/internal/upstream"
 )
 
+func (r *relayRun) rawResponsesRelay() bool {
+	return r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses &&
+		r.restorer == nil && r.carry == nil
+}
+
 // nativeNonStream relays one complete native response through the audited
 // codecs: native shape validation, raw model/usage observation, event-based
-// restoration, client encoding, then the ordinary single commit/write. It never
-// passes the upstream bytes through by protocol identity.
+// restoration, client encoding (unless the validated wire body can be kept),
+// then the ordinary single commit/write.
 // The answer classification is read from the decoded upstream events before
 // conversion. Native relays always set Usage; a non-stream response is
 // delivered whole and never produces a first-text instant or window.
@@ -60,13 +65,19 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		}
 	}
 
-	restored, restoredCounts, restoreErr := r.restoreNativeResponse(decoded)
-	if restoreErr != nil {
-		return r.failPrivacy()
-	}
-	out, _, encodeErr := protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
-	if encodeErr != nil {
-		return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+	out := data
+	var restoredCounts map[string]uint64
+	if !r.rawResponsesRelay() {
+		restored, counts, restoreErr := r.restoreNativeResponse(decoded)
+		if restoreErr != nil {
+			return r.failPrivacy()
+		}
+		var encodeErr error
+		out, _, encodeErr = protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
+		if encodeErr != nil {
+			return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+		}
+		restoredCounts = counts
 	}
 	if int64(len(out)) > MaxNonStreamResponseBytes {
 		return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
