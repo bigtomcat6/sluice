@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"sluice/internal/gateway"
 	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
+	"sluice/internal/store"
 	"sluice/internal/upstream"
 )
 
@@ -87,6 +89,75 @@ func TestThinkingVerificationScopesProofToEffectiveWire(t *testing.T) {
 	if r.ThinkingRefusal(responses, required) == nil || r.ThinkingRefusal(chat, required) != nil {
 		t.Fatal("publication retired the selected wire's thinking evidence")
 	}
+}
+
+func TestThinkingVerificationMultiWireIgnoresUntaggedHistory(t *testing.T) {
+	ctx := context.Background()
+	in := hotInput()
+	in.Endpoints[0].Model, in.Endpoints[0].Models = "deepseek", []string{"deepseek"}
+	st, _ := hotStore(t)
+	singleView := capacityView(t, in, strings.Repeat("a", 64))
+	r := hotNew(t, NewRuntime(singleView), st)
+	get := func(r *Router) configured.Route {
+		t.Helper()
+		route, err := r.runtime.Load().Graph().RouteTarget("deepseek", "a", "deepseek")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return route
+	}
+	// Seed a legacy request-only positive, with no indication of the wire.
+	hotSeed(t, r, strings.Repeat("e", 64), "deepseek", "a", hotTime)
+	stamp, positive := hotTime.UnixMilli(), int64(2)
+	if err := st.Complete(ctx, store.Completion{
+		RequestID: strings.Repeat("f", 32), FinishedAtMS: &stamp, Status: "completed", CommitState: "yes",
+		Usage: store.CompletionUsage{ReasoningTokens: &positive},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const required = upstream.ThinkingSendRequired
+	singleChat := get(r)
+	if !r.ThinkingConfirmed(ctx, singleChat, required) {
+		t.Fatal("single-wire Chat lost its legacy confirmation")
+	}
+
+	in.Providers[0].AdditionalProtocols = []protocol.ID{protocol.OpenAIResponses}
+	view := capacityView(t, in, strings.Repeat("b", 64))
+	r.runtime.publishCandidate(view)
+	t.Run("cached history", func(t *testing.T) {
+		if r.ThinkingConfirmed(ctx, get(r), required) {
+			t.Fatal("cached untagged history confirmed Chat after Responses was added")
+		}
+	})
+	t.Run("durable history", func(t *testing.T) {
+		r := &Router{runtime: NewRuntime(view), store: st}
+		chat := get(r)
+		responses, ok := chat.WithWireProtocol(protocol.OpenAIResponses)
+		if !ok {
+			t.Fatal("Responses wire not declared")
+		}
+		r.VerifyThinking(r.CaptureThinkingAttempt(responses, required), gateway.ThinkingObserved, true)
+		if !r.ThinkingConfirmed(ctx, responses, required) {
+			t.Fatal("Responses lost its in-memory proof")
+		}
+		if r.ThinkingConfirmed(ctx, chat, required) {
+			t.Fatal("Responses proof or untagged durable history confirmed Chat")
+		}
+		if r.ThinkingConfirmed(ctx, singleChat, required) {
+			t.Fatal("a stale single-wire route reused untagged history on a now multi-wire account")
+		}
+	})
+	t.Run("observed proof survives", func(t *testing.T) {
+		r := &Router{runtime: NewRuntime(singleView), store: st}
+		if !r.ThinkingConfirmed(ctx, singleChat, required) {
+			t.Fatal("single-wire Chat lost its legacy confirmation")
+		}
+		r.VerifyThinking(r.CaptureThinkingAttempt(singleChat, required), gateway.ThinkingObserved, true)
+		r.runtime.publishCandidate(view)
+		if !r.ThinkingConfirmed(ctx, get(r), required) {
+			t.Fatal("in-memory Chat proof was discarded with the untagged history")
+		}
+	})
 }
 
 func TestThinkingVerificationSeparatesWireAliasesWithDifferentContracts(t *testing.T) {

@@ -31,27 +31,16 @@ func thinkingIdentityFor(route configured.Route) thinkingIdentity {
 	return thinkingIdentity{provider: route.ProviderID, wire: route.UpstreamModel, protocol: id}
 }
 
-// routeUsesPreferredWire reports whether the selected wire is the provider's
-// preferred spelling. Only that wire can be confirmed by protocol-less history
-// written before multi-protocol providers existed.
-func routeUsesPreferredWire(route configured.Route) bool {
-	wire, ok := route.WireProtocol()
-	if !ok {
-		return false
-	}
-	if route.API == "" {
-		return true
-	}
-	if route.PreferredProtocol != "" {
-		return wire == route.PreferredProtocol
-	}
-	primary, ok := configured.ProtocolForAPI(route.API)
-	return ok && wire == primary
-}
+type thinkingProof uint8
+
+const (
+	thinkingProofFromHistory thinkingProof = iota + 1
+	thinkingProofObserved
+)
 
 type thinkingEvidence struct {
 	mu        sync.Mutex
-	confirmed map[thinkingIdentity]struct{}
+	confirmed map[thinkingIdentity]thinkingProof
 	policies  map[thinkingPolicy]*thinkingGeneration
 }
 
@@ -137,26 +126,29 @@ func (e *thinkingEvidence) retire(view *configured.View) {
 		})
 	}
 	e.policies = policies
-	var confirmed map[thinkingIdentity]struct{}
-	for key := range e.confirmed {
-		if thinkingIdentityConfigured(view, key) {
+	var confirmed map[thinkingIdentity]thinkingProof
+	for key, proof := range e.confirmed {
+		if thinkingProofConfigured(view, key, proof) {
 			if confirmed == nil {
-				confirmed = make(map[thinkingIdentity]struct{})
+				confirmed = make(map[thinkingIdentity]thinkingProof)
 			}
-			confirmed[key] = struct{}{}
+			confirmed[key] = proof
 		}
 	}
 	e.confirmed = confirmed
 }
 
-// thinkingIdentityConfigured reports whether a publication still configures the
-// exact provider, wire model and declared protocol that observed the evidence.
-func thinkingIdentityConfigured(view *configured.View, key thinkingIdentity) bool {
+// An observation follows its declared wire, not the provider preference.
+// Protocol-less history only confirms accounts that currently declare one wire.
+func thinkingProofConfigured(view *configured.View, key thinkingIdentity, proof thinkingProof) bool {
 	if view == nil || view.Graph() == nil || key.protocol == "" {
 		return false
 	}
 	provider, ok := view.Graph().Provider(key.provider)
 	if !ok || !view.Graph().HasWireModel(key.provider, key.wire) {
+		return false
+	}
+	if proof == thinkingProofFromHistory && len(provider.AdditionalProtocols) != 0 {
 		return false
 	}
 	if provider.API == "" {
@@ -232,12 +224,11 @@ func (r *Router) ThinkingConfirmed(ctx context.Context, route configured.Route, 
 	e.mu.Lock()
 	_, confirmed := e.confirmed[key]
 	e.mu.Unlock()
-	if confirmed || r.store == nil {
+	if confirmed || r.store == nil || len(route.AdditionalProtocols) != 0 {
 		return confirmed
 	}
-	// Durable history has no per-attempt protocol, so it can only prove the
-	// provider's preferred wire. An additional wire builds its own live proof.
-	if !routeUsesPreferredWire(route) {
+	// The frozen route may predate publication of another wire on the account.
+	if !thinkingProofConfigured(r.runtime.Load(), key, thinkingProofFromHistory) {
 		return false
 	}
 	confirmed, err := r.store.HasObservedThinking(ctx, route.ProviderID, route.UpstreamModel)
@@ -245,9 +236,10 @@ func (r *Router) ThinkingConfirmed(ctx context.Context, route configured.Route, 
 		return false // No readable evidence is not proof of a zero count.
 	}
 	e.mu.Lock()
-	r.rememberThinking(key)
-	e.mu.Unlock()
-	return true
+	defer e.mu.Unlock()
+	// Recheck the live declaration under the same lock as publication; the
+	// store read cannot seed proof on a newly multi-wire account.
+	return r.rememberThinking(key, thinkingProofFromHistory)
 }
 
 func (r *Router) CaptureThinkingAttempt(route configured.Route, requirement upstream.ThinkingSendRequirement) ThinkingAttempt {
@@ -287,7 +279,7 @@ func (r *Router) VerifyThinking(attempt ThinkingAttempt, observation gateway.Thi
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if observation == gateway.ThinkingObserved {
-		r.rememberThinking(attempt.identity)
+		r.rememberThinking(attempt.identity, thinkingProofObserved)
 		return false
 	}
 	if _, confirmed := e.confirmed[attempt.identity]; confirmed {
@@ -326,20 +318,22 @@ func (r *Router) VerifyThinking(attempt ThinkingAttempt, observation gateway.Thi
 }
 
 // The thinking mutex binds the live evidence to the published graph.
-func (r *Router) rememberThinking(key thinkingIdentity) {
+func (r *Router) rememberThinking(key thinkingIdentity, proof thinkingProof) bool {
 	e := &r.runtime.thinking
-	if _, ok := e.confirmed[key]; ok {
-		return
+	if current := e.confirmed[key]; current == thinkingProofObserved || current == proof {
+		return true
 	}
-	if view := r.runtime.Load(); view != nil && view.Graph().HasWireModel(key.provider, key.wire) {
-		if e.confirmed == nil {
-			e.confirmed = make(map[thinkingIdentity]struct{})
-		}
-		e.confirmed[key] = struct{}{}
-		for policy, generation := range e.policies {
-			if generation.identity == key {
-				delete(e.policies, policy)
-			}
+	if !thinkingProofConfigured(r.runtime.Load(), key, proof) {
+		return false
+	}
+	if e.confirmed == nil {
+		e.confirmed = make(map[thinkingIdentity]thinkingProof)
+	}
+	e.confirmed[key] = proof
+	for policy, generation := range e.policies {
+		if generation.identity == key {
+			delete(e.policies, policy)
 		}
 	}
+	return true
 }

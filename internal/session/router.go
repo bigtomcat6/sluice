@@ -659,6 +659,8 @@ func (r *Router) AllocationWaitAuthorityCurrent(a *AllocationAdmission, sel *Req
 		if current {
 			view := r.runtime.Load()
 			route, err := view.Graph().RouteModel(endpoint, startRoute.ProviderID, startRoute.ModelID)
+			// SameTarget compares the frozen wire to the live declarations,
+			// and still checks the destination and credential identity.
 			current = err == nil && configured.SameTarget(startRoute, route)
 		}
 		r.runtime.DecisionRW.RUnlock()

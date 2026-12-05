@@ -353,6 +353,12 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 	if err != nil {
 		return nil, err
 	}
+	// The initial capacity wait fences the request's wire, not the provider's
+	// preference. Select it from the frozen request and view before queueing.
+	startRoute, err = selectRouteWire(nil, request, startRoute)
+	if err != nil {
+		return nil, err
+	}
 	id, err := r.newID()
 	if err != nil {
 		return nil, sessionErr(CodeInternal, "a local request id could not be generated")
@@ -3809,7 +3815,11 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		return nil, "", err
 	}
 	graph := view.Graph()
-	route, err := graph.Route(endpoint, chosen.provider)
+	useStart := !late && chosen.provider == a.startRoute.ProviderID
+	route := a.startRoute
+	if !useStart {
+		route, err = graph.Route(endpoint, chosen.provider)
+	}
 	if err != nil || route.ModelID != publicModel {
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen allocation target is unavailable")
 	}
@@ -3820,14 +3830,18 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		// stale pick from reading a credential or writing a binding.
 		return nil, "", refusal
 	}
-	// Select the chosen target's one effective wire before any validation,
-	// credential read or capacity grant. Record it in the frozen plan here so
-	// a publication that drops only the provider's preferred spelling still
-	// fences the admitted wire on the first send.
+	// Carry the start wire through the capacity wait. A different leaf uses
+	// the frozen declaration, not the current provider preference.
 	wires := make(map[configured.Upstream]protocol.ID)
-	route, err = selectRouteWire(wires, request, route)
-	if err != nil {
-		return nil, "", err
+	if !useStart {
+		route, err = selectRouteWire(wires, request, route)
+		if err != nil {
+			return nil, "", err
+		}
+	} else if request.Protocol != protocol.SystemOne {
+		if wire, ok := route.WireProtocol(); ok {
+			wires[wireKey(route.ProviderID, route.ModelID)] = wire
+		}
 	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {
