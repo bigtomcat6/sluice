@@ -399,6 +399,11 @@ jobs:
         run: |
           node --version
           bun run check
+      # TEMPORARY scratch-branch probe only: intentionally fails the gui job so
+      # its effect on the conformance summary can be observed. Remove this step
+      # before any merge; it must never reach main.
+      - name: TEMPORARY probe - fail intentionally (remove before merge)
+        run: exit 1
 
   integration:
     name: integration suite (offline full-Core fault/security)
