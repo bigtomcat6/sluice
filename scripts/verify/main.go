@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"sluice/scripts/pkgbuild"
 )
@@ -489,9 +490,9 @@ The live entry is never selected by CI or by any other entry.
 
 // fastSteps replaces the two concurrent fast Go steps with the original single
 // `go test ./internal/... -count=1` command when ROUTER_INTERNAL_APP_SHARDS=1
-// (or GOFLAGS carries a flag whose output cannot be split across shards). That
-// fallback keeps -p=1 and an aggregate -coverprofile meaningful: one go test
-// driver, exactly as before sharding. The Bun step is untouched.
+// or GOFLAGS cannot be safely used across shards. That fallback keeps -p=1 and
+// an aggregate -coverprofile meaningful: one go test driver, exactly as before
+// sharding. The Bun step is untouched.
 func fastSteps(steps []step) []step {
 	if len(steps) == 0 || steps[0].name != "go-internal-app" {
 		return steps
@@ -1021,12 +1022,18 @@ func inheritedShardFlags() []string {
 	return flags
 }
 
-// goFlagsUnsupportedUnderShards reports whether GOFLAGS carries a flag that
-// changes which tests run, how many packages may run at once, or what output
-// path the shard writes. Such a run keeps the original single command instead of
-// sharding, because concurrent shard processes would break or race it.
+// goFlagsUnsupportedUnderShards reports whether GOFLAGS needs the original
+// single command for parsing, test selection, package concurrency, or output.
 func goFlagsUnsupportedUnderShards() bool {
-	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
+	raw := os.Getenv("GOFLAGS")
+	// Go accepts quoted fields and only splits on space, tab, CR and LF.
+	// Leave quotes and any other whitespace to Go rather than misreading them.
+	if strings.ContainsFunc(raw, func(r rune) bool {
+		return r == '\'' || r == '"' || (unicode.IsSpace(r) && !strings.ContainsRune(" \t\r\n", r))
+	}) {
+		return true
+	}
+	for _, flag := range strings.Fields(raw) {
 		for _, name := range []string{
 			"coverprofile", "cpuprofile", "memprofile", "blockprofile",
 			"mutexprofile", "trace", "outputdir", "o", "json",

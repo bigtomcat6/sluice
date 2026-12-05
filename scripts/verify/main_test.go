@@ -650,18 +650,19 @@ func TestShardTimeoutPreservesGoFlags(t *testing.T) {
 // keeps the pre-sharding semantics of -p=1 and aggregate -coverprofile: one go
 // test driver over ./internal/... instead of two concurrent drivers.
 func TestFastStepsRestoreOriginalCommand(t *testing.T) {
-	t.Run("default keeps two concurrent steps", func(t *testing.T) {
-		t.Setenv(internalAppShardsEnv, "")
-		t.Setenv("GOFLAGS", "")
-		steps, ok := stepsFor("fast", false)
-		if !ok {
-			t.Fatal("fast entry is unknown")
-		}
-		got := fastSteps(steps)
-		if len(got) != len(steps) {
-			t.Fatalf("fastSteps(default) changed %d steps into %d", len(steps), len(got))
-		}
-	})
+	for _, goflags := range []string{"", "-timeout=30m", "-shuffle=on"} {
+		t.Run("keep sharding with GOFLAGS="+goflags, func(t *testing.T) {
+			t.Setenv(internalAppShardsEnv, "")
+			t.Setenv("GOFLAGS", goflags)
+			steps, ok := stepsFor("fast", false)
+			if !ok {
+				t.Fatal("fast entry is unknown")
+			}
+			if got := fastSteps(steps); !reflect.DeepEqual(got, steps) {
+				t.Fatalf("fastSteps with GOFLAGS=%q changed the sharded steps: %+v", goflags, got)
+			}
+		})
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -694,6 +695,47 @@ func TestFastStepsRestoreOriginalCommand(t *testing.T) {
 			}
 			if len(got) != 2 || got[1].name != "bun-tui" {
 				t.Fatalf("fastSteps = %+v, want the Bun step after the single Go step", got)
+			}
+		})
+	}
+}
+
+func TestFastStepsFallBackForComplexGoFlags(t *testing.T) {
+	// Check the flag that reaches a real go test binary, without relying on
+	// sleeps or on the verifier's own GOFLAGS parser.
+	fixture := filepath.Join(t.TempDir(), "timeout_test.go")
+	if err := os.WriteFile(fixture, []byte(`package fixture
+
+import (
+	"flag"
+	"testing"
+)
+
+func TestTimeout(t *testing.T) {
+	if got := flag.Lookup("test.timeout").Value.String(); got != "30m0s" {
+		t.Fatalf("test.timeout = %s, want 30m0s", got)
+	}
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", "off")
+	t.Setenv(internalAppShardsEnv, "")
+	steps, _ := stepsFor("fast", false)
+	for _, tc := range []struct{ name, goflags string }{
+		{"single-quoted override", `-timeout=1ns '-timeout=30m'`},
+		{"double-quoted override", `-timeout=1ns "-timeout=30m"`},
+		{"nonbreaking space in value", "-timeout=30m -ldflags=-X=main.sample=keep\u00a0-timeout=1ns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOFLAGS", tc.goflags)
+			if out, err := exec.Command("go", "test", fixture, "-count=1").CombinedOutput(); err != nil {
+				t.Fatalf("go test fixture with GOFLAGS=%q: %v\n%s", tc.goflags, err, out)
+			}
+			got := fastSteps(steps)
+			want := []string{"go", "test", "./internal/...", "-count=1"}
+			if len(got) != 2 || !reflect.DeepEqual(got[0].args, want) || got[1].name != "bun-tui" {
+				t.Fatalf("fastSteps with GOFLAGS=%q = %+v, want original command %v followed by Bun", tc.goflags, got, want)
 			}
 		})
 	}
