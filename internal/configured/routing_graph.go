@@ -35,6 +35,10 @@ type ModelSpec struct {
 	// Capacity is the model-scope limit declaration. It is local metadata:
 	// Route and SameTarget deliberately do not carry it.
 	Capacity capacity.Limits
+	// ResponsesOnly requires this model's outbound wire to be Responses even
+	// when the inbound protocol is otherwise declared. The provider must
+	// declare Responses; the config validator enforces that before compile.
+	ResponsesOnly bool
 }
 type ProviderSpec struct {
 	ID, Name, API, BaseURL, ReasoningField string
@@ -149,7 +153,11 @@ type Route struct {
 	// beyond the primary. It is configuration authority only: a request freezes
 	// its effective wire once and revalidates declaration membership, never the
 	// live preferred protocol.
-	AdditionalProtocols                   []protocol.ID
+	AdditionalProtocols []protocol.ID
+	// ResponsesOnly marks a model that must use Responses ahead of a declared
+	// inbound match. Its provider must declare Responses; config validation
+	// rejects the combination otherwise.
+	ResponsesOnly                         bool
 	ThinkingStyle                         string // Thinking wire shape of the selected gateway.
 	OpenRouterQuantizations               []string
 	Credential                            credentials.Ref
@@ -344,6 +352,24 @@ func CompileGraph(in GraphInput) (*Graph, error) {
 					return nil, graphFieldError(path+".additional_protocols", "must not repeat a protocol")
 				}
 				seen[id] = true
+			}
+		}
+		for id, m := range p.Models {
+			if !m.ResponsesOnly {
+				continue
+			}
+			primary, ok := ProtocolForAPI(p.API)
+			declares := ok && primary == protocol.OpenAIResponses
+			if !declares {
+				for _, declared := range p.AdditionalProtocols {
+					if declared == protocol.OpenAIResponses {
+						declares = true
+						break
+					}
+				}
+			}
+			if !declares {
+				return nil, graphFieldError(graphFieldPath(path+".models", id)+".responses_only", "requires a declared Responses protocol")
 			}
 		}
 		if err := validateHeaders(p.Headers, path+".headers"); err != nil {
@@ -775,5 +801,5 @@ func (g *Graph) routeForModel(ep EndpointSpec, providerID, modelID string) (Rout
 	}
 	capabilities := g.effectiveSpec(providerID, m)
 	primary, _ := ProtocolForAPI(p.API)
-	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat, PreferredProtocol: primary, AdditionalProtocols: append([]protocol.ID(nil), p.AdditionalProtocols...)}, nil
+	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat, PreferredProtocol: primary, AdditionalProtocols: append([]protocol.ID(nil), p.AdditionalProtocols...), ResponsesOnly: m.ResponsesOnly}, nil
 }

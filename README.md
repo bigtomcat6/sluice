@@ -287,7 +287,10 @@ and an absent list never appears on disk, in GET or in a snapshot. A request
 freezes one wire for each candidate before credentials or capacity: a declared
 inbound protocol wins and relays natively, an official OpenAI Chat table model
 whose Chat wire rejects tools switches to Responses only when that protocol is
-declared, and every other target converts to the provider's preferred protocol.
+declared, and every other target converts to the provider's preferred protocol. A
+provider model may set optional `responses_only: true` to force Responses
+ahead of a matching inbound protocol; omission on PUT keeps it, false clears it,
+and a provider that does not declare Responses rejects it.
 Changing which protocol the provider prefers does not revoke an admitted send
 whose frozen wire is still declared. Concurrency, rate limits, cooldowns, quota
 spending, accounting and provider identity stay shared; there is no second

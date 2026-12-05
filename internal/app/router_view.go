@@ -133,7 +133,7 @@ func compileRouterDocumentWithStore(cfg config.Loaded, path string, templates []
 			if !ok {
 				return nil, &credentials.RouterValidationError{Path: fmt.Sprintf("providers[%d].models", i), Reason: "unknown instance model"}
 			}
-			resolved := configured.ModelSpec{WireModel: wire, Thinking: definition.Thinking, Limit: configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}, Capacity: capacityLimits(m.Limits)}
+			resolved := configured.ModelSpec{WireModel: wire, Thinking: definition.Thinking, Limit: configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}, Capacity: capacityLimits(m.Limits), ResponsesOnly: m.EffectiveResponsesOnly()}
 			imageSetting := credentials.ImageSetting(definition.Capabilities, m.Spec)
 			resolved.ImageSetting = imageSetting
 			// This is a read-only resolved view; it never materializes a raw spec.

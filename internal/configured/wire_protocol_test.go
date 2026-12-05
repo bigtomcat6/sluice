@@ -72,6 +72,58 @@ func TestEffectiveProtocolOfficialChatToolsOnlyWhenDeclared(t *testing.T) {
 	}
 }
 
+func TestEffectiveProtocolResponsesOnlyOverridesInbound(t *testing.T) {
+	route := multiProtocolRoute(protocol.OpenAIChat, protocol.OpenAIResponses)
+	route.ResponsesOnly = true
+	for _, tc := range []struct {
+		name    string
+		inbound protocol.ID
+		tools   bool
+	}{
+		{"chat inbound", protocol.OpenAIChat, false},
+		{"chat inbound with tools", protocol.OpenAIChat, true},
+		{"responses inbound", protocol.OpenAIResponses, false},
+		{"messages inbound", protocol.AnthropicMessages, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := route.EffectiveProtocol(tc.inbound, tc.tools); got != protocol.OpenAIResponses {
+				t.Fatalf("effective = %s, want responses", got)
+			}
+		})
+	}
+	// A model can require Responses when Responses is the primary protocol.
+	primaryResponses := multiProtocolRoute(protocol.OpenAIResponses)
+	primaryResponses.ResponsesOnly = true
+	if got := primaryResponses.EffectiveProtocol(protocol.OpenAIChat, false); got != protocol.OpenAIResponses {
+		t.Fatalf("primary responses = %s", got)
+	}
+}
+
+func TestCompileGraphResponsesOnlyRequiresDeclaredResponses(t *testing.T) {
+	base := func() GraphInput {
+		return GraphInput{
+			DataAddr: "127.0.0.1:8787", ControlAddr: "127.0.0.1:8788",
+			Providers: []ProviderSpec{{ID: "p", Name: "P", API: "openai-compatible", BaseURL: "https://example.invalid/v1",
+				Credential: credentials.Ref{Kind: credentials.KindEnv, Env: "SYNTHETIC_KEY"},
+				Models:     map[string]ModelSpec{"m": {Limit: Limit{1000, 100}, ResponsesOnly: true}}}},
+			Endpoints: []EndpointSpec{{ID: "build", Models: []string{"m"}, Model: "m"}},
+		}
+	}
+	ok := base()
+	ok.Providers[0].AdditionalProtocols = []protocol.ID{protocol.OpenAIResponses}
+	if _, err := CompileGraph(ok); err != nil {
+		t.Fatalf("declared Responses rejected: %v", err)
+	}
+	primary := base()
+	primary.Providers[0].API = "openai-responses"
+	if _, err := CompileGraph(primary); err != nil {
+		t.Fatalf("primary Responses rejected: %v", err)
+	}
+	if _, err := CompileGraph(base()); err == nil {
+		t.Fatal("responses_only compiled without a declared Responses protocol")
+	}
+}
+
 func TestWithWireProtocolPreservesDeclaration(t *testing.T) {
 	route := multiProtocolRoute(protocol.OpenAIChat, protocol.OpenAIResponses)
 	wired, ok := route.WithWireProtocol(protocol.OpenAIResponses)

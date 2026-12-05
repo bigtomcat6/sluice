@@ -77,6 +77,14 @@ func cloneRouterPrice(value *RouterPrice) *RouterPrice {
 	return &cloned
 }
 
+func cloneRouterBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
 func BuildRouterCandidate(current RouterDocument, models []RouterModel, providers []RouterProvider, links []RouterLink, schedules *[]routepolicy.Schedule, groups *[]routepolicy.Group, maxConcurrent *int, exclusive ...*bool) (RouterDocument, error) {
 	return BuildRouterCandidateExt(current, models, providers, links, schedules, groups, maxConcurrent, RouterCandidateExtras{}, exclusive...)
 }
@@ -273,6 +281,14 @@ func BuildRouterCandidateExt(current RouterDocument, models []RouterModel, provi
 						}
 						if p.Models[j].Spec == nil {
 							p.Models[j].Spec = oldModel.Spec
+						}
+						// responses_only preserves presence: omission keeps
+						// the saved requirement, and explicit false clears
+						// it so a failed requirement never persists.
+						if p.Models[j].ResponsesOnly == nil {
+							p.Models[j].ResponsesOnly = cloneRouterBool(oldModel.ResponsesOnly)
+						} else if !*p.Models[j].ResponsesOnly {
+							p.Models[j].ResponsesOnly = nil
 						}
 						// The same presence rule applies to the imported
 						// catalog snapshot: an omitted object keeps the saved

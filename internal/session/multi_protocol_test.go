@@ -53,6 +53,30 @@ func TestMultiProtocolAdmissionFreezesInboundWire(t *testing.T) {
 	h.r.End(sel, h.now, nil, false)
 }
 
+func TestMultiProtocolAdmissionHonorsResponsesOnlyModel(t *testing.T) {
+	doc := multiWireDoc(protocol.OpenAIChat, protocol.OpenAIResponses)
+	required := true
+	doc.Providers[0].Models[0].ResponsesOnly = &required
+	h := newConfigHarness(t, doc)
+	request := protocolNativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIChat}, `{"model":"m1","messages":[{"role":"user","content":"hello"}]}`)
+	sel := beginProtocol(t, h, strings.Repeat("c", 64), request)
+	if sel.Route.ProviderID != "a" || sel.Route.API != "openai-responses" {
+		t.Fatalf("admission route = %s/%q, want a/openai-responses", sel.Route.ProviderID, sel.Route.API)
+	}
+	if wire, ok := sel.failover.frozenWire(wireKey("b", "m1")); !ok || wire != protocol.OpenAIChat {
+		t.Fatalf("sibling wire = %q recorded=%v, want chat", wire, ok)
+	}
+	lease, _, err := h.r.BeginAttempt(context.Background(), sel, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Route.API != "openai-responses" {
+		t.Fatalf("lease wire = %q, want responses", lease.Route.API)
+	}
+	lease.End()
+	h.r.End(sel, h.now, nil, false)
+}
+
 func TestMultiProtocolAdmissionPrefersInboundChat(t *testing.T) {
 	h := newConfigHarness(t, multiWireDoc(protocol.OpenAIResponses, protocol.OpenAIChat))
 	request := protocolNativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIChat}, `{"model":"m1","messages":[{"role":"user","content":"hello"}]}`)

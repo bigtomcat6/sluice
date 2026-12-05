@@ -48,10 +48,12 @@ func (r Route) DeclaresProtocol(id protocol.ID) bool {
 // inbound request. The choice is deterministic and depends only on the frozen
 // declaration, the inbound protocol and whether the request needs tools:
 //
-//  1. A declared inbound protocol wins, preserving same-protocol relay.
-//  2. An official OpenAI Chat target whose table model cannot carry tools
+//  1. A model that requires Responses always uses a declared Responses wire,
+//     ahead of an otherwise matching inbound protocol.
+//  2. A declared inbound protocol wins, preserving same-protocol relay.
+//  3. An official OpenAI Chat target whose table model cannot carry tools
 //     switches to Responses only when the provider declares Responses.
-//  3. Otherwise the provider's preferred (primary) protocol is used.
+//  4. Otherwise the provider's preferred (primary) protocol is used.
 //
 // The caller freezes the answer before credential, capacity or attempt work and
 // retains it for every wait, retry and failover phase of that target.
@@ -68,6 +70,9 @@ func (r Route) EffectiveProtocol(inbound protocol.ID, needsTools bool) protocol.
 	primaryDescriptor, primaryOK := protocol.Lookup(primary)
 	if !sourceOK || !primaryOK || sourceDescriptor.Family != protocol.FamilyConversation || primaryDescriptor.Family != protocol.FamilyConversation {
 		return primary
+	}
+	if r.ResponsesOnly && r.DeclaresProtocol(protocol.OpenAIResponses) {
+		return protocol.OpenAIResponses
 	}
 	if r.DeclaresProtocol(source) && !(source == protocol.OpenAIChat && needsTools && r.officialChatToolsRequireResponses()) {
 		return source

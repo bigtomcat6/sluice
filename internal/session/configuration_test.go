@@ -63,7 +63,7 @@ func c2Compile(path string, doc credentials.RouterDocument, revision string) (*c
 				if def.ID == m.Model {
 					effective, _ := doc.EffectiveInstanceSpec(p.ID, m.Model)
 					limit := configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}
-					spec.Models[m.Model] = configured.ModelSpec{WireModel: m.Upstream, Limit: limit, ImageSetting: credentials.ImageSetting(def.Capabilities, m.Spec), Spec: &configured.InstanceSpec{Limit: limit, Tools: effective.Tools, Images: effective.Images, Reasoning: effective.Reasoning}}
+					spec.Models[m.Model] = configured.ModelSpec{WireModel: m.Upstream, Limit: limit, ImageSetting: credentials.ImageSetting(def.Capabilities, m.Spec), Spec: &configured.InstanceSpec{Limit: limit, Tools: effective.Tools, Images: effective.Images, Reasoning: effective.Reasoning}, ResponsesOnly: m.EffectiveResponsesOnly()}
 				}
 			}
 		}

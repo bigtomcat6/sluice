@@ -142,10 +142,20 @@ type RouterProviderModel struct {
 	Upstream string              `json:"upstream,omitempty"`
 	Limits   *RouterLimits       `json:"limits,omitempty"`
 	Spec     *RouterInstanceSpec `json:"spec,omitempty"`
+	// ResponsesOnly forces this provider model onto the Responses wire even
+	// when the inbound protocol is declared on the same account. Nil is the
+	// default; an explicit false clears it. The provider must declare
+	// openai-responses as its primary or an additional protocol.
+	ResponsesOnly *bool `json:"responses_only,omitempty"`
 	// DeclaredCapabilities is the imported catalog snapshot for this instance.
 	// Omitted on PUT keeps the saved snapshot; a provided object replaces it.
 	DeclaredCapabilities *CapabilityValues `json:"declared_capabilities,omitempty"`
 }
+
+func (m RouterProviderModel) EffectiveResponsesOnly() bool {
+	return m.ResponsesOnly != nil && *m.ResponsesOnly
+}
+
 type RouterLink struct {
 	Failover *RouterFailover `json:"failover,omitempty"`
 	ID       string          `json:"id"`
@@ -380,6 +390,32 @@ func validateAdditionalProtocols(path string, p *RouterProvider) error {
 	return nil
 }
 
+// providerDeclaresProtocol reports whether this provider may send the wire,
+// either as its primary or through the additive declaration.
+func providerDeclaresProtocol(p RouterProvider, id protocol.ID) bool {
+	return p.Protocol == id || slices.Contains(p.AdditionalProtocols, id)
+}
+
+// validateResponsesOnly applies the model-scope constraint after additional
+// protocols are validated: a required Responses wire must be declared by the
+// same provider. Explicit false is normalized away so it never persists.
+func validateResponsesOnly(version int, modelPath string, p RouterProvider, m *RouterProviderModel) error {
+	if m.ResponsesOnly == nil {
+		return nil
+	}
+	if version < RouterVersionCurrent {
+		return routerError(modelPath+".responses_only", "requires router version 6")
+	}
+	if !*m.ResponsesOnly {
+		m.ResponsesOnly = nil
+		return nil
+	}
+	if !providerDeclaresProtocol(p, protocol.OpenAIResponses) {
+		return routerError(modelPath+".responses_only", "requires a declared Responses protocol")
+	}
+	return nil
+}
+
 // ParseRouter applies save-time validation: every referenced provider and
 // route model must still be valid. A protected document can only be read with
 // ReadRouterSnapshot/ReadRouter, which resolve the state-directory key.
@@ -581,6 +617,9 @@ func parseRouter(raw []byte, load bool, readMaster func() ([]byte, error)) (Rout
 				return RouterDocument{}, routerError(modelPath, "unknown or duplicate model")
 			}
 			seen[m.Model] = true
+			if err := validateResponsesOnly(doc.Version, modelPath, p, &p.Models[j]); err != nil {
+				return RouterDocument{}, err
+			}
 			if m.Spec != nil {
 				if doc.Version < RouterVersionInstances {
 					return RouterDocument{}, routerError(modelPath+".spec", "requires router version 7")

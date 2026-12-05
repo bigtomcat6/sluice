@@ -79,7 +79,10 @@ attempt memory, never control output or durable metadata.
   freezes one wire per candidate before credentials or capacity: a declared
   inbound protocol wins, an official OpenAI Chat table model that cannot carry
   tools switches to Responses only when Responses is declared, and otherwise
-  the preferred `protocol` is used. Concurrency, rates, cooldowns, quota,
+  the preferred `protocol` is used. A provider model may set optional
+  `responses_only: true` to select Responses ahead of a matching inbound
+  protocol; omission on PUT preserves it, false clears it, and a provider that
+  does not declare Responses rejects it. Concurrency, rates, cooldowns, quota,
   accounting and account identity stay shared. The request log records the
   inbound `protocol` and each send's `upstream_protocols`. A provider without
   the field keeps its exact previous document, GET and snapshot shape; an older

@@ -58,7 +58,7 @@ func configurationForControl(router *session.Router, runtime *session.Runtime, p
 				}
 				models := make([]control.ConfigProviderModel, len(p.Models))
 				for i, m := range p.Models {
-					models[i] = control.ConfigProviderModel{Model: m.Model, Upstream: m.Upstream, Limits: m.Limits, Spec: m.Spec, DeclaredCapabilities: m.DeclaredCapabilities}
+					models[i] = control.ConfigProviderModel{Model: m.Model, Upstream: m.Upstream, Limits: m.Limits, Spec: m.Spec, ResponsesOnly: m.EffectiveResponsesOnly(), DeclaredCapabilities: m.DeclaredCapabilities}
 					if levels := credentials.RouterTargetThinkingLevels(p, m); !slices.Equal(levels, modelLevels[m.Model]) {
 						models[i].ThinkingLevels = levels
 					}

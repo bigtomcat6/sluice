@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"sluice/internal/control"
 	"sluice/internal/credentials"
 	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
@@ -156,6 +157,105 @@ func TestMultiProtocolChatAndResponsesRelay(t *testing.T) {
 	}
 }
 
+func TestMultiProtocolResponsesOnlyRoutesAheadOfInbound(t *testing.T) {
+	f := multiProtocolCore(t)
+	required := true
+	f.Configure(t, func(doc *credentials.RouterDocument) {
+		for i := range doc.Providers {
+			// Distinct loopback path prefixes make the actual target visible in
+			// the fake's recorded URL.
+			doc.Providers[i].BaseURL = protocolBaseURL(protocol.OpenAIChat, f.Upstream.URL+"/"+doc.Providers[i].ID)
+			doc.Providers[i].Models[0].ResponsesOnly = nil
+			if doc.Providers[i].ID == "target" {
+				doc.Providers[i].Models[0].ResponsesOnly = &required
+			}
+		}
+		// The first candidate requires Responses even for a Chat client; the
+		// sibling backup still carries the declared inbound Chat wire after a
+		// fallback-eligible rejection.
+		doc.Links[0].Route = []routepolicy.Card{{Provider: "target"}, {Provider: "backup"}}
+		doc.Links[0].Attempts = 2
+	})
+	f.Upstream.SetReply(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"synthetic target unavailable"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(protocolUpstreamResponse(protocol.OpenAIChat, false, false))
+	})
+
+	status, header, raw := f.SendClient(t, protocol.OpenAIChat, false, "responses-only", protocolTextRequest(protocol.OpenAIChat, false))
+	requireClientSuccess(t, status, raw)
+	requireJSONMedia(t, header)
+	chat := protocolResponseView(t, protocol.OpenAIChat, raw)
+	requireText(t, chat.Text, protocolTextFinal)
+
+	sends := f.Upstream.Sends()
+	if len(sends) != 2 {
+		t.Fatalf("sends=%d want=2: %+v", len(sends), sends)
+	}
+	if !strings.HasSuffix(sends[0].URL, "/target/v1/responses") {
+		t.Fatalf("responses_only target URL=%q", sends[0].URL)
+	}
+	if !strings.HasSuffix(sends[1].URL, "/backup/v1/chat/completions") {
+		t.Fatalf("sibling chat URL=%q", sends[1].URL)
+	}
+
+	status, raw = f.Control(t, "GET", "/api/v3/config", nil)
+	if status != http.StatusOK || strings.Count(string(raw), `"responses_only":true`) != 1 {
+		t.Fatalf("config responses_only projection: status=%d %s", status, raw)
+	}
+	status, raw = f.Control(t, "GET", "/api/v3/snapshot", nil)
+	if status != http.StatusOK || strings.Count(string(raw), `"responses_only":true`) != 1 {
+		t.Fatalf("snapshot responses_only projection: status=%d %s", status, raw)
+	}
+}
+
+func TestMultiProtocolResponsesOnlyRejectedWithoutDeclaredResponses(t *testing.T) {
+	f := newProtocolCore(t, protocol.OpenAIChat, protocol.OpenAIChat)
+	status, raw := f.Control(t, "GET", "/api/v3/config", nil)
+	if status != http.StatusOK {
+		t.Fatalf("config GET status=%d body=%s", status, raw)
+	}
+	var published control.ConfigDocument
+	if err := json.Unmarshal(raw, &published); err != nil {
+		t.Fatalf("config document: %v", err)
+	}
+	f.mu.Lock()
+	blob, err := json.Marshal(f.doc)
+	f.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var next credentials.RouterDocument
+	if err := json.Unmarshal(blob, &next); err != nil {
+		t.Fatal(err)
+	}
+	required := true
+	next.Providers[0].Models[0].ResponsesOnly = &required
+	update, err := json.Marshal(control.ConfigUpdate{
+		RouterVersion: credentials.RouterVersionCurrent,
+		BaseRevision:  published.Revision,
+		Models:        next.Models,
+		Providers:     next.Providers,
+		Links:         next.Links,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, raw = f.Control(t, "PUT", "/api/v3/config", update)
+	if status != http.StatusBadRequest || !strings.Contains(string(raw), "responses_only") {
+		t.Fatalf("invalid responses_only status=%d body=%s", status, raw)
+	}
+	status, raw = f.Control(t, "GET", "/api/v3/config", nil)
+	if status != http.StatusOK || strings.Contains(string(raw), "responses_only") {
+		t.Fatalf("rejected responses_only persisted: status=%d %s", status, raw)
+	}
+}
+
 // waitForRequestLog polls the Core stderr for one request line that carries
 // every supplied fragment.
 func waitForRequestLog(t *testing.T, f *protocolCoreFixture, fragments ...string) {
@@ -274,14 +374,14 @@ func TestMultiProtocolSingleProtocolCompatibilitySnapshot(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("config GET status=%d body=%s", status, raw)
 	}
-	if strings.Contains(string(raw), "additional_protocols") {
-		t.Fatalf("single-protocol config invented the field: %s", raw)
+	if strings.Contains(string(raw), "additional_protocols") || strings.Contains(string(raw), "responses_only") {
+		t.Fatalf("single-protocol config invented a multi-protocol field: %s", raw)
 	}
 	status, raw = f.Control(t, "GET", "/api/v3/snapshot", nil)
 	if status != http.StatusOK {
 		t.Fatalf("snapshot status=%d body=%s", status, raw)
 	}
-	if strings.Contains(string(raw), "additional_protocols") {
-		t.Fatalf("single-protocol snapshot invented the field: %s", raw)
+	if strings.Contains(string(raw), "additional_protocols") || strings.Contains(string(raw), "responses_only") {
+		t.Fatalf("single-protocol snapshot invented a multi-protocol field: %s", raw)
 	}
 }

@@ -205,6 +205,9 @@ type ConfigProviderModel struct {
 	Limits         *credentials.RouterLimits       `json:"limits,omitempty"`
 	Spec           *credentials.RouterInstanceSpec `json:"spec,omitempty"`
 	ThinkingLevels []string                        `json:"thinking_levels,omitempty"`
+	// ResponsesOnly is the saved model-scope requirement. It is omitted when
+	// false so a single-protocol document keeps its previous shape.
+	ResponsesOnly bool `json:"responses_only,omitempty"`
 	// DeclaredCapabilities is the imported catalog snapshot for this instance.
 	// Omitted on PUT keeps the saved snapshot; a provided object replaces it.
 	DeclaredCapabilities *credentials.CapabilityValues `json:"declared_capabilities,omitempty"`
