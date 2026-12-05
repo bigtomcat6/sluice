@@ -16,7 +16,13 @@ pub struct SseEvent {
 pub enum SseItem {
     Event(SseEvent),
     Truncated,
+    /// The stream began with a UTF-8 byte-order mark. Decoders that forward
+    /// wire bytes cannot represent it as a field, so it is rejected at its
+    /// exact position instead of being silently stripped or mis-framed.
+    LeadingBom,
 }
+
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// Incremental SSE parser handling split chunks, CR/LF/CRLF, comments,
 /// multi-line `data` fields, and a bounded line/event size.
@@ -27,6 +33,8 @@ pub struct SseDecoder {
     data_truncated: bool,
     skip_line: bool,
     finished: bool,
+    bom_checked: bool,
+    bom_rejected: bool,
     truncated_events: u64,
 }
 
@@ -39,6 +47,8 @@ impl SseDecoder {
             data_truncated: false,
             skip_line: false,
             finished: false,
+            bom_checked: false,
+            bom_rejected: false,
             truncated_events: 0,
         }
     }
@@ -57,7 +67,27 @@ impl SseDecoder {
     /// Bounds are enforced on the logical line/event, so the same wire bytes
     /// produce the same items regardless of how they were split into chunks.
     pub fn feed_ordered(&mut self, chunk: &[u8]) -> Vec<SseItem> {
+        if self.bom_rejected {
+            return Vec::new();
+        }
         self.pending.extend_from_slice(chunk);
+        // A leading BOM is resolved before any line is framed. Wait for a
+        // partial prefix so a chunk split inside the mark is not mistaken for
+        // ordinary bytes.
+        if !self.bom_checked {
+            if self.pending.len() >= BYTE_ORDER_MARK.len() {
+                self.bom_checked = true;
+                if self.pending.starts_with(BYTE_ORDER_MARK) {
+                    self.pending.clear();
+                    self.bom_rejected = true;
+                    return vec![SseItem::LeadingBom];
+                }
+            } else if !self.pending.is_empty() && !BYTE_ORDER_MARK.starts_with(&self.pending) {
+                self.bom_checked = true;
+            } else {
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
         loop {
             let Some(pos) = self.pending.iter().position(|b| *b == b'\n' || *b == b'\r') else {
@@ -229,7 +259,7 @@ fn events_only(items: Vec<SseItem>) -> Vec<SseEvent> {
         .into_iter()
         .filter_map(|item| match item {
             SseItem::Event(event) => Some(event),
-            SseItem::Truncated => None,
+            SseItem::Truncated | SseItem::LeadingBom => None,
         })
         .collect()
 }
@@ -325,6 +355,22 @@ mod tests {
             assert!(events.is_empty(), "chunk size {chunk_size}");
             assert_eq!(decoder.truncated_events(), 1, "chunk size {chunk_size}");
         }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_rejected_before_any_frame_regardless_of_split() {
+        let wire = b"\xEF\xBB\xBF: prelude\n\ndata: {\"ok\":1}\n\n".to_vec();
+        for split in [wire.len(), 1, 2, 3, 4] {
+            let items = ordered(&[&wire[..split], &wire[split..]]);
+            assert_eq!(
+                items,
+                vec![SseItem::LeadingBom],
+                "split at {split} must reject the BOM before dispatch"
+            );
+        }
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.feed(b"data: {\"ok\":1}\n\n").len() == 1);
+        assert_eq!(decoder.truncated_events(), 0);
     }
 
     #[test]

@@ -9,8 +9,10 @@
 //! JSON document.
 //!
 //! Sluice's request conversion is strict: a value that the target protocol
-//! cannot spell exactly is an error, not a silent drop. This module has no
-//! loss list, so the same unrepresentable cases return [`AdapterError`].
+//! cannot spell exactly is an error, not a silent drop. The shared OpenAI hint
+//! fields are the exception: a target without the member drops the hint rather
+//! than reinterpreting it, matching the gateway's recorded loss. This module
+//! has no loss list, so the same unrepresentable cases return [`AdapterError`].
 
 use serde_json::{json, Map, Number, Value};
 
@@ -135,7 +137,24 @@ pub struct RequestIr {
     pub presence_penalty: Option<Number>,
     pub frequency_penalty: Option<Number>,
     pub reasoning: Option<RequestReasoning>,
+    /// A Responses reasoning summary. It has no exact Chat or Messages
+    /// spelling, so a cross target drops it as a hint.
+    pub reasoning_summary: Option<String>,
     pub response_format: Option<RequestFormat>,
+    /// Chat/Responses verbosity hint.
+    pub verbosity: Option<String>,
+    /// Shared OpenAI hint fields. They are carried where the target spells
+    /// them and dropped, never reinterpreted, where it has no member.
+    pub prompt_cache_key: Option<String>,
+    pub safety_identifier: Option<String>,
+    pub user: Option<String>,
+    pub metadata: Option<Value>,
+    /// Codex Responses client metadata; only a Responses target can spell it.
+    pub client_metadata: Option<Value>,
+    pub service_tier: Option<String>,
+    pub store: Option<bool>,
+    /// The only Responses `include` member this codec accepts.
+    pub include_encrypted: bool,
 }
 
 impl RequestIr {
@@ -171,6 +190,14 @@ const CHAT_REQUEST_FIELDS: &[&str] = &[
     "stop",
     "response_format",
     "reasoning_effort",
+    "verbosity",
+    "textVerbosity",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "service_tier",
+    "store",
 ];
 
 const RESPONSES_REQUEST_FIELDS: &[&str] = &[
@@ -194,6 +221,15 @@ const RESPONSES_REQUEST_FIELDS: &[&str] = &[
     "top_p",
     "reasoning",
     "text",
+    "reasoning_effort",
+    "verbosity",
+    "textVerbosity",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "client_metadata",
+    "service_tier",
 ];
 
 const MESSAGES_REQUEST_FIELDS: &[&str] = &[
@@ -285,6 +321,73 @@ pub fn encode_request_value(
     finalize_body(value, to, ir.stream, model, overrides)
 }
 
+/// Build one same-protocol Responses body without decoding it into the shared
+/// representation. The stateless profile is validated and the wire model plus
+/// an omitted `store:false` default are applied; every other member keeps its
+/// exact raw bytes, so sealed reasoning, item IDs, `include` and the shared
+/// OpenAI hints are forwarded unchanged.
+pub fn passthrough_responses(
+    snapshot: &RequestSnapshot<'_>,
+    upstream_model: &str,
+    overrides: &BodyOverrides,
+) -> Result<Vec<u8>, AdapterError> {
+    for key in ["previous_response_id", "conversation", "prompt"] {
+        if snapshot.raw_value(key).is_some() {
+            return Err(AdapterError::new(
+                "stateful Responses requests cannot be passed through",
+            ));
+        }
+    }
+    if snapshot.raw_value("item_reference").is_some() {
+        return Err(AdapterError::new(
+            "stateful Responses requests cannot be passed through",
+        ));
+    }
+    if let Some(raw) = snapshot.raw_value("store") {
+        if raw_is_null(raw) {
+            return Err(AdapterError::new("store must be a boolean"));
+        }
+        as_bool(&json_from_raw(raw, "store")?, "store")?;
+    }
+    if let Some(raw) = snapshot.raw_value("background") {
+        if raw_is_null(raw) || as_bool(&json_from_raw(raw, "background")?, "background")? {
+            return Err(AdapterError::new(
+                "background Responses requests cannot be passed through",
+            ));
+        }
+    }
+    if let Some(raw) = snapshot.raw_value("include") {
+        if raw_is_null(raw) {
+            return Err(AdapterError::new(
+                "include only supports reasoning.encrypted_content",
+            ));
+        }
+        let include = json_from_raw(raw, "include")?;
+        for entry in as_array(&include, "include")? {
+            if as_str(entry, "include entry")? != "reasoning.encrypted_content" {
+                return Err(AdapterError::new(
+                    "include only supports reasoning.encrypted_content",
+                ));
+            }
+        }
+    }
+    if let Some(raw) = snapshot.raw_value("input") {
+        if let Ok(Value::Array(items)) = json_from_raw(raw, "input") {
+            for raw_item in &items {
+                if raw_item.get("type").and_then(Value::as_str) == Some("item_reference") {
+                    return Err(AdapterError::new(
+                        "stateful Responses requests cannot be passed through",
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut effective = overrides.clone();
+    effective.insert_default("store", "false".to_owned());
+    Ok(snapshot.rewrite_with(upstream_model, &effective))
+}
+
 // ---------------------------------------------------------------------------
 // Decoding
 
@@ -350,6 +453,25 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
         let effort = normalize_effort(as_str(&raw, "reasoning_effort")?)?;
         ir.reasoning = Some(RequestReasoning::Effort(effort));
     }
+    // opencode merges model variants into the body verbatim, so the same
+    // verbosity hint can arrive under either spelling.
+    ir.verbosity = optional_text(snapshot, "verbosity")?;
+    if let Some(value) = optional_text(snapshot, "textVerbosity")? {
+        if ir
+            .verbosity
+            .as_deref()
+            .is_some_and(|current| current != value)
+        {
+            return Err(AdapterError::new("verbosity and textVerbosity conflict"));
+        }
+        ir.verbosity = Some(value);
+    }
+    ir.prompt_cache_key = optional_text(snapshot, "prompt_cache_key")?;
+    ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
+    ir.user = optional_text(snapshot, "user")?;
+    ir.metadata = optional_object(snapshot, "metadata")?;
+    ir.service_tier = optional_text(snapshot, "service_tier")?;
+    ir.store = present_bool(snapshot, "store")?;
     Ok(())
 }
 
@@ -681,6 +803,7 @@ fn decode_responses(
                 "stateful Responses requests cannot be converted",
             ));
         }
+        ir.store = Some(store);
     }
     if let Some(raw) = snapshot.raw_value("background") {
         let background = if raw_is_null(raw) {
@@ -695,12 +818,18 @@ fn decode_responses(
         }
     }
     if let Some(raw) = snapshot.raw_value("include") {
-        let include = json_from_raw(raw, "include")?;
         if raw_is_null(raw) {
             return Err(AdapterError::new("include requests cannot be converted"));
         }
-        if !as_array(&include, "include")?.is_empty() {
-            return Err(AdapterError::new("include requests cannot be converted"));
+        let include = json_from_raw(raw, "include")?;
+        for entry in as_array(&include, "include")? {
+            let value = as_str(entry, "include entry")?;
+            if value != "reasoning.encrypted_content" {
+                return Err(AdapterError::new(
+                    "include only supports reasoning.encrypted_content",
+                ));
+            }
+            ir.include_encrypted = true;
         }
     }
     if let Some(raw) = snapshot.raw_value("stream_options") {
@@ -757,11 +886,57 @@ fn decode_responses(
     ir.temperature = optional_number(snapshot, "temperature")?;
     ir.top_p = optional_number(snapshot, "top_p")?;
     if let Some(raw) = json_field(snapshot, "reasoning")? {
-        ir.reasoning = decode_responses_reasoning(&raw)?;
+        let (reasoning, summary) = decode_responses_reasoning(&raw)?;
+        ir.reasoning = reasoning;
+        ir.reasoning_summary = summary;
     }
     if let Some(raw) = json_field(snapshot, "text")? {
-        ir.response_format = decode_responses_text(&raw)?;
+        let (format, verbosity) = decode_responses_text(&raw)?;
+        ir.response_format = format;
+        ir.verbosity = verbosity;
     }
+    // opencode's Responses builder can leave the equivalent Chat spellings
+    // beside the native members. They describe the same two hints; a
+    // disagreement is invalid rather than choosing one.
+    if let Some(effort) = optional_text(snapshot, "reasoning_effort")? {
+        let effort = normalize_effort(&effort)?;
+        if let Some(RequestReasoning::Effort(current)) = &ir.reasoning {
+            if current != &effort {
+                return Err(AdapterError::new(
+                    "reasoning.effort and reasoning_effort conflict",
+                ));
+            }
+        }
+        ir.reasoning = Some(RequestReasoning::Effort(effort));
+    }
+    if let Some(value) = optional_text(snapshot, "verbosity")? {
+        if ir
+            .verbosity
+            .as_deref()
+            .is_some_and(|current| current != value)
+        {
+            return Err(AdapterError::new("text.verbosity and verbosity conflict"));
+        }
+        ir.verbosity = Some(value);
+    }
+    if let Some(value) = optional_text(snapshot, "textVerbosity")? {
+        if ir
+            .verbosity
+            .as_deref()
+            .is_some_and(|current| current != value)
+        {
+            return Err(AdapterError::new(
+                "text.verbosity and textVerbosity conflict",
+            ));
+        }
+        ir.verbosity = Some(value);
+    }
+    ir.prompt_cache_key = optional_text(snapshot, "prompt_cache_key")?;
+    ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
+    ir.user = optional_text(snapshot, "user")?;
+    ir.metadata = optional_object(snapshot, "metadata")?;
+    ir.client_metadata = optional_object(snapshot, "client_metadata")?;
+    ir.service_tier = optional_text(snapshot, "service_tier")?;
     Ok(())
 }
 
@@ -934,20 +1109,32 @@ fn decode_responses_call_output(
     Ok(())
 }
 
-fn decode_responses_reasoning(raw: &Value) -> Result<Option<RequestReasoning>, AdapterError> {
+fn decode_responses_reasoning(
+    raw: &Value,
+) -> Result<(Option<RequestReasoning>, Option<String>), AdapterError> {
     let reasoning = as_object(raw, "reasoning")?;
-    ensure_only(reasoning, &["effort"], "reasoning")?;
-    let Some(raw_effort) = member(reasoning, "effort") else {
-        return Ok(None);
+    ensure_only(reasoning, &["effort", "summary"], "reasoning")?;
+    let effort = match member(reasoning, "effort") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(raw_effort) => {
+            let effort = as_str(raw_effort, "reasoning effort")?;
+            if effort.is_empty() {
+                None
+            } else {
+                Some(RequestReasoning::Effort(normalize_effort(effort)?))
+            }
+        }
     };
-    if raw_effort.is_null() {
-        return Ok(None);
-    }
-    let effort = as_str(raw_effort, "reasoning effort")?;
-    if effort.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(RequestReasoning::Effort(normalize_effort(effort)?)))
+    let summary = match member(reasoning, "summary") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(raw_summary) => {
+            let summary = as_str(raw_summary, "reasoning summary")?;
+            (!summary.is_empty()).then(|| summary.to_owned())
+        }
+    };
+    Ok((effort, summary))
 }
 
 fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Result<RequestPart, AdapterError> {
@@ -1024,18 +1211,28 @@ fn decode_responses_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError>
     Ok(out)
 }
 
-fn decode_responses_text(raw: &Value) -> Result<Option<RequestFormat>, AdapterError> {
+fn decode_responses_text(
+    raw: &Value,
+) -> Result<(Option<RequestFormat>, Option<String>), AdapterError> {
     let text = as_object(raw, "text")?;
-    ensure_only(text, &["format"], "text")?;
+    ensure_only(text, &["format", "verbosity"], "text")?;
+    let verbosity = match member(text, "verbosity") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(raw_verbosity) => {
+            let verbosity = as_str(raw_verbosity, "text verbosity")?;
+            (!verbosity.is_empty()).then(|| verbosity.to_owned())
+        }
+    };
     let Some(raw_format) = member(text, "format") else {
-        return Ok(None);
+        return Ok((None, verbosity));
     };
     let format = as_object(raw_format, "text format")?;
     let kind = required_str(format, "type", "text format type")?;
-    match kind.as_str() {
+    let format = match kind.as_str() {
         "text" | "json_object" => {
             ensure_only(format, &["type"], "text format")?;
-            Ok(Some(RequestFormat {
+            Some(RequestFormat {
                 kind: if kind == "text" {
                     RequestFormatKind::Text
                 } else {
@@ -1045,11 +1242,12 @@ fn decode_responses_text(raw: &Value) -> Result<Option<RequestFormat>, AdapterEr
                 description: String::new(),
                 schema: None,
                 strict: None,
-            }))
+            })
         }
-        "json_schema" => Ok(Some(decode_schema_format(raw_format)?)),
-        _ => Err(AdapterError::new("text format type is not recognized")),
-    }
+        "json_schema" => Some(decode_schema_format(raw_format)?),
+        _ => return Err(AdapterError::new("text format type is not recognized")),
+    };
+    Ok((format, verbosity))
 }
 
 fn decode_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
@@ -1469,6 +1667,29 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
         }
         None => {}
     }
+    if let Some(verbosity) = &ir.verbosity {
+        out.insert("verbosity".into(), Value::String(verbosity.clone()));
+    }
+    if let Some(key) = &ir.prompt_cache_key {
+        out.insert("prompt_cache_key".into(), Value::String(key.clone()));
+    }
+    if let Some(value) = &ir.safety_identifier {
+        out.insert("safety_identifier".into(), Value::String(value.clone()));
+    }
+    if let Some(value) = &ir.user {
+        out.insert("user".into(), Value::String(value.clone()));
+    }
+    if let Some(value) = &ir.metadata {
+        out.insert("metadata".into(), value.clone());
+    }
+    if let Some(value) = &ir.service_tier {
+        out.insert("service_tier".into(), Value::String(value.clone()));
+    }
+    if let Some(value) = ir.store {
+        out.insert("store".into(), Value::Bool(value));
+    }
+    // `include`, a reasoning summary and Responses client metadata have no
+    // Chat member; they stay hints for a Responses target and are dropped here.
     out.insert("stream".into(), Value::Bool(ir.stream));
     if ir.stream {
         out.insert("stream_options".into(), json!({"include_usage": true}));
@@ -1665,41 +1886,76 @@ fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> 
     {
         return Err(AdapterError::new("sampling cannot be represented"));
     }
-    match &ir.reasoning {
-        Some(RequestReasoning::Disabled) => {
-            out.insert("reasoning".into(), json!({"effort": "none"}));
-        }
-        Some(RequestReasoning::Effort(effort)) if effort == "none" => {
-            out.insert("reasoning".into(), json!({"effort": "none"}));
-        }
-        Some(RequestReasoning::Budget(_)) => {
-            return Err(AdapterError::new(
-                "reasoning budget has no exact Responses spelling",
-            ))
-        }
-        Some(RequestReasoning::Effort(effort)) => {
-            if !matches!(
-                effort.as_str(),
-                "minimal" | "low" | "medium" | "high" | "xhigh"
-            ) {
-                return Err(AdapterError::new(
-                    "reasoning effort has no exact Responses spelling",
-                ));
+    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
+        let mut reasoning = Map::new();
+        match &ir.reasoning {
+            Some(RequestReasoning::Disabled) => {
+                reasoning.insert("effort".into(), Value::String("none".into()));
             }
-            out.insert("reasoning".into(), json!({"effort": effort}));
+            Some(RequestReasoning::Effort(effort)) if effort == "none" => {
+                reasoning.insert("effort".into(), Value::String("none".into()));
+            }
+            Some(RequestReasoning::Budget(_)) => {
+                return Err(AdapterError::new(
+                    "reasoning budget has no exact Responses spelling",
+                ))
+            }
+            Some(RequestReasoning::Effort(effort)) => {
+                if !matches!(
+                    effort.as_str(),
+                    "minimal" | "low" | "medium" | "high" | "xhigh"
+                ) {
+                    return Err(AdapterError::new(
+                        "reasoning effort has no exact Responses spelling",
+                    ));
+                }
+                reasoning.insert("effort".into(), Value::String(effort.clone()));
+            }
+            Some(RequestReasoning::Adaptive) => {
+                return Err(AdapterError::new(
+                    "Responses cannot express thinking without a level",
+                ))
+            }
+            None => {}
         }
-        Some(RequestReasoning::Adaptive) => {
-            return Err(AdapterError::new(
-                "Responses cannot express thinking without a level",
-            ))
+        if let Some(summary) = &ir.reasoning_summary {
+            reasoning.insert("summary".into(), Value::String(summary.clone()));
         }
-        None => {}
+        out.insert("reasoning".into(), Value::Object(reasoning));
     }
+    let mut text = Map::new();
     if let Some(format) = &ir.response_format {
-        out.insert("text".into(), json!({"format": responses_format(format)}));
+        text.insert("format".into(), responses_format(format));
+    }
+    if let Some(verbosity) = &ir.verbosity {
+        text.insert("verbosity".into(), Value::String(verbosity.clone()));
+    }
+    if !text.is_empty() {
+        out.insert("text".into(), Value::Object(text));
+    }
+    if let Some(key) = &ir.prompt_cache_key {
+        out.insert("prompt_cache_key".into(), Value::String(key.clone()));
+    }
+    if let Some(value) = &ir.safety_identifier {
+        out.insert("safety_identifier".into(), Value::String(value.clone()));
+    }
+    if let Some(value) = &ir.user {
+        out.insert("user".into(), Value::String(value.clone()));
+    }
+    if let Some(value) = &ir.metadata {
+        out.insert("metadata".into(), value.clone());
+    }
+    if let Some(value) = &ir.client_metadata {
+        out.insert("client_metadata".into(), value.clone());
+    }
+    if let Some(value) = &ir.service_tier {
+        out.insert("service_tier".into(), Value::String(value.clone()));
+    }
+    if ir.include_encrypted {
+        out.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     out.insert("stream".into(), Value::Bool(ir.stream));
-    out.insert("store".into(), Value::Bool(false));
+    out.insert("store".into(), Value::Bool(ir.store.unwrap_or(false)));
     Ok(Value::Object(out))
 }
 
@@ -2361,6 +2617,26 @@ fn raw_is_null(raw: &serde_json::value::RawValue) -> bool {
     raw.get().trim() == "null"
 }
 
+fn optional_text(
+    snapshot: &RequestSnapshot<'_>,
+    name: &str,
+) -> Result<Option<String>, AdapterError> {
+    json_field(snapshot, name)?
+        .map(|value| as_str(&value, name).map(str::to_owned))
+        .transpose()
+}
+
+fn optional_object(
+    snapshot: &RequestSnapshot<'_>,
+    name: &str,
+) -> Result<Option<Value>, AdapterError> {
+    match json_field(snapshot, name)? {
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(AdapterError::new(format!("{name} must be an object"))),
+        None => Ok(None),
+    }
+}
+
 fn optional_i64(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<i64>, AdapterError> {
     json_field(snapshot, name)?
         .map(|value| as_i64(&value, name))
@@ -2526,6 +2802,14 @@ const DEFAULT_FIELDS: &[&str] = &[
     "thinking",
     "output_config",
     "text",
+    "verbosity",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "client_metadata",
+    "service_tier",
+    "include",
 ];
 
 fn finalize_body(
@@ -2578,7 +2862,12 @@ fn finalize_body(
                 }
             }
             Protocol::OpenAiResponses => {
-                map.insert("store".into(), Value::Bool(false));
+                // `store` is a real Responses control: an explicit client or
+                // override value is preserved, and the encoder already wrote
+                // the stateless false default when it was omitted.
+                if !map.contains_key("store") {
+                    map.insert("store".into(), Value::Bool(false));
+                }
             }
             Protocol::AnthropicMessages => {
                 let max_tokens = map
@@ -2675,6 +2964,10 @@ mod tests {
             include_str!("../../../testdata/conformance/request/request-cross-openai-responses-to-openai-chat-text-stream.json"),
             include_str!("../../../testdata/conformance/request/request-cross-openai-responses-to-openai-chat-tools.json"),
             include_str!("../../../testdata/conformance/request/request-cross-openai-responses-to-openai-chat-tool-history.json"),
+            include_str!("../../../testdata/conformance/request/request-cross-openai-chat-to-openai-responses-hints.json"),
+            include_str!("../../../testdata/conformance/request/request-cross-openai-responses-to-anthropic-messages-hints.json"),
+            include_str!("../../../testdata/conformance/request/request-cross-openai-responses-to-openai-chat-hints.json"),
+            include_str!("../../../testdata/conformance/request/request-same-openai-chat-hints.json"),
         ];
         for raw in corpus {
             let (fixture, ir, target, _) = decode_fixture(raw);
@@ -2969,7 +3262,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_apply_but_structural_flags_win() {
+    fn overrides_apply_but_stream_and_model_shape_win() {
         let chat = json!({
             "model": "build",
             "messages": [{"role": "user", "content": "Q"}]
@@ -3002,7 +3295,21 @@ mod tests {
         let encoded = encode_request(Protocol::OpenAiResponses, &ir, "wire-large", &overrides)
             .expect("encode");
         let value: Value = serde_json::from_slice(&encoded).expect("JSON");
-        assert_eq!(value["store"], json!(false));
+        assert_eq!(
+            value["store"],
+            json!(true),
+            "an explicit Responses store is a real control, not a structural default"
+        );
+
+        let encoded = encode_request(
+            Protocol::OpenAiResponses,
+            &ir,
+            "wire-large",
+            &BodyOverrides::default(),
+        )
+        .expect("encode");
+        let value: Value = serde_json::from_slice(&encoded).expect("JSON");
+        assert_eq!(value["store"], json!(false), "an omitted store stays false");
     }
 
     #[test]
@@ -3150,7 +3457,7 @@ mod tests {
         let responses = json!({
             "model": "build",
             "input": "Q",
-            "metadata": {"trace": "x"}
+            "logprobs": true
         });
         assert!(decode_value(responses, Protocol::OpenAiResponses, false).is_err());
 
@@ -3198,6 +3505,8 @@ mod tests {
             json!({"model": "build", "input": "Q", "store": false}),
             json!({"model": "build", "input": "Q", "background": false}),
             json!({"model": "build", "input": "Q", "include": []}),
+            json!({"model": "build", "input": "Q",
+                "include": ["reasoning.encrypted_content"]}),
             json!({"model": "build", "input": "Q", "stream_options": {}}),
         ] {
             assert!(
@@ -3209,7 +3518,7 @@ mod tests {
         for body in [
             json!({"model": "build", "input": "Q", "store": true}),
             json!({"model": "build", "input": "Q", "background": true}),
-            json!({"model": "build", "input": "Q", "include": ["reasoning.encrypted_content"]}),
+            json!({"model": "build", "input": "Q", "include": ["reasoning.summary"]}),
             json!({"model": "build", "input": "Q", "stream_options": {"include_usage": true}}),
         ] {
             assert!(
@@ -3257,7 +3566,8 @@ mod tests {
         for body in [
             json!({"model": "build", "store": true, "input": "Q"}),
             json!({"model": "build", "store": null, "input": "Q"}),
-            json!({"model": "build", "include": ["reasoning.encrypted_content"], "input": "Q"}),
+            json!({"model": "build", "include": ["reasoning.summary"], "input": "Q"}),
+            json!({"model": "build", "include": null, "input": "Q"}),
             json!({"model": "build", "previous_response_id": "r1", "input": "Q"}),
         ] {
             let bytes = serde_json::to_vec(&body).expect("JSON");
@@ -3268,6 +3578,15 @@ mod tests {
                 "{body}"
             );
         }
+
+        let body = json!({
+            "model": "build",
+            "include": ["reasoning.encrypted_content"],
+            "input": "Q"
+        });
+        let ir = decode_value(body, Protocol::OpenAiResponses, false)
+            .expect("the only supported include entry converts");
+        assert!(ir.include_encrypted);
     }
 
     #[test]
@@ -3292,5 +3611,48 @@ mod tests {
             .expect("override supplies the required limit");
         let value: Value = serde_json::from_slice(&encoded).expect("JSON");
         assert_eq!(value["max_tokens"], json!(64));
+    }
+
+    #[test]
+    fn stateless_responses_passthrough_keeps_replay_fields_and_defaults_store() {
+        let raw = include_str!(
+            "../../../testdata/conformance/request/request-same-openai-responses-encrypted-replay.json"
+        );
+        let fixture: Value = serde_json::from_str(raw).expect("fixture JSON");
+        let snapshot = parse_snapshot(&fixture["client_body"], Protocol::OpenAiResponses, true);
+        let encoded = passthrough_responses(&snapshot, "wire-large", &BodyOverrides::default())
+            .expect("a stateless Responses body passes through");
+        let actual: Value = serde_json::from_slice(&encoded).expect("encoded JSON");
+        assert_eq!(actual, fixture["expect"]["body"]);
+
+        let body = json!({"model": "build", "input": "Q"});
+        let snapshot = parse_snapshot(&body, Protocol::OpenAiResponses, false);
+        let encoded = passthrough_responses(&snapshot, "wire-large", &BodyOverrides::default())
+            .expect("an omitted store is a stateless default");
+        let actual: Value = serde_json::from_slice(&encoded).expect("encoded JSON");
+        assert_eq!(actual["store"], json!(false));
+    }
+
+    #[test]
+    fn stateless_responses_passthrough_rejects_stateful_and_unsupported_members() {
+        for body in [
+            json!({"model": "build", "input": "Q", "previous_response_id": "r1"}),
+            json!({"model": "build", "input": "Q", "conversation": "c1"}),
+            json!({"model": "build", "input": "Q", "prompt": "p1"}),
+            json!({"model": "build", "input": "Q", "background": true}),
+            json!({"model": "build", "input": "Q", "store": null}),
+            json!({"model": "build", "input": "Q", "include": ["reasoning.summary"]}),
+            json!({"model": "build", "input": "Q", "include": null}),
+            json!({"model": "build", "input": "Q", "item_reference": "i1"}),
+            json!({"model": "build", "input": [
+                {"type": "item_reference", "id": "i1"}
+            ]}),
+        ] {
+            let snapshot = parse_snapshot(&body, Protocol::OpenAiResponses, false);
+            assert!(
+                passthrough_responses(&snapshot, "wire-large", &BodyOverrides::default()).is_err(),
+                "{body}"
+            );
+        }
     }
 }

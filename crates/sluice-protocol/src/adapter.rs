@@ -173,6 +173,10 @@ impl Outcome {
         matches!(self, Outcome::QuotaExhausted)
     }
 
+    /// The imported single-protocol status. Client error policy is now
+    /// caller-supplied; [`crate::error_map::ImportedErrorMapping`] preserves
+    /// this exact surface and [`crate::error_map::DefaultErrorMapping`] is the
+    /// shared conversation policy.
     pub fn client_status(&self) -> u16 {
         match self {
             Outcome::Success => 200,

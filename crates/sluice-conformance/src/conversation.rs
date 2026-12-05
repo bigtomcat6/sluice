@@ -5,12 +5,11 @@
 //! only connects a fixture to those entry points and projects the resulting
 //! client or upstream wire back into the fixture's asserted view.
 //!
-//! Every assertion is read from the imported codec: the client status of an
-//! error is `Outcome::client_status`, its code and message are the crate's own,
-//! a success status is derived from the request preflight and the translation
-//! result, and streams are decoded in order so an unterminated tail is never
-//! mistaken for a terminal. A fixture expectation is never passed into a
-//! converter.
+//! Every assertion is read from the imported codec: an error surface is the
+//! crate's default client error mapping over its own classification, a success
+//! status is derived from the request preflight and the translation result,
+//! and streams are decoded in order so an unterminated tail is never mistaken
+//! for a terminal. A fixture expectation is never passed into a converter.
 //!
 //! Cases whose inbound or upstream protocol is outside the imported crate, or
 //! whose expectation describes a client envelope the crate does not define,
@@ -23,9 +22,12 @@ use sluice_protocol::adapter::{
     classify, classify_body, classify_event, Adapter, AdapterRequest, AuthKind, Capabilities,
     DeclarativeAdapter, Outcome, UpstreamResponse,
 };
-use sluice_protocol::cross_request::{decode_request, encode_request};
+use sluice_protocol::cross_request::{decode_request, encode_request, passthrough_responses};
 use sluice_protocol::cross_response::translate_response;
 use sluice_protocol::cross_stream::{stream_error_frame, ParsedFrame, StreamTranslator};
+use sluice_protocol::error_map::{
+    ClientError, DefaultErrorMapping, ErrorContext, ErrorMapping, FailureOrigin,
+};
 use sluice_protocol::snapshot::{BodyOverrides, RequestSnapshot};
 use sluice_protocol::sse::{SseDecoder, SseEvent, SseItem};
 use sluice_protocol::Protocol;
@@ -94,11 +96,19 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
         ));
     }
 
-    // Same-protocol Messages keeps the client's own content shape; the
-    // runtime rewrites only the model. The cross codec deliberately canonical
-    // izes content into blocks, which is not the native wire.
+    // Same-protocol requests keep the client's own wire shape; the runtime
+    // rewrites only the model (and a stateless Responses default). The cross
+    // codec deliberately canonicalizes content, which is not the native wire.
     let encoded = if inbound == target && target == Protocol::AnthropicMessages {
         snapshot.rewrite(&case.upstream_model)
+    } else if inbound == target && target == Protocol::OpenAiResponses {
+        match passthrough_responses(&snapshot, &case.upstream_model, &BodyOverrides::default()) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                failures.push(format!("stateless Responses passthrough failed: {error}"));
+                return failures;
+            }
+        }
     } else {
         let ir = match decode_request(inbound, &snapshot, case.stream) {
             Ok(ir) => ir,
@@ -253,6 +263,11 @@ fn preflight_client_request(
 ) -> Result<(), String> {
     let (snapshot, _, _) = RequestSnapshot::parse(&case.client_body.bytes, client)
         .map_err(|error| format!("client body did not parse: {error}"))?;
+    if client == upstream && upstream == Protocol::OpenAiResponses {
+        passthrough_responses(&snapshot, &case.upstream_model, &BodyOverrides::default())
+            .map_err(|error| format!("client request is not representable: {error}"))?;
+        return Ok(());
+    }
     let ir = decode_request(client, &snapshot, case.stream)
         .map_err(|error| format!("client request is not representable: {error}"))?;
     encode_request(
@@ -348,6 +363,13 @@ fn replay_stream_response(
         match item {
             SseItem::Truncated => {
                 failures.push("upstream stream was truncated; cannot verify terminal".to_owned());
+                return;
+            }
+            SseItem::LeadingBom => {
+                failures.push(
+                    "upstream stream began with a byte-order mark; no frame is forwarded"
+                        .to_owned(),
+                );
                 return;
             }
             SseItem::Event(event) => match push_event(&mut translator, event) {
@@ -456,7 +478,19 @@ fn replay_error(case: &ErrorCase) -> Vec<String> {
         return failures;
     }
 
-    compare_surface(&case.expect, &outcome_surface(&outcome), &mut failures);
+    let surface = mapping_surface(
+        &outcome,
+        ErrorContext {
+            client,
+            upstream_status: status,
+            origin: if (200..300).contains(&status) {
+                FailureOrigin::SuccessBody
+            } else {
+                FailureOrigin::HttpResponse
+            },
+        },
+    );
+    compare_surface(&case.expect, &surface, &mut failures);
     failures
 }
 
@@ -483,6 +517,12 @@ fn replay_stream_error(case: &ErrorCase, upstream: Protocol, client: Protocol) -
             // A truncated tail is not a terminal event: stop before it so the
             // precommit/truncated branch below is chosen from real output.
             SseItem::Truncated => break,
+            // A leading byte-order mark is rejected before any frame can be
+            // forwarded; it is a protocol failure, not an upstream error frame.
+            SseItem::LeadingBom => {
+                failure = Some(Outcome::UpstreamProtocol);
+                break;
+            }
             SseItem::Event(event) => event,
         };
         if let Some(outcome) = detect_stream_failure(upstream, &event) {
@@ -548,10 +588,18 @@ fn replay_stream_error(case: &ErrorCase, upstream: Protocol, client: Protocol) -
         }
     } else {
         // Nothing reached the client, so the outcome is the crate's
-        // classification of the failing frame. A read, truncation or
-        // adaptation failure has no imported outcome and therefore no status.
+        // classification of the failing frame mapped by the shared policy. A
+        // read, truncation or adaptation failure has no imported outcome and
+        // therefore no status.
         let surface = match &failure {
-            Some(outcome) => outcome_surface(outcome),
+            Some(outcome) => mapping_surface(
+                outcome,
+                ErrorContext {
+                    client,
+                    upstream_status: case.upstream_status.unwrap_or(200),
+                    origin: FailureOrigin::StreamFrame,
+                },
+            ),
             None => Surface::unclassified(),
         };
         compare_surface(&case.expect, &surface, &mut failures);
@@ -603,24 +651,26 @@ fn push_event(
     Ok((frames, terminal))
 }
 
-/// The client-visible error the imported crate actually defines for a
-/// classified upstream outcome. Every field comes from the crate's own
-/// `Outcome` accessors; nothing here re-states the Go gateway envelope.
+/// The client-visible error the crate's shared mapping defines for a
+/// classified upstream outcome. Every value comes from the mapping; nothing
+/// here re-states the gateway envelope.
 struct Surface {
     status: Option<u16>,
-    code: Option<&'static str>,
-    message: Option<&'static str>,
+    code: Option<String>,
+    error_type: Option<String>,
+    message: Option<String>,
     retry_after: Option<String>,
 }
 
 impl Surface {
-    fn from_outcome(outcome: &Outcome) -> Self {
+    fn from_client_error(error: &ClientError) -> Self {
         Self {
-            status: Some(outcome.client_status()),
-            code: Some(outcome.code()),
-            message: Some(outcome.message()),
-            retry_after: outcome
-                .retry_after_ms()
+            status: Some(error.status),
+            code: Some(error.code.clone()),
+            error_type: error.error_type.clone(),
+            message: Some(error.message.clone()),
+            retry_after: error
+                .retry_after_ms
                 .map(|milliseconds| (milliseconds / 1_000).to_string()),
         }
     }
@@ -631,14 +681,15 @@ impl Surface {
         Self {
             status: None,
             code: None,
+            error_type: None,
             message: None,
             retry_after: None,
         }
     }
 }
 
-fn outcome_surface(outcome: &Outcome) -> Surface {
-    Surface::from_outcome(outcome)
+fn mapping_surface(outcome: &Outcome, context: ErrorContext) -> Surface {
+    Surface::from_client_error(&DefaultErrorMapping.map(outcome, &context))
 }
 
 struct StreamErrorSurface {
@@ -735,19 +786,27 @@ fn compare_surface(expect: &ErrorExpect, surface: &Surface, failures: &mut Vec<S
             expect.status
         )),
     }
-    // The imported crate exposes exactly one stable code per cause. A fixture's
-    // `error_code` (Chat/Responses) and `error_type` (Messages/Responses) both
-    // assert that code, because the crate defines no separate client kind.
-    for (label, wanted) in [
-        ("code", expect.error_code.as_deref()),
-        ("type", expect.error_type.as_deref()),
+    // The shared mapping names the stable code and, where the protocol uses
+    // one, a separate native error type. A fixture asserts exactly the member
+    // its client protocol exposes.
+    for (label, wanted, actual) in [
+        (
+            "code",
+            expect.error_code.as_deref(),
+            surface.code.as_deref(),
+        ),
+        (
+            "type",
+            expect.error_type.as_deref(),
+            surface.error_type.as_deref(),
+        ),
     ] {
         let Some(wanted) = wanted else { continue };
-        match surface.code {
+        match actual {
             Some(actual) if actual == wanted => {}
             Some(actual) => failures.push(format!("error {label} {actual:?} != {wanted:?}")),
             None => failures.push(format!(
-                "error {label} is not defined by the imported conversation crate for this failure; the fixture expects {wanted:?}"
+                "error {label} is not defined by the shared conversation mapping for this failure; the fixture expects {wanted:?}"
             )),
         }
     }
@@ -757,11 +816,11 @@ fn compare_surface(expect: &ErrorExpect, surface: &Surface, failures: &mut Vec<S
         ));
     }
     if expect.message_nonempty {
-        match surface.message {
+        match surface.message.as_deref() {
             Some(message) if !message.trim().is_empty() => {}
             Some(_) => failures.push("client error message is empty".to_owned()),
             None => failures.push(
-                "client error message is not defined by the imported conversation crate for this failure"
+                "client error message is not defined by the shared conversation mapping for this failure"
                     .to_owned(),
             ),
         }
@@ -780,8 +839,8 @@ fn compare_surface(expect: &ErrorExpect, surface: &Surface, failures: &mut Vec<S
             .status
             .map(|status| status.to_string())
             .unwrap_or_default(),
-        surface.code.unwrap_or_default(),
-        surface.message.unwrap_or_default()
+        surface.code.as_deref().unwrap_or_default(),
+        surface.message.as_deref().unwrap_or_default()
     );
     for forbidden in &expect.forbidden_substrings {
         if text.contains(forbidden) {
