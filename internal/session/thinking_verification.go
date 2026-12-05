@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"sluice/internal/configured"
 	"sluice/internal/gateway"
@@ -24,11 +25,17 @@ type thinkingEvidence struct {
 }
 
 type thinkingGeneration struct {
-	identity thinkingIdentity
-	zeros    int
+	identity     thinkingIdentity
+	zeros        int
+	blockedUntil time.Time
 }
 
 const thinkingZeroLimit = 3
+
+// thinkingBlockTTL limits a learned unobserved-thinking block. The evidence is
+// an inference about one target, not a permanent configuration fact; a false
+// inference must recover without restarting Core.
+const thinkingBlockTTL = 10 * time.Minute
 
 // ThinkingAttempt carries the pre-send generation even if a publication
 // retires that generation while the upstream is still responding.
@@ -36,6 +43,9 @@ type ThinkingAttempt struct {
 	policy     thinkingPolicy
 	identity   thinkingIdentity
 	generation *thinkingGeneration
+	// official marks an official-address table model, whose normal
+	// zero-reasoning answer is a legal adaptive choice rather than evidence.
+	official bool
 }
 
 func thinkingConfiguration(route configured.Route) thinkingPolicy {
@@ -102,6 +112,12 @@ func (r *Router) ThinkingRefusal(route configured.Route, requirement upstream.Th
 	if r == nil || r.runtime == nil || requirement != upstream.ThinkingSendRequired {
 		return nil
 	}
+	// A table model on the official address may legally choose not to think.
+	// Never let a learned proxy streak block it, even if an older generation
+	// still exists in memory.
+	if upstream.IsOfficialTableTarget(route) {
+		return nil
+	}
 	e := &r.runtime.thinking
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -110,10 +126,35 @@ func (r *Router) ThinkingRefusal(route configured.Route, requirement upstream.Th
 	}
 	if len(e.policies) != 0 {
 		if g := e.policies[thinkingConfiguration(route)]; g != nil && g.zeros >= thinkingZeroLimit {
-			return upstream.UnobservedThinkingTarget(route)
+			now := r.thinkingNow()
+			if g.expired(now) {
+				g.zeros, g.blockedUntil = 0, time.Time{}
+				return nil
+			}
+			if g.blockedUntil.IsZero() {
+				g.blockedUntil = now.Add(thinkingBlockTTL)
+			}
+			refusal := upstream.UnobservedThinkingTarget(route)
+			refusal.BlockedUntil = g.blockedUntil
+			return refusal
 		}
 	}
 	return nil
+}
+
+// thinkingNow keeps the memory-only evidence testable without a Router
+// constructed through NewRouter.
+func (r *Router) thinkingNow() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// expired reports whether a learned block has reached its end. A blocked
+// generation always carries an expiry; a zero expiry is stamped by the caller.
+func (g *thinkingGeneration) expired(now time.Time) bool {
+	return g != nil && g.zeros >= thinkingZeroLimit && !g.blockedUntil.IsZero() && !now.Before(g.blockedUntil)
 }
 
 func (r *Router) ThinkingConfirmed(ctx context.Context, route configured.Route, requirement upstream.ThinkingSendRequirement) bool {
@@ -144,10 +185,16 @@ func (r *Router) CaptureThinkingAttempt(route configured.Route, requirement upst
 		return attempt
 	}
 	attempt.policy = thinkingConfiguration(route)
+	attempt.official = upstream.IsOfficialTableTarget(route)
 	e := &r.runtime.thinking
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, confirmed := e.confirmed[attempt.identity]; confirmed {
+		return attempt
+	}
+	if attempt.official {
+		// Official table models adapt their thinking per request. Do not open a
+		// zero streak for an answer that was allowed not to think.
 		return attempt
 	}
 	g := e.policies[attempt.policy]
@@ -175,12 +222,21 @@ func (r *Router) VerifyThinking(attempt ThinkingAttempt, observation gateway.Thi
 	if _, confirmed := e.confirmed[attempt.identity]; confirmed {
 		return false
 	}
+	if attempt.official && normal {
+		// Normal zero reasoning from a table model on the official address is
+		// adaptive behavior, not a swallowed-thinking signal.
+		return false
+	}
 	if !normal {
 		return observation == gateway.ThinkingZero
 	}
 	g := attempt.generation
 	if g == nil || e.policies[attempt.policy] != g {
 		return false
+	}
+	now := r.thinkingNow()
+	if g.expired(now) {
+		g.zeros, g.blockedUntil = 0, time.Time{}
 	}
 	if observation != gateway.ThinkingZero {
 		// A held unknown completion must not undo an already learned refusal.
@@ -191,6 +247,9 @@ func (r *Router) VerifyThinking(attempt ThinkingAttempt, observation gateway.Thi
 	}
 	if g.zeros < thinkingZeroLimit {
 		g.zeros++
+		if g.zeros >= thinkingZeroLimit {
+			g.blockedUntil = now.Add(thinkingBlockTTL)
+		}
 	}
 	return g.zeros >= thinkingZeroLimit
 }

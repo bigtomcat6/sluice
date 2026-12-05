@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-gemini-decisions-to-openrouter-decisions-feedback",
+  "description": "A mock HTTP 200 carrying documented prompt_feedback with no answers is a request-level safety block, not a synthetic result.",
+  "upstream": "gemini-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "upstream_status": 200,
+  "upstream_body": "{\"answers\":{},\"prompt_feedback\":{\"block_reason\":\"image_safety\"}}",
+  "expect": {
+    "status": 400,
+    "error_code": "content_blocked"
+  }
+}

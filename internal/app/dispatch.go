@@ -639,6 +639,9 @@ func beginErrorMessage(err error, code string) string {
 		} else if thinking.Field != "" {
 			message += " (field " + thinking.Field + ")"
 		}
+		if hint := thinking.RecoveryHint(); hint != "" {
+			message += "; " + hint
+		}
 		return message
 	}
 	var ge *gateway.Error

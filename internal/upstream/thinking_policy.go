@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
 	"sluice/internal/catalog/thinking"
 	"sluice/internal/configured"
@@ -84,13 +85,33 @@ type ThinkingUnsupportedError struct {
 	Field  string
 	Target ThinkingTarget
 	Kind   RefusalKind
+	// BlockedUntil is set when a learned unobserved-thinking refusal expires.
+	// It is zero for every structural refusal that has no timed block.
+	BlockedUntil time.Time
 }
 
 func (e *ThinkingUnsupportedError) Error() string {
+	message := CodeThinkingUnsupported + ": " + e.Target.String()
 	if e.Kind == RefusalTargetField {
-		return CodeThinkingUnsupported + ": " + e.Target.String() + " rejects " + e.Field
+		message += " rejects " + e.Field
+	} else {
+		message += " cannot express " + e.Field
 	}
-	return CodeThinkingUnsupported + ": " + e.Target.String() + " cannot express " + e.Field
+	if hint := e.RecoveryHint(); hint != "" {
+		message += "; " + hint
+	}
+	return message
+}
+
+// RecoveryHint explains a timed learned block without echoing request content.
+// Restarting Core clears the memory-only evidence immediately; otherwise the
+// block ends without an operator action.
+func (e *ThinkingUnsupportedError) RecoveryHint() string {
+	if e == nil || e.BlockedUntil.IsZero() {
+		return ""
+	}
+	return "thinking is blocked until " + e.BlockedUntil.UTC().Format(time.RFC3339) +
+		"; retry then, or restart Sluice Core to clear it now"
 }
 
 func thinkingRefusal(target ThinkingTarget, field string) error {

@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-system-one-to-openai-decisions-input-json",
+  "description": "A sole opaque state object becomes typed OpenAI user input_json without stringification.",
+  "inbound": "system-one",
+  "target": "openai-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": {
+      "ticket": {
+        "body": "The item was damaged."
+      },
+      "labels": [
+        "priority",
+        "returns"
+      ]
+    },
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Does the customer report a damaged item?"
+      }
+    }
+  },
+  "expect": {
+    "path": "/v1/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gpt-6-luna",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_json",
+              "data": {
+                "ticket": {
+                  "body": "The item was damaged."
+                },
+                "labels": [
+                  "priority",
+                  "returns"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "damaged",
+          "instructions": "Does the customer report a damaged item?"
+        }
+      ]
+    }
+  }
+}

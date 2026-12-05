@@ -1,0 +1,29 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-invalid-media-mime",
+  "description": "An image block declaring PDF is not an image; the adapter must not infer a replacement MIME.",
+  "upstream": "openai-decisions",
+  "client": "gemini-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": {
+      "type": "image",
+      "mime_type": "application/pdf",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+    },
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_body",
+    "upstream_sends": 0
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-system-one-to-openrouter-decisions-binary-criteria",
+  "description": "Preserve true/false contextual guidance and structured instructions for a compatible TypeSafe-backed OpenRouter target.",
+  "inbound": "system-one",
+  "target": "openrouter-decisions",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": {
+      "label": "B"
+    },
+    "questions": {
+      "marked": {
+        "type": "noul",
+        "instructions": {
+          "task": "Check the sample marking."
+        },
+        "criteria": {
+          "true": "B is visible",
+          "false": "B is not visible"
+        }
+      }
+    }
+  },
+  "expect": {
+    "path": "/api/alpha/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "typesafe/jev-1.14",
+      "state": {
+        "label": "B"
+      },
+      "questions": {
+        "marked": {
+          "type": "noul",
+          "instructions": {
+            "task": "Check the sample marking."
+          },
+          "criteria": {
+            "true": "B is visible",
+            "false": "B is not visible"
+          }
+        }
+      }
+    }
+  }
+}

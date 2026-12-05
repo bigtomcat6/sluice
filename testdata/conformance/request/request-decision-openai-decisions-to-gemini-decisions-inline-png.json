@@ -1,0 +1,61 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-openai-decisions-to-gemini-decisions-inline-png",
+  "description": "Convert a single inline image data URL to Gemini base64 and exact MIME; no URL fetch.",
+  "inbound": "openai-decisions",
+  "target": "gemini-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    ],
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "photo",
+        "instructions": "Is a red rectangle visible?"
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1beta/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gemini-decision-1",
+      "input": {
+        "type": "image",
+        "mime_type": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+      },
+      "questions": {
+        "photo": {
+          "type": "noul",
+          "instructions": "Is a red rectangle visible?"
+        }
+      }
+    }
+  }
+}

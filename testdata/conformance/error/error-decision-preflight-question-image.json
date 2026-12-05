@@ -1,0 +1,35 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-question-image",
+  "description": "Gemini cannot retain a question-local OpenAI image and must not move it into shared evidence.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": [
+          {
+            "type": "input_text",
+            "text": "Is the shared evidence consistent with this image?"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-binary-criteria-gemini",
+  "description": "Gemini noul descriptions are strings; reject structured OpenRouter true guidance instead of stringifying it.",
+  "upstream": "gemini-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?",
+        "criteria": {
+          "true": {
+            "description": "Labels torn"
+          },
+          "false": "Labels intact"
+        }
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

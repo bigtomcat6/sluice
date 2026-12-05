@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-same-system-one-422",
+  "description": "TypeSafe validation error example keeps the native 422 and upstream_rejected category; vendor detail is not copied.",
+  "upstream": "system-one",
+  "client": "system-one",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "upstream_status": 422,
+  "upstream_body": "{\"detail\":[{\"loc\":[\"body\",\"state\"],\"msg\":\"Field required\",\"type\":\"missing\"}]}",
+  "expect": {
+    "status": 422,
+    "error_code": "upstream_rejected",
+    "forbidden_substrings": [
+      "Field required"
+    ]
+  }
+}

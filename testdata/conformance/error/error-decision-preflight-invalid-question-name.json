@@ -1,0 +1,25 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-invalid-question-name",
+  "description": "Do not trim or replace an invalid cross-wire question name.",
+  "upstream": "gemini-decisions",
+  "client": "system-one",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      " damaged.bad ": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_body",
+    "upstream_sends": 0
+  }
+}

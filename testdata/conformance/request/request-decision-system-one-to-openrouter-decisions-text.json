@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-system-one-to-openrouter-decisions-text",
+  "description": "Map shared text and all three portable question types; preserve score order and names, use the selected wire model and only target authentication.",
+  "inbound": "system-one",
+  "target": "openrouter-decisions",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The sample label is marked B.\nKeep the trailing space. ",
+    "questions": {
+      "z_route": {
+        "type": "choice",
+        "instructions": "Which mark appears?",
+        "criteria": {
+          "A": "First letter",
+          "B": "Second letter"
+        }
+      },
+      "m_rating": {
+        "type": "score",
+        "instructions": "How legible is the label?",
+        "criteria": [
+          "Unreadable",
+          "Legible"
+        ]
+      },
+      "a_check": {
+        "type": "noul",
+        "instructions": "Is the label marked B?"
+      }
+    }
+  },
+  "expect": {
+    "path": "/api/alpha/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "typesafe/jev-1.14",
+      "state": "The sample label is marked B.\nKeep the trailing space. ",
+      "questions": {
+        "a_check": {
+          "type": "noul",
+          "instructions": "Is the label marked B?"
+        },
+        "m_rating": {
+          "type": "score",
+          "instructions": "How legible is the label?",
+          "criteria": [
+            "Unreadable",
+            "Legible"
+          ]
+        },
+        "z_route": {
+          "type": "choice",
+          "instructions": "Which mark appears?",
+          "criteria": {
+            "A": "First letter",
+            "B": "Second letter"
+          }
+        }
+      }
+    }
+  }
+}

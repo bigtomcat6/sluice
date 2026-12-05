@@ -1143,9 +1143,12 @@ func (r *relayRun) stream() (RelayResult, error) {
 		}
 
 		content, reasoning := containerEligibility(ev.Data, r.mapping, "delta")
-		answerOrTool := content || toolSemanticOutput(ev.Data, "delta")
+		toolOutput := toolSemanticOutput(ev.Data, "delta")
+		// A refusal is answer evidence for a normal finish, but it is not
+		// semantic output: it must not change provisional/TTFT behavior.
+		answerOrTool := content || toolOutput || chatRefusal(ev.Data, "delta")
 		r.thinking.answerOrTool = r.thinking.answerOrTool || answerOrTool
-		semantic := !done && (answerOrTool || reasoning)
+		semantic := !done && (content || toolOutput || reasoning)
 		if semantic {
 			r.recordRecovery(ev.Data)
 		}
@@ -1684,7 +1687,7 @@ func (r *relayRun) nonStream() (RelayResult, error) {
 	r.observeUsage(data)
 	r.observeFinish(data)
 	content, reasoning := containerEligibility(data, r.mapping, "message")
-	r.thinking.answerOrTool = content || toolSemanticOutput(data, "message")
+	r.thinking.answerOrTool = content || chatRefusal(data, "message") || toolSemanticOutput(data, "message")
 	r.observeThinking(reasoning)
 	if r.rejectThinkingTerminal() {
 		return r.failThinkingNotObserved()
@@ -2124,6 +2127,35 @@ func containerEligibility(data []byte, mapping upstream.ReasoningMapping, contai
 
 	}
 	return content, reasoning
+}
+
+// chatRefusal reports whether the named choice container carries a non-empty
+// refusal string. A refusal is answer text: it proves a normal finish delivered
+// an answer even when the reply has no content or reasoning. It is read
+// transiently and never retained.
+func chatRefusal(data []byte, container string) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return false
+	}
+	var choices []map[string]json.RawMessage
+	if err := json.Unmarshal(top["choices"], &choices); err != nil {
+		return false
+	}
+	for _, choice := range choices {
+		var box map[string]json.RawMessage
+		if err := json.Unmarshal(choice[container], &box); err != nil {
+			continue
+		}
+		if nonEmptyString(box["refusal"]) {
+			return true
+		}
+	}
+	return false
 }
 
 // toolSemanticOutput preserves the relay's tool-name/argument TTFT eligibility.
