@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-responses-to-anthropic-messages-document-text",
+  "description": "openai-responses request with a text/plain input_file converts to the anthropic-messages explicit text source (stream=false).",
+  "inbound": "openai-responses",
+  "target": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "read this document"
+          },
+          {
+            "type": "input_file",
+            "file_data": "data:text/plain;base64,c3ludGhldGljIHBsYWluIHRleHQgZG9jdW1lbnQ="
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "max_output_tokens": 128,
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/messages",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-api-key": "{{provider_key}}",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "read this document"
+            },
+            {
+              "type": "document",
+              "source": {
+                "type": "text",
+                "media_type": "text/plain",
+                "data": "synthetic plain text document"
+              }
+            }
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-goog-api-key"
+    ]
+  }
+}

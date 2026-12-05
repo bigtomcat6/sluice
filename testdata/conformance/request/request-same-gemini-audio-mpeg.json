@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-gemini-audio-mpeg",
+  "description": "gemini request carries one inline MPEG audio inlineData part to the gemini upstream wire (stream=false).",
+  "inbound": "gemini",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "transcribe this audio"
+          },
+          {
+            "inlineData": {
+              "mimeType": "audio/mpeg",
+              "data": "SUQzBAAAAAAAAHN5bnRoZXRpYy1tcDM="
+            }
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    }
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "transcribe this audio"
+            },
+            {
+              "inlineData": {
+                "mimeType": "audio/mpeg",
+                "data": "SUQzBAAAAAAAAHN5bnRoZXRpYy1tcDM="
+              }
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 128
+      }
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key"
+    ]
+  }
+}

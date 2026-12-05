@@ -1,0 +1,67 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-anthropic-messages-to-gemini-document-pdf",
+  "description": "anthropic-messages request with a base64 PDF converts to the gemini upstream wire (stream=false).",
+  "inbound": "anthropic-messages",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "read this document"
+          },
+          {
+            "type": "document",
+            "source": {
+              "type": "base64",
+              "media_type": "application/pdf",
+              "data": "JVBERi0xLjcKJSBzeW50aGV0aWMgY29uZm9ybWFuY2UgZml4dHVyZQoxIDAgb2JqCjw8IC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagp0cmFpbGVyCjw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg=="
+            }
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "read this document"
+            },
+            {
+              "inlineData": {
+                "mimeType": "application/pdf",
+                "data": "JVBERi0xLjcKJSBzeW50aGV0aWMgY29uZm9ybWFuY2UgZml4dHVyZQoxIDAgb2JqCjw8IC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagp0cmFpbGVyCjw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg=="
+              }
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 128
+      }
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key"
+    ]
+  }
+}

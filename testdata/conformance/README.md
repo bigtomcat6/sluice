@@ -179,6 +179,64 @@ text, completion state and usage from a response that also carries an encrypted
 reasoning item, but format 1 has no field for asserting that response reasoning
 item, its text or encrypted content, or streamed reasoning deltas.
 
+## Conversation documents, audio and video source index
+
+Format-1 request fixtures below document the conversation wire for PDF and
+plain-text documents, WAV/MP3/MPEG audio and MP4 video. Cross-wire expectations
+are independent conversions of both named protocol shapes. Every media fixture
+grants the trial opaque-media permission during replay; masking stays at its
+default off state. Payloads are synthetic and only assert the Router's upstream
+wire; they are not evidence of model document, audio or video understanding.
+
+Positive cross-protocol coverage is limited to shapes both wires can carry:
+inline PDF bytes between every pair of PDF-capable protocols, and the explicit
+`text/plain` and ordinary-URL document forms between Responses and Messages.
+The corpus does not contain audio or video cross-protocol cases, or a document
+to a protocol whose wire has no document shape, because those are refused
+locally before any send.
+Format 1 cannot assert a zero-send refusal: a request fixture requires a
+successful upstream wire and an error fixture requires a post-send upstream
+status. The same reason omits the remaining cross-protocol metadata refusals,
+such as a Chat filename to Gemini, Responses `detail` to Chat, and Anthropic
+`title`/`context` to Responses. Chat audio fixtures assert the documented
+`input_audio` content part only; the audio-output fields (`modalities` and
+`audio`) are outside this router corpus.
+
+| Fixture ID | Source |
+| --- | --- |
+| `request-cross-anthropic-messages-to-gemini-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [Gemini document input][gemini-document] |
+| `request-cross-anthropic-messages-to-openai-chat-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [OpenAI file inputs][openai-file-inputs] Chat PDF |
+| `request-cross-anthropic-messages-to-openai-responses-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [OpenAI file inputs][openai-file-inputs] `input_file` |
+| `request-cross-anthropic-messages-to-openai-responses-document-text` | [Anthropic PDF][anthropic-pdf] explicit text source; [OpenAI file inputs][openai-file-inputs] text `input_file` |
+| `request-cross-anthropic-messages-to-openai-responses-document-url` | [Anthropic PDF][anthropic-pdf] URL source; [OpenAI file inputs][openai-file-inputs] external `file_url` |
+| `request-cross-gemini-to-anthropic-messages-document-pdf` | [Gemini document input][gemini-document]; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-gemini-to-openai-chat-document-pdf` | [Gemini document input][gemini-document]; [OpenAI file inputs][openai-file-inputs] Chat PDF |
+| `request-cross-gemini-to-openai-responses-document-pdf` | [Gemini document input][gemini-document]; [OpenAI file inputs][openai-file-inputs] `input_file` |
+| `request-cross-openai-chat-to-anthropic-messages-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-openai-chat-to-gemini-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [Gemini document input][gemini-document] |
+| `request-cross-openai-chat-to-openai-responses-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF and Responses `input_file` |
+| `request-cross-openai-responses-to-anthropic-messages-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-openai-responses-to-anthropic-messages-document-text` | [OpenAI file inputs][openai-file-inputs] text file; [Anthropic PDF][anthropic-pdf] explicit text source |
+| `request-cross-openai-responses-to-anthropic-messages-document-url` | [OpenAI file inputs][openai-file-inputs] external `file_url`; [Anthropic PDF][anthropic-pdf] URL source |
+| `request-cross-openai-responses-to-openai-chat-document-pdf` | [OpenAI file inputs][openai-file-inputs] Responses `input_file` and Chat PDF |
+| `request-cross-openai-responses-to-gemini-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`; [Gemini document input][gemini-document] |
+| `request-same-anthropic-messages-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source, `title` and `context` |
+| `request-same-anthropic-messages-document-text` | [Anthropic PDF][anthropic-pdf] explicit text source; [Anthropic citations][anthropic-citations] disabled form |
+| `request-same-anthropic-messages-document-url` | [Anthropic PDF][anthropic-pdf] URL source |
+| `request-same-gemini-document-pdf` | [Gemini document input][gemini-document]; [Gemini generateContent][gemini-generate] `inlineData` |
+| `request-same-gemini-audio-wav` | [Gemini audio input][gemini-audio] `audio/wav` |
+| `request-same-gemini-audio-mp3` | [Gemini audio input][gemini-audio] `audio/mp3` |
+| `request-same-gemini-audio-mpeg` | [Gemini audio input][gemini-audio] `audio/mpeg` |
+| `request-same-gemini-video-mp4` | [Gemini video input][gemini-video]; [Gemini generateContent][gemini-generate] `inlineData` and `videoMetadata` |
+| `request-same-openai-chat-audio-wav` | [OpenAI audio in Chat Completions][openai-audio-chat] `input_audio` `wav` |
+| `request-same-openai-chat-audio-mp3` | [OpenAI audio in Chat Completions][openai-audio-chat] `input_audio` `mp3` |
+| `request-same-openai-chat-document-audio` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [OpenAI audio in Chat Completions][openai-audio-chat]; content-part order |
+| `request-same-openai-chat-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF `file_data` and `filename` |
+| `request-same-openai-responses-document-docx` | [OpenAI file inputs][openai-file-inputs] Word MIME and `docx` extension |
+| `request-same-openai-responses-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`, PDF `detail` |
+| `request-same-openai-responses-document-text` | [OpenAI file inputs][openai-file-inputs] text file MIME and extension |
+| `request-same-openai-responses-document-url` | [OpenAI file inputs][openai-file-inputs] external `file_url` |
+
 The fixture variants use these published shapes and examples:
 
 - `same-system-one-choice`, `system-one-to-openrouter-decisions-box`, and
@@ -233,3 +291,10 @@ endpoint is used for replay. Unrelated conversation fixtures are unchanged.
 [gemini-signatures]: https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures
 [ollama-thinking]: https://docs.ollama.com/capabilities/thinking
 [deepseek-thinking]: https://api-docs.deepseek.com/guides/thinking_mode/
+[openai-file-inputs]: https://developers.openai.com/api/docs/guides/file-inputs
+[openai-audio-chat]: https://developers.openai.com/api/docs/guides/audio-chat-completions
+[anthropic-pdf]: https://platform.claude.com/docs/en/build-with-claude/pdf-support
+[anthropic-citations]: https://platform.claude.com/docs/en/build-with-claude/citations
+[gemini-document]: https://ai.google.dev/gemini-api/docs/document-processing
+[gemini-audio]: https://ai.google.dev/gemini-api/docs/audio
+[gemini-video]: https://ai.google.dev/gemini-api/docs/video-understanding

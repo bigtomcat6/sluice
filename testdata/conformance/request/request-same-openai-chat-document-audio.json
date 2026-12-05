@@ -1,0 +1,90 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-chat-document-audio",
+  "description": "openai-chat request keeps a PDF file and WAV audio in user content order to the openai-chat upstream wire (stream=false).",
+  "inbound": "openai-chat",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "read this document"
+          },
+          {
+            "type": "file",
+            "file": {
+              "file_data": "JVBERi0xLjcKJSBzeW50aGV0aWMgY29uZm9ybWFuY2UgZml4dHVyZQoxIDAgb2JqCjw8IC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagp0cmFpbGVyCjw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg==",
+              "filename": "report.pdf"
+            }
+          },
+          {
+            "type": "text",
+            "text": "then transcribe this audio"
+          },
+          {
+            "type": "input_audio",
+            "input_audio": {
+              "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAABzeW50aGV0aWMtd2F2",
+              "format": "wav"
+            }
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "read this document"
+            },
+            {
+              "type": "file",
+              "file": {
+                "file_data": "JVBERi0xLjcKJSBzeW50aGV0aWMgY29uZm9ybWFuY2UgZml4dHVyZQoxIDAgb2JqCjw8IC9UeXBlIC9DYXRhbG9nID4+CmVuZG9iagp0cmFpbGVyCjw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg==",
+                "filename": "report.pdf"
+              }
+            },
+            {
+              "type": "text",
+              "text": "then transcribe this audio"
+            },
+            {
+              "type": "input_audio",
+              "input_audio": {
+                "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAABzeW50aGV0aWMtd2F2",
+                "format": "wav"
+              }
+            }
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-gemini-video-mp4",
+  "description": "gemini request carries one inline MP4 video and its videoMetadata to the gemini upstream wire (stream=false).",
+  "inbound": "gemini",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "describe this clip"
+          },
+          {
+            "inlineData": {
+              "mimeType": "video/mp4",
+              "data": "AAAAGGZ0eXBpc29tAAACAGlzb21pc28yc3ludGhldGljLW1wNA=="
+            },
+            "videoMetadata": {
+              "startOffset": "1s",
+              "endOffset": "2.5s",
+              "fps": 1.5
+            }
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    }
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "describe this clip"
+            },
+            {
+              "inlineData": {
+                "mimeType": "video/mp4",
+                "data": "AAAAGGZ0eXBpc29tAAACAGlzb21pc28yc3ludGhldGljLW1wNA=="
+              },
+              "videoMetadata": {
+                "startOffset": "1s",
+                "endOffset": "2.5s",
+                "fps": 1.5
+              }
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 128
+      }
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key"
+    ]
+  }
+}

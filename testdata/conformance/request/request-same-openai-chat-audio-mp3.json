@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-chat-audio-mp3",
+  "description": "openai-chat request carries one inline MP3 input_audio to the openai-chat upstream wire (stream=false).",
+  "inbound": "openai-chat",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "transcribe this audio"
+          },
+          {
+            "type": "input_audio",
+            "input_audio": {
+              "data": "SUQzBAAAAAAAAHN5bnRoZXRpYy1tcDM=",
+              "format": "mp3"
+            }
+          }
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "transcribe this audio"
+            },
+            {
+              "type": "input_audio",
+              "input_audio": {
+                "data": "SUQzBAAAAAAAAHN5bnRoZXRpYy1tcDM=",
+                "format": "mp3"
+              }
+            }
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}
