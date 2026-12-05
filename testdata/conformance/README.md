@@ -114,6 +114,57 @@ documented fields and is not presented as a verbatim vendor response.
 | `error-decision-system-one-to-gemini-decisions-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output example |
 | `error-decision-system-one-to-openai-decisions-usage` | [TypeSafe OpenAPI][system] usage; [OpenAI create][openai-api] |
 
+## Conversation media and reasoning source index
+
+These format-1 request fixtures document the conversation wire for inline and
+remote images and for assistant reasoning history. Cross-wire expectations are
+independent conversions of both named protocol shapes. A media fixture grants
+the trial opaque-media permission during replay; masking stays at its default
+off state. `request-same-openai-chat-tool-image` covers the Chat compatibility
+normalization that moves a tool-result image into a user message after the tool
+batch; the inbound tool envelope is not a vendor-native Chat shape.
+
+| Fixture ID | Source |
+| --- | --- |
+| `request-cross-anthropic-messages-to-gemini-image` | [Anthropic vision][anthropic-vision]; [Gemini image input][gemini-image] |
+| `request-cross-anthropic-messages-to-openai-chat-image` | [Anthropic vision][anthropic-vision]; [OpenAI vision][openai-vision] |
+| `request-cross-anthropic-messages-to-openai-responses-image` | [Anthropic vision][anthropic-vision]; [OpenAI vision][openai-vision] |
+| `request-cross-anthropic-messages-to-openai-responses-image-url` | [Anthropic vision][anthropic-vision] URL source; [OpenAI vision][openai-vision] |
+| `request-cross-gemini-to-anthropic-messages-image` | [Gemini image input][gemini-image]; [Anthropic vision][anthropic-vision] |
+| `request-cross-gemini-to-openai-chat-image` | [Gemini image input][gemini-image]; [OpenAI vision][openai-vision] |
+| `request-cross-openai-chat-to-anthropic-messages-image` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] |
+| `request-cross-openai-chat-to-anthropic-messages-image-url` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] URL source |
+| `request-cross-openai-chat-to-gemini-image` | [OpenAI vision][openai-vision]; [Gemini image input][gemini-image] |
+| `request-cross-openai-chat-to-openai-responses-image` | [OpenAI vision][openai-vision] Chat and Responses forms |
+| `request-cross-openai-responses-to-anthropic-messages-image` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] |
+| `request-cross-openai-responses-to-gemini-image` | [OpenAI vision][openai-vision]; [Gemini image input][gemini-image] |
+| `request-cross-openai-responses-to-openai-chat-image` | [OpenAI vision][openai-vision] Responses and Chat forms |
+| `request-same-anthropic-messages-image-inline` | [Anthropic vision][anthropic-vision] base64 source |
+| `request-same-anthropic-messages-image-url` | [Anthropic vision][anthropic-vision] URL source |
+| `request-same-gemini-image-inline` | [Gemini image input][gemini-image]; [Gemini generateContent][gemini-generate] `inlineData` |
+| `request-same-openai-chat-image-inline` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] |
+| `request-same-openai-chat-image-url` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] |
+| `request-same-openai-chat-tool-image` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] tool message; Sluice Chat compatibility normalization |
+| `request-same-openai-responses-image-inline` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
+| `request-same-openai-responses-image-url` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
+| `request-cross-anthropic-messages-to-ollama-thinking-history` | [Anthropic thinking][anthropic-thinking]; [Ollama thinking][ollama-thinking] |
+| `request-cross-gemini-to-ollama-thinking-history` | [Gemini thinking][gemini-thinking]; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-chat-to-ollama-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-responses-to-ollama-reasoning-history` | [OpenAI reasoning][openai-reasoning] summary items; [Ollama thinking][ollama-thinking] |
+| `request-same-anthropic-messages-redacted-thinking-history` | [Anthropic thinking][anthropic-thinking] `redacted_thinking` |
+| `request-same-anthropic-messages-signed-thinking-history` | [Anthropic thinking][anthropic-thinking] signed `thinking` block |
+| `request-same-gemini-signed-thinking-history` | [Gemini thinking][gemini-thinking]; [Gemini thought signatures][gemini-signatures] |
+| `request-same-ollama-thinking-history` | [Ollama thinking][ollama-thinking] assistant history |
+| `request-same-openai-chat-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Chat create][openai-chat] |
+| `request-same-openai-responses-reasoning-history` | [OpenAI reasoning][openai-reasoning] `encrypted_content`; [Responses create][openai-responses] |
+
+Cross-protocol reasoning history is only representable on an Ollama target in
+this corpus; strict conversion refuses the drop on the other four targets, so
+those expected refusals have no successful-wire fixture. A successful response
+reasoning item is already covered by `response-same-openai-responses-encrypted-usage`;
+format 1 has no field for asserting response reasoning text or streamed reasoning
+deltas.
+
 The fixture variants use these published shapes and examples:
 
 - `same-system-one-choice`, `system-one-to-openrouter-decisions-box`, and
@@ -156,3 +207,15 @@ endpoint is used for replay. Unrelated conversation fixtures are unchanged.
 [or-guide]: https://openrouter.ai/docs/guides/features/decisions.md
 [or-schema]: https://openrouter.ai/docs/guides/features/decisions-schema.md
 [or-api]: https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-request.md
+[openai-vision]: https://developers.openai.com/api/docs/guides/images-vision
+[openai-chat]: https://developers.openai.com/api/reference/resources/chat
+[openai-responses]: https://developers.openai.com/api/reference/resources/responses
+[openai-reasoning]: https://developers.openai.com/api/docs/guides/reasoning
+[anthropic-vision]: https://platform.claude.com/docs/en/build-with-claude/vision
+[anthropic-thinking]: https://platform.claude.com/docs/en/build-with-claude/thinking
+[gemini-image]: https://ai.google.dev/gemini-api/docs/image-understanding
+[gemini-generate]: https://ai.google.dev/api/generate-content
+[gemini-thinking]: https://ai.google.dev/gemini-api/docs/thinking
+[gemini-signatures]: https://ai.google.dev/gemini-api/docs/thought-signatures
+[ollama-thinking]: https://docs.ollama.com/capabilities/thinking
+[deepseek-thinking]: https://api-docs.deepseek.com/guides/thinking_mode/
