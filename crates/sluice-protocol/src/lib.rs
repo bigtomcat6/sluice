@@ -1,21 +1,26 @@
-//! Placeholder for the shared Rust protocol crate.
+// SPDX-License-Identifier: Apache-2.0
+//! Sluice protocol layer.
 //!
-//! The language-neutral conformance corpus in `testdata/conformance` is the
-//! source of truth for wire behavior. This crate intentionally has no
-//! dependencies yet; shared decoding and fixture helpers will land here before
-//! the GUI's native boundary starts using them.
+//! This crate is intentionally self-contained: it must never depend on any
+//! other workspace crate. It owns inbound request parsing (a single immutable
+//! snapshot), SSE framing, usage extraction, and the upstream adapter traits.
 
-#![forbid(unsafe_code)]
+pub mod adapter;
+pub mod cross_request;
+pub mod cross_response;
+pub mod cross_stream;
+pub mod observer;
+pub mod protocol;
+pub mod snapshot;
+pub mod sse;
+pub mod usage;
 
-/// The conformance fixture format this crate targets.
-pub const CONFORMANCE_FORMAT: u32 = 1;
-
-#[cfg(test)]
-mod tests {
-    use super::CONFORMANCE_FORMAT;
-
-    #[test]
-    fn targets_the_documented_fixture_format() {
-        assert_eq!(CONFORMANCE_FORMAT, 1);
-    }
-}
+pub use adapter::{
+    classify, classify_body, classify_event, Adapter, AdapterError, AdapterRequest, AuthKind,
+    Capabilities, DeclarativeAdapter, Outcome, UpstreamResponse,
+};
+pub use observer::{observe_bytes, BodyKind, UsageObserver};
+pub use protocol::Protocol;
+pub use snapshot::{BodyOverrides, RequestSnapshot};
+pub use sse::{SseDecoder, SseEvent};
+pub use usage::{usage_from_event, usage_from_value, Usage};

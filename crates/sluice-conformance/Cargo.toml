@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 sluice-decision = { path = "../sluice-decision" }
+sluice-protocol = { path = "../sluice-protocol" }
+http = "1"
+serde_json = "1"

@@ -4,6 +4,7 @@ members = [
     "crates/sluice-conformance",
     "crates/sluice-decision",
     "crates/sluice-protocol",
+    "crates/sluice-route",
 ]
 # The Tauri application keeps its own locked dependency graph and target
 # directory. Exclude it explicitly so root cargo commands never build the GUI.

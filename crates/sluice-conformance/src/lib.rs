@@ -2,11 +2,13 @@
 //!
 //! The crate is a non-published test harness. It owns one strict inventory for
 //! format 1 and format 2, the two language skip manifests, the exact fixture-ID
-//! decision setup, and the decision replay that calls the pure
-//! `sluice-decision` codecs. Conversation replay waits for its adapter.
+//! decision setup, the decision replay that calls the pure `sluice-decision`
+//! codecs, and the conversation replay that calls the pure `sluice-protocol`
+//! conversions.
 
 #![forbid(unsafe_code)]
 
+pub mod conversation;
 pub mod fixture;
 pub mod inventory;
 pub mod json;
