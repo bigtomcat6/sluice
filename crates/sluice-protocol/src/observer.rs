@@ -8,6 +8,7 @@
 use bytes::Bytes;
 use serde_json::Value;
 
+use crate::ndjson::{NdjsonDecoder, NdjsonItem};
 use crate::protocol::Protocol;
 use crate::sse::{SseDecoder, SseEvent};
 use crate::usage::{usage_from_event, usage_from_value, Usage};
@@ -27,7 +28,10 @@ impl BodyKind {
     /// client that asked for a stream but got JSON is parsed as JSON.
     pub fn from_content_type(content_type: Option<&str>) -> Self {
         match content_type {
-            Some(ct) if ct.to_ascii_lowercase().starts_with("text/event-stream") => {
+            Some(ct)
+                if ct.to_ascii_lowercase().starts_with("text/event-stream")
+                    || ct.to_ascii_lowercase().starts_with("application/x-ndjson") =>
+            {
                 BodyKind::Stream
             }
             _ => BodyKind::NonStream,
@@ -43,6 +47,7 @@ pub struct UsageObserver {
     nonstream: Vec<u8>,
     nonstream_truncated: bool,
     sse: SseDecoder,
+    ndjson: NdjsonDecoder,
     finished: bool,
 }
 
@@ -55,6 +60,7 @@ impl UsageObserver {
             nonstream: Vec::new(),
             nonstream_truncated: false,
             sse: SseDecoder::new(),
+            ndjson: NdjsonDecoder::new(),
             finished: false,
         }
     }
@@ -73,9 +79,15 @@ impl UsageObserver {
                 }
             }
             BodyKind::Stream => {
-                let events = self.sse.feed(chunk);
-                for event in events {
-                    self.parse_event(&event);
+                if self.protocol == Protocol::Ollama {
+                    for item in self.ndjson.feed(chunk) {
+                        self.parse_line(item);
+                    }
+                } else {
+                    let events = self.sse.feed(chunk);
+                    for event in events {
+                        self.parse_event(&event);
+                    }
                 }
             }
         }
@@ -96,9 +108,15 @@ impl UsageObserver {
                 }
             }
             BodyKind::Stream => {
-                let events = self.sse.finish();
-                for event in events {
-                    self.parse_event(&event);
+                if self.protocol == Protocol::Ollama {
+                    for item in self.ndjson.finish() {
+                        self.parse_line(item);
+                    }
+                } else {
+                    let events = self.sse.finish();
+                    for event in events {
+                        self.parse_event(&event);
+                    }
                 }
             }
         }
@@ -112,11 +130,26 @@ impl UsageObserver {
         if event.data.is_empty() || event.data == "[DONE]" {
             return;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
-            // Non-JSON SSE payloads are legal for some providers; ignore.
+        self.parse_data(&event.data, event.event.as_deref());
+    }
+
+    fn parse_line(&mut self, item: NdjsonItem) {
+        if let NdjsonItem::Line(line) = item {
+            self.parse_data(&line, None);
+        }
+    }
+
+    fn parse_data(&mut self, data: &str, event: Option<&str>) {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            // Non-JSON stream payloads are legal for some providers; ignore.
             return;
         };
-        if let Some(usage) = usage_from_event(self.protocol, &value, event.event.as_deref()) {
+        let usage = if self.protocol == Protocol::Ollama {
+            usage_from_value(self.protocol, &value)
+        } else {
+            usage_from_event(self.protocol, &value, event)
+        };
+        if let Some(usage) = usage {
             self.usage.merge(usage);
         }
     }
@@ -198,6 +231,23 @@ mod tests {
         assert_eq!(u.output, Some(42));
         assert_eq!(u.cached_read, Some(100));
         assert_eq!(u.cache_write, Some(200));
+    }
+
+    #[test]
+    fn ollama_ndjson_split_chunks_and_final_counts() {
+        let mut observer = UsageObserver::new(Protocol::Ollama, BodyKind::Stream);
+        let wire = b"{\"message\":{\"content\":\"hi\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":11,\"eval_count\":7}\n";
+        for chunk in wire.chunks(5) {
+            observer.on_chunk(chunk);
+        }
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, Some(11));
+        assert_eq!(u.output, Some(7));
+        assert_eq!(
+            BodyKind::from_content_type(Some("application/x-ndjson")),
+            BodyKind::Stream
+        );
     }
 
     #[test]

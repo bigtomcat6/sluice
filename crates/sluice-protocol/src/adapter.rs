@@ -30,6 +30,10 @@ impl Capabilities {
         let (tools, vision, cache) = match protocol {
             Protocol::OpenAiChat | Protocol::OpenAiResponses => (true, true, true),
             Protocol::AnthropicMessages => (true, true, true),
+            Protocol::Gemini => (true, true, true),
+            // Ollama's native chat API supports tools; image input is a
+            // per-request `images` field, not a declared model capability.
+            Protocol::Ollama => (true, true, false),
         };
         Self {
             protocol,

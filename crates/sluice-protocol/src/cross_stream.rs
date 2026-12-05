@@ -455,6 +455,19 @@ pub fn stream_error_frame(to: Protocol, code: &str, message: &str) -> Vec<u8> {
             });
             encode_event(Some("error"), &value.to_string())
         }
+        Protocol::Gemini => {
+            let value = json!({
+                "error": {
+                    "code": 500,
+                    "message": message,
+                    "status": "INTERNAL",
+                }
+            });
+            encode_event(None, &value.to_string())
+        }
+        Protocol::Ollama => {
+            serde_json::to_vec(&json!({"error": message})).expect("a JSON string always serializes")
+        }
     }
 }
 
@@ -597,6 +610,8 @@ enum Decoder {
     Chat(ChatDecoder),
     Responses(ResponsesDecoder),
     Messages(MessagesDecoder),
+    Gemini(GeminiDecoder),
+    Ollama(OllamaDecoder),
 }
 
 impl Decoder {
@@ -608,6 +623,8 @@ impl Decoder {
                 ..ResponsesDecoder::default()
             }),
             Protocol::AnthropicMessages => Self::Messages(MessagesDecoder::default()),
+            Protocol::Gemini => Self::Gemini(GeminiDecoder::default()),
+            Protocol::Ollama => Self::Ollama(OllamaDecoder::default()),
         }
     }
 
@@ -620,6 +637,8 @@ impl Decoder {
             Decoder::Chat(d) => d.decode(event, value),
             Decoder::Responses(d) => d.decode(event, value),
             Decoder::Messages(d) => d.decode(event, value),
+            Decoder::Gemini(d) => d.decode(event, value),
+            Decoder::Ollama(d) => d.decode(event, value),
         }
     }
 
@@ -629,6 +648,10 @@ impl Decoder {
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
                 "the source protocol ends with a typed terminal event, not an end marker",
             )),
+            Decoder::Gemini(_) => Err(AdapterError::new(
+                "gemini source stream ended without a finish reason",
+            )),
+            Decoder::Ollama(d) => d.done(),
         }
     }
 }
@@ -2109,6 +2132,382 @@ fn responses_reasoning_values(
 }
 
 // ---------------------------------------------------------------------------
+// Gemini and Ollama source decoders
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct GeminiDecoder {
+    started: bool,
+    finished: bool,
+    tool_seen: bool,
+    next_tool: usize,
+    next_block: u64,
+}
+
+impl GeminiDecoder {
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        if event.is_some() {
+            return Err(AdapterError::new(
+                "gemini stream frame carried an unexpected event name",
+            ));
+        }
+        let chunk = as_object(value, "gemini stream chunk")?;
+        if chunk.get("error").is_some_and(|value| !value.is_null()) {
+            return Err(AdapterError::new("upstream reported a gemini stream error"));
+        }
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            events.push(Event::Start);
+        }
+        if let Some(raw_candidates) = chunk.get("candidates") {
+            let candidates = as_array(raw_candidates, "candidates")?;
+            if candidates.len() > 1 {
+                return Err(AdapterError::new(
+                    "gemini stream carries more than one candidate",
+                ));
+            }
+            if let Some(raw_candidate) = candidates.first() {
+                let candidate = as_object(raw_candidate, "gemini candidate")?;
+                let mut content_open = None;
+                if let Some(content) = candidate.get("content") {
+                    let content = as_object(content, "gemini candidate content")?;
+                    if let Some(raw_parts) = content.get("parts") {
+                        for raw_part in as_array(raw_parts, "gemini parts")? {
+                            let part = as_object(raw_part, "gemini part")?;
+                            if let Some(text) = opt_str(part, "text")? {
+                                let thought = part
+                                    .get("thought")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let signature = opt_str(part, "thoughtSignature")?;
+                                if thought || signature.is_some() {
+                                    let block = self.block();
+                                    if let Some(block) = content_open.take() {
+                                        events.push(Event::BlockEnd { block });
+                                    }
+                                    events.push(Event::BlockStart {
+                                        block,
+                                        kind: BlockKind::Thinking,
+                                    });
+                                    if !text.is_empty() {
+                                        events.push(Event::Thinking {
+                                            block,
+                                            text: text.to_string(),
+                                        });
+                                    }
+                                    if let Some(signature) =
+                                        signature.filter(|signature| !signature.is_empty())
+                                    {
+                                        events.push(Event::Signature {
+                                            block,
+                                            signature: signature.to_string(),
+                                        });
+                                    }
+                                    events.push(Event::BlockEnd { block });
+                                    continue;
+                                }
+                                if !text.is_empty() {
+                                    let block = match content_open {
+                                        Some(block) => block,
+                                        None => {
+                                            let block = self.block();
+                                            content_open = Some(block);
+                                            events.push(Event::BlockStart {
+                                                block,
+                                                kind: BlockKind::Text,
+                                            });
+                                            block
+                                        }
+                                    };
+                                    events.push(Event::Text {
+                                        block,
+                                        text: text.to_string(),
+                                    });
+                                }
+                                continue;
+                            }
+                            if let Some(raw_call) = part.get("functionCall") {
+                                let call = as_object(raw_call, "functionCall")?;
+                                let block = self.block();
+                                let index = self.next_tool;
+                                self.next_tool += 1;
+                                self.tool_seen = true;
+                                let id = opt_str(call, "id")?.unwrap_or_default();
+                                let name = req_str(call, "name")?;
+                                events.push(Event::BlockStart {
+                                    block,
+                                    kind: BlockKind::Tool,
+                                });
+                                events.push(Event::ToolStart {
+                                    block,
+                                    index,
+                                    id: id.to_string(),
+                                    name: name.to_string(),
+                                });
+                                let arguments =
+                                    call.get("args").cloned().unwrap_or_else(|| json!({}));
+                                events.push(Event::ToolArgs {
+                                    block,
+                                    index,
+                                    text: serde_json::to_string(&arguments)
+                                        .unwrap_or_else(|_| "{}".into()),
+                                });
+                                events.push(Event::BlockEnd { block });
+                                continue;
+                            }
+                            return Err(AdapterError::new(
+                                "gemini stream part type is not supported",
+                            ));
+                        }
+                    }
+                }
+                if let Some(block) = content_open.take() {
+                    events.push(Event::BlockEnd { block });
+                }
+                let reason = opt_str(candidate, "finishReason")?.unwrap_or_default();
+                if !reason.is_empty() {
+                    if self.finished {
+                        return Err(AdapterError::new("gemini stream finish reason repeated"));
+                    }
+                    self.finished = true;
+                    let finish = gemini_stream_finish(reason, self.tool_seen)?;
+                    events.push(Event::Finish {
+                        finish,
+                        stop_sequence: None,
+                    });
+                }
+            }
+        }
+        if let Some(tokens) = gemini_tokens_from_value(value) {
+            events.push(Event::Usage(tokens));
+        }
+        Ok((events, self.finished))
+    }
+
+    fn block(&mut self) -> BlockId {
+        let block = BlockId(self.next_block);
+        self.next_block += 1;
+        block
+    }
+}
+
+fn gemini_stream_finish(reason: &str, tool_calls: bool) -> Result<Finish, AdapterError> {
+    match reason {
+        "STOP" => Ok(if tool_calls {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        }),
+        "MAX_TOKENS" => Ok(Finish::Length),
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => Ok(Finish::ContentFilter),
+        _ => Err(AdapterError::new(
+            "gemini stream finish reason is not recognized",
+        )),
+    }
+}
+
+#[derive(Default)]
+struct OllamaDecoder {
+    started: bool,
+    finished: bool,
+    tool_seen: bool,
+    next_tool: usize,
+    next_block: u64,
+}
+
+impl OllamaDecoder {
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        if event.is_some() {
+            return Err(AdapterError::new(
+                "ollama stream line carried an unexpected event name",
+            ));
+        }
+        let line = as_object(value, "ollama stream line")?;
+        if line.get("error").is_some_and(|value| !value.is_null()) {
+            return Err(AdapterError::new(
+                "upstream reported an ollama stream error",
+            ));
+        }
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            events.push(Event::Start);
+        }
+        if let Some(raw_message) = line.get("message") {
+            let message = as_object(raw_message, "ollama stream message")?;
+            if let Some(role) = opt_str(message, "role")? {
+                if !role.is_empty() && role != "assistant" {
+                    return Err(AdapterError::new(
+                        "ollama stream message role is not recognized",
+                    ));
+                }
+            }
+            if let Some(thinking) = opt_str(message, "thinking")?.filter(|text| !text.is_empty()) {
+                let block = self.block();
+                events.push(Event::BlockStart {
+                    block,
+                    kind: BlockKind::Thinking,
+                });
+                events.push(Event::Thinking {
+                    block,
+                    text: thinking.to_string(),
+                });
+                events.push(Event::BlockEnd { block });
+            }
+            if let Some(text) = opt_str(message, "content")?.filter(|text| !text.is_empty()) {
+                let block = self.block();
+                events.push(Event::BlockStart {
+                    block,
+                    kind: BlockKind::Text,
+                });
+                events.push(Event::Text {
+                    block,
+                    text: text.to_string(),
+                });
+                events.push(Event::BlockEnd { block });
+            }
+            if let Some(raw_calls) = message.get("tool_calls") {
+                for raw_call in as_array(raw_calls, "ollama tool_calls")? {
+                    let call = as_object(raw_call, "ollama tool call")?;
+                    let block = self.block();
+                    let index = self.next_tool;
+                    self.next_tool += 1;
+                    self.tool_seen = true;
+                    let function = as_object(
+                        call.get("function")
+                            .ok_or_else(|| AdapterError::new("tool call function is required"))?,
+                        "ollama tool call function",
+                    )?;
+                    let id = opt_str(call, "id")?.unwrap_or_default();
+                    let name = req_str(function, "name")?;
+                    let arguments = function
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    events.push(Event::BlockStart {
+                        block,
+                        kind: BlockKind::Tool,
+                    });
+                    events.push(Event::ToolStart {
+                        block,
+                        index,
+                        id: id.to_string(),
+                        name: name.to_string(),
+                    });
+                    events.push(Event::ToolArgs {
+                        block,
+                        index,
+                        text: serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into()),
+                    });
+                    events.push(Event::BlockEnd { block });
+                }
+            }
+        }
+        let done = line.get("done").and_then(Value::as_bool).unwrap_or(false);
+        if done {
+            if self.finished {
+                return Err(AdapterError::new("ollama stream done line repeated"));
+            }
+            self.finished = true;
+            let reason = opt_str(line, "done_reason")?.unwrap_or_default();
+            let finish = match reason {
+                "stop" | "" => {
+                    if self.tool_seen {
+                        Finish::ToolCalls
+                    } else {
+                        Finish::Stop
+                    }
+                }
+                "length" => Finish::Length,
+                _ => {
+                    return Err(AdapterError::new(
+                        "ollama stream done reason is not recognized",
+                    ))
+                }
+            };
+            if let Some(tokens) =
+                tokens_from_usage(crate::usage::usage_from_value(Protocol::Ollama, value))
+            {
+                events.push(Event::Usage(tokens));
+            }
+            events.push(Event::Finish {
+                finish,
+                stop_sequence: None,
+            });
+        }
+        Ok((events, self.finished))
+    }
+
+    fn block(&mut self) -> BlockId {
+        let block = BlockId(self.next_block);
+        self.next_block += 1;
+        block
+    }
+
+    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+        Err(AdapterError::new(
+            "ollama stream ended before its done line",
+        ))
+    }
+}
+
+fn gemini_tokens_from_value(value: &Value) -> Option<Tokens> {
+    let metadata = value.get("usageMetadata")?.as_object()?;
+    let read = |key: &str| metadata.get(key).and_then(Value::as_u64);
+    let input = read("promptTokenCount");
+    let candidates = read("candidatesTokenCount");
+    let reasoning = read("thoughtsTokenCount");
+    let output = match (candidates, reasoning) {
+        (Some(candidates), Some(reasoning)) => candidates.checked_add(reasoning),
+        _ => None,
+    };
+    let tokens = Tokens {
+        input,
+        output,
+        cached_read: read("cachedContentTokenCount"),
+        cache_write: None,
+        reasoning,
+    };
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn tokens_from_usage(usage: Option<crate::usage::Usage>) -> Option<Tokens> {
+    let usage = usage?;
+    let tokens = Tokens {
+        input: usage.input,
+        output: usage.output,
+        cached_read: usage.cached_read,
+        cache_write: usage.cache_write,
+        reasoning: None,
+    };
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Target encoders
 // ---------------------------------------------------------------------------
 
@@ -2116,6 +2515,8 @@ enum Encoder {
     Chat(ChatEncoder),
     Responses(ResponsesEncoder),
     Messages(MessagesEncoder),
+    Gemini(GeminiEncoder),
+    Ollama(OllamaEncoder),
 }
 
 impl Encoder {
@@ -2139,6 +2540,8 @@ impl Encoder {
                 max_waiting_tool_bytes,
                 budget,
             )),
+            Protocol::Gemini => Self::Gemini(GeminiEncoder::new(public_model, response_id)),
+            Protocol::Ollama => Self::Ollama(OllamaEncoder::new(public_model, response_id)),
         }
     }
 
@@ -2147,6 +2550,8 @@ impl Encoder {
             Encoder::Chat(e) => e.encode(event),
             Encoder::Responses(e) => e.encode(event),
             Encoder::Messages(e) => e.encode(event),
+            Encoder::Gemini(e) => e.encode(event),
+            Encoder::Ollama(e) => e.encode(event),
         }
     }
 
@@ -2155,6 +2560,8 @@ impl Encoder {
             Encoder::Chat(e) => e.finish(),
             Encoder::Responses(e) => e.finish(),
             Encoder::Messages(e) => e.finish(),
+            Encoder::Gemini(e) => e.finish(),
+            Encoder::Ollama(e) => e.finish(),
         }
     }
 
@@ -2162,7 +2569,7 @@ impl Encoder {
         match self {
             Encoder::Messages(e) => e.drain(),
             Encoder::Responses(e) => e.drain(),
-            Encoder::Chat(_) => Ok(Encoded::default()),
+            Encoder::Chat(_) | Encoder::Gemini(_) | Encoder::Ollama(_) => Ok(Encoded::default()),
         }
     }
 
@@ -2178,7 +2585,7 @@ impl Encoder {
         match self {
             Encoder::Messages(e) => e.abort(),
             Encoder::Responses(e) => e.abort(),
-            Encoder::Chat(_) => {}
+            Encoder::Chat(_) | Encoder::Gemini(_) | Encoder::Ollama(_) => {}
         }
     }
 }
@@ -3734,6 +4141,388 @@ impl ResponsesEncoder {
 }
 
 // ---------------------------------------------------------------------------
+// Gemini and Ollama target encoders
+// ---------------------------------------------------------------------------
+
+struct StreamCall {
+    index: usize,
+    id: String,
+    name: String,
+    args: String,
+}
+
+struct GeminiEncoder {
+    model: String,
+    id: String,
+    started: bool,
+    usage: Tokens,
+    finish: Option<Finish>,
+    calls: Vec<StreamCall>,
+    closed: BTreeSet<usize>,
+    retained: Retained,
+}
+
+impl GeminiEncoder {
+    fn new(public_model: &str, response_id: &str) -> Self {
+        Self {
+            model: public_model.to_string(),
+            id: if response_id.is_empty() {
+                "gemini_stream".into()
+            } else {
+                response_id.to_string()
+            },
+            started: false,
+            usage: Tokens::default(),
+            finish: None,
+            calls: Vec::new(),
+            closed: BTreeSet::new(),
+            retained: Retained::default(),
+        }
+    }
+
+    fn chunk(&self, parts: Vec<Value>, finish: Option<&str>, final_frame: bool) -> Vec<u8> {
+        let mut candidate = Map::new();
+        candidate.insert("content".into(), json!({"role": "model", "parts": parts}));
+        if let Some(reason) = finish {
+            candidate.insert("finishReason".into(), Value::String(reason.into()));
+        }
+        candidate.insert("index".into(), Value::from(0));
+        let mut body = Map::new();
+        body.insert(
+            "candidates".into(),
+            Value::Array(vec![Value::Object(candidate)]),
+        );
+        if final_frame && !self.usage.is_empty() {
+            body.insert("usageMetadata".into(), gemini_tokens(&self.usage));
+        }
+        if !self.model.is_empty() {
+            body.insert("modelVersion".into(), Value::String(self.model.clone()));
+        }
+        if !self.id.is_empty() {
+            body.insert("responseId".into(), Value::String(self.id.clone()));
+        }
+        json_event(None, &Value::Object(body))
+    }
+
+    fn flush_calls(&mut self) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut parts = Vec::new();
+        for call in std::mem::take(&mut self.calls) {
+            let args = parse_call_arguments(&call.args)?;
+            let mut function = Map::new();
+            if !call.id.is_empty() {
+                function.insert("id".into(), Value::String(call.id.clone()));
+            }
+            function.insert("name".into(), Value::String(call.name.clone()));
+            function.insert("args".into(), args);
+            parts.push(json!({"functionCall": function}));
+            self.closed.insert(call.index);
+        }
+        Ok(vec![self.chunk(parts, None, false)])
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match event {
+            Event::Start => {
+                self.started = true;
+                Ok(Encoded::default())
+            }
+            Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            Event::Text { text, .. } => {
+                let mut frames = self.flush_calls()?;
+                frames.push(self.chunk(vec![json!({"text": text})], None, false));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::Thinking { text, .. } => {
+                let mut frames = self.flush_calls()?;
+                frames.push(self.chunk(vec![json!({"text": text, "thought": true})], None, false));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::Signature { signature, .. } => {
+                let mut frames = self.flush_calls()?;
+                frames.push(self.chunk(
+                    vec![json!({"text": "", "thoughtSignature": signature})],
+                    None,
+                    false,
+                ));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::Opaque { .. } => Err(AdapterError::new(
+                "sealed reasoning cannot be represented in gemini",
+            )),
+            Event::ToolStart {
+                index, id, name, ..
+            } => {
+                if self.closed.contains(&index) || self.calls.iter().any(|call| call.index == index)
+                {
+                    return Err(AdapterError::new("gemini tool call started twice"));
+                }
+                self.retained.reserve_item(&id)?;
+                self.retained.reserve(name.len())?;
+                self.calls.push(StreamCall {
+                    index,
+                    id,
+                    name,
+                    args: String::new(),
+                });
+                Ok(Encoded::default())
+            }
+            Event::ToolArgs { index, text, .. } => {
+                if self.closed.contains(&index) {
+                    return Err(AdapterError::new(
+                        "gemini tool arguments followed a completed call",
+                    ));
+                }
+                self.retained.reserve(text.len())?;
+                let call = self
+                    .calls
+                    .iter_mut()
+                    .find(|call| call.index == index)
+                    .ok_or_else(|| AdapterError::new("gemini tool arguments had no start"))?;
+                call.args.push_str(&text);
+                Ok(Encoded::default())
+            }
+            Event::Usage(tokens) => {
+                self.usage.merge(tokens);
+                Ok(Encoded::default())
+            }
+            Event::Finish { finish, .. } => {
+                if self.finish.replace(finish).is_some() {
+                    return Err(AdapterError::new(
+                        "gemini stream received two finish reasons",
+                    ));
+                }
+                Ok(Encoded::default())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        if !self.started {
+            return Err(AdapterError::new("gemini stream did not begin"));
+        }
+        let finish = self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a finish reason for gemini")
+        })?;
+        let mut frames = self.flush_calls()?;
+        frames.push(self.chunk(Vec::new(), Some(gemini_finish_reason(finish)), true));
+        Ok(Encoded::terminal(frames))
+    }
+}
+
+fn gemini_finish_reason(finish: Finish) -> &'static str {
+    match finish {
+        Finish::Length => "MAX_TOKENS",
+        Finish::ContentFilter | Finish::Refusal => "SAFETY",
+        Finish::Stop | Finish::ToolCalls => "STOP",
+    }
+}
+
+fn gemini_tokens(tokens: &Tokens) -> Value {
+    let mut out = Map::new();
+    if let Some(input) = tokens.input {
+        out.insert("promptTokenCount".into(), Value::from(input));
+    }
+    if let Some(output) = tokens.output {
+        let reasoning = tokens.reasoning.unwrap_or(0);
+        out.insert(
+            "candidatesTokenCount".into(),
+            Value::from(output.saturating_sub(reasoning)),
+        );
+    }
+    if let Some(reasoning) = tokens.reasoning {
+        out.insert("thoughtsTokenCount".into(), Value::from(reasoning));
+    }
+    if let Some(cached) = tokens.cached_read {
+        out.insert("cachedContentTokenCount".into(), Value::from(cached));
+    }
+    if let (Some(input), Some(output)) = (tokens.input, tokens.output) {
+        if let Some(total) = input.checked_add(output) {
+            out.insert("totalTokenCount".into(), Value::from(total));
+        }
+    }
+    Value::Object(out)
+}
+
+struct OllamaEncoder {
+    model: String,
+    started: bool,
+    usage: Tokens,
+    finish: Option<Finish>,
+    calls: Vec<StreamCall>,
+    closed: BTreeSet<usize>,
+    retained: Retained,
+}
+
+impl OllamaEncoder {
+    fn new(public_model: &str, _response_id: &str) -> Self {
+        Self {
+            model: public_model.to_string(),
+            started: false,
+            usage: Tokens::default(),
+            finish: None,
+            calls: Vec::new(),
+            closed: BTreeSet::new(),
+            retained: Retained::default(),
+        }
+    }
+
+    fn line(&self, message: Value, done: bool) -> Vec<u8> {
+        let mut value = Map::new();
+        value.insert("model".into(), Value::String(self.model.clone()));
+        value.insert("created_at".into(), Value::String(String::new()));
+        value.insert("message".into(), message);
+        value.insert("done".into(), Value::Bool(done));
+        ndjson_line(&Value::Object(value))
+    }
+
+    fn flush_calls(&mut self) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut calls = Vec::new();
+        for call in std::mem::take(&mut self.calls) {
+            calls.push(json!({
+                "id": call.id,
+                "function": {
+                    "name": call.name,
+                    "arguments": parse_call_arguments(&call.args)?,
+                }
+            }));
+            self.closed.insert(call.index);
+        }
+        Ok(vec![self.line(
+            json!({"role": "assistant", "content": "", "tool_calls": calls}),
+            false,
+        )])
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match event {
+            Event::Start => {
+                self.started = true;
+                Ok(Encoded::default())
+            }
+            Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            Event::Text { text, .. } => {
+                let mut frames = self.flush_calls()?;
+                frames.push(self.line(json!({"role": "assistant", "content": text}), false));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::Thinking { text, .. } => {
+                let mut frames = self.flush_calls()?;
+                frames.push(self.line(
+                    json!({"role": "assistant", "content": "", "thinking": text}),
+                    false,
+                ));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::Signature { .. } | Event::Opaque { .. } => Err(AdapterError::new(
+                "thinking signatures cannot be represented in ollama",
+            )),
+            Event::ToolStart {
+                index, id, name, ..
+            } => {
+                if self.closed.contains(&index) || self.calls.iter().any(|call| call.index == index)
+                {
+                    return Err(AdapterError::new("ollama tool call started twice"));
+                }
+                self.retained.reserve_item(&id)?;
+                self.retained.reserve(name.len())?;
+                self.calls.push(StreamCall {
+                    index,
+                    id,
+                    name,
+                    args: String::new(),
+                });
+                Ok(Encoded::default())
+            }
+            Event::ToolArgs { index, text, .. } => {
+                if self.closed.contains(&index) {
+                    return Err(AdapterError::new(
+                        "ollama tool arguments followed a completed call",
+                    ));
+                }
+                self.retained.reserve(text.len())?;
+                let call = self
+                    .calls
+                    .iter_mut()
+                    .find(|call| call.index == index)
+                    .ok_or_else(|| AdapterError::new("ollama tool arguments had no start"))?;
+                call.args.push_str(&text);
+                Ok(Encoded::default())
+            }
+            Event::Usage(tokens) => {
+                self.usage.merge(tokens);
+                Ok(Encoded::default())
+            }
+            Event::Finish { finish, .. } => {
+                if self.finish.replace(finish).is_some() {
+                    return Err(AdapterError::new(
+                        "ollama stream received two finish reasons",
+                    ));
+                }
+                Ok(Encoded::default())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        if !self.started {
+            return Err(AdapterError::new("ollama stream did not begin"));
+        }
+        let finish = self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a finish reason for ollama")
+        })?;
+        let mut frames = self.flush_calls()?;
+        let done_reason = match finish {
+            Finish::Length => "length",
+            Finish::Stop | Finish::ToolCalls => "stop",
+            Finish::ContentFilter | Finish::Refusal => {
+                return Err(AdapterError::new(
+                    "finish reason cannot be represented in ollama",
+                ))
+            }
+        };
+        let mut final_line = Map::new();
+        final_line.insert("model".into(), Value::String(self.model.clone()));
+        final_line.insert("created_at".into(), Value::String(String::new()));
+        final_line.insert(
+            "message".into(),
+            json!({"role": "assistant", "content": ""}),
+        );
+        final_line.insert("done".into(), Value::Bool(true));
+        final_line.insert("done_reason".into(), Value::String(done_reason.into()));
+        if let Some(input) = self.usage.input {
+            final_line.insert("prompt_eval_count".into(), Value::from(input));
+        }
+        if let Some(output) = self.usage.output {
+            final_line.insert("eval_count".into(), Value::from(output));
+        }
+        frames.push(ndjson_line(&Value::Object(final_line)));
+        Ok(Encoded::terminal(frames))
+    }
+}
+
+fn parse_call_arguments(text: &str) -> Result<Value, AdapterError> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| AdapterError::new("tool arguments must be one JSON object"))
+}
+
+fn ndjson_line(value: &Value) -> Vec<u8> {
+    let mut out = serde_json::to_vec(value).expect("JSON value always serializes");
+    out.push(b'\n');
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Finish mapping and usage rendering
 // ---------------------------------------------------------------------------
 
@@ -4770,6 +5559,7 @@ mod tests {
             Protocol::OpenAiChat => chat_view(&events),
             Protocol::OpenAiResponses => responses_view(&events),
             Protocol::AnthropicMessages => messages_view(&events),
+            Protocol::Gemini | Protocol::Ollama => View::default(),
         }
     }
 
@@ -4828,6 +5618,7 @@ mod tests {
                     Protocol::OpenAiChat => "stop",
                     Protocol::OpenAiResponses => "completed",
                     Protocol::AnthropicMessages => "end_turn",
+                    Protocol::Gemini | Protocol::Ollama => unreachable!(),
                 };
                 assert_eq!(v.finish, expected_finish, "{from:?}->{to:?}");
                 let expected_input = 11;
@@ -4848,6 +5639,7 @@ mod tests {
                         assert_eq!(usage["input_tokens"], expected_input);
                         assert_eq!(usage["output_tokens"], expected_output);
                     }
+                    Protocol::Gemini | Protocol::Ollama => unreachable!(),
                 }
             }
         }
@@ -4927,7 +5719,7 @@ mod tests {
                     assert_eq!(usage["input_tokens"], 3);
                     assert_eq!(usage["output_tokens"], 4);
                 }
-                Protocol::OpenAiChat => unreachable!(),
+                Protocol::OpenAiChat | Protocol::Gemini | Protocol::Ollama => unreachable!(),
             }
         }
     }
@@ -6663,6 +7455,12 @@ mod tests {
             "response-cross-up-openai-chat-to-openai-responses-text-stream" => include_str!(
                 "../../../testdata/conformance/response/response-cross-up-openai-chat-to-openai-responses-text-stream.json"
             ),
+            "response-cross-up-gemini-to-openai-chat-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-gemini-to-openai-chat-text-stream.json"
+            ),
+            "response-cross-up-ollama-to-openai-chat-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-ollama-to-openai-chat-text-stream.json"
+            ),
             other => panic!("unknown fixture {other}"),
         };
         serde_json::from_str(raw).unwrap()
@@ -6695,6 +7493,106 @@ mod tests {
             value = value.get(*part)?;
         }
         value.as_i64()
+    }
+
+    fn translate_partitioned(
+        from: Protocol,
+        to: Protocol,
+        wire: &str,
+        chunk_size: usize,
+    ) -> (Vec<Vec<u8>>, bool, bool) {
+        let mut translator = StreamTranslator::new(from, to, "wire-large", "conformance");
+        let mut frames = Vec::new();
+        let mut semantic = false;
+        let mut terminal = false;
+        let mut push = |frame: ParsedFrame<'_>| -> Result<(), AdapterError> {
+            let step = translator.push(frame)?;
+            semantic |= step.semantic;
+            terminal |= step.terminal;
+            frames.extend(step.frames);
+            while let Some(step) = translator.drain()? {
+                semantic |= step.semantic;
+                terminal |= step.terminal;
+                frames.extend(step.frames);
+            }
+            Ok(())
+        };
+        if from == Protocol::Ollama {
+            let mut decoder = crate::ndjson::NdjsonDecoder::new();
+            let mut items = Vec::new();
+            for chunk in wire.as_bytes().chunks(chunk_size) {
+                items.extend(decoder.feed(chunk));
+            }
+            items.extend(decoder.finish());
+            for item in items {
+                let crate::ndjson::NdjsonItem::Line(line) = item else {
+                    panic!("fixture line exceeded the bound");
+                };
+                let value: Value = serde_json::from_str(&line).expect("fixture line JSON");
+                push(ParsedFrame::Json {
+                    event: None,
+                    value: &value,
+                })
+                .expect("ollama translation");
+            }
+        } else {
+            let mut decoder = crate::sse::SseDecoder::new();
+            let mut items = Vec::new();
+            for chunk in wire.as_bytes().chunks(chunk_size) {
+                items.extend(decoder.feed_ordered(chunk));
+            }
+            items.extend(decoder.finish_framed_ordered());
+            for item in items {
+                match item {
+                    crate::sse::SseItem::Truncated => panic!("fixture frame exceeded the bound"),
+                    crate::sse::SseItem::Event(event) => {
+                        let data = event.data.trim();
+                        if data == "[DONE]" {
+                            push(ParsedFrame::Done).expect("done translation");
+                        } else {
+                            let value: Value = serde_json::from_str(data).expect("frame JSON");
+                            push(ParsedFrame::Json {
+                                event: event.event.as_deref(),
+                                value: &value,
+                            })
+                            .expect("sse translation");
+                        }
+                    }
+                }
+            }
+        }
+        (frames, semantic, terminal)
+    }
+
+    #[test]
+    fn gemini_and_ollama_streams_are_partition_independent() {
+        for (id, from) in [
+            (
+                "response-cross-up-gemini-to-openai-chat-text-stream",
+                Protocol::Gemini,
+            ),
+            (
+                "response-cross-up-ollama-to-openai-chat-text-stream",
+                Protocol::Ollama,
+            ),
+        ] {
+            let case = fixture(id);
+            let wire = case["upstream_body"].as_str().unwrap();
+            let (whole, semantic, terminal) =
+                translate_partitioned(from, Protocol::OpenAiChat, wire, wire.len());
+            assert!(semantic && terminal, "{id}");
+            let expected = view(Protocol::OpenAiChat, &whole);
+            assert_eq!(expected.text, "matrix text Ω", "{id}");
+            for size in [1, 2, 3, 7, 64] {
+                let (frames, semantic, terminal) =
+                    translate_partitioned(from, Protocol::OpenAiChat, wire, size);
+                assert!(semantic && terminal, "{id}: chunk {size}");
+                let actual = view(Protocol::OpenAiChat, &frames);
+                assert_eq!(actual.text, expected.text, "{id}: chunk {size}");
+                assert_eq!(actual.finish, expected.finish, "{id}: chunk {size}");
+                assert_eq!(actual.tools, expected.tools, "{id}: chunk {size}");
+            }
+        }
     }
 
     #[test]

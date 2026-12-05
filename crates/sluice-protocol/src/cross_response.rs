@@ -66,6 +66,8 @@ enum ReasoningOrigin {
     Responses,
     /// An Anthropic Messages thinking or redacted-thinking block.
     Messages,
+    /// A Gemini thought part carrying its own signature domain.
+    Gemini,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +123,8 @@ fn decode_response(protocol: Protocol, body: &Value) -> Result<SemanticResponse,
         Protocol::OpenAiChat => decode_chat(body),
         Protocol::OpenAiResponses => decode_responses(body),
         Protocol::AnthropicMessages => decode_messages(body),
+        Protocol::Gemini => decode_gemini(body),
+        Protocol::Ollama => decode_ollama(body),
     }
 }
 
@@ -129,6 +133,8 @@ fn encode_response(protocol: Protocol, response: &SemanticResponse) -> Result<Va
         Protocol::OpenAiChat => encode_chat(response),
         Protocol::OpenAiResponses => encode_responses(response),
         Protocol::AnthropicMessages => encode_messages(response),
+        Protocol::Gemini => encode_gemini(response),
+        Protocol::Ollama => encode_ollama(response),
     }
 }
 
@@ -899,6 +905,446 @@ fn responses_usage(usage: Usage) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Gemini
+// ---------------------------------------------------------------------------
+
+fn decode_gemini(body: &Value) -> Result<SemanticResponse, AdapterError> {
+    let top = as_object(body, "response must be an object")?;
+    if member(top, "error").is_some() {
+        return Err(AdapterError::new("upstream reported an error"));
+    }
+    let id = optional_string(top, "responseId", "responseId must be a string")?;
+    let model = optional_string(top, "modelVersion", "modelVersion must be a string")?;
+    let mut blocks = Vec::new();
+    let mut finish = Finish::ContentFilter;
+    if let Some(raw_candidates) = member(top, "candidates") {
+        let candidates = raw_candidates
+            .as_array()
+            .ok_or_else(|| AdapterError::new("candidates must be an array"))?;
+        if candidates.len() > 1 {
+            return Err(AdapterError::new(
+                "only a single candidate can be converted",
+            ));
+        }
+        if let Some(raw) = candidates.first() {
+            let candidate = as_object(raw, "candidate must be an object")?;
+            for unsupported in ["citationMetadata", "groundingMetadata"] {
+                if candidate.get(unsupported).is_some() {
+                    return Err(AdapterError::new(format!(
+                        "response {unsupported} cannot be converted"
+                    )));
+                }
+            }
+            if let Some(content) = member(candidate, "content") {
+                let content = as_object(content, "candidate content must be an object")?;
+                if let Some(role) =
+                    optional_string(content, "role", "content role must be a string")?
+                {
+                    if !role.is_empty() && role != "model" {
+                        return Err(AdapterError::new("content role is not recognized"));
+                    }
+                }
+                if let Some(raw_parts) = member(content, "parts") {
+                    let mut ids = CallIds::default();
+                    for raw_part in raw_parts
+                        .as_array()
+                        .ok_or_else(|| AdapterError::new("parts must be an array"))?
+                    {
+                        blocks.push(decode_gemini_part(&mut ids, raw_part)?);
+                    }
+                }
+            }
+            let reason =
+                optional_string(candidate, "finishReason", "finishReason must be a string")?
+                    .unwrap_or_default();
+            finish = gemini_finish(&reason, response_has_tool_calls(&blocks))?;
+        }
+    } else if let Some(raw_feedback) = member(top, "promptFeedback") {
+        let feedback = as_object(raw_feedback, "promptFeedback must be an object")?;
+        if optional_string(feedback, "blockReason", "blockReason must be a string")?
+            .is_some_and(|reason| !reason.is_empty())
+        {
+            finish = Finish::ContentFilter;
+        } else {
+            return Err(AdapterError::new("response has no finish reason"));
+        }
+    } else {
+        return Err(AdapterError::new("response has no finish reason"));
+    }
+    let usage = decode_usage(Protocol::Gemini, top);
+    Ok(SemanticResponse {
+        id,
+        model,
+        blocks,
+        finish,
+        stop_sequence: None,
+        usage,
+    })
+}
+
+fn decode_gemini_part(ids: &mut CallIds, raw: &Value) -> Result<Block, AdapterError> {
+    let part = as_object(raw, "part must be an object")?;
+    if let Some(raw_text) = member(part, "text") {
+        let text = required_string(part, "text", "text is required")?.to_string();
+        let thought =
+            optional_member_bool(part, "thought", "thought must be a boolean")?.unwrap_or(false);
+        let signature = optional_string(
+            part,
+            "thoughtSignature",
+            "thoughtSignature must be a string",
+        )?;
+        if thought {
+            return Ok(Block::Reasoning(Reasoning {
+                text,
+                signature,
+                origin: ReasoningOrigin::Gemini,
+                ..Reasoning::default()
+            }));
+        }
+        let _ = raw_text;
+        return Ok(Block::Text(text));
+    }
+    if let Some(raw_call) = member(part, "functionCall") {
+        let call = as_object(raw_call, "functionCall must be an object")?;
+        let id = ids.assign(optional_string(
+            call,
+            "id",
+            "functionCall id must be a string",
+        )?)?;
+        let name = required_string(call, "name", "functionCall name is required")?;
+        let arguments = match member(call, "args") {
+            Some(raw) if raw.is_object() => ToolArguments::Json(raw.clone()),
+            Some(_) => return Err(AdapterError::new("functionCall args must be an object")),
+            None => ToolArguments::Json(json!({})),
+        };
+        return Ok(Block::ToolCall(ToolCall {
+            id,
+            name,
+            arguments,
+        }));
+    }
+    if member(part, "functionResponse").is_some()
+        || member(part, "inlineData").is_some()
+        || member(part, "fileData").is_some()
+    {
+        return Err(AdapterError::new(
+            "response content is not assistant output",
+        ));
+    }
+    Err(AdapterError::new("part type is not supported"))
+}
+
+fn gemini_finish(reason: &str, tool_calls: bool) -> Result<Finish, AdapterError> {
+    match reason {
+        "STOP" => Ok(if tool_calls {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        }),
+        "MAX_TOKENS" => Ok(Finish::Length),
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => Ok(Finish::ContentFilter),
+        "" => Err(AdapterError::new("response has no finish reason")),
+        _ => Err(AdapterError::new("finish reason is not recognized")),
+    }
+}
+
+fn encode_gemini(response: &SemanticResponse) -> Result<Value, AdapterError> {
+    let mut parts = Vec::new();
+    for block in &response.blocks {
+        match block {
+            Block::Text(value) => {
+                if !value.is_empty() {
+                    parts.push(json!({"text": value}));
+                }
+            }
+            Block::Reasoning(reasoning) => {
+                if reasoning.origin != ReasoningOrigin::Gemini {
+                    if has_signature(reasoning) {
+                        return Err(AdapterError::new("thinking signatures cannot be converted"));
+                    }
+                    if !reasoning.text.is_empty() {
+                        return Err(AdapterError::new(
+                            "thinking cannot be represented in Gemini",
+                        ));
+                    }
+                    continue;
+                }
+                let mut part = json!({"text": reasoning.text, "thought": true});
+                if let Some(signature) = reasoning
+                    .signature
+                    .as_deref()
+                    .filter(|signature| !signature.is_empty())
+                {
+                    part["thoughtSignature"] = Value::String(signature.into());
+                }
+                parts.push(part);
+            }
+            Block::ToolCall(call) => {
+                let mut function = Map::new();
+                if !call.id.is_empty() {
+                    function.insert("id".into(), Value::String(call.id.clone()));
+                }
+                function.insert("name".into(), Value::String(call.name.clone()));
+                function.insert("args".into(), object_arguments(&call.arguments)?);
+                parts.push(json!({"functionCall": function}));
+            }
+        }
+    }
+    if parts.is_empty() {
+        parts.push(json!({"text": ""}));
+    }
+    let candidate = json!({
+        "content": {"role": "model", "parts": parts},
+        "finishReason": gemini_finish_reason(response.finish),
+        "index": 0,
+    });
+    let mut out = Map::new();
+    out.insert("candidates".into(), Value::Array(vec![candidate]));
+    if response.usage.is_known() {
+        out.insert("usageMetadata".into(), gemini_usage(response.usage));
+    }
+    if let Some(model) = &response.model {
+        if !model.is_empty() {
+            out.insert("modelVersion".into(), Value::String(model.clone()));
+        }
+    }
+    out.insert(
+        "responseId".into(),
+        Value::String(response.id.clone().unwrap_or_else(|| "gemini_cross".into())),
+    );
+    Ok(Value::Object(out))
+}
+
+fn gemini_finish_reason(finish: Finish) -> &'static str {
+    match finish {
+        Finish::Length => "MAX_TOKENS",
+        Finish::ContentFilter | Finish::Refusal => "SAFETY",
+        Finish::Stop | Finish::ToolCalls => "STOP",
+    }
+}
+
+fn gemini_usage(usage: Usage) -> Value {
+    let mut out = Map::new();
+    if let Some(input) = usage.input {
+        out.insert("promptTokenCount".into(), Value::from(input));
+    }
+    if let Some(output) = usage.output {
+        let reasoning = usage.reasoning.unwrap_or(0);
+        out.insert(
+            "candidatesTokenCount".into(),
+            Value::from(output.saturating_sub(reasoning)),
+        );
+    }
+    if let Some(reasoning) = usage.reasoning {
+        out.insert("thoughtsTokenCount".into(), Value::from(reasoning));
+    }
+    if let Some(cached) = usage.cached {
+        out.insert("cachedContentTokenCount".into(), Value::from(cached));
+    }
+    if let (Some(input), Some(output)) = (usage.input, usage.output) {
+        if let Some(total) = input.checked_add(output) {
+            out.insert("totalTokenCount".into(), Value::from(total));
+        }
+    }
+    Value::Object(out)
+}
+
+fn gemini_usage_fields(usage: &Map<String, Value>) -> Result<Usage, ()> {
+    let input = counter(usage, "promptTokenCount")?;
+    let candidates = counter(usage, "candidatesTokenCount")?;
+    let reasoning = counter(usage, "thoughtsTokenCount")?;
+    let output = match (candidates, reasoning) {
+        (Some(candidates), Some(reasoning)) => Some(candidates.checked_add(reasoning).ok_or(())?),
+        _ => None,
+    };
+    Ok(Usage {
+        input,
+        output,
+        cached: counter(usage, "cachedContentTokenCount")?,
+        cache_write: None,
+        reasoning,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Ollama
+// ---------------------------------------------------------------------------
+
+fn decode_ollama(body: &Value) -> Result<SemanticResponse, AdapterError> {
+    let top = as_object(body, "response must be an object")?;
+    if member(top, "error").is_some() {
+        return Err(AdapterError::new("upstream reported an error"));
+    }
+    let done = optional_member_bool(top, "done", "done must be a boolean")?.unwrap_or(false);
+    if !done {
+        return Err(AdapterError::new("response is not complete"));
+    }
+    let model = optional_string(top, "model", "response model must be a string")?;
+    let mut blocks = Vec::new();
+    if let Some(raw_message) = member(top, "message") {
+        let message = as_object(raw_message, "response message must be an object")?;
+        if let Some(role) = optional_string(message, "role", "message role must be a string")? {
+            if !role.is_empty() && role != "assistant" {
+                return Err(AdapterError::new("message role is not recognized"));
+            }
+        }
+        let thinking = optional_string(message, "thinking", "thinking must be a string")?;
+        if let Some(text) = thinking.filter(|text| !text.is_empty()) {
+            blocks.push(Block::Reasoning(Reasoning {
+                text,
+                ..Reasoning::default()
+            }));
+        }
+        let content = optional_string(message, "content", "content must be a string")?;
+        if let Some(text) = content.filter(|text| !text.is_empty()) {
+            blocks.push(Block::Text(text));
+        }
+        if let Some(raw_calls) = member(message, "tool_calls") {
+            let mut ids = CallIds::default();
+            for raw_call in raw_calls
+                .as_array()
+                .ok_or_else(|| AdapterError::new("tool_calls must be an array"))?
+            {
+                let call = as_object(raw_call, "tool call must be an object")?;
+                let id = ids.assign(optional_string(
+                    call,
+                    "id",
+                    "tool call id must be a string",
+                )?)?;
+                let function = as_object(
+                    member(call, "function")
+                        .ok_or_else(|| AdapterError::new("tool call function is required"))?,
+                    "tool call function must be an object",
+                )?;
+                let name = required_string(function, "name", "tool call name is required")?;
+                let arguments = match member(function, "arguments") {
+                    Some(Value::String(text)) => ToolArguments::ArgText(text.clone()),
+                    Some(raw) if raw.is_object() => ToolArguments::Json(raw.clone()),
+                    Some(_) => {
+                        return Err(AdapterError::new("tool call arguments must be an object"))
+                    }
+                    None => ToolArguments::Json(json!({})),
+                };
+                blocks.push(Block::ToolCall(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }));
+            }
+        }
+    }
+    let reason =
+        optional_string(top, "done_reason", "done_reason must be a string")?.unwrap_or_default();
+    let finish = ollama_finish(&reason, response_has_tool_calls(&blocks))?;
+    let usage = usage_from_ollama_top(top);
+    Ok(SemanticResponse {
+        id: None,
+        model,
+        blocks,
+        finish,
+        stop_sequence: None,
+        usage,
+    })
+}
+
+fn ollama_finish(reason: &str, tool_calls: bool) -> Result<Finish, AdapterError> {
+    match reason {
+        "stop" | "" => Ok(if tool_calls {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        }),
+        "length" => Ok(Finish::Length),
+        _ => Err(AdapterError::new("done reason is not recognized")),
+    }
+}
+
+fn ollama_done_reason(finish: Finish) -> Result<&'static str, AdapterError> {
+    match finish {
+        Finish::Length => Ok("length"),
+        Finish::Stop | Finish::ToolCalls => Ok("stop"),
+        Finish::ContentFilter | Finish::Refusal => {
+            Err(AdapterError::new("finish reason cannot be represented"))
+        }
+    }
+}
+
+fn encode_ollama(response: &SemanticResponse) -> Result<Value, AdapterError> {
+    let done_reason = ollama_done_reason(response.finish)?;
+    let mut text = String::new();
+    let mut thinking = Vec::new();
+    let mut calls = Vec::new();
+    for block in &response.blocks {
+        match block {
+            Block::Text(value) => text.push_str(value),
+            Block::Reasoning(reasoning) => {
+                if has_signature(reasoning) {
+                    return Err(AdapterError::new("thinking signatures cannot be converted"));
+                }
+                if !reasoning.text.is_empty() {
+                    thinking.push(reasoning.text.as_str());
+                }
+            }
+            Block::ToolCall(call) => calls.push(json!({
+                "id": call.id,
+                "function": {
+                    "name": call.name,
+                    "arguments": object_arguments(&call.arguments)?,
+                }
+            })),
+        }
+    }
+    let mut message = Map::new();
+    message.insert("role".into(), Value::String("assistant".into()));
+    message.insert("content".into(), Value::String(text));
+    if !thinking.is_empty() {
+        message.insert("thinking".into(), Value::String(thinking.join("\n\n")));
+    }
+    if !calls.is_empty() {
+        message.insert("tool_calls".into(), Value::Array(calls));
+    }
+    let mut out = Map::new();
+    out.insert(
+        "model".into(),
+        Value::String(response.model.clone().unwrap_or_default()),
+    );
+    out.insert("created_at".into(), Value::String(String::new()));
+    out.insert("message".into(), Value::Object(message));
+    out.insert("done".into(), Value::Bool(true));
+    out.insert("done_reason".into(), Value::String(done_reason.into()));
+    if let Some(input) = response.usage.input {
+        out.insert("prompt_eval_count".into(), Value::from(input));
+    }
+    if let Some(output) = response.usage.output {
+        out.insert("eval_count".into(), Value::from(output));
+    }
+    Ok(Value::Object(out))
+}
+
+fn usage_from_ollama_top(top: &Map<String, Value>) -> Usage {
+    Usage {
+        input: counter(top, "prompt_eval_count").ok().flatten(),
+        output: counter(top, "eval_count").ok().flatten(),
+        ..Usage::default()
+    }
+}
+
+fn ollama_usage_fields(usage: &Map<String, Value>) -> Result<Usage, ()> {
+    Ok(Usage {
+        input: counter(usage, "prompt_eval_count")?,
+        output: counter(usage, "eval_count")?,
+        ..Usage::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Anthropic Messages
 // ---------------------------------------------------------------------------
 
@@ -1141,16 +1587,27 @@ fn messages_usage(usage: Usage) -> Value {
 // ---------------------------------------------------------------------------
 
 fn decode_usage(protocol: Protocol, top: &Map<String, Value>) -> Usage {
-    let Some(raw) = member(top, "usage") else {
-        return Usage::default();
-    };
-    let Some(usage) = raw.as_object() else {
-        return Usage::default();
+    let usage = match protocol {
+        Protocol::Ollama => top,
+        Protocol::Gemini => {
+            let Some(usage) = member(top, "usageMetadata").and_then(Value::as_object) else {
+                return Usage::default();
+            };
+            usage
+        }
+        _ => {
+            let Some(usage) = member(top, "usage").and_then(Value::as_object) else {
+                return Usage::default();
+            };
+            usage
+        }
     };
     let parsed = match protocol {
         Protocol::OpenAiChat => chat_usage_fields(usage),
         Protocol::OpenAiResponses => responses_usage_fields(usage),
         Protocol::AnthropicMessages => messages_usage_fields(usage),
+        Protocol::Gemini => gemini_usage_fields(usage),
+        Protocol::Ollama => ollama_usage_fields(usage),
     };
     parsed
         .ok()
@@ -1296,6 +1753,16 @@ fn string_value(value: &Value, message: &'static str) -> Result<String, AdapterE
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| AdapterError::new(message))
+}
+
+fn optional_member_bool(
+    object: &Map<String, Value>,
+    key: &str,
+    message: &'static str,
+) -> Result<Option<bool>, AdapterError> {
+    member(object, key)
+        .map(|value| value.as_bool().ok_or_else(|| AdapterError::new(message)))
+        .transpose()
 }
 
 fn optional_string(
@@ -2330,6 +2797,7 @@ mod tests {
                 );
                 insert_count(&mut view.usage, "output", &usage["output_tokens"]);
             }
+            Protocol::Gemini | Protocol::Ollama => unreachable!(),
         }
         view
     }

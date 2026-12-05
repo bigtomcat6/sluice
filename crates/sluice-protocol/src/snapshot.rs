@@ -146,19 +146,25 @@ impl<'a> RequestSnapshot<'a> {
                 "the request body must be a JSON object with at most 512 fields and field names up to 256 encoded bytes".to_string()
             }
         })?;
-        let model = fields
-            .get("model")
-            .map(|(_, raw)| raw.get())
-            .filter(|raw| raw.len() <= MAX_ALIAS_BYTES + 2)
-            .and_then(|raw| serde_json::from_str::<String>(raw).ok())
-            .filter(|model| !model.is_empty())
-            .ok_or_else(|| {
-                "model must be a non-empty string of at most 1024 encoded bytes".to_string()
-            })?;
+        let model = match fields.get("model") {
+            Some((_, raw)) => serde_json::from_str::<String>(raw.get())
+                .ok()
+                .filter(|model| !model.is_empty() && raw.get().len() <= MAX_ALIAS_BYTES + 2)
+                .ok_or_else(|| {
+                    "model must be a non-empty string of at most 1024 encoded bytes".to_string()
+                })?,
+            // Gemini takes the model from the request path; the body has none.
+            None if protocol.model_in_path() => String::new(),
+            None => {
+                return Err(
+                    "model must be a non-empty string of at most 1024 encoded bytes".to_string(),
+                )
+            }
+        };
         let stream = match fields.get("stream") {
             Some((_, raw)) => serde_json::from_str::<bool>(raw.get())
                 .map_err(|_| "stream must be a boolean".to_string())?,
-            None => false,
+            None => protocol.default_stream(),
         };
         let chat_options = if protocol == Protocol::OpenAiChat && stream {
             Some(match fields.get("stream_options") {
@@ -193,6 +199,25 @@ impl<'a> RequestSnapshot<'a> {
     /// Rewrite only the model, preserving every other field byte for byte.
     pub fn rewrite(&self, upstream_model: &str) -> Vec<u8> {
         self.rewrite_with(upstream_model, &BodyOverrides::default())
+    }
+
+    /// Copy the indexed top-level fields back out without adding a model.
+    /// Gemini carries the model in the path, so the same-protocol relay must
+    /// not invent a body field the client never sent. Nested values stay
+    /// byte-for-byte raw; only the top-level object is re-framed.
+    pub fn unchanged_body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.body_len);
+        out.push(b'{');
+        for (index, (_, (raw_key, value))) in self.fields.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(raw_key.get().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(value.get().as_bytes());
+        }
+        out.push(b'}');
+        out
     }
 
     /// Rewrite the model and apply declarative adapter overrides. Keys and
