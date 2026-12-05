@@ -252,10 +252,6 @@
     "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
   {
-    "id": "request-cross-anthropic-messages-to-ollama-thinking-history",
-    "reason": "Ollama conversation protocol replay is not implemented in the Rust conformance runner yet"
-  },
-  {
     "id": "request-cross-anthropic-messages-to-openai-chat-image",
     "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
@@ -277,6 +273,10 @@
   },
   {
     "id": "request-cross-gemini-to-openai-chat-image",
+    "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-responses-image",
     "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
   {
