@@ -70,6 +70,9 @@ type CandidateEvaluation struct {
 	NeedsTools  bool                             `json:"needs_tools"`
 	NeedsImages bool                             `json:"needs_images"`
 	Thinking    upstream.ThinkingSendRequirement `json:"-"`
+	// Lossy carries the selected body's fixed conversion loss labels for the
+	// request log. It is diagnostic only and never carries client content.
+	Lossy []string `json:"-"`
 }
 
 func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, error) {
@@ -284,7 +287,7 @@ func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req Valid
 		return CandidateEvaluation{}, err
 	}
 	fit, err := CheckCandidateBodyWithinCache(cache, selected.Body, route, budget, req.bodyLimits().HardCapLimit())
-	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking}, err
+	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking, Lossy: selected.Lossy}, err
 }
 
 // assembleCandidateSource reserves before constructing the overlaid source for

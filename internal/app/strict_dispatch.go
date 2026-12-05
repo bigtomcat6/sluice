@@ -129,11 +129,19 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	// The frozen edge is still an ordinary outbound client: preserve the
 	// inbound User-Agent or send blank, never a Router identity.
 	ctx = outbound.WithClientUserAgent(ctx, header)
+	facts, _ := ctx.Value(requestLogKey{}).(*requestFacts)
 	fail := func(status int, code, message string) error {
 		if authority != nil {
 			authority.Fail(handle, code)
 		}
 		return d.failClient(w, rc.Protocol, status, code, "", message)
+	}
+	failPreflight := func(err error) error {
+		status, code := classifyBeginError(err)
+		if facts != nil {
+			facts.beginError(err, code)
+		}
+		return fail(status, code, beginErrorMessage(err, code))
 	}
 	if rc.Protocol != protocol.OpenAIChat && rc.Protocol != protocol.OpenAIResponses {
 		return fail(http.StatusBadRequest, "strict_unsupported", strictMessage("strict_unsupported"))
@@ -163,8 +171,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		request, err = gateway.ValidateNativeRequestWithin(rc, body, limits)
 	}
 	if err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	if request.Protocol == "" {
 		request.Protocol = rc.Protocol
@@ -178,18 +185,16 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	}
 	ctx, err = d.admitReasoningCarry(ctx, &request, frozen.EndpointID, header, sessionHMAC)
 	if err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, frozen.Route)
 	if err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	eligibility := d.router.NewEligibilityFence(request.Protocol)
 	selected, refusal := d.router.SelectEligibleSend(frozen.Route, selected, eligibility)
 	if refusal != nil {
-		return fail(http.StatusBadRequest, upstream.CodeThinkingUnsupported, beginErrorMessage(refusal, upstream.CodeThinkingUnsupported))
+		return failPreflight(refusal)
 	}
 	upstreamProtocol, ok := configured.ProtocolForAPI(frozen.Route.API)
 	if !ok {
@@ -224,7 +229,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	// waits for that exact target only; a full or republished limit never
 	// selects a different provider. The selection carries the real validated
 	// body so admission estimates tokens like the ordinary path.
-	sel, release, err := d.router.StrictSelection(sessionHMAC, frozen.Route, request, eligibility)
+	sel, release, err := d.router.StrictSelection(sessionHMAC, frozen.Route, request, selected, eligibility)
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", "the strict session is unavailable")
 	}
@@ -256,17 +261,14 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 	if err := gateway.CheckRouteBodyCapabilitiesWithinCache(request.AuditCache(), frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	if err := request.Carry.CheckContext(frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	carry, sensitiveCarry, err := request.Carry.ForSend(frozen.Route, prepared.Body)
 	if err != nil {
-		status, code := classifyBeginError(err)
-		return fail(status, code, beginErrorMessage(err, code))
+		return failPreflight(err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prepared.URL, bytes.NewReader(prepared.Body))
 	if err != nil {
@@ -311,6 +313,9 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 			d.syncHealthConfig()
 			evidence.Finish(r)
 		}
+	}
+	if facts != nil {
+		facts.recordConversionLosses(selected.Lossy)
 	}
 	resp, err := d.roundTrip.RoundTrip(req)
 	if err == nil && resp != nil && rateLimitStore != nil {

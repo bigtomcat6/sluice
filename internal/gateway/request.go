@@ -140,6 +140,10 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 type SelectedRequest struct {
 	Body     json.RawMessage
 	Thinking upstream.ThinkingSendRequirement
+	// Lossy lists the protocol package's fixed loss labels for this converted
+	// body, such as hint_field. It is diagnostic data only and never carries a
+	// client key or value.
+	Lossy []string
 }
 
 // ValidateSelectedRequest returns the effective, owned frozen body. It consumes
@@ -272,11 +276,12 @@ func validateSelectedRequest(req ValidatedRequest, route configured.Route, check
 	if rawChatCandidate(req, route) {
 		return validateSelectedChat(req, route, checkOutputBound, output)
 	}
-	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source)
+	var lossy []string
+	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source, &lossy)
 	if err == nil {
 		err = CheckRouteBodyCapabilitiesWithinCache(req.audit, route, body, req.bodyLimits().HardCapLimit())
 	}
-	return SelectedRequest{Body: body, Thinking: requirement}, err
+	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, err
 }
 
 func rawChatCandidate(req ValidatedRequest, route configured.Route) bool {

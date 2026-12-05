@@ -1621,6 +1621,12 @@ func (h *dataHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if modelRequest {
 			ctx, facts, finishLog := beginRequestLog(r.Context(), h.dispatcher.logger, "")
 			defer finishLog()
+			if routeErr == nil {
+				facts.protocol = string(rc.Protocol)
+				if facts.protocol == "" {
+					facts.protocol = string(protocol.OpenAIChat)
+				}
+			}
 			w = &requestLogWriter{ResponseWriter: w, facts: facts}
 			r = r.WithContext(ctx)
 		}

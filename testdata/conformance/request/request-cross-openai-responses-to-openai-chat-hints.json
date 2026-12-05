@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-responses-to-openai-chat-hints",
+  "description": "Captured opencode Responses shape: top-level reasoning_effort/verbosity, include and the shared hint fields convert to Chat; summary, include and client_metadata are dropped.",
+  "inbound": "openai-responses",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "synthetic prompt",
+    "stream": false,
+    "max_output_tokens": 128,
+    "store": false,
+    "prompt_cache_key": "synthetic-cache-key",
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "reasoning": {
+      "summary": "auto"
+    },
+    "reasoning_effort": "high",
+    "verbosity": "low",
+    "safety_identifier": "synthetic-safety-id",
+    "user": "synthetic-user",
+    "metadata": {
+      "synthetic": "value"
+    },
+    "service_tier": "flex",
+    "client_metadata": {
+      "thread_id": "synthetic-thread"
+    }
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "wire-large",
+      "messages": [
+        {
+          "role": "user",
+          "content": "synthetic prompt"
+        }
+      ],
+      "max_tokens": 128,
+      "reasoning_effort": "high",
+      "verbosity": "low",
+      "prompt_cache_key": "synthetic-cache-key",
+      "safety_identifier": "synthetic-safety-id",
+      "user": "synthetic-user",
+      "metadata": {
+        "synthetic": "value"
+      },
+      "service_tier": "flex",
+      "store": false,
+      "stream": false
+    },
+    "absent_headers": [
+      "x-api-key",
+      "x-goog-api-key"
+    ]
+  }
+}

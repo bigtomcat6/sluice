@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"sluice/internal/control"
 	"sluice/internal/credentials"
@@ -345,7 +346,6 @@ func responsesStatefulCases(t *testing.T) map[string][]byte {
 		return wireJSON(body)
 	}
 	return map[string][]byte{
-		"store_true":    with(func(body map[string]any) { body["store"] = true }),
 		"store_nonbool": with(func(body map[string]any) { body["store"] = "yes" }),
 		"previous_response_id": with(func(body map[string]any) {
 			body["previous_response_id"] = "resp_" + protocolRejectSentinel
@@ -359,17 +359,11 @@ func responsesStatefulCases(t *testing.T) map[string][]byte {
 		}),
 		"background_true":    with(func(body map[string]any) { body["background"] = true }),
 		"background_nonbool": with(func(body map[string]any) { body["background"] = "true" }),
-		"include": with(func(body map[string]any) {
-			body["include"] = []any{"reasoning.encrypted_content"}
+		"include_other": with(func(body map[string]any) {
+			body["include"] = []any{"reasoning.summary_text"}
 		}),
 		"stream_options": with(func(body map[string]any) {
 			body["stream_options"] = map[string]any{"include_usage": true}
-		}),
-		"verbosity": with(func(body map[string]any) {
-			body["text"] = map[string]any{"verbosity": "high"}
-		}),
-		"summary": with(func(body map[string]any) {
-			body["reasoning"] = map[string]any{"effort": "high", "summary": "auto"}
 		}),
 	}
 }
@@ -564,4 +558,86 @@ func messagesSignedHistoryBody(t *testing.T) []byte {
 			map[string]any{"role": "user", "content": "two"},
 		},
 	})
+}
+
+// TestProtocolCoreFieldLabelsReachClientAndLog pins Task A's field-shaped
+// refusal contract through the real data listener: the client message names a
+// fixed field, an unknown client key is never echoed, and the request log
+// records the same fixed label.
+func TestProtocolCoreFieldLabelsReachClientAndLog(t *testing.T) {
+	const sentinel = "FIELD_PRIVATE_SENTINEL"
+	tests := []struct {
+		name      string
+		body      string
+		wantField string
+	}{
+		{
+			name:      "input item reference",
+			body:      `{"model":"build","stream":false,"input":[{"type":"item_reference","id":"` + sentinel + `"}]}`,
+			wantField: "item_reference",
+		},
+		{
+			name:      "hosted input item type",
+			body:      `{"model":"build","stream":false,"input":[{"type":"web_search_call_` + sentinel + `"}]}`,
+			wantField: "input",
+		},
+		{
+			name:      "hosted tool declaration",
+			body:      `{"model":"build","stream":false,"input":"hi","tools":[{"type":"web_search_` + sentinel + `"}]}`,
+			wantField: "tools",
+		},
+		{
+			name:      "unknown top-level field",
+			body:      `{"model":"build","stream":false,"input":"hi","private_extension_` + sentinel + `":true}`,
+			wantField: "unknown field",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProtocolCore(t, protocol.OpenAIResponses, protocol.OpenAIChat)
+			before := len(f.Upstream.Sends())
+			status, _, raw := f.SendClient(t, protocol.OpenAIResponses, false, protocolSessionID, []byte(tc.body))
+			if status != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s", status, raw)
+			}
+			if !bytes.Contains(raw, []byte(tc.wantField)) {
+				t.Fatalf("client message did not name %q: %s", tc.wantField, raw)
+			}
+			if bytes.Contains(raw, []byte(sentinel)) {
+				t.Fatalf("client message echoed the client key or value: %s", raw)
+			}
+			if after := len(f.Upstream.Sends()); after != before {
+				t.Fatalf("refused request dispatched %d upstream sends", after-before)
+			}
+			field, line := waitProtocolRequestLog(t, f, "unsupported_feature")
+			if field != tc.wantField {
+				t.Fatalf("log error_field=%q, want %q: %s", field, tc.wantField, line)
+			}
+			if strings.Contains(line, sentinel) {
+				t.Fatalf("request log echoed the client key or value: %s", line)
+			}
+		})
+	}
+}
+
+func waitProtocolRequestLog(t *testing.T, f *protocolCoreFixture, code string) (string, string) {
+	t.Helper()
+	deadline := time.Now().Add(waitBudget(5 * time.Second))
+	for {
+		for _, line := range strings.Split(strings.TrimSpace(f.stderr.String()), "\n") {
+			var entry struct {
+				Message    string `json:"msg"`
+				ErrorCode  string `json:"error_code"`
+				ErrorField string `json:"error_field"`
+			}
+			if json.Unmarshal([]byte(line), &entry) != nil || entry.Message != "request" || entry.ErrorCode != code {
+				continue
+			}
+			return entry.ErrorField, line
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no request log with error_code %q: %s", code, f.stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

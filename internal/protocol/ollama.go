@@ -359,6 +359,7 @@ func (ollamaCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 		return nil, err
 	}
 	l := ctx.losses
+	ctx.losses.dropHints(req)
 	var messages []any
 	if len(req.System) > 0 {
 		for _, p := range req.System {

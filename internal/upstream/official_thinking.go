@@ -274,15 +274,19 @@ func applyOfficialChatTarget(top map[string]json.RawMessage, route configured.Ro
 	return validateOfficialChatTools(top, rule, known, thinkingIdentity(route, protocol.OpenAIChat))
 }
 
-// ApplyOfficialChatStoreFalse adds the stateless Chat request member after the
-// target policy and overlays. Only a Responses source reaches this helper, so
-// a Chat-to-Chat request and every other target keep their bytes.
-func ApplyOfficialChatStoreFalse(body json.RawMessage) (json.RawMessage, error) {
+// ApplyOfficialChatStoreDefault adds the stateless Chat request member after
+// the target policy and overlays only when the converted body has no store
+// member. An explicit boolean store from the source is preserved: Task A maps
+// store by name on both OpenAI wires. Only a Responses source reaches this
+// helper, so a Chat-to-Chat request and every other target keep their bytes.
+func ApplyOfficialChatStoreDefault(body json.RawMessage) (json.RawMessage, error) {
 	top, err := strictBodyObject(body)
 	if err != nil {
 		return nil, err
 	}
-	top["store"] = json.RawMessage("false")
+	if _, exists := top["store"]; !exists {
+		top["store"] = json.RawMessage("false")
+	}
 	return marshalRawObject(top), nil
 }
 

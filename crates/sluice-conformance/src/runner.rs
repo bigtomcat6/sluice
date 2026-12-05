@@ -17,7 +17,7 @@ use crate::replay;
 use crate::setup::{self, Setup};
 
 pub const EXPECTED_DECISION_CASES: usize = 75;
-pub const EXPECTED_CONVERSATION_CASES: usize = 115;
+pub const EXPECTED_CONVERSATION_CASES: usize = 119;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,

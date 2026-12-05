@@ -132,9 +132,13 @@ func TestResponsesCodecStateless(t *testing.T) {
 	// The accepted optional envelope members.
 	for name, body := range map[string]string{
 		"store_false":      `{"model":"m1","store":false,"input":"hi"}`,
+		"store_true":       `{"model":"m1","store":true,"input":"hi"}`,
 		"background_false": `{"model":"m1","background":false,"input":"hi"}`,
 		"include_empty":    `{"model":"m1","include":[],"input":"hi"}`,
+		"include_member":   `{"model":"m1","include":["reasoning.encrypted_content"],"input":"hi"}`,
 		"stream_options":   `{"model":"m1","stream_options":{},"input":"hi"}`,
+		"summary":          `{"model":"m1","reasoning":{"effort":"high","summary":"auto"},"input":"hi"}`,
+		"verbosity":        `{"model":"m1","text":{"format":{"type":"text"},"verbosity":"high"},"input":"hi"}`,
 	} {
 		t.Run("accept_"+name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(OpenAIResponses, []byte(body), RequestOptions{}); err != nil {
@@ -145,7 +149,6 @@ func TestResponsesCodecStateless(t *testing.T) {
 
 	// Rejected state or unrepresentable request semantics.
 	rejected := map[string]string{
-		"store_true":        `{"model":"m1","store":true,"input":"hi"}`,
 		"store_string":      `{"model":"m1","store":"false","input":"hi"}`,
 		"store_null":        `{"model":"m1","store":null,"input":"hi"}`,
 		"previous_id":       `{"model":"m1","previous_response_id":"r1","input":"hi"}`,
@@ -155,11 +158,9 @@ func TestResponsesCodecStateless(t *testing.T) {
 		"item_reference":    `{"model":"m1","input":[{"type":"item_reference","id":"x"}]}`,
 		"background_true":   `{"model":"m1","background":true,"input":"hi"}`,
 		"background_string": `{"model":"m1","background":"false","input":"hi"}`,
-		"include_member":    `{"model":"m1","include":["reasoning.encrypted_content"],"input":"hi"}`,
+		"include_other":     `{"model":"m1","include":["reasoning.summary_text"],"input":"hi"}`,
 		"include_null":      `{"model":"m1","include":null,"input":"hi"}`,
 		"stream_options":    `{"model":"m1","stream_options":{"include_usage":true},"input":"hi"}`,
-		"summary":           `{"model":"m1","reasoning":{"effort":"high","summary":"auto"},"input":"hi"}`,
-		"verbosity":         `{"model":"m1","text":{"format":{"type":"text"},"verbosity":"high"},"input":"hi"}`,
 		"unknown":           `{"model":"m1","input":"hi","private-extension":true}`,
 		"builtin_tool":      `{"model":"m1","input":"hi","tools":[{"type":"web_search"}]}`,
 		"image":             `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":{"url":"https://x"}}]}]}`,

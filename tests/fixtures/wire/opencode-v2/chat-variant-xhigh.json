@@ -1,0 +1,39 @@
+{
+  "model": "synthetic-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Synthetic isolated-capture instruction."
+    },
+    {
+      "role": "user",
+      "content": "synthetic capture request"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    }
+  ],
+  "max_completion_tokens": 100000,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "reasoning_effort": "xhigh"
+}

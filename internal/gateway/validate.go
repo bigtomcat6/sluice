@@ -42,6 +42,10 @@ type Error struct {
 	Code   string
 	Detail string
 	reason validationReason
+	// field and clientMessage are set only for a field-shaped conversion
+	// refusal. Both come from fixed package-owned text.
+	field         string
+	clientMessage string
 }
 
 // A reason refines presentation only, never the existing external code. Detail
@@ -57,6 +61,7 @@ const (
 	reasonNoImageCandidate
 	reasonFrozenImageUnsupported
 	reasonFrozenImageRefused
+	reasonUnsupportedField
 )
 
 // SafeReason returns only fixed allowlisted text, or empty for other failures.
@@ -78,6 +83,8 @@ func (e *Error) SafeReason() string {
 		return "the frozen instance does not support images"
 	case reasonFrozenImageRefused:
 		return "the frozen instance was recorded as unable to read images"
+	case reasonUnsupportedField:
+		return e.clientMessage
 	}
 	switch e.Code {
 	case CodeCarryState:
@@ -92,6 +99,23 @@ func (e *Error) SafeReason() string {
 
 func (e *Error) Error() string { return e.Code + ": " + e.Detail }
 
+// unknownFieldLabel is the fixed placeholder recorded when a field-shaped
+// refusal names no field from the known table. It is never a client key.
+const unknownFieldLabel = "unknown field"
+
+// SafeField names the request field of a field-shaped conversion refusal, from
+// the protocol package's fixed table, or the fixed unknown-field placeholder
+// when the refused key is outside that table. A client key is never returned.
+func (e *Error) SafeField() string {
+	if e.reason != reasonUnsupportedField {
+		return ""
+	}
+	if e.field == "" {
+		return unknownFieldLabel
+	}
+	return e.field
+}
+
 // Is lets a caller identify one fixed local refusal (for example the
 // image-incapable candidate sentinel) by its stable category and diagnostic
 // text, without exporting mutable state.
@@ -102,6 +126,13 @@ func (e *Error) Is(target error) bool {
 
 func errf(code, format string, args ...any) *Error {
 	return &Error{Code: code, Detail: fmt.Sprintf(format, args...)}
+}
+
+// unsupportedFieldErr builds a field-shaped unsupported_feature refusal. The
+// field and message are package-owned constants from a fixed vocabulary; a
+// client key or value is never passed or echoed.
+func unsupportedFieldErr(field, message string) *Error {
+	return &Error{Code: CodeUnsupportedFeature, Detail: message, reason: reasonUnsupportedField, field: field, clientMessage: message}
 }
 
 // ValidatedRequest is an accepted inbound request. Body keeps the original raw

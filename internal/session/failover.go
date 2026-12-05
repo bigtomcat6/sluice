@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
 	"sluice/internal/upstream"
-	"slices"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 const CodeFinalizePending = "session_finalize_pending"
@@ -330,8 +331,10 @@ type AttemptLease struct {
 	ThinkingRequirement upstream.ThinkingSendRequirement
 	Route               configured.Route
 	Body                json.RawMessage
-	Number              int64
-	Reason              string
+	// ConversionLossy holds fixed loss labels for this attempt body, for logging at send.
+	ConversionLossy []string
+	Number          int64
+	Reason          string
 	// Stream is the admission-frozen mode for this logical request. It comes
 	// from the private original, never from the candidate body or target
 	// defaults.
@@ -466,13 +469,13 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 	var selected gateway.SelectedRequest
 	if p.next == 0 && provider == p.initialProvider && target.Model == sel.Route.ModelID {
 		// The admission body is the confirmed final body for this same target.
-		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement}
+		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement, Lossy: sel.ConversionLossy}
 	} else {
 		var e error
 		if p.instance {
 			var evaluation gateway.CandidateEvaluation
 			evaluation, e = gateway.EvaluateCandidate(p.original, route, p.budget)
-			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking}
+			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy}
 			if e == nil && evaluation.NeedsTools && !spec.Tools {
 				return nil, "", &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "the frozen target does not support tools"}
 			}
@@ -711,7 +714,7 @@ func (r *Router) acceptAttemptLeaseLocked(sel *RequestSelection, p *failoverRequ
 		next.inflightByAccount[provider]++
 		sel.state.observation.Store(&next)
 	}
-	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
+	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
 }
 func (r *Router) RecordCoolingSkip(ctx context.Context, sel *RequestSelection, provider string, retryAt *time.Time) error {
 	return r.recordSkip(ctx, sel, provider, store.SkipReasonCooling, retryAt)

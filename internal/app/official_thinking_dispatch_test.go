@@ -213,17 +213,18 @@ func TestOfficialResponsesToChatStoreFalseAtEntry(t *testing.T) {
 	}
 }
 
-// TestOfficialResponsesStoreTrueIsZeroSend keeps a stateful Responses request
-// out of the official Chat target before any credential or attempt.
-func TestOfficialResponsesStoreTrueIsZeroSend(t *testing.T) {
+// TestOfficialResponsesStatefulIsZeroSend keeps a stateful Responses request
+// out of the official Chat target before any credential or attempt. store is a
+// transport hint that converts, so a genuine state reference is the invariant.
+func TestOfficialResponsesStatefulIsZeroSend(t *testing.T) {
 	hosts := &thinkingHosts{}
 	reads := &thinkingReads{}
 	d, st := thinkingLegacyDispatcher(t, 1, []thinkingTarget{{
 		id: "official", baseURL: appOfficialBase, upstream: "gpt-5.4",
 	}}, hosts, func(s *seams) { s.resolveCredential = reads.resolve })
 	reads.reset()
-	w, err := appOfficialDispatchResponses(d, "official-store-true",
-		`{"model":"build","stream":false,"store":true,"input":"synthetic-stateful"}`)
+	w, err := appOfficialDispatchResponses(d, "official-stateful",
+		`{"model":"build","stream":false,"previous_response_id":"synthetic-stateful","input":"synthetic-stateful"}`)
 	if err == nil || w.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d err=%v body=%s", w.Code, err, w.Body.String())
 	}

@@ -8,12 +8,11 @@ import (
 	"sluice/internal/protocol"
 )
 
-// The router's private singleton include is byte-identical to a client token,
-// so only the body's provenance may decide it: a body this router assembled is
-// relieved of that member, a client or overlay body never is. The preflight
-// helpers below read an admitted source body, so a forbidden include must stay
-// refused there before any send.
-func TestIncludeRefusalFollowsBodyProvenance(t *testing.T) {
+// Include is a normal Responses hint after Task A: a client body and a
+// configured overlay may both carry the encrypted-reasoning request. Provenance
+// still matters only for the router's private carry token on an assembled body;
+// that is covered by TestRouterOwnedIncludeSurvivesCarryPreflight below.
+func TestClientIncludeIsAdmitted(t *testing.T) {
 	route := configured.Route{
 		ModelID: "build", EndpointID: "build", ProviderID: "target",
 		API: "openai-responses", BaseURL: "https://api.openai.com/v1", UpstreamModel: "gpt-5.2",
@@ -22,35 +21,30 @@ func TestIncludeRefusalFollowsBodyProvenance(t *testing.T) {
 	const plain = `{"model":"build","stream":false,"max_output_tokens":128,"input":"hi"}`
 	const included = `{"model":"build","stream":false,"max_output_tokens":128,"input":"hi","include":["reasoning.encrypted_content"]}`
 
-	refused := func(t *testing.T, name string, request ValidatedRequest, candidate configured.Route) {
+	admitted := func(t *testing.T, name string, request ValidatedRequest, candidate configured.Route) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			if tools, _, err := CandidateSourceCapabilities(request, candidate); err == nil {
-				t.Fatalf("client include was admitted by source capabilities: tools=%v", tools)
+			if _, _, err := CandidateSourceCapabilities(request, candidate); err != nil {
+				t.Fatalf("client include was refused by source capabilities: %v", err)
 			}
-			if tools, err := PreflightLegacySource(request, candidate); err == nil {
-				t.Fatalf("client include was admitted by legacy preflight: tools=%v", tools)
+			if _, err := PreflightLegacySource(request, candidate); err != nil {
+				t.Fatalf("client include was refused by legacy preflight: %v", err)
 			}
-			if selected, err := ValidateSelectedRequestResult(request, candidate); err == nil || selected.Body != nil {
-				t.Fatalf("client include produced a selected body: %s", selected.Body)
+			selected, err := ValidateSelectedRequestResult(request, candidate)
+			if err != nil || selected.Body == nil {
+				t.Fatalf("client include produced no selected body: %v", err)
+			}
+			if top := selectedBodyTop(t, selected.Body); string(top["include"]) != carryInclude {
+				t.Fatalf("client include was lost: %s", selected.Body)
 			}
 		})
 	}
 
-	refused(t, "client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
+	admitted(t, "client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
 
 	overlay := route
 	overlay.ModelBody = map[string]json.RawMessage{"include": json.RawMessage(carryInclude)}
-	refused(t, "overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
-
-	// The ordinary stateless request without the token keeps its admitted paths.
-	plainRequest := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain)
-	if _, _, err := CandidateSourceCapabilities(plainRequest, route); err != nil {
-		t.Fatalf("plain request refused: %v", err)
-	}
-	if _, err := PreflightLegacySource(plainRequest, route); err != nil {
-		t.Fatalf("plain request refused by preflight: %v", err)
-	}
+	admitted(t, "overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
 }
 
 // TestRouterOwnedIncludeSurvivesCarryPreflight pins the Chat carry path: the
