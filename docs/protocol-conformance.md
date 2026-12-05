@@ -227,6 +227,61 @@ fields. Keep new fields out of format 1; defer cases by exact ID until a
 runner supports the requisite wire and assertion, and remove the corresponding
 skip in the change that adds replay support.
 
+### Exact format-2 comparison
+
+The Rust runner compares the complete decoded client JSON value, never a
+projected subset. Object member sets must be identical, arrays keep their order,
+JSON types must match, and numbers compare by exact decimal value without a
+floating-point round-trip: `1`, `1.0` and `1e0` are equal, while `0.1` and
+`0.10000000000000001` are not. A number whose canonical form would exceed the
+runner's signed 64-bit exponent range is rejected as a load or comparison error,
+never wrapped or approximated. Missing members are not wildcards, and generated
+identifiers, timestamps or model aliases are not normalized away. A case that
+cannot state an exact value must be deferred by exact ID instead.
+
+The preflight path is routed through request translation first. Its rejection is
+observed before a dispatch record or send exists, so `expect.upstream_sends: 0`
+counts real attempts and is never a synthesized status-0 response. A 2xx upstream
+body, including a documented HTTP-200 safety block, goes through response
+translation and must fail closed; a non-2xx reply goes through error
+classification.
+
+### Trusted per-fixture decision setup
+
+Decision conversion needs target facts that the vendor body cannot prove:
+whether the selected route independently accepts image media, structured
+state/instructions/criteria, or box questions, and whether its model is the exact
+pinned serving model. The Rust runner trusts none of these by default. The only
+source is the strict, exact-ID manifest
+`testdata/conformance/setup/decision-routes.json`:
+
+```json
+{
+  "format": 1,
+  "fixtures": {
+    "<fixture-id>": {
+      "images": true,
+      "structured": false,
+      "boxes": false,
+      "gemini_serving_model": "gemini-decision-1"
+    }
+  }
+}
+```
+
+- The map key is one complete fixture ID. Unknown IDs, deferred IDs, empty
+  entries, unknown fields and duplicate keys are setup errors.
+- Omitted flags default to `false`; there is no family-, directory-, model- or
+  protocol-wide grant.
+- `gemini_serving_model` sets the exact-model fact and must equal the fixture's
+  `upstream_model`. It is never read from `expect.body` or inferred from an alias.
+- The file lives in `setup/`, not in `request/`, `response/` or `error/`, so it
+  is not a fixture and cannot be replayed as one.
+
+Capabilities are never derived from a protocol name, a model string or the
+expected output. A fixture that needs a grant the documentation does not justify
+must stay deferred rather than widening the setup implicitly.
+
 ## Adding a case
 
 1. Add one JSON file under the matching directory with a new unique `id`, a

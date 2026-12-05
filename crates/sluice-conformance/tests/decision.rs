@@ -1,0 +1,87 @@
+use sluice_conformance::runner::{self, EXPECTED_CONVERSATION_CASES, EXPECTED_DECISION_CASES};
+
+#[test]
+fn decision_corpus_replays_exactly() {
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let report = runner::replay_decisions(&loaded);
+    assert!(
+        report.failures.is_empty(),
+        "{} conformance failure(s) across {} replayed and {} deferred cases:\n{}",
+        report.failures.len(),
+        report.executed.len(),
+        report.skipped.len(),
+        report.failures.join("\n")
+    );
+    assert_eq!(
+        report.executed.len(),
+        EXPECTED_DECISION_CASES,
+        "replayed decision cases: {:?}",
+        report.executed
+    );
+    assert_eq!(
+        report.skipped.len(),
+        EXPECTED_CONVERSATION_CASES,
+        "deferred conversation cases: {:?}",
+        report.skipped.keys().collect::<Vec<_>>()
+    );
+
+    // The four native System One cases must be executed, never deferred.
+    for id in [
+        "request-decision-same-system-one-text",
+        "response-decision-same-system-one-choice",
+        "error-decision-same-system-one-422",
+        "error-decision-preflight-stream-field",
+    ] {
+        assert!(
+            report.executed.iter().any(|executed| executed == id),
+            "native System One case {id} was not replayed"
+        );
+        assert!(
+            !loaded.rust_skip.contains_key(id),
+            "native System One case {id} is deferred in Rust"
+        );
+    }
+}
+
+#[test]
+fn rust_manifest_is_the_exact_conversation_deferral() {
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    assert_eq!(
+        loaded.rust_skip.len(),
+        EXPECTED_CONVERSATION_CASES,
+        "the Rust manifest must defer exactly the conversation corpus"
+    );
+    for (id, reason) in &loaded.rust_skip {
+        assert!(!reason.trim().is_empty(), "{id}: blank skip reason");
+        assert!(
+            !loaded.setup.ids().any(|setup_id| setup_id == id),
+            "{id}: a deferred fixture must not receive decision setup grants"
+        );
+    }
+}
+
+#[test]
+fn decision_setup_grants_only_the_documented_fixtures() {
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let actual: std::collections::BTreeSet<&str> = loaded.setup.ids().map(String::as_str).collect();
+    let expected: std::collections::BTreeSet<&str> = [
+        // Inline image targets: the image media capability is explicit.
+        "request-decision-gemini-decisions-to-openai-decisions-inline-png",
+        "request-decision-openai-decisions-to-gemini-decisions-inline-png",
+        "request-decision-openai-decisions-to-system-one-inline-png",
+        // TypeSafe/OpenRouter structured instructions and criteria.
+        "request-decision-openrouter-decisions-to-system-one-binary-criteria",
+        "request-decision-system-one-to-openrouter-decisions-binary-criteria",
+        // A TypeSafe->OpenRouter box response also needs image and box support.
+        "response-decision-system-one-to-openrouter-decisions-box",
+        // Gemini success responses carry no model; the serving pin is exact.
+        "response-decision-gemini-decisions-to-openrouter-decisions-noul",
+        "response-decision-gemini-decisions-to-system-one-noul",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual, expected,
+        "the setup manifest must grant exactly the documented fixture IDs"
+    );
+}

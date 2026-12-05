@@ -281,6 +281,13 @@ fields. Keep new fields out of format 1; defer cases by exact ID until a
 runner supports the requisite wire and assertion, and remove the corresponding
 skip in the change that adds replay support.
 
+The Rust runner grants no target capability by default. Its only grants are
+exact fixture-ID entries in
+`testdata/conformance/setup/decision-routes.json`; format-2 bodies compare as the
+complete exact JSON value. [The shared corpus document](protocol-conformance.md)
+defines that manifest schema, the exact numeric comparison and the preflight
+send accounting.
+
 [system]: https://docs.typesafe.ai/api/system-one.md
 [openai-guide]: https://developers.openai.com/api/docs/guides/decisions.md
 [openai-api]: https://developers.openai.com/api/reference/resources/decisions/methods/create
