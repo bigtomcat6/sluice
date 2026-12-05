@@ -384,18 +384,6 @@
     "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "request-same-anthropic-messages-document-pdf",
-    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
-  },
-  {
-    "id": "request-same-anthropic-messages-document-text",
-    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
-  },
-  {
-    "id": "request-same-anthropic-messages-document-url",
-    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
-  },
-  {
     "id": "request-same-gemini-document-pdf",
     "reason": "Gemini conversation protocol replay is not implemented in the Rust conformance runner yet"
   },

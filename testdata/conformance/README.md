@@ -185,8 +185,11 @@ Format-1 request fixtures below document the conversation wire for PDF and
 plain-text documents, WAV/MP3/MPEG audio and MP4 video. Cross-wire expectations
 are independent conversions of both named protocol shapes. Every media fixture
 grants the trial opaque-media permission during replay; masking stays at its
-default off state. Payloads are synthetic and only assert the Router's upstream
-wire; they are not evidence of model document, audio or video understanding.
+default off state. Payloads are synthetic, independently decodable minimal
+files: one valid PDF page, a minimal OOXML Word package, nonzero-sample PCM WAV,
+and short MP3 and H.264 MP4 streams. They only assert the Router's upstream wire;
+they are not evidence of model document, audio or video understanding, and no
+vendor API was called.
 
 Positive cross-protocol coverage is limited to shapes both wires can carry:
 inline PDF bytes between every pair of PDF-capable protocols, and the explicit

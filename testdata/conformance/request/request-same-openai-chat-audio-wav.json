@@ -20,7 +20,7 @@
           {
             "type": "input_audio",
             "input_audio": {
-              "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAABzeW50aGV0aWMtd2F2",
+              "data": "UklGRjQAAABXQVZFZm10IBAAAAABAAEAoA8AAEAfAAACABAAZGF0YRAAAAAAAOgDGPzQBzD4sATg/JAB",
               "format": "wav"
             }
           }
@@ -50,7 +50,7 @@
             {
               "type": "input_audio",
               "input_audio": {
-                "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAABzeW50aGV0aWMtd2F2",
+                "data": "UklGRjQAAABXQVZFZm10IBAAAAABAAEAoA8AAEAfAAACABAAZGF0YRAAAAAAAOgDGPzQBzD4sATg/JAB",
                 "format": "wav"
               }
             }
