@@ -130,6 +130,12 @@ type RouterProvider struct {
 	// supported value is protocol.SystemOneUpstreamCloudflare. It is additive
 	// metadata and never changes routing or request limits.
 	SystemOneUpstreamFormat string `json:"system_one_upstream_format,omitempty"`
+	// AdditionalProtocols lists extra wire protocols this account supports
+	// beyond Protocol. Empty means only Protocol is available. The preferred
+	// wire for a request is chosen once at admission: inbound if it appears in
+	// {Protocol} ∪ AdditionalProtocols, otherwise Protocol. Concurrency, rate,
+	// cooldown, quota and accounting remain shared by provider identity.
+	AdditionalProtocols []protocol.ID `json:"additional_protocols,omitempty"`
 }
 type RouterProviderModel struct {
 	Model    string              `json:"model"`
@@ -334,6 +340,46 @@ func routerShape(raw json.RawMessage, typ reflect.Type, path string) error {
 	return nil
 }
 
+// validateAdditionalProtocols validates that a provider's AdditionalProtocols
+// field meets the multi-protocol schema: at most 4 entries, distinct from the
+// primary, and only conversation protocols. The caller gates on document
+// version before invoking this function; this function only checks value constraints.
+func validateAdditionalProtocols(path string, p *RouterProvider) error {
+	if len(p.AdditionalProtocols) == 0 {
+		return nil
+	}
+	if len(p.AdditionalProtocols) > 4 {
+		return routerError(path+".additional_protocols", "maximum 4 additional protocols")
+	}
+	if p.Preset != nil {
+		return routerError(path+".additional_protocols", "only custom providers may declare additional protocols")
+	}
+	primaryDescriptor, ok := protocol.Lookup(p.Protocol)
+	if !ok || primaryDescriptor.Family != protocol.FamilyConversation {
+		return routerError(path+".additional_protocols", "requires a conversation primary protocol")
+	}
+	seen := map[protocol.ID]bool{p.Protocol: true}
+	for _, id := range p.AdditionalProtocols {
+		if seen[id] {
+			return routerError(path+".additional_protocols", "must not duplicate the primary protocol or another entry")
+		}
+		seen[id] = true
+	}
+	allowed := map[protocol.ID]bool{
+		protocol.OpenAIChat:        true,
+		protocol.OpenAIResponses:   true,
+		protocol.AnthropicMessages: true,
+		protocol.Gemini:            true,
+		protocol.Ollama:            true,
+	}
+	for _, id := range p.AdditionalProtocols {
+		if !allowed[id] {
+			return routerError(path+".additional_protocols", "unsupported protocol")
+		}
+	}
+	return nil
+}
+
 // ParseRouter applies save-time validation: every referenced provider and
 // route model must still be valid. A protected document can only be read with
 // ReadRouterSnapshot/ReadRouter, which resolve the state-directory key.
@@ -369,6 +415,9 @@ func validateRouterProviderProtocols(raw json.RawMessage, version int, doc *Rout
 		if version < RouterVersionCurrent {
 			if present {
 				return routerError(path, fmt.Sprintf("not allowed in version %d", version))
+			}
+			if _, ok := obj["additional_protocols"]; ok {
+				return routerError(fmt.Sprintf("providers[%d].additional_protocols", i), fmt.Sprintf("not allowed in version %d", version))
 			}
 			continue
 		}
@@ -479,6 +528,9 @@ func parseRouter(raw []byte, load bool, readMaster func() ([]byte, error)) (Rout
 			return RouterDocument{}, routerError(path+".base_url", "only custom providers require base_url")
 		}
 		if doc.Version >= 6 {
+			if err := validateAdditionalProtocols(path, &p); err != nil {
+				return RouterDocument{}, err
+			}
 			if p.Preset != nil && p.Protocol != protocol.OpenAIChat {
 				return RouterDocument{}, routerError(path+".protocol", "preset providers must use openai-chat")
 			}

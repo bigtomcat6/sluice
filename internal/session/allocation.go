@@ -2170,6 +2170,13 @@ func (r *Router) allocationRouteThinkingRefusal(request gateway.ValidatedRequest
 	// refusal and this exact target's memory-only learned unknown-field refusal;
 	// both are the same typed pre-send skip at every allocation entry.
 	request.Limits.Hold = nil
+	// The pre-check must judge the same wire the allocation leaf would send.
+	// A candidate that only declares the inbound protocol through its
+	// additional list is not wrongly blocked by its preferred spelling.
+	route, err := selectRouteWire(nil, request, route)
+	if err != nil {
+		return thinkingRefusal(err)
+	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {
 		return thinkingRefusal(err)
@@ -3812,6 +3819,12 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		// Returning the same typed refusal here keeps a manually supplied or
 		// stale pick from reading a credential or writing a binding.
 		return nil, "", refusal
+	}
+	// Select the chosen target's one effective wire before any validation,
+	// credential read or capacity grant. Later sends reuse this spelling.
+	route, err = selectRouteWire(nil, request, route)
+	if err != nil {
+		return nil, "", err
 	}
 	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {

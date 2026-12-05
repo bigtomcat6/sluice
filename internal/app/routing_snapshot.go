@@ -129,6 +129,9 @@ func (p *SnapshotProducer) routingStaticProjection(now time.Time, view *configur
 	}
 	for _, provider := range graph.Providers() {
 		v := control.ProviderConfig{ID: provider.ID, Name: sanitizeDisplay(provider.Name), API: provider.API, CredentialSource: provider.Credential.Kind, Models: []control.ModelConfig{}}
+		for _, id := range provider.AdditionalProtocols {
+			v.AdditionalProtocols = append(v.AdditionalProtocols, string(id))
+		}
 		v.CredentialState = credentialStates[provider.ID]
 		if v.CredentialState == "" {
 			v.CredentialState = string(session.CredentialNotChecked)

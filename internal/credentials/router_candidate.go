@@ -247,6 +247,11 @@ func BuildRouterCandidateExt(current RouterDocument, models []RouterModel, provi
 		} else if *p.AmdDailyPtsLimit == 0 {
 			p.AmdDailyPtsLimit = nil
 		}
+		// Additional protocols preserve presence: nil keeps the saved list,
+		// an explicit empty slice clears it, and a non-empty slice replaces it.
+		if p.AdditionalProtocols == nil && old != nil {
+			p.AdditionalProtocols = slices.Clone(old.AdditionalProtocols)
+		}
 		// The control wire does not carry capacity limits. Preserve the private
 		// document's limits by identity only: the same provider ID, and within it
 		// the same public model ID. Limits never follow array position, an

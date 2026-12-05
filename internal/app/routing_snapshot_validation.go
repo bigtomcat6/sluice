@@ -59,6 +59,14 @@ func validateRoutingSnapshotMetadata(cfg config.Loaded, view *configured.View, p
 		if v.ID != p.ID || !credentials.ValidAccountID(v.ID) || v.Name != sanitizeDisplay(p.Name) || !routingText(v.Name, 256, true) || v.API != p.API || v.CredentialSource != p.Credential.Kind || len(v.Models) != len(p.Models) {
 			return fail()
 		}
+		if len(v.AdditionalProtocols) != len(p.AdditionalProtocols) {
+			return fail()
+		}
+		for j, id := range p.AdditionalProtocols {
+			if v.AdditionalProtocols[j] != string(id) {
+				return fail()
+			}
+		}
 		if v.BaseURL != p.BaseURL || v.CacheTTLSeconds != p.CacheTTLSeconds || v.Preset == nil && p.TemplateID != "" || v.Preset != nil && *v.Preset != p.TemplateID {
 			return fail()
 		}

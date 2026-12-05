@@ -328,12 +328,13 @@ func TestHotGraphDeepIsolation(t *testing.T) {
 		Thinking:   "follow",
 		EndpointID: "deepseek", ProviderID: "a", UpstreamModel: "deepseek/a",
 		API: "openai-compatible", BaseURL: "https://a.example.invalid/v1", ReasoningField: "reasoning_content",
-		Credential:   credentials.Ref{Kind: credentials.KindEnv, Env: "HOT_A"},
-		Headers:      map[string]string{"User-Agent": "custom {session} {other}"},
-		ProviderBody: map[string]json.RawMessage{"free": json.RawMessage(`{"model":"nested","array":[1,2]}`)},
-		ModelBody:    map[string]json.RawMessage{"free": json.RawMessage(`{"replacement":true}`)},
-		Limit:        Limit{1000000, 393216},
-		Capabilities: &InstanceSpec{Limit: Limit{1000000, 393216}, Tools: true},
+		Credential:          credentials.Ref{Kind: credentials.KindEnv, Env: "HOT_A"},
+		Headers:             map[string]string{"User-Agent": "custom {session} {other}"},
+		ProviderBody:        map[string]json.RawMessage{"free": json.RawMessage(`{"model":"nested","array":[1,2]}`)},
+		ModelBody:           map[string]json.RawMessage{"free": json.RawMessage(`{"replacement":true}`)},
+		Limit:             Limit{1000000, 393216},
+		Capabilities:      &InstanceSpec{Limit: Limit{1000000, 393216}, Tools: true},
+		PreferredProtocol: protocol.OpenAIChat,
 	}
 	initial, err := g.Route("deepseek", "a")
 	if err != nil || !reflect.DeepEqual(initial, want) {

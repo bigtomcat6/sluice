@@ -82,6 +82,15 @@ func freezeInstanceTarget(request gateway.ValidatedRequest, id string, target co
 	if !ok || targetDescriptor.Family != descriptor.Family {
 		return nil, configured.Route{}, &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "the frozen target uses an incompatible protocol family"}
 	}
+	selectionTools := false
+	if request.Protocol == "" || request.Protocol == protocol.OpenAIChat {
+		selectionTools, _ = protocol.ChatBodyNeedsTools(request.Body)
+	}
+	wires := make(map[configured.Upstream]protocol.ID, 1)
+	route, err = selectWireInto(wires, request, route, selectionTools)
+	if err != nil {
+		return nil, configured.Route{}, err
+	}
 	needsTools, err := gateway.CandidateSourceNeedsTools(request, route)
 	if err != nil {
 		return nil, configured.Route{}, err
@@ -105,6 +114,7 @@ func freezeInstanceTarget(request gateway.ValidatedRequest, id string, target co
 		initialProvider: target.Provider, started: map[string]bool{},
 		startedTargets: map[configured.Upstream]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), eligibility: eligibility,
 		imageCapabilities: map[configured.Upstream]bool{target: route.Capabilities != nil && route.Capabilities.Images},
+		wires:             wires,
 	}
 	return p, route, nil
 }
@@ -145,6 +155,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		}
 	}
 	var targets, estimatedSmall []configured.Upstream
+	wires := make(map[configured.Upstream]protocol.ID, len(order))
 	imageCapabilities := make(map[configured.Upstream]bool, len(order))
 	var preSkips []ImagePreSkip
 	var initial configured.Route
@@ -176,7 +187,19 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 			}
 			imageEligible = true
 		}
-		needsTools, err := gateway.CandidateSourceNeedsToolsReuse(cache, request, item.Route)
+		// Choose this target's effective wire once, before any evaluation,
+		// credential or capacity work; every later phase reuses the entry.
+		// Only the official ChatTools rule needs tool presence, and it applies
+		// only to a Chat source, so selection never runs a media audit.
+		selectionTools := false
+		if request.Protocol == "" || request.Protocol == protocol.OpenAIChat {
+			selectionTools, _ = protocol.ChatBodyNeedsTools(request.Body)
+		}
+		wireRoute, err := selectWireInto(wires, request, item.Route, selectionTools)
+		if err != nil {
+			return nil, configured.Route{}, err
+		}
+		needsTools, err := gateway.CandidateSourceNeedsToolsReuse(cache, request, wireRoute)
 		if err != nil {
 			if gateway.IsCandidateIncompatible(err) {
 				// This target cannot represent the source request; skip only it so
@@ -192,12 +215,12 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 			capabilityBlocked = true
 			continue
 		}
-		e, deferred, fast, err := gateway.EvaluateCandidateAdmission(cache, request, item.Route, budget)
-		if err == nil && deferred && r.needsSendEligibilityBody(item.Route, eligibility) {
-			e, err = materializeInstanceCandidateBody(cache, request, item.Route, budget, e)
+		e, deferred, fast, err := gateway.EvaluateCandidateAdmission(cache, request, wireRoute, budget)
+		if err == nil && deferred && r.needsSendEligibilityBody(wireRoute, eligibility) {
+			e, err = materializeInstanceCandidateBody(cache, request, wireRoute, budget, e)
 		}
 		if err == nil {
-			if _, refusal := r.SelectEligibleSend(item.Route, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}, eligibility); refusal != nil {
+			if _, refusal := r.SelectEligibleSend(wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}, eligibility); refusal != nil {
 				err = refusal
 			}
 		}
@@ -239,11 +262,11 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 			if len(targets) == 0 {
 				if len(estimatedSmall) == 0 {
 					if e.Body == nil {
-						if e, err = materializeInstanceCandidateBody(cache, request, item.Route, budget, e); err != nil {
+						if e, err = materializeInstanceCandidateBody(cache, request, wireRoute, budget, e); err != nil {
 							return nil, configured.Route{}, err
 						}
 					}
-					initial, selected = item.Route, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
+					initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
 					fastAdmission = fast
 				}
 				estimatedSmall = append(estimatedSmall, item.Upstream)
@@ -251,11 +274,11 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		default:
 			if len(targets) == 0 {
 				if e.Body == nil {
-					if e, err = materializeInstanceCandidateBody(cache, request, item.Route, budget, e); err != nil {
+					if e, err = materializeInstanceCandidateBody(cache, request, wireRoute, budget, e); err != nil {
 						return nil, configured.Route{}, err
 					}
 				}
-				initial, selected = item.Route, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
+				initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
 				fastAdmission = fast
 			}
 			targets = append(targets, item.Upstream)
@@ -292,7 +315,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		}
 		return nil, configured.Route{}, gateway.OutputBudgetExceeded()
 	}
-	p := &failoverRequest{original: request, instance: true, targets: targets, budget: budget, initialSelected: selected, fastAdmission: fastAdmission, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts, initialProvider: initial.ProviderID, started: map[string]bool{}, startedTargets: map[configured.Upstream]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), eligibility: eligibility, imagePreSkips: preSkips, imageCapabilities: imageCapabilities, instanceAllocation: instanceAllocationGroups(graph, order, targets)}
+	p := &failoverRequest{original: request, instance: true, targets: targets, budget: budget, initialSelected: selected, fastAdmission: fastAdmission, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts, initialProvider: initial.ProviderID, started: map[string]bool{}, startedTargets: map[configured.Upstream]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), eligibility: eligibility, imagePreSkips: preSkips, imageCapabilities: imageCapabilities, instanceAllocation: instanceAllocationGroups(graph, order, targets), wires: wires}
 	return p, initial, nil
 }
 

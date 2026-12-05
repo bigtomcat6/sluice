@@ -13,6 +13,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/imagecapability"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 )
 
@@ -115,6 +116,7 @@ func compileRouterDocumentWithStore(cfg config.Loaded, path string, templates []
 			spec.CredentialDigest = credentials.CredentialDigest(p.Auth.Key)
 		}
 		spec.OpenRouterQuantizations = p.OpenRouterQuantizations
+		spec.AdditionalProtocols = append([]protocol.ID(nil), p.AdditionalProtocols...)
 		if p.AmdDailyPtsLimit != nil {
 			spec.AmdDailyPtsLimit = *p.AmdDailyPtsLimit
 		}

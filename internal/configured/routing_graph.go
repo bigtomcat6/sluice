@@ -41,6 +41,10 @@ type ProviderSpec struct {
 	// TemplateID identifies the frozen catalog template an account instance came
 	// from; ID stays the account id. Empty for declaration/template inputs.
 	TemplateID string
+	// AdditionalProtocols lists extra wire protocols this account supports
+	// beyond API. Empty means only API is available. All protocols share the
+	// same base URL, credential and account-wide limits.
+	AdditionalProtocols []protocol.ID
 	// ThinkingStyle selects the thinking wire shape for this gateway; see the
 	// internal/catalog/thinking style constants. Empty uses the DeepSeek shape.
 	ThinkingStyle           string
@@ -137,14 +141,23 @@ type Route struct {
 	ModelID                                                                         string // Public model, distinct from the upstream wire name.
 	Thinking                                                                        string // Effective level for this selected/bound model in the current view.
 	EndpointID, ProviderID, TemplateID, UpstreamModel, API, BaseURL, ReasoningField string
-	ThinkingStyle                                                                   string // Thinking wire shape of the selected gateway.
-	OpenRouterQuantizations                                                         []string
-	Credential                                                                      credentials.Ref
-	CredentialDigest                                                                string
-	Headers                                                                         map[string]string
-	ProviderBody, ModelBody, EndpointBody                                           map[string]json.RawMessage
-	Limit                                                                           Limit
-	Capabilities                                                                    *InstanceSpec // Effective frozen declaration; nil only in policy-only/structural routes.
+	// PreferredProtocol is the provider's primary protocol. API keeps the wire
+	// spelling a request froze; on a compiled graph route the two agree. It is
+	// empty on legacy/hand-built routes and then derives from API.
+	PreferredProtocol protocol.ID
+	// AdditionalProtocols lists the extra wire protocols this target declares
+	// beyond the primary. It is configuration authority only: a request freezes
+	// its effective wire once and revalidates declaration membership, never the
+	// live preferred protocol.
+	AdditionalProtocols                   []protocol.ID
+	ThinkingStyle                         string // Thinking wire shape of the selected gateway.
+	OpenRouterQuantizations               []string
+	Credential                            credentials.Ref
+	CredentialDigest                      string
+	Headers                               map[string]string
+	ProviderBody, ModelBody, EndpointBody map[string]json.RawMessage
+	Limit                                 Limit
+	Capabilities                          *InstanceSpec // Effective frozen declaration; nil only in policy-only/structural routes.
 	// SystemOneUpstreamFormat is the saved System One envelope selector. Empty
 	// is the ordinary System One wire; the only other supported value is the
 	// Cloudflare Workers AI platform envelope. It selects a different request
@@ -152,13 +165,28 @@ type Route struct {
 	SystemOneUpstreamFormat string
 }
 
-// SameTarget reports whether two resolved routes name the same actual upstream
-// target: destination, wire protocol, wire model, credential source and static
-// headers. Local limits and request templates are excluded so an unrelated
-// publication does not revoke an already-admitted target.
+// SameTarget reports whether b still names the same actual upstream target
+// and still declares the wire protocol frozen into a.API: destination, wire
+// model, credential source and static headers must match, and b must declare
+// the frozen wire. Local limits and request templates are excluded so an
+// unrelated publication does not revoke an already-admitted target. It
+// deliberately avoids comparing two preferred spellings: a later publication
+// may change which protocol the provider prefers while continuing to support
+// the wire this admitted request selected.
 func SameTarget(a, b Route) bool {
+	wire, ok := a.WireProtocol()
+	if !ok {
+		return false
+	}
+	return SameWireTarget(a, b) && b.DeclaresProtocol(wire)
+}
+
+// SameWireTarget compares the actual destination identity while ignoring the
+// preferred protocol spelling. A multi-protocol request uses it together with
+// DeclaresProtocol to fence the frozen wire against the live declaration rather
+// than against a possibly changed preference.
+func SameWireTarget(a, b Route) bool {
 	return a.ProviderID == b.ProviderID &&
-		a.API == b.API &&
 		a.BaseURL == b.BaseURL &&
 		a.UpstreamModel == b.UpstreamModel &&
 		a.SystemOneUpstreamFormat == b.SystemOneUpstreamFormat &&
@@ -291,6 +319,32 @@ func CompileGraph(in GraphInput) (*Graph, error) {
 		}
 		if p.SystemOneUpstreamFormat != "" && (p.API != "system-one" || p.SystemOneUpstreamFormat != protocol.SystemOneUpstreamCloudflare) {
 			return nil, graphFieldError(path+".system_one_upstream_format", "must be cloudflare-workers-ai on a System One provider")
+		}
+		if len(p.AdditionalProtocols) > 0 {
+			if p.TemplateID != "" {
+				return nil, graphFieldError(path+".additional_protocols", "preset providers may not declare additional protocols")
+			}
+			primary, ok := ProtocolForAPI(p.API)
+			if !ok {
+				return nil, graphFieldError(path+".api", "must be a canonical protocol API")
+			}
+			if primary == protocol.SystemOne {
+				return nil, graphFieldError(path+".additional_protocols", "System One providers may not declare additional protocols")
+			}
+			if len(p.AdditionalProtocols) > 4 {
+				return nil, graphFieldError(path+".additional_protocols", "must have at most four entries")
+			}
+			seen := map[protocol.ID]bool{primary: true}
+			for _, id := range p.AdditionalProtocols {
+				descriptor, ok := protocol.Lookup(id)
+				if !ok || descriptor.Family != protocol.FamilyConversation {
+					return nil, graphFieldError(path+".additional_protocols", "must be conversation protocols")
+				}
+				if seen[id] {
+					return nil, graphFieldError(path+".additional_protocols", "must not repeat a protocol")
+				}
+				seen[id] = true
+			}
 		}
 		if err := validateHeaders(p.Headers, path+".headers"); err != nil {
 			return nil, err
@@ -548,6 +602,7 @@ func cloneBody(body map[string]json.RawMessage) map[string]json.RawMessage {
 }
 func cloneProvider(p ProviderSpec) ProviderSpec {
 	p.ModelOrder = slices.Clone(p.ModelOrder)
+	p.AdditionalProtocols = slices.Clone(p.AdditionalProtocols)
 	p.Headers = maps.Clone(p.Headers)
 	p.Body = cloneBody(p.Body)
 	p.OpenRouterQuantizations = slices.Clone(p.OpenRouterQuantizations)
@@ -719,5 +774,6 @@ func (g *Graph) routeForModel(ep EndpointSpec, providerID, modelID string) (Rout
 		level = thinking.Follow
 	}
 	capabilities := g.effectiveSpec(providerID, m)
-	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat}, nil
+	primary, _ := ProtocolForAPI(p.API)
+	return Route{ModelID: modelID, Thinking: level, EndpointID: ep.ID, ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: m.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, ThinkingStyle: p.ThinkingStyle, OpenRouterQuantizations: append([]string(nil), p.OpenRouterQuantizations...), Credential: p.Credential, CredentialDigest: p.CredentialDigest, Headers: maps.Clone(p.Headers), ProviderBody: cloneBody(p.Body), ModelBody: cloneBody(m.Body), EndpointBody: cloneBody(ep.Body), Limit: m.Limit, Capabilities: &capabilities, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat, PreferredProtocol: primary, AdditionalProtocols: append([]protocol.ID(nil), p.AdditionalProtocols...)}, nil
 }

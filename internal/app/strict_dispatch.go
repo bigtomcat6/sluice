@@ -187,16 +187,23 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		return failPreflight(err)
 	}
-	selected, err := gateway.ValidateSelectedRequestResult(request, frozen.Route)
+	// The bodyless claim bound only the account. This first validated, policy-
+	// eligible body selects the one wire for the turn; all later preparation,
+	// conversion, capacity and classification reuse that frozen spelling.
+	route, err := session.SelectRouteWire(frozen.Route, request)
+	if err != nil {
+		return failPreflight(err)
+	}
+	selected, err := gateway.ValidateSelectedRequestResult(request, route)
 	if err != nil {
 		return failPreflight(err)
 	}
 	eligibility := d.router.NewEligibilityFence(request.Protocol)
-	selected, refusal := d.router.SelectEligibleSend(frozen.Route, selected, eligibility)
+	selected, refusal := d.router.SelectEligibleSend(route, selected, eligibility)
 	if refusal != nil {
 		return failPreflight(refusal)
 	}
-	upstreamProtocol, ok := configured.ProtocolForAPI(frozen.Route.API)
+	upstreamProtocol, ok := configured.ProtocolForAPI(route.API)
 	if !ok {
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", "the frozen upstream protocol is unavailable")
 	}
@@ -229,7 +236,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	// waits for that exact target only; a full or republished limit never
 	// selects a different provider. The selection carries the real validated
 	// body so admission estimates tokens like the ordinary path.
-	sel, release, err := d.router.StrictSelection(sessionHMAC, frozen.Route, request, selected, eligibility)
+	sel, release, err := d.router.StrictSelection(sessionHMAC, route, request, selected, eligibility)
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", "the strict session is unavailable")
 	}
@@ -247,7 +254,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		return fail(http.StatusInternalServerError, "internal_error", safeMessage("internal_error"))
 	}
-	prepared, err := d.prepareBody(ctx, frozen.Route, selected.Body, request.Stream, frozen.Credential, sessionHMAC)
+	prepared, err := d.prepareBody(ctx, route, selected.Body, request.Stream, frozen.Credential, sessionHMAC)
 	if err != nil {
 		if status, code, message, ok := budgetRefusal(err); ok {
 			return fail(status, code, message)
@@ -260,13 +267,13 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 			return err
 		}
 	}
-	if err := gateway.CheckRouteBodyCapabilitiesWithinCache(request.AuditCache(), frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
+	if err := gateway.CheckRouteBodyCapabilitiesWithinCache(request.AuditCache(), route, prepared.Body, limits.HardCapLimit()); err != nil {
 		return failPreflight(err)
 	}
-	if err := request.Carry.CheckContext(frozen.Route, prepared.Body, limits.HardCapLimit()); err != nil {
+	if err := request.Carry.CheckContext(route, prepared.Body, limits.HardCapLimit()); err != nil {
 		return failPreflight(err)
 	}
-	carry, sensitiveCarry, err := request.Carry.ForSend(frozen.Route, prepared.Body)
+	carry, sensitiveCarry, err := request.Carry.ForSend(route, prepared.Body)
 	if err != nil {
 		return failPreflight(err)
 	}
@@ -278,11 +285,11 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	var rateLimitStore *ratelimit.Store
 	var rateLimitHandle ratelimit.Handle
 	if upstreamProtocol == protocol.OpenAIChat || upstreamProtocol == protocol.OpenAIResponses {
-		rateLimitStore, rateLimitHandle = d.prepareRateLimitObservation(ratelimit.Target{Revision: frozen.ConfigRevision, ProviderID: frozen.ProviderID, UpstreamModel: frozen.Route.UpstreamModel}, req)
+		rateLimitStore, rateLimitHandle = d.prepareRateLimitObservation(ratelimit.Target{Revision: frozen.ConfigRevision, ProviderID: frozen.ProviderID, UpstreamModel: route.UpstreamModel}, req)
 	}
 	started := time.Now()
 	deadline := sel.StartedAt.Add(d.waitBudget())
-	if err := d.authorizeCapacitySend(ctx, sel, frozen.Route, frozen.Credential, prepared.URL, &ticket, &deadline, 1); err != nil {
+	if err := d.authorizeCapacitySend(ctx, sel, route, frozen.Credential, prepared.URL, &ticket, &deadline, 1); err != nil {
 		var full *capacity.Full
 		if errors.As(err, &full) {
 			w.Header().Set("Retry-After", capacityRetryAfter(full.RetryAt, d.now()))
@@ -294,12 +301,12 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		}
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", strictMessage("strict_target_unavailable"))
 	}
-	confirmed := d.router.ThinkingConfirmed(ctx, frozen.Route, selected.Thinking)
-	thinkingAttempt := d.router.CaptureThinkingAttempt(frozen.Route, selected.Thinking)
+	confirmed := d.router.ThinkingConfirmed(ctx, route, selected.Thinking)
+	thinkingAttempt := d.router.CaptureThinkingAttempt(route, selected.Thinking)
 	// The account-wide quota gate is the last pre-send fact, exactly like the
 	// ordinary attempt path. A strict target never moves to another provider;
 	// a frozen account simply terminates this turn before the send.
-	probe, _, quotaErr := d.quotaFreezeReserve(frozen.Route, frozen.Credential)
+	probe, _, quotaErr := d.quotaFreezeReserve(route, frozen.Credential)
 	if quotaErr != nil {
 		if after := localRetryAfter(quotaErr); after != "" {
 			w.Header().Set("Retry-After", after)
@@ -307,7 +314,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		return fail(quotaErr.Status, quotaErr.Code, quotaErr.Message)
 	}
 	finishCapacityDispatched(ticket)
-	evidence := d.beginStrictClientEvidence(ctx, frozen.Route, frozen.Credential)
+	evidence := d.beginStrictClientEvidence(ctx, route, frozen.Credential)
 	noteEvidence := func(r health.Result) {
 		if evidence != nil {
 			d.syncHealthConfig()
@@ -316,6 +323,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	}
 	if facts != nil {
 		facts.recordConversionLosses(selected.Lossy)
+		facts.recordUpstreamProtocol(string(upstreamProtocol))
 	}
 	resp, err := d.roundTrip.RoundTrip(req)
 	if err == nil && resp != nil && rateLimitStore != nil {
@@ -341,7 +349,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		// The frozen route's protocol classifier serves both facts: a 403 is
 		// client-scoped evidence for this caller, and a complete quota
 		// classification freezes the account. A strict target never moves.
-		classifier := d.failureClassifierForRoute(frozen.Route)
+		classifier := d.failureClassifierForRoute(route)
 		observation, readErr := upstream.ReadHTTPFailure(resp.Body, resp.StatusCode, classifier)
 		// The strict edge is a fixed target, so a complete exact unknown-field
 		// rejection of a field it actually carried may inform later in-memory
@@ -349,7 +357,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		// and accepted evidence never becomes a health side effect.
 		learned := false
 		if readErr == nil && ctx.Err() == nil {
-			learned = d.learnUnknownFieldFromSend(frozen.Route, observation.UnknownField, prepared.Body, sel.LearnedTarget(frozen.Route))
+			learned = d.learnUnknownFieldFromSend(route, observation.UnknownField, prepared.Body, sel.LearnedTarget(route))
 		}
 		if readErr == nil && resp.StatusCode == http.StatusForbidden && ctx.Err() == nil && !learned {
 			noteEvidence(health.Result{Status: resp.StatusCode, Failure: observation.Failure})
@@ -360,7 +368,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		if readErr == nil {
 			result := gateway.RelayResult{UpstreamStatus: resp.StatusCode, Failure: observation.Failure}
 			result.NoteFailureSignals(observation)
-			d.quotaFreezeRejected(frozen.Route, frozen.Credential, result, probe, true, true)
+			d.quotaFreezeRejected(route, frozen.Credential, result, probe, true, true)
 		}
 		d.quotaFreezeSettled(probe, false)
 		code, status := strictUpstreamFailure(resp.StatusCode)
@@ -381,7 +389,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		// The same frozen-protocol classifier as the ordinary path, so a 200
 		// error envelope carries its finite class here too. A strict turn never
 		// moves; only the account quota gate reads this evidence.
-		FailureClassifier: d.failureClassifierForRoute(frozen.Route),
+		FailureClassifier: d.failureClassifierForRoute(route),
 		VerifyThinking: func(observation gateway.ThinkingObservation, normal bool) bool {
 			return d.router.VerifyThinking(thinkingAttempt, observation, normal)
 		},
@@ -391,12 +399,12 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	// sanitized local commit is real evidence on a strict target too. A strict
 	// turn never moves, so this only gates later turns.
 	if result.QuotaEvidence() {
-		d.quotaFreezeRejected(frozen.Route, frozen.Credential, result, probe, true, true)
+		d.quotaFreezeRejected(route, frozen.Credential, result, probe, true, true)
 	}
 	success := relayErr == nil && result.TerminalState == gateway.TerminalCompleted && result.BusinessSuccess
 	d.quotaFreezeSettled(probe, success)
 	if success {
-		d.quotaFreezeSucceeded(frozen.Route, frozen.Credential)
+		d.quotaFreezeSucceeded(route, frozen.Credential)
 	}
 	if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok && result.ThinkingChecked {
 		facts.thinkingVerification = result.Thinking.String()

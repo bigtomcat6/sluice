@@ -1314,14 +1314,18 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 		// mistaken for a reason to switch away from a target that cannot
 		// express this request at all. The same exact target's learned field
 		// evidence is applied here, before any credential, capacity or attempt.
-		if selected, validateErr := gateway.ValidateSelectedRequestResult(request, route); validateErr != nil {
+		wireRoute, wireErr := selectRouteWire(nil, request, route)
+		if wireErr != nil {
+			return nil, "", wireErr
+		}
+		if selected, validateErr := gateway.ValidateSelectedRequestResult(request, wireRoute); validateErr != nil {
 			if refusal := thinkingRefusal(validateErr); refusal != nil {
 				return nil, "", refusal
 			}
-		} else if _, refusal := r.SelectEligibleSend(route, selected, eligibility); refusal != nil {
+		} else if _, refusal := r.SelectEligibleSend(wireRoute, selected, eligibility); refusal != nil {
 			return nil, "", refusal
 		}
-		if err := gateway.ValidateSelectedRequestPolicy(request, route); err != nil {
+		if err := gateway.ValidateSelectedRequestPolicy(request, wireRoute); err != nil {
 			return nil, "", err
 		}
 		checked := findAdmissionCheck(checks, view, route, state, seq, true)
@@ -1387,6 +1391,10 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 			if err := filterLegacyCapabilities(request, graph, endpointID, &route, frozen, false); err != nil {
 				return nil, "", err
 			}
+			route, err = selectRouteWire(frozen.wires, request, route)
+			if err != nil {
+				return nil, "", err
+			}
 			selected, err = gateway.ValidateSelectedRequestResult(request, route)
 			if err != nil {
 				return nil, "", err
@@ -1403,6 +1411,14 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 		if err := filterLegacyCapabilities(request, graph, endpointID, &route, frozen, decision != "turn_continuation"); err != nil {
 			return nil, "", err
 		}
+		// Choose each surviving candidate's one effective wire before the
+		// thinking filter, credential preflight and any capacity wait. The
+		// answer is frozen for this request and reapplied on every later send.
+		wired, err := freezeCandidateWires(request, graph, endpointID, route.ModelID, frozen, route)
+		if err != nil {
+			return nil, "", err
+		}
+		route = wired
 		if err := r.filterThinkingCapabilities(request, graph, endpointID, &route, frozen, decision != "turn_continuation", eligibility); err != nil {
 			return nil, "", err
 		}
