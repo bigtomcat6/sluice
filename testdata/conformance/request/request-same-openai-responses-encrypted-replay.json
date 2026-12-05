@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-responses-encrypted-replay",
+  "description": "A same-protocol Responses stream sends the full stateless reasoning and function history, including native request controls and encrypted reasoning.",
+  "inbound": "openai-responses",
+  "target": "openai-responses",
+  "upstream_model": "wire-large",
+  "stream": true,
+  "client_body": {
+    "model": "build",
+    "input": [
+      {"role": "user", "content": "Look up the synthetic value."},
+      {"type": "reasoning", "id": "rs_previous", "summary": [], "encrypted_content": "SYNTHETIC_SEALED_REASONING"},
+      {"type": "function_call", "id": "fc_previous", "call_id": "call_previous", "name": "lookup", "arguments": "{}"},
+      {"type": "function_call_output", "call_id": "call_previous", "output": "synthetic result"}
+    ],
+    "include": ["reasoning.encrypted_content"],
+    "store": false,
+    "stream": true,
+    "reasoning": {"effort": "high", "summary": "auto"},
+    "text": {"verbosity": "low"},
+    "prompt_cache_key": "synthetic_cache_key",
+    "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+    "max_output_tokens": 128
+  },
+  "expect": {
+    "path": "/v1/responses",
+    "headers": {"Accept": "text/event-stream", "Authorization": "Bearer {{provider_key}}", "Content-Type": "application/json"},
+    "body": {
+      "model": "wire-large",
+      "input": [
+        {"role": "user", "content": "Look up the synthetic value."},
+        {"type": "reasoning", "id": "rs_previous", "summary": [], "encrypted_content": "SYNTHETIC_SEALED_REASONING"},
+        {"type": "function_call", "id": "fc_previous", "call_id": "call_previous", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_previous", "output": "synthetic result"}
+      ],
+      "include": ["reasoning.encrypted_content"],
+      "store": false,
+      "stream": true,
+      "reasoning": {"effort": "high", "summary": "auto"},
+      "text": {"verbosity": "low"},
+      "prompt_cache_key": "synthetic_cache_key",
+      "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+      "max_output_tokens": 128
+    }
+  }
+}

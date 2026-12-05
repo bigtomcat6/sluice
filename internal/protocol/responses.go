@@ -512,7 +512,7 @@ func decodeResponsesContent(raw json.RawMessage, allowMedia bool) ([]Part, error
 		switch kind {
 		case "input_text", "output_text":
 			if len(restOf(item, "type", "text", "annotations")) > 0 {
-				return nil, unsupportedf("content part contains an unsupported field")
+				return nil, unsupportedFieldf("input", "input contains an unsupported text field")
 			}
 			if rawAnnotations, ok := item.get("annotations"); ok && !emptyArray(rawAnnotations) {
 				return nil, unsupportedf("content citations cannot be converted")

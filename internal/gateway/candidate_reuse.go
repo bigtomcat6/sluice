@@ -49,11 +49,14 @@ type RequestEvaluationCache struct {
 	deferredOK   bool
 }
 
-// candidateSourceKey also includes the model used by the tools preflight.
+// candidateSourceKey also includes the model and target API used by the tools
+// preflight. A raw Responses candidate and a converting target can reach
+// different verdicts for the same source body.
 type candidateSourceKey struct {
 	overlays candidateOverlays
 	limit    int64
 	model    string
+	api      string
 }
 
 // candidateSourceScratch holds at most one assembled source body. It is offered
@@ -73,6 +76,7 @@ func (c *candidateSourceScratch) take(route configured.Route, limit int64) *cand
 	saved := *c
 	*c = candidateSourceScratch{}
 	if saved.valid && saved.key.limit == limit && saved.key.model == route.UpstreamModel &&
+		saved.key.api == route.API &&
 		saved.key.overlays.equal(overlaysFor(upstream.NativeSourceOverlayRoute(route))) {
 		return &saved
 	}
@@ -110,6 +114,7 @@ func (a candidateOverlays) equal(b candidateOverlays) bool {
 type candidatePreflight struct {
 	overlays candidateOverlays
 	model    string
+	api      string
 	limit    int64
 	needs    bool
 	err      error
@@ -210,7 +215,7 @@ func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req Valida
 		model = ""
 	}
 	for _, p := range &cache.preflights {
-		if p.valid && p.model == model && p.limit == limit && p.overlays.equal(overlays) {
+		if p.valid && p.model == model && p.api == route.API && p.limit == limit && p.overlays.equal(overlays) {
 			return p.needs, p.err
 		}
 	}
@@ -225,11 +230,11 @@ func candidateSourceNeedsToolsReserved(cache *RequestEvaluationCache, req Valida
 	needs, err := checkCandidateSourceToolsCached(cache.auditFor(req), req, route, stripped, err)
 	if keepAssembly && err == nil && !rawChatCandidate(req, route) {
 		cache.nativeSource = candidateSourceScratch{
-			key: candidateSourceKey{overlays: overlays, limit: limit, model: route.UpstreamModel}, body: body,
+			key: candidateSourceKey{overlays: overlays, limit: limit, model: route.UpstreamModel, api: route.API}, body: body,
 			strippedHash: sha256.Sum256(stripped), strippedLen: len(stripped), needs: needs, valid: true,
 		}
 	}
-	cache.preflights[cache.next] = candidatePreflight{overlays: overlays, model: model, limit: limit, needs: needs, err: err, valid: true}
+	cache.preflights[cache.next] = candidatePreflight{overlays: overlays, model: model, api: route.API, limit: limit, needs: needs, err: err, valid: true}
 	cache.next = (cache.next + 1) % len(cache.preflights)
 	return needs, err
 }

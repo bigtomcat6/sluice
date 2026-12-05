@@ -12,6 +12,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
 	"sluice/internal/upstream"
@@ -167,12 +168,12 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 		}
 		seen[provider] = true
 		spec, ok := graph.InstanceModelSpec(provider, modelID)
-		if ok && spec.Tools {
+		if ok && spec.Tools && request.Protocol != protocol.OpenAIResponses {
 			out = append(out, provider)
 			continue
 		}
 		if provider == start {
-			if !startNeedsTools {
+			if !startNeedsTools || spec.Tools {
 				out = append(out, provider)
 			}
 			continue
@@ -185,6 +186,11 @@ func legacyToolCandidates(request gateway.ValidatedRequest, graph *configured.Gr
 		}
 		needsTools, _, err := gateway.CandidateSourceCapabilities(request, route)
 		if err != nil {
+			if gateway.IsCandidateIncompatible(err) {
+				// This fallback cannot represent the source request at all; skip
+				// only it instead of failing the whole frozen plan.
+				continue
+			}
 			return nil, err
 		}
 		if !needsTools || spec.Tools {

@@ -28,6 +28,10 @@ func TestProtocolCoreRejections(t *testing.T) {
 				f := newProtocolCore(t, protocol.OpenAIResponses, out)
 				cases := responsesStatefulCases(t)
 				for name, body := range cases {
+					if out == protocol.OpenAIResponses && (name == "include" || name == "verbosity" || name == "summary") {
+						// Same-protocol acceptance is covered by the encrypted replay conformance case.
+						continue
+					}
 					t.Run(name, func(t *testing.T) {
 						before := len(f.Upstream.Sends())
 						status, _, raw := f.SendClient(t, protocol.OpenAIResponses, false, protocolSessionID, body)

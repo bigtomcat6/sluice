@@ -9,10 +9,21 @@ import (
 	"sluice/internal/upstream"
 )
 
+func (r *relayRun) rawResponsesRelay() bool {
+	if r.clientID != protocol.OpenAIResponses || r.upstreamID != protocol.OpenAIResponses || r.carry != nil {
+		return false
+	}
+	// The raw path is safe whenever restoration cannot change any byte. A
+	// restorer may still be non-nil after privacy preparation with no mapping,
+	// and rebuilding equivalent JSON would lose the upstream's exact IDs and
+	// event bytes for no benefit.
+	return r.restorer == nil || !r.restorer.CanRestore()
+}
+
 // nativeNonStream relays one complete native response through the audited
 // codecs: native shape validation, raw model/usage observation, event-based
-// restoration, client encoding, then the ordinary single commit/write. It never
-// passes the upstream bytes through by protocol identity.
+// restoration, client encoding (unless the validated wire body can be kept),
+// then the ordinary single commit/write.
 // The answer classification is read from the decoded upstream events before
 // conversion. Native relays always set Usage; a non-stream response is
 // delivered whole and never produces a first-text instant or window.
@@ -60,13 +71,33 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		}
 	}
 
-	restored, restoredCounts, restoreErr := r.restoreNativeResponse(decoded)
-	if restoreErr != nil {
-		return r.failPrivacy()
-	}
-	out, _, encodeErr := protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
-	if encodeErr != nil {
-		return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+	out := data
+	var restoredCounts map[string]uint64
+	if r.rawResponsesRelay() {
+		if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+			out = clean
+		}
+	} else {
+		restored, counts, restoreErr := r.restoreNativeResponse(decoded)
+		if restoreErr != nil {
+			return r.failPrivacy()
+		}
+		if len(counts) == 0 && r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses {
+			// Same-protocol restoration found nothing to replace, so the
+			// validated upstream bytes already are the exact client
+			// representation. Keep them instead of rebuilding equivalent JSON
+			// with new identifiers.
+			if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+				out = clean
+			}
+		} else {
+			var encodeErr error
+			out, _, encodeErr = protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
+			if encodeErr != nil {
+				return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
+			}
+			restoredCounts = counts
+		}
 	}
 	if int64(len(out)) > MaxNonStreamResponseBytes {
 		return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
@@ -93,6 +124,94 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 	}
 	r.addPrivacyRestored(restoredCounts)
 	return r.complete()
+}
+
+// terminalSealedReasoning returns the sealed reasoning values that a terminal
+// Responses output snapshot carries for items the client already received but
+// whose output_item.done omitted encrypted_content. The decoder validates this
+// snapshot before the relay sees it, so the parse here is a bounded extraction,
+// not a second shape check. An item the encoder never saw is not synthesized:
+// adding it after later output would violate source order, and its summary was
+// already omitted by the existing terminal handling.
+func terminalSealedReasoning(raw json.RawMessage, reasoningSeen, sealedSeen map[string]bool) []protocol.Event {
+	if len(raw) == 0 || len(reasoningSeen) == 0 {
+		return nil
+	}
+	var event struct {
+		Response struct {
+			Output []struct {
+				Type             string `json:"type"`
+				ID               string `json:"id"`
+				EncryptedContent string `json:"encrypted_content"`
+			} `json:"output"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return nil
+	}
+	var out []protocol.Event
+	for index, item := range event.Response.Output {
+		if item.Type != "reasoning" || item.ID == "" || item.EncryptedContent == "" {
+			continue
+		}
+		if !reasoningSeen[item.ID] || sealedSeen[item.ID] {
+			continue
+		}
+		out = append(out, protocol.Event{
+			Kind:      protocol.EventOpaque,
+			Text:      item.EncryptedContent,
+			ID:        item.ID,
+			ItemIndex: index,
+			Origin:    protocol.OpenAIResponses,
+		})
+	}
+	return out
+}
+
+// insertTerminalEvents places recovered terminal metadata before the finish
+// event so retained reasoning summary text drains first and the encoder sees
+// the sealed value while it can still attach it to the right item.
+func insertTerminalEvents(events, extra []protocol.Event) []protocol.Event {
+	if len(extra) == 0 {
+		return events
+	}
+	at := len(events)
+	for i, event := range events {
+		if event.Kind == protocol.EventFinish {
+			at = i
+			break
+		}
+	}
+	out := make([]protocol.Event, 0, len(events)+len(extra))
+	out = append(out, events[:at]...)
+	out = append(out, extra...)
+	out = append(out, events[at:]...)
+	return out
+}
+
+// withoutResponsesDiagnostics keeps upstream transformation IDs and free text
+// private. The validated decoder already records the finite reasons separately.
+// Return nil when the validated envelope needs no rewrite.
+func withoutResponsesDiagnostics(data []byte, stream bool) []byte {
+	const key = "input_transformations"
+	var top map[string]json.RawMessage
+	_ = json.Unmarshal(data, &top) // The native decoder has validated the JSON.
+	_, changed := top[key]
+	delete(top, key)
+	if stream && top["response"] != nil {
+		var response map[string]json.RawMessage
+		if json.Unmarshal(top["response"], &response) == nil && response[key] != nil {
+			delete(response, key)
+			top["response"], _ = json.Marshal(response)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	// Compact JSON is also safe in one SSE data line.
+	clean, _ := json.Marshal(top)
+	return clean
 }
 
 func (r *relayRun) observeNativeThinking(decoded *protocol.Response) {

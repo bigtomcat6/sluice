@@ -94,10 +94,6 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 				top["stream"] = json.RawMessage("true")
 			}
 		}
-		if target == protocol.OpenAIResponses {
-			// The target codec never forwards stateful Responses requests.
-			top["store"] = json.RawMessage("false")
-		}
 		body = encodeRawObject(top)
 		if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
 			return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
@@ -273,7 +269,7 @@ func selectedChatAssemblyError(err error) error {
 }
 
 // selectedProtocolError maps conversion failures onto the existing stable
-// gateway categories without carrying conversion diagnostics to the client.
+// gateway categories, exposing only the protocol's fixed field diagnostics.
 func selectedProtocolError(err error) error {
 	if refusal := sizeError(err); refusal != nil {
 		return refusal

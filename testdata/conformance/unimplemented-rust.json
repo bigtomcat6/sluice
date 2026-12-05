@@ -156,6 +156,10 @@
     "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
   {
+    "id": "request-same-openai-responses-encrypted-replay",
+    "reason": "Rust Responses passthrough request assembly is not implemented yet"
+  },
+  {
     "id": "response-cache-up-anthropic-messages-same",
     "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
@@ -340,6 +344,10 @@
     "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
   {
+    "id": "response-same-openai-responses-encrypted-usage",
+    "reason": "Rust Responses passthrough relay and usage normalization are not implemented yet"
+  },
+  {
     "id": "error-cross-chat-to-messages-401",
     "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
   },
@@ -430,6 +438,10 @@
   {
     "id": "error-same-openai-responses-500",
     "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+  },
+  {
+    "id": "error-same-openai-responses-sse-bom",
+    "reason": "Rust Responses passthrough framing validation is not implemented yet"
   },
   {
     "id": "error-stream-error-chat-to-messages",

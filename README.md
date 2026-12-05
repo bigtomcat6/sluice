@@ -220,14 +220,26 @@ invalid UTF-8/JSON, duplicate terminal or a response Content-Type/mode mismatch
 fails without manufacturing a successful terminal or switching candidate.
 
 Responses is stateless by default. It accepts the complete input history and
-explicit instructions; an omitted `store` is written as `store:false`, while an
-explicit boolean `store` is copied unchanged to the OpenAI target. A non-boolean
+explicit instructions. Same-protocol requests default an omitted `store` to
+`false`; an explicit boolean `store` is preserved on OpenAI targets. `store`
+does not enable server-side continuation through the Router. A non-boolean
 `store`, `previous_response_id`, `conversation`, `prompt`, `item_reference`,
-hosted prompt references, `background:true` or a non-boolean value, an `include`
-entry other than `reasoning.encrypted_content`, and non-empty `stream_options`
-are rejected before send. There are no response retrieval, cancellation,
-conversation or background-task endpoints; generated response/item IDs are wire
-correlation only, not server-side history.
+`background:true` or a non-boolean `background`, an `include` entry other than
+`reasoning.encrypted_content`, and non-empty `stream_options` are rejected
+before send. There are no response retrieval, cancellation, conversation or
+background-task endpoints; generated response/item IDs are wire correlation
+only, not server-side history.
+
+Responses-to-Responses preserves the native request values, including
+`include: ["reasoning.encrypted_content"]`, `reasoning.summary`, `text.verbosity`,
+`prompt_cache_key` and full function-tool history. The wire model, configured
+overlays, privacy masking, thinking and output-limit policies still apply.
+Validated successful JSON and SSE retain the upstream bytes unless privacy
+restoration or removal of private `input_transformations` diagnostics requires a
+rewrite. Gateway keepalives and sanitized errors still apply. Clients can replay
+encrypted reasoning as part of the input history, not by referencing server-side
+state. Cross-protocol requests still require the conversion codec to represent
+the body.
 
 Cross-protocol signed or opaque thinking/tool blocks are rejected. Within one
 protocol a signed block is preserved in that protocol's native representation

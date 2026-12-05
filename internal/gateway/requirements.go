@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"math"
 	"sluice/internal/config"
 	"sluice/internal/configured"
@@ -115,6 +116,20 @@ func freezeAuditedBudget(id protocol.ID, body []byte, limit, published int64, sn
 				return RequestBudget{}, nil, errf(CodeConflictingTokens, "output token limits conflict")
 			}
 			found = true
+			if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
+				return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
+			}
+		}
+	} else if id == protocol.OpenAIResponses {
+		// A same-protocol Responses request may carry informational members the
+		// conversion codec does not model yet (include, text.verbosity, ...).
+		// The output limit is one plain top-level integer, so read it directly
+		// instead of requiring a full conversion decode.
+		top, err := decodeTopLevel(body)
+		if err != nil {
+			return RequestBudget{}, nil, err
+		}
+		if raw, exists := top["max_output_tokens"]; exists {
 			if isNull(raw) || json.Unmarshal(raw, &published) != nil || published < 1 {
 				return RequestBudget{}, nil, &Error{Code: CodeInvalidRequest, Detail: "client output budget is invalid", reason: reasonOutputLimit}
 			}
@@ -432,6 +447,29 @@ func checkSelectedSource(req ValidatedRequest, route configured.Route, id protoc
 }
 
 func selectedSourceNeedsTools(req ValidatedRequest, route configured.Route, id protocol.ID, body json.RawMessage) (bool, error) {
+	if id == protocol.OpenAIResponses && !rawResponsesCandidate(req, route) {
+		limit := req.bodyLimits().HardCapLimit()
+		options := protocol.RequestOptions{Model: route.UpstreamModel, Stream: req.Stream}
+		needs, err := decodedBodyNeedsTools(body, id, options, limit)
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Code != CodeUnsupportedFeature {
+			return needs, err
+		}
+		// A strict conversion refusal is candidate-only only if these same
+		// overlaid bytes are valid for the stateless native profile.
+		top, topErr := decodeTopLevel(body)
+		if topErr != nil || upstream.ValidateResponsesStateless(top) != nil ||
+			upstream.ValidateNativeBodyWithin(id, body, req.Stream, limit) != nil {
+			return false, err
+		}
+		options.Strict = true
+		if _, auditErr := requestBodyNeedsToolsWithin(body, id, options, limit); auditErr != nil {
+			return false, auditErr
+		}
+		marked := *refusal
+		marked.candidateIncompatible = true
+		return false, &marked
+	}
 	if id == protocol.OpenAIChat {
 		top, err := decodeTopLevel(body)
 		if err != nil {
@@ -504,6 +542,13 @@ func requestBodyNeedsTools(body []byte, id protocol.ID, options protocol.Request
 }
 
 func requestBodyNeedsToolsWithin(body []byte, id protocol.ID, options protocol.RequestOptions, limit int64) (bool, error) {
+	if id == protocol.OpenAIResponses {
+		var err error
+		body, err = responsesAuditBody(body, limit)
+		if err != nil {
+			return false, err
+		}
+	}
 	if id == protocol.OpenAIChat {
 		needs, err := protocol.ChatBodyNeedsTools(body)
 		if err != nil {
@@ -511,6 +556,10 @@ func requestBodyNeedsToolsWithin(body []byte, id protocol.ID, options protocol.R
 		}
 		return needs, nil
 	}
+	return decodedBodyNeedsTools(body, id, options, limit)
+}
+
+func decodedBodyNeedsTools(body []byte, id protocol.ID, options protocol.RequestOptions, limit int64) (bool, error) {
 	// This check only needs tools and tool history. The selected conversion
 	// already validated the effective thinking intent; a target control the
 	// codec does not model (Messages output_config) must not fail it here.
@@ -617,6 +666,13 @@ func estimateInputWithin(id protocol.ID, body []byte, limit int64) (int64, bool)
 	// Thinking controls never carry conversation content, and a target spelling
 	// the codec does not model must only make the estimate unknown, not alter
 	// the admitted request.
+	if id == protocol.OpenAIResponses {
+		var err error
+		body, err = responsesAuditBody(body, limit)
+		if err != nil {
+			return 0, false
+		}
+	}
 	req, err := decodeBudgetRequest(id, body, limit)
 	if err != nil {
 		return 0, false
@@ -709,11 +765,148 @@ func encodeRawObject(top map[string]json.RawMessage) json.RawMessage {
 		if i > 0 {
 			out.WriteByte(',')
 		}
-		key, _ := json.Marshal(k)
-		out.Write(key)
+		out.Write(encodeRawString(k))
 		out.WriteByte(':')
 		out.Write(top[k])
 	}
 	out.WriteByte('}')
 	return out.Bytes()
+}
+
+// encodeRawString quotes one object key without HTML escaping. The standard
+// json.Marshal would rewrite <, > and &, which both grows an audit copy and
+// changes a client-visible value the capability check must observe exactly.
+func encodeRawString(value string) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err != nil {
+		return []byte(`""`)
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+}
+
+// encodeRawArray rebuilds a JSON array from already-validated element bytes.
+// Elements are written verbatim so no value is re-escaped or expanded before
+// the size limit applies.
+func encodeRawArray(values []json.RawMessage) json.RawMessage {
+	var out bytes.Buffer
+	out.WriteByte('[')
+	for i, value := range values {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(value)
+	}
+	out.WriteByte(']')
+	return out.Bytes()
+}
+
+// An audit object has only removed members or smaller values. Make that bound
+// explicit before encoding any key: JSON escapes even literal U+2028/U+2029.
+func encodeAuditObject(top map[string]json.RawMessage, limit int) (json.RawMessage, error) {
+	remaining := limit - 2 - max(0, len(top)-1) // braces and commas
+	tooLarge := func() error { return errf(CodeBodyTooLarge, "the selected request exceeds the size limit") }
+	for key, value := range top {
+		remaining -= 3 + len(value) // quotes and colon
+		if remaining < 0 {
+			return nil, tooLarge()
+		}
+		for _, r := range key {
+			switch {
+			case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+				remaining -= 2
+			case r < 0x20 || r == '\u2028' || r == '\u2029':
+				remaining -= 6
+			default:
+				remaining -= utf8.RuneLen(r)
+			}
+			if remaining < 0 {
+				return nil, tooLarge()
+			}
+		}
+	}
+	if remaining < 0 {
+		return nil, tooLarge()
+	}
+	return encodeRawObject(top), nil
+}
+
+// responsesAuditBody omits only native-only hints and harmless replay
+// bookkeeping for capability/context checks. The actual request is not
+// modified, and cross-protocol conversion never sees this projection. The
+// admitted limit is checked before any copy is built; raw member values are
+// kept verbatim so the projection cannot expand or rewrite them.
+func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		limit = config.MaxRequestBodyBytes
+	}
+	if int64(len(body)) > limit {
+		return nil, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
+	top, err := decodeTopLevel(body)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"include", "prompt_cache_key", "service_tier", "metadata", "user", "safety_identifier"} {
+		delete(top, key)
+	}
+	for key, member := range map[string]string{"reasoning": "summary", "text": "verbosity"} {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(top[key], &object) == nil && object[member] != nil {
+			delete(object, member)
+			top[key], err = encodeAuditObject(object, len(top[key]))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(top["input"], &items) != nil {
+		return encodeAuditObject(top, len(body)) // The codec validates the original input shape.
+	}
+	for i, rawItem := range items {
+		var item map[string]json.RawMessage
+		if json.Unmarshal(rawItem, &item) != nil {
+			continue
+		}
+		var kind, role string
+		_ = json.Unmarshal(item["type"], &kind)
+		_ = json.Unmarshal(item["role"], &role)
+		switch {
+		case kind == "function_call":
+			if string(bytes.TrimSpace(item["async"])) == "false" {
+				delete(item, "async")
+			}
+			var caller map[string]json.RawMessage
+			if json.Unmarshal(item["caller"], &caller) == nil && len(caller) == 1 && string(caller["type"]) == `"direct"` {
+				delete(item, "caller")
+			}
+		case (kind == "message" || kind == "") && role == "assistant":
+			var content []json.RawMessage
+			if json.Unmarshal(item["content"], &content) == nil && content != nil {
+				for j, rawPart := range content {
+					var part map[string]json.RawMessage
+					if json.Unmarshal(rawPart, &part) == nil && string(part["type"]) == `"output_text"` && part["logprobs"] != nil {
+						delete(part, "logprobs")
+						content[j], err = encodeAuditObject(part, len(rawPart))
+						if err != nil {
+							return nil, err
+						}
+					}
+				}
+				item["content"] = encodeRawArray(content)
+			}
+		default:
+			continue
+		}
+		items[i], err = encodeAuditObject(item, len(rawItem))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if items != nil {
+		top["input"] = encodeRawArray(items)
+	}
+	return encodeAuditObject(top, len(body))
 }

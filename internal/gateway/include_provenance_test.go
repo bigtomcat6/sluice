@@ -2,16 +2,15 @@ package gateway
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"sluice/internal/configured"
 	"sluice/internal/protocol"
 )
 
-// Include is a normal Responses hint after Task A: a client body and a
-// configured overlay may both carry the encrypted-reasoning request. Provenance
-// still matters only for the router's private carry token on an assembled body;
-// that is covered by TestRouterOwnedIncludeSurvivesCarryPreflight below.
+// A valid include from the client or an overlay is kept on the native target
+// but reported as a lost hint on a conversion target that cannot send it.
 func TestClientIncludeIsAdmitted(t *testing.T) {
 	route := configured.Route{
 		ModelID: "build", EndpointID: "build", ProviderID: "target",
@@ -34,17 +33,23 @@ func TestClientIncludeIsAdmitted(t *testing.T) {
 			if err != nil || selected.Body == nil {
 				t.Fatalf("client include produced no selected body: %v", err)
 			}
-			if top := selectedBodyTop(t, selected.Body); string(top["include"]) != carryInclude {
-				t.Fatalf("client include was lost: %s", selected.Body)
+			if top := selectedBodyTop(t, selected.Body); candidate.API == "openai-responses" {
+				if string(top["include"]) != carryInclude || len(selected.Lossy) != 0 {
+					t.Fatalf("native include changed: %s losses=%v", selected.Body, selected.Lossy)
+				}
+			} else if _, present := top["include"]; present || !slices.Equal(selected.Lossy, []string{protocol.LossHintField}) {
+				t.Fatalf("conversion did not drop include as a hint: %s losses=%v", selected.Body, selected.Lossy)
 			}
 		})
 	}
 
-	admitted(t, "client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
-
-	overlay := route
-	overlay.ModelBody = map[string]json.RawMessage{"include": json.RawMessage(carryInclude)}
-	admitted(t, "overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
+	for _, api := range []string{"openai-responses", "openai-compatible"} {
+		route.API = api
+		admitted(t, api+"/client", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, included), route)
+		overlay := route
+		overlay.ModelBody = map[string]json.RawMessage{"include": json.RawMessage(carryInclude)}
+		admitted(t, api+"/overlay", nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses}, plain), overlay)
+	}
 }
 
 // TestRouterOwnedIncludeSurvivesCarryPreflight pins the Chat carry path: the

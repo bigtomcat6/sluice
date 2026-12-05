@@ -12,6 +12,7 @@ import (
 	"sluice/internal/jsonstrict"
 	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
+	"sluice/internal/upstream"
 )
 
 // ValidateNativeRequest extracts the security, route and continuation facts one
@@ -111,6 +112,13 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 	var turn string
 	switch id {
 	case protocol.OpenAIResponses:
+		if err := upstream.ValidateResponsesStateless(top); err != nil {
+			var stateful *upstream.ResponsesStatefulError
+			if errors.As(err, &stateful) {
+				return ValidatedRequest{}, unsupportedFieldErr(stateful.Field, stateful.Error())
+			}
+			return ValidatedRequest{}, errf(CodeInvalidRequest, "the request does not match the Responses profile")
+		}
 		turn, err = responsesTurn(top)
 	case protocol.AnthropicMessages:
 		if err := nativeMessagesMaxTokens(top); err != nil {

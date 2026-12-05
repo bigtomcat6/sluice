@@ -46,6 +46,8 @@ type Error struct {
 	// refusal. Both come from fixed package-owned text.
 	field         string
 	clientMessage string
+	// Candidate incompatibility is independent of the safe presentation reason.
+	candidateIncompatible bool
 }
 
 // A reason refines presentation only, never the existing external code. Detail
@@ -122,6 +124,14 @@ func (e *Error) SafeField() string {
 func (e *Error) Is(target error) bool {
 	other, ok := target.(*Error)
 	return ok && e.Code == other.Code && e.Detail == other.Detail
+}
+
+// IsCandidateIncompatible reports a target that cannot represent the source
+// request. Admission skips only that frozen candidate; a malformed or globally
+// invalid request keeps its own terminal error.
+func IsCandidateIncompatible(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.candidateIncompatible
 }
 
 func errf(code, format string, args ...any) *Error {
