@@ -40,9 +40,14 @@ BUILD_SECONDS=0
 BUILD_COMMAND=""
 if [ -z "${ROUTER_BIN:-}" ]; then
   ROUTER_BIN="$RUN/router"
-  BUILD_COMMAND="go build -o $ROUTER_BIN ./tests/integration/strict_loop/routerwrapper"
+  BUILD_COMMAND="go run ./scripts/build-ffi --target <host> && go build -o $ROUTER_BIN ./tests/integration/strict_loop/routerwrapper"
   BUILD_START=$(date +%s)
-  (cd "$REPO" && go build -o "$ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper) || BUILD_CODE=$?
+  (
+    cd "$REPO" || exit
+    export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0
+    go run ./scripts/build-ffi --target "$(go env GOOS)/$(go env GOARCH)" &&
+      go build -o "$ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper
+  ) || BUILD_CODE=$?
   BUILD_SECONDS=$(( $(date +%s) - BUILD_START ))
   printf 'router-build\t%s\t%s\t%s\n' "$BUILD_CODE" "$BUILD_SECONDS" "$BUILD_COMMAND" >> "$RUN/commands.tsv"
   if [ "$BUILD_CODE" -ne 0 ]; then

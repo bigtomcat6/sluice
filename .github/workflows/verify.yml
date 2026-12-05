@@ -354,6 +354,10 @@ jobs:
           GOFLAGS: -timeout=30m
           ROUTER_BUN_TEST_TIMEOUT_MS: "20000"
         run: go run ./scripts/verify fast
+      - name: Race-test the linked decision ABI with test instrumentation
+        run: |
+          go run ./scripts/build-ffi --target linux/amd64 --features alloc-counter
+          go test -race -count=1 -tags sluice_ffi_alloc_counter ./internal/decisions
 
   # Darwin/amd64 is built natively on a hosted Intel macOS runner. The Core
   # now always links the Rust decision static library, so a CGO-disabled Linux

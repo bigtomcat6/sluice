@@ -92,7 +92,10 @@ func Version() uint32 {
 // Verify compares the linked library with ABIVersion. Startup calls it; a
 // mismatch is fatal for the process and names the rebuild command.
 func Verify() error {
-	return verify(Version())
+	if err := verify(Version()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
+	return nil
 }
 
 func verify(actual uint32) error {
@@ -162,6 +165,9 @@ func classify(transport C.uint32_t, out *C.SluiceOutput, result *Result) (Result
 	default:
 		return Result{}, ErrInvalidArgument
 	}
+	if out.len > C.SLUICE_FFI_MAX_IO_BYTES {
+		return Result{}, ErrTooLarge
+	}
 	result.Status = int(out.status)
 	if out.status == 200 {
 		if out.code != 0 {
@@ -203,7 +209,7 @@ func counter(value C.int64_t) *int64 {
 	return &n
 }
 
-// release frees one output body exactly once. The caller must have copied it.
+// release frees the original pointer/length pair even if copying failed.
 func release(out *C.SluiceOutput) {
 	if out.data != nil {
 		C.sluice_ffi_buffer_free(out.data, out.len)
@@ -225,9 +231,8 @@ func TranslateRequest(source, target protocol.ID, model string, capabilities Cap
 		capabilitiesBits(capabilities),
 		&out,
 	)
-	result, err := classify(transport, &out, &Result{})
-	release(&out)
-	return result, err
+	defer release(&out)
+	return classify(transport, &out, &Result{})
 }
 
 // TranslateResponse converts one complete upstream 2xx decision response.
@@ -244,9 +249,8 @@ func TranslateResponse(upstream, client protocol.ID, model string, capabilities 
 		capabilitiesBits(capabilities),
 		&out,
 	)
-	result, err := classify(transport, &out, &Result{})
-	release(&out)
-	return result, err
+	defer release(&out)
+	return classify(transport, &out, &Result{})
 }
 
 // TranslateError classifies one non-2xx upstream decision reply. The real HTTP
@@ -262,10 +266,10 @@ func TranslateError(upstream, client protocol.ID, upstreamStatus int, body []byt
 		pointer, argumentLength(body),
 		&out,
 	)
+	defer release(&out)
 	status := int(out.status)
 	code := codeNames[uint32(out.code)]
 	// The error path has no body and never exposes vendor text.
-	release(&out)
 	switch uint32(transport) {
 	case uint32(C.SLUICE_FFI_STATUS_OK):
 		if code == "" {

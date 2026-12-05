@@ -43,16 +43,22 @@ input=$work/input
 binaries=$input/.ek-tart
 mkdir -p "$binaries"
 
+echo "building pinned Rust decision archive"
+(
+  cd "$repo"
+  GOWORK=off go run ./scripts/build-ffi --target darwin/arm64
+)
+
 echo "building integration test binary"
 (
   cd "$repo"
-  GOWORK=off go test -c -trimpath -o "$binaries/credential-lifecycle.test" ./tests/integration
+  GOWORK=off CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0 go test -c -trimpath -o "$binaries/credential-lifecycle.test" ./tests/integration
 )
 
 echo "building current router wrapper"
 (
   cd "$repo"
-  GOWORK=off go build -trimpath -o "$binaries/router-current" ./tests/integration/strict_loop/routerwrapper
+  GOWORK=off CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0 go build -trimpath -o "$binaries/router-current" ./tests/integration/strict_loop/routerwrapper
 )
 
 # build_baseline <commit> <output>: extract the exact committed tree and build
@@ -64,6 +70,11 @@ build_baseline() {
   git -C "$repo" archive --format=tar "$commit" | tar -x -C "$source"
   (
     cd "$source"
+    # Legacy revisions predate FFI; newer baseline overrides build their own archive.
+    if [ -d scripts/build-ffi ]; then
+      export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0
+      GOWORK=off go run ./scripts/build-ffi --target darwin/arm64
+    fi
     GOWORK=off go build -trimpath -o "$output" ./tests/integration/strict_loop/routerwrapper
   )
 }

@@ -9,7 +9,7 @@
 # Optional:
 #   STRICT_LOOP_ORDERS   space-separated orders (default: "reverse forward")
 #   STRICT_LOOP_TMP      parent directory for run roots
-#   ROUTER_BIN           prebuilt router binary (otherwise go build is run)
+#   ROUTER_BIN           prebuilt router binary (otherwise requires pinned Rust)
 set -eu
 umask 077
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -30,7 +30,12 @@ ln -s "$PROBE/probe-v3" "$RUN/probe-v3"
 cp "$BASE/strict-loop.test.ts" "$RUN/scene/strict-loop.test.ts"
 if [ -z "${ROUTER_BIN:-}" ]; then
   ROUTER_BIN="$RUN/router"
-  (cd "$REPO" && go build -o "$ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper)
+  (
+    cd "$REPO"
+    export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0
+    go run ./scripts/build-ffi --target "$(go env GOOS)/$(go env GOARCH)"
+    go build -o "$ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper
+  )
 fi
 STATUS=0
 BUN_BIN=${BUN_BIN:-$(command -v bun || true)}

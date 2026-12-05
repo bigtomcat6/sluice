@@ -17,9 +17,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::cell::Cell;
+use std::panic::{self, catch_unwind, AssertUnwindSafe, PanicHookInfo};
 use std::ptr;
 use std::slice;
+use std::sync::{Once, OnceLock};
 
 use sluice_decision::{
     limit_output, translate_error, translate_request, translate_response, Capabilities, CodecError,
@@ -176,6 +178,29 @@ fn capabilities(bits: u32) -> Result<Capabilities, u32> {
     })
 }
 
+thread_local! {
+    static INSIDE_FFI: Cell<bool> = const { Cell::new(false) };
+}
+
+fn install_panic_hook() {
+    type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+    static PREVIOUS: OnceLock<Hook> = OnceLock::new();
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        PREVIOUS.get_or_init(panic::take_hook);
+        // Rust calls the hook before catching an unwind. Silence only this
+        // boundary's panics, without changing other threads' panic handling.
+        panic::set_hook(Box::new(|info| {
+            if INSIDE_FFI.try_with(Cell::get).unwrap_or(false) {
+                return;
+            }
+            if let Some(previous) = PREVIOUS.get() {
+                previous(info);
+            }
+        }));
+    });
+}
+
 /// Isolate one export: clear the output, run the body, and turn any unwind into
 /// a fixed status. The panic payload is never inspected or formatted.
 fn guard<F>(out: *mut SluiceOutput, body: F) -> u32
@@ -187,7 +212,9 @@ where
     }
     // SAFETY: the caller passed a writable SluiceOutput pointer.
     unsafe { *out = SluiceOutput::empty() };
-    match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
         Ok(status) => status,
         Err(_) => {
             // SAFETY: same writable pointer; discard any partially written body.
@@ -203,7 +230,9 @@ where
             }
             STATUS_PANIC
         }
-    }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
 }
 
 /// Current C ABI version.
@@ -492,10 +521,18 @@ mod alloc_counter {
     }
 }
 
-#[cfg(not(feature = "alloc-counter"))]
+/// Exercise the production panic guard and its cleanup from the linked Go test.
+///
+/// # Safety
+/// `out` must be null or point to a writable `SluiceOutput`.
+#[cfg(feature = "alloc-counter")]
 #[no_mangle]
-pub extern "C" fn sluice_ffi_alloc_current() -> i64 {
-    -1
+pub unsafe extern "C" fn sluice_ffi_test_panic(out: *mut SluiceOutput) -> u32 {
+    guard(out, |out| {
+        out.status = 200;
+        set_body(out, vec![42]);
+        panic!("synthetic private decision payload");
+    })
 }
 
 #[cfg(test)]
