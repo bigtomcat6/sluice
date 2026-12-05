@@ -1,0 +1,31 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-duplicate-openai-name",
+  "description": "Duplicate OpenAI names cannot be collapsed into a single target map entry.",
+  "upstream": "system-one",
+  "client": "openai-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      },
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Does it need a replacement?"
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_body",
+    "upstream_sends": 0
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-missing-openai-name",
+  "description": "A native unnamed OpenAI question cannot be assigned an invented key for Gemini.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "predicate",
+        "instructions": "Is the label damaged?"
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_body",
+    "upstream_sends": 0
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-openrouter-decisions-to-system-one-429",
+  "description": "Documented OpenRouter rate-limit error remains an HTTP rejection, without the vendor message.",
+  "upstream": "openrouter-decisions",
+  "client": "system-one",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "upstream_status": 429,
+  "upstream_body": "{\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}",
+  "expect": {
+    "status": 429,
+    "error_code": "upstream_failed",
+    "forbidden_substrings": [
+      "Rate limit exceeded"
+    ]
+  }
+}

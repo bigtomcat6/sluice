@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-gemini-decisions-to-openrouter-decisions-binary-criteria",
+  "description": "Map Gemini true_description/false_description reversibly onto textual OpenRouter true/false guidance; do not invent a predicate.",
+  "inbound": "gemini-decisions",
+  "target": "openrouter-decisions",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The sample label is marked B.",
+    "questions": {
+      "marked": {
+        "type": "noul",
+        "instructions": "Is the sample marked B?",
+        "criteria": {
+          "true_description": "B is visible",
+          "false_description": "B is not visible"
+        }
+      }
+    }
+  },
+  "expect": {
+    "path": "/api/alpha/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "typesafe/jev-1.14",
+      "state": "The sample label is marked B.",
+      "questions": {
+        "marked": {
+          "type": "noul",
+          "instructions": "Is the sample marked B?",
+          "criteria": {
+            "true": "B is visible",
+            "false": "B is not visible"
+          }
+        }
+      }
+    }
+  }
+}

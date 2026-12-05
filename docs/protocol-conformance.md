@@ -11,10 +11,12 @@ calling internal conversion entry points.
 
 ## Version and layout
 
-Every executable fixture starts with `"format": 1`. Before a case is replayed,
+Every executable fixture starts with `"format"`; format 1 is the normal version.
+Before a case is replayed,
 the loader must reject another version or an unknown top-level field. A fixture
 listed exactly in the executing language's skip manifest is only inventoried by
 its stable header until that entry is removed; see "Language skip manifests".
+The scoped decision format 2 is described under "Format 2 (decision corpus)".
 Files live in three directories:
 
 | Directory | Purpose |
@@ -193,6 +195,37 @@ or abort. A prefix with no committable client data keeps the pre-commit error
 envelope. The legacy same-protocol Chat relay keeps its existing ordered-frame
 abort behavior. If the request is cancelled while delivering the prefix, the
 relay preserves the cancellation and emits no later in-stream error.
+
+## Format 2 (decision corpus)
+
+The decision conformance fixtures under `testdata/conformance/` use a scoped
+format 2 for selected non-streaming response and error (preflight) cases. The
+common fixture header and layout are unchanged. Use format 1 for requests and
+ordinary HTTP errors, including new protocol IDs while Go defers them.
+`stream: false` is a fixture property, not a field to inject into the vendor
+body. Exact-ID Go skips record missing replay support, not passing vendor or
+conversion tests.
+
+Format 2 is restricted to two non-streaming assertions:
+
+- **`kind: response`:** same fields as format 1 except use `expect.body` (a
+  JSON object) in place of `expect.response`, with `expect.status` and
+  `expect.content_type`. Compare full client JSON structurally: exact object
+  member sets, ordered arrays, same JSON types, and lossless numeric value
+  comparison. No omitted fields are wildcards and no generated values may be
+  silently normalized. `upstream_body` is still raw wire text.
+- **`kind: error`, preflight:** retain `upstream`, `client`, `upstream_model`,
+  `stream: false`, and `client_body`, omit `upstream_status` and
+  `upstream_body`; require `expect.status`, `expect.error_code`, and
+  `expect.upstream_sends: 0`. The harness must observe no upstream send, not
+  simulate one with status 0. `client_body` is a JSON object, or a JSON string
+  whose decoded bytes are the raw request body when testing ill-formed or
+  duplicate-key JSON. The string itself must not be sent as a JSON value.
+
+A format-2 runner must strictly validate the case shape and reject unknown
+fields. Keep new fields out of format 1; defer cases by exact ID until a
+runner supports the requisite wire and assertion, and remove the corresponding
+skip in the change that adds replay support.
 
 ## Adding a case
 

@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-system-one-to-openai-decisions-usage",
+  "description": "The documented upstream success lacks required OpenAI accounting; fail closed instead of filling unsupported usage counters with zero.",
+  "upstream": "system-one",
+  "client": "openai-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "I was charged twice for my subscription this month. Please refund the extra charge.",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "tone",
+        "instructions": "What is the tone of this message?",
+        "choices": [
+          {
+            "value": "angry",
+            "description": "An upset or hostile message"
+          },
+          {
+            "value": "calm",
+            "description": "A neutral or polite message"
+          },
+          {
+            "value": "excited",
+            "description": "An enthusiastic or eager message"
+          }
+        ]
+      }
+    ]
+  },
+  "upstream_status": 200,
+  "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"tone\":{\"type\":\"choice\",\"choice\":\"calm\",\"confidence\":0.7,\"probabilities\":{\"angry\":0.15,\"calm\":0.8,\"excited\":0.05}}},\"usage\":{\"input_tokens\":120,\"output_tokens\":12}}",
+  "expect": {
+    "status": 502,
+    "error_code": "upstream_failed"
+  }
+}

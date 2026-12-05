@@ -1,0 +1,36 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-typed-boolean-choice",
+  "description": "Boolean true is not the string option ID true.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "team",
+        "instructions": "Which marker?",
+        "choices": [
+          {
+            "value": true,
+            "description": "Boolean marker"
+          },
+          {
+            "value": "true",
+            "description": "Text marker"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

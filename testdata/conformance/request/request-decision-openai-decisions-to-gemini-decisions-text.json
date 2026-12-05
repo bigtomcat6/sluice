@@ -1,0 +1,91 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-openai-decisions-to-gemini-decisions-text",
+  "description": "Map shared text and all three portable question types; preserve score order and names, use the selected wire model and only target authentication.",
+  "inbound": "openai-decisions",
+  "target": "gemini-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The sample label is marked B.\nKeep the trailing space. ",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "z_route",
+        "instructions": "Which mark appears?",
+        "choices": [
+          {
+            "value": "A",
+            "description": "First letter"
+          },
+          {
+            "value": "B",
+            "description": "Second letter"
+          }
+        ]
+      },
+      {
+        "type": "score",
+        "name": "m_rating",
+        "instructions": "How legible is the label?",
+        "levels": [
+          {
+            "label": "Unreadable"
+          },
+          {
+            "label": "Legible"
+          }
+        ]
+      },
+      {
+        "type": "predicate",
+        "name": "a_check",
+        "instructions": "Is the label marked B?"
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1beta/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gemini-decision-1",
+      "input": "The sample label is marked B.\nKeep the trailing space. ",
+      "questions": {
+        "a_check": {
+          "type": "noul",
+          "instructions": "Is the label marked B?"
+        },
+        "m_rating": {
+          "type": "score",
+          "instructions": "How legible is the label?",
+          "criteria": [
+            "Unreadable",
+            "Legible"
+          ]
+        },
+        "z_route": {
+          "type": "choice",
+          "instructions": "Which mark appears?",
+          "criteria": {
+            "A": "First letter",
+            "B": "Second letter"
+          }
+        }
+      }
+    }
+  }
+}

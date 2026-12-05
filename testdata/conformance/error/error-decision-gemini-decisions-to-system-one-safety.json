@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-gemini-decisions-to-system-one-safety",
+  "description": "Gemini guide HTTP 400 safety error is a request-level block, not a negative decision or partial refusal.",
+  "upstream": "gemini-decisions",
+  "client": "system-one",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    }
+  },
+  "upstream_status": 400,
+  "upstream_body": "{\"error\":{\"code\":\"safety\",\"message\":\"Request blocked due to safety violations (harmful content). Please modify your input and retry.\"}}",
+  "expect": {
+    "status": 400,
+    "error_code": "content_blocked",
+    "forbidden_substrings": [
+      "harmful content"
+    ]
+  }
+}

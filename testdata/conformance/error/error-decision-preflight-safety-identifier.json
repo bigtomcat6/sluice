@@ -1,0 +1,27 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-safety-identifier",
+  "description": "An opaque OpenAI safety identifier does not map to OpenRouter attribution fields.",
+  "upstream": "openrouter-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "typesafe/jev-1.14",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Is the label damaged?"
+      }
+    ],
+    "safety_identifier": "sample-user"
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

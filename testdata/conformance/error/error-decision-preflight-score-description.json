@@ -1,0 +1,36 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-score-description",
+  "description": "OpenAI level labels and descriptions are separate; never discard the description to fit the Gemini rubric.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The shipment arrived with a damaged label.",
+    "questions": [
+      {
+        "type": "score",
+        "name": "severity",
+        "instructions": "Rate the problem.",
+        "levels": [
+          {
+            "label": "Low",
+            "description": "Cosmetic only"
+          },
+          {
+            "label": "High",
+            "description": "Not usable"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

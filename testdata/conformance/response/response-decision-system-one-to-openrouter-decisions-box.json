@@ -1,0 +1,50 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-system-one-to-openrouter-decisions-box",
+  "description": "Map the documented TypeSafe box edges without rearranging coordinates; null confidence becomes absent on OpenRouter. The TypeSafe target is image-enabled.",
+  "upstream": "system-one",
+  "client": "openrouter-decisions",
+  "upstream_model": "jev-preview",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "photo",
+    "questions": {
+      "red_rectangle": {
+        "type": "box",
+        "instructions": "Locate the red rectangle."
+      }
+    },
+    "assets": {
+      "photo": {
+        "type": "image",
+        "format": "png",
+        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+      }
+    }
+  },
+  "upstream_body": "{\"model\":\"jev-preview\",\"answers\":{\"red_rectangle\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.66,\"left\":0.19,\"right\":0.68},\"confidence\":null}},\"usage\":{\"input_tokens\":285,\"output_tokens\":20}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "jev-preview",
+      "answers": {
+        "red_rectangle": {
+          "type": "box",
+          "box": {
+            "top": 0.2,
+            "bottom": 0.66,
+            "left": 0.19,
+            "right": 0.68
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 285,
+        "output_tokens": 20
+      }
+    }
+  }
+}

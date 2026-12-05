@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-gemini-decisions-to-system-one-answer-name",
+  "description": "A documented Gemini response shape with a different answer name cannot be correlated; reject the whole response.",
+  "upstream": "gemini-decisions",
+  "client": "system-one",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "I was charged twice for the same subscription.",
+    "questions": {
+      "other": {
+        "type": "noul",
+        "instructions": "Does this request need a billing refund?"
+      }
+    }
+  },
+  "upstream_status": 200,
+  "upstream_body": "{\"answers\":{\"needs_billing_refund\":{\"type\":\"noul\",\"confidence\":0.97,\"noul\":0.97}},\"usage\":{\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":152}],\"total_input_tokens\":152,\"total_output_tokens\":0,\"total_tokens\":152}}",
+  "expect": {
+    "status": 502,
+    "error_code": "upstream_failed"
+  }
+}

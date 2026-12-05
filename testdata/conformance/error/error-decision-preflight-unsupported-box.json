@@ -1,0 +1,32 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-unsupported-box",
+  "description": "OpenRouter documents a box type but Gemini Decisions has no box question type.",
+  "upstream": "gemini-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "sample_asset",
+    "questions": {
+      "location": {
+        "type": "box",
+        "instructions": "Locate the mark in the image."
+      }
+    },
+    "assets": {
+      "sample_asset": {
+        "type": "image",
+        "format": "png",
+        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}
