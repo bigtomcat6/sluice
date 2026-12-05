@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Incremental SSE framing.
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// One ordered framing result. `Truncated` marks the exact position where an
+/// over-bound line or event was discarded, so an ordered consumer can process
+/// every valid frame before it and stop before any frame after it. `feed` and
+/// `finish` keep their historical event-only shape for consumers that forward
+/// bytes and only need the aggregate counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseItem {
+    Event(SseEvent),
+    Truncated,
+}
+
+/// Incremental SSE parser handling split chunks, CR/LF/CRLF, comments,
+/// multi-line `data` fields, and a bounded line/event size.
+pub struct SseDecoder {
+    pending: Vec<u8>,
+    event: Option<String>,
+    data: String,
+    data_truncated: bool,
+    skip_line: bool,
+    finished: bool,
+    truncated_events: u64,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            event: None,
+            data: String::new(),
+            data_truncated: false,
+            skip_line: false,
+            finished: false,
+            truncated_events: 0,
+        }
+    }
+
+    /// Feed a chunk and return framed events, dropping any over-bound frame.
+    ///
+    /// This is the historical shape used by byte-forwarding consumers; use
+    /// [`SseDecoder::feed_ordered`] when the position of a truncation matters.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        events_only(self.feed_ordered(chunk))
+    }
+
+    /// Feed a chunk and return items in stream order, including a `Truncated`
+    /// marker at the exact position an over-bound line or event was discarded.
+    ///
+    /// Bounds are enforced on the logical line/event, so the same wire bytes
+    /// produce the same items regardless of how they were split into chunks.
+    pub fn feed_ordered(&mut self, chunk: &[u8]) -> Vec<SseItem> {
+        self.pending.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        loop {
+            let Some(pos) = self.pending.iter().position(|b| *b == b'\n' || *b == b'\r') else {
+                if self.pending.len() > MAX_SSE_LINE_BYTES {
+                    self.pending.clear();
+                    self.skip_line = true;
+                    self.truncated_events += 1;
+                    self.discard_current_event();
+                    out.push(SseItem::Truncated);
+                }
+                break;
+            };
+            // A trailing CR may be the first half of CRLF; wait for the next byte.
+            if self.pending[pos] == b'\r' && pos + 1 == self.pending.len() {
+                break;
+            }
+            // Enforce the line bound on complete lines too, not only on a line
+            // still growing in `pending`. Otherwise one large chunk would be
+            // accepted while the same bytes split across chunks would not.
+            let over_line_bound = pos > MAX_SSE_LINE_BYTES;
+            let line: Vec<u8> = if over_line_bound {
+                Vec::new()
+            } else {
+                self.pending[..pos].to_vec()
+            };
+            let mut consumed = pos + 1;
+            if self.pending[pos] == b'\r' && self.pending.get(pos + 1) == Some(&b'\n') {
+                consumed += 1;
+            }
+            self.pending.drain(..consumed);
+            if self.skip_line {
+                self.skip_line = false;
+                continue;
+            }
+            if over_line_bound {
+                self.truncated_events += 1;
+                self.discard_current_event();
+                out.push(SseItem::Truncated);
+                continue;
+            }
+            if let Some(item) = self.process_line(&line) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// Number of over-bound lines/events discarded. Read by the same-protocol
+    /// normalizer; ordered consumers get the exact position from [`SseItem`].
+    pub fn truncated_events(&self) -> u64 {
+        self.truncated_events
+    }
+
+    /// At EOF a trailing CR is a line ending, not a partial CRLF. It may
+    /// complete the blank line which frames an event.
+    pub fn finish_framed(&mut self) -> Vec<SseEvent> {
+        events_only(self.finish_framed_ordered())
+    }
+
+    /// Ordered variant of [`SseDecoder::finish_framed`].
+    pub fn finish_framed_ordered(&mut self) -> Vec<SseItem> {
+        if self.pending.ends_with(b"\r") {
+            self.feed_ordered(b"\n")
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Also salvage an unterminated tail for observation (e.g. usage). An
+    /// event from that tail is not evidence of protocol completion.
+    pub fn finish(&mut self) -> Vec<SseEvent> {
+        events_only(self.finish_ordered())
+    }
+
+    /// Ordered variant of [`SseDecoder::finish`].
+    pub fn finish_ordered(&mut self) -> Vec<SseItem> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = self.finish_framed_ordered();
+        if !self.pending.is_empty() && !self.skip_line {
+            let line = std::mem::take(&mut self.pending);
+            if line.len() > MAX_SSE_LINE_BYTES {
+                self.truncated_events += 1;
+                // The event this line belonged to is truncated as a whole;
+                // do not dispatch the data accumulated before it.
+                self.discard_current_event();
+                out.push(SseItem::Truncated);
+            } else if let Some(item) = self.process_line(&line) {
+                out.push(item);
+            }
+        }
+        self.pending.clear();
+        if self.data_has_content() || self.event.is_some() {
+            if let Some(item) = self.dispatch() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn data_has_content(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    /// Forget the event currently being accumulated. A truncated event must
+    /// not dispatch a partial payload built from the lines before the one that
+    /// crossed a bound.
+    fn discard_current_event(&mut self) {
+        self.event = None;
+        self.data.clear();
+        self.data_truncated = false;
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> Option<SseItem> {
+        let text = String::from_utf8_lossy(line);
+        if text.is_empty() {
+            return self.dispatch();
+        }
+        if text.starts_with(':') {
+            return None;
+        }
+        let (field, value) = match text.find(':') {
+            Some(idx) => {
+                let mut value = &text[idx + 1..];
+                if let Some(stripped) = value.strip_prefix(' ') {
+                    value = stripped;
+                }
+                (&text[..idx], value)
+            }
+            None => (text.as_ref(), ""),
+        };
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "data" if !self.data_truncated => {
+                if self.data.len() + value.len() + 1 > MAX_SSE_EVENT_BYTES {
+                    self.data_truncated = true;
+                    self.data.clear();
+                } else {
+                    if !self.data.is_empty() {
+                        self.data.push('\n');
+                    }
+                    self.data.push_str(value);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn dispatch(&mut self) -> Option<SseItem> {
+        let event = self.event.take();
+        let data = std::mem::take(&mut self.data);
+        let truncated = std::mem::replace(&mut self.data_truncated, false);
+        if truncated {
+            self.truncated_events += 1;
+            return Some(SseItem::Truncated);
+        }
+        if data.is_empty() {
+            return None;
+        }
+        Some(SseItem::Event(SseEvent { event, data }))
+    }
+}
+
+fn events_only(items: Vec<SseItem>) -> Vec<SseEvent> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            SseItem::Event(event) => Some(event),
+            SseItem::Truncated => None,
+        })
+        .collect()
+}
+
+pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Encode one SSE event. `data` must be the exact event payload (no newline
+/// inside unless multi-line). A trailing blank line is appended.
+pub fn encode_event(event: Option<&str>, data: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    if let Some(e) = event {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(e.as_bytes());
+        out.push(b'\n');
+    }
+    for line in data.split('\n') {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    out
+}
+
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oversized_line_frame(padding: usize) -> Vec<u8> {
+        let mut frame = b"data: {\"pad\":\"".to_vec();
+        frame.extend(std::iter::repeat_n(b'x', padding));
+        frame.extend_from_slice(b"\"}\n\n");
+        frame
+    }
+
+    fn ordered(parts: &[&[u8]]) -> Vec<SseItem> {
+        let mut decoder = SseDecoder::new();
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend(decoder.feed_ordered(part));
+        }
+        out
+    }
+
+    #[test]
+    fn ordered_feed_reports_the_truncation_position_between_events() {
+        let mut wire = b"data: {\"ok\":1}\n\n".to_vec();
+        wire.extend(oversized_line_frame(MAX_SSE_LINE_BYTES));
+        wire.extend_from_slice(b"data: {\"ok\":2}\n\n");
+
+        for split in [wire.len(), wire.len() / 2, wire.len() / 3, wire.len() - 2] {
+            let items = ordered(&[&wire[..split], &wire[split..]]);
+            assert_eq!(items.len(), 3, "split at {split}");
+            assert!(
+                matches!(&items[0], SseItem::Event(event) if event.data == "{\"ok\":1}"),
+                "valid prefix must be delivered before the truncation at split {split}: {items:?}"
+            );
+            assert_eq!(items[1], SseItem::Truncated, "split at {split}");
+            assert!(
+                matches!(&items[2], SseItem::Event(event) if event.data == "{\"ok\":2}"),
+                "the marker must keep its stream position at split {split}: {items:?}"
+            );
+        }
+
+        let items = ordered(&[&wire]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1], SseItem::Truncated);
+    }
+
+    #[test]
+    fn line_bound_is_independent_of_chunk_partition() {
+        let frame = oversized_line_frame(MAX_SSE_LINE_BYTES);
+        for chunk_size in [frame.len(), MAX_SSE_LINE_BYTES, 4096] {
+            let items = ordered(&frame.chunks(chunk_size).collect::<Vec<&[u8]>>());
+            assert_eq!(
+                items,
+                vec![SseItem::Truncated],
+                "chunk size {chunk_size} must produce one truncation marker"
+            );
+
+            let mut decoder = SseDecoder::new();
+            let mut events = Vec::new();
+            for chunk in frame.chunks(chunk_size) {
+                events.extend(decoder.feed(chunk));
+            }
+            assert!(events.is_empty(), "chunk size {chunk_size}");
+            assert_eq!(decoder.truncated_events(), 1, "chunk size {chunk_size}");
+        }
+    }
+
+    #[test]
+    fn event_bound_is_reported_at_dispatch_with_the_valid_prefix_intact() {
+        // Each line is under the line bound; together they exceed the event
+        // bound, so truncation is detected when the event is dispatched.
+        let line = "x".repeat(240 * 1024);
+        let mut wire = b"data: {\"ok\":1}\n\n".to_vec();
+        for _ in 0..5 {
+            wire.extend_from_slice(format!("data: {line}\n").as_bytes());
+        }
+        wire.push(b'\n');
+
+        for split in [wire.len(), wire.len() / 2] {
+            let items = ordered(&[&wire[..split], &wire[split..]]);
+            assert!(
+                matches!(&items[0], SseItem::Event(event) if event.data == "{\"ok\":1}"),
+                "split at {split}: {items:?}"
+            );
+            assert_eq!(items[1], SseItem::Truncated, "split at {split}");
+            assert_eq!(items.len(), 2, "split at {split}");
+        }
+    }
+}

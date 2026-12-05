@@ -8,8 +8,6 @@
 
 use std::collections::BTreeMap;
 
-use sluice_decision::Protocol;
-
 use crate::inventory::{Entry, Kind};
 use crate::json::Json;
 
@@ -37,11 +35,11 @@ impl Case {
         }
     }
 
-    pub fn protocols(&self) -> Vec<Protocol> {
+    pub fn protocols(&self) -> Vec<String> {
         match self {
-            Self::Request(case) => vec![case.inbound, case.target],
-            Self::Response(case) => vec![case.upstream, case.client],
-            Self::Error(case) => vec![case.upstream, case.client],
+            Self::Request(case) => vec![case.inbound.clone(), case.target.clone()],
+            Self::Response(case) => vec![case.upstream.clone(), case.client.clone()],
+            Self::Error(case) => vec![case.upstream.clone(), case.client.clone()],
         }
     }
 }
@@ -59,8 +57,8 @@ pub struct ClientBody {
 pub struct RequestCase {
     pub format: u32,
     pub id: String,
-    pub inbound: Protocol,
-    pub target: Protocol,
+    pub inbound: String,
+    pub target: String,
     pub upstream_model: String,
     pub stream: bool,
     pub client_body: ClientBody,
@@ -74,8 +72,8 @@ pub struct RequestCase {
 pub struct ResponseCase {
     pub format: u32,
     pub id: String,
-    pub upstream: Protocol,
-    pub client: Protocol,
+    pub upstream: String,
+    pub client: String,
     pub upstream_model: String,
     pub stream: bool,
     pub client_body: ClientBody,
@@ -131,8 +129,8 @@ pub struct UsageExpect {
 pub struct ErrorCase {
     pub format: u32,
     pub id: String,
-    pub upstream: Protocol,
-    pub client: Protocol,
+    pub upstream: String,
+    pub client: String,
     pub upstream_model: String,
     pub stream: bool,
     pub client_body: ClientBody,
@@ -148,6 +146,8 @@ pub struct ErrorExpect {
     pub error_type: Option<String>,
     pub wire_status: Option<String>,
     pub message_nonempty: bool,
+    /// Client-visible prefix delivered before a committed stream failure.
+    pub text: Option<String>,
     pub retry_after: Option<String>,
     pub forbidden_substrings: Vec<String>,
     pub stream_error_code: Option<String>,
@@ -686,6 +686,7 @@ fn decode_error(
             error_type,
             wire_status,
             message_nonempty,
+            text,
             retry_after: optional_string(expect, "retry_after", path)?,
             forbidden_substrings,
             stream_error_code,
@@ -835,10 +836,16 @@ fn require_protocol(
     members: &BTreeMap<String, Json>,
     key: &str,
     path: &str,
-) -> Result<Protocol, String> {
+) -> Result<String, String> {
     let id = require_string(members, key, path)?;
-    Protocol::from_id(&id)
-        .ok_or_else(|| format!("{path}: field \"{key}\"=\"{id}\" is not a decision protocol"))
+    if crate::conversation::protocol_from_id(&id).is_some()
+        || sluice_decision::Protocol::from_id(&id).is_some()
+    {
+        return Ok(id);
+    }
+    Err(format!(
+        "{path}: field \"{key}\"=\"{id}\" is not a fixture protocol"
+    ))
 }
 
 fn decode_client_body(

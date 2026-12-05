@@ -1,0 +1,6734 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Cross-protocol translation of streaming responses.
+//!
+//! The runtime owns byte decoding, SSE/NDJSON framing, one JSON parse per
+//! frame, upstream error classification, usage observation, header policy and
+//! cancellation. This module owns only the load-bearing event conversion:
+//!
+//! ```text
+//! ParsedFrame -> source decoder -> Event IR -> target encoder -> SSE frames
+//! ```
+//!
+//! The translator is deliberately incremental. Text, thinking and tool
+//! arguments are forwarded as they arrive. A target that cannot represent
+//! interleaving (Anthropic Messages) keeps source blocks in strict FIFO start
+//! order: the first block streams immediately, while later blocks wait whole
+//! until every predecessor has genuinely ended. A later tool block never
+//! reopens or reuses an ID.
+//!
+//! Retained waiting payload is bounded twice: a per-stream counter for waiting
+//! tool arguments and a shared in-flight byte budget for all waiting payload.
+//! Reservations are nonblocking and remain attached to emitted frame bytes
+//! until their last downstream owner drops them. Promotion drains in bounded
+//! steps, so a slow client cannot make the encoder materialize a whole
+//! deferred block or free its budget before delivery.
+//!
+//! Completion is genuine: a target terminal is emitted only after the source's
+//! own terminal (`[DONE]`, `message_stop`, `response.completed`/`incomplete`).
+//! EOF, upstream failures and truncation are runtime decisions; this module
+//! never invents a success terminal for them.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::adapter::AdapterError;
+use crate::protocol::Protocol;
+use crate::sse::encode_event;
+
+fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(kind) = kind {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(kind.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut out, fields).expect("JSON fields serialize to a byte vector");
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
+/// Default bound for decoded tool-argument bytes retained per stream while a
+/// Messages target waits for an earlier block to end.
+pub const DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default process-wide bound for all waiting interleaving payload retained by
+/// translators that share one [`InFlightByteBudget`].
+pub const MAX_IN_FLIGHT_WAITING_BYTES: usize = 64 * 1024 * 1024;
+
+/// A nonblocking reservation pool shared by every stream translating through
+/// the same runtime. Reservations are atomic; a failed reservation never
+/// partially retains payload.
+#[derive(Debug)]
+pub struct InFlightByteBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl InFlightByteBudget {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Bytes currently reserved by translators and their downstream frames.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let prior = self.used.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(prior >= bytes, "in-flight byte budget underflow");
+    }
+}
+
+/// A reservation transferred from encoder state into the emitted frame.
+#[derive(Debug)]
+struct BudgetLease {
+    budget: Arc<InFlightByteBudget>,
+    bytes: usize,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+struct LeasedFrame {
+    bytes: Vec<u8>,
+    _lease: BudgetLease,
+}
+
+impl AsRef<[u8]> for LeasedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Upper bound for the encoder state retained only to finish an item (text
+/// accumulated for a done event, tool arguments repeated in a Responses
+/// terminal, and so on). This is intentionally smaller than a response body
+/// cap: it is state that survives across frames, not a copy of the stream.
+const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+
+/// The Responses decoder validates every item until its terminal snapshot, so
+/// its retained state is bounded more tightly than a target encoder's.
+const MAX_RESPONSES_DECODER_BYTES: usize = 1024 * 1024;
+
+/// A whole stream holds at most this many item identities. This bounds maps,
+/// vectors and empty items even when their byte charges stay small.
+const MAX_RETAINED_ITEMS: usize = 1024;
+
+/// Per-item bookkeeping (map nodes, vector slots, flags) charged before an
+/// identity, text, reasoning or argument byte is retained.
+const RETAINED_ITEM_OVERHEAD: usize = 128;
+
+/// A Messages target holds at most this many source blocks. The byte budgets
+/// alone cannot bound a stream of empty or tiny interleaved blocks.
+const MAX_INTERLEAVE_BLOCKS: usize = 1024;
+
+/// Waiting blocks retain each source delta boundary rather than coalescing it,
+/// so the fragment count itself needs a bound.
+const MAX_INTERLEAVE_SEGMENTS: usize = 64 * 1024;
+
+/// Per-block and per-fragment bookkeeping charged to the shared in-flight
+/// budget before the corresponding node is retained.
+const INTERLEAVE_BLOCK_OVERHEAD: usize = 128;
+const INTERLEAVE_FRAGMENT_OVERHEAD: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct Retained {
+    bytes: usize,
+    items: usize,
+    limit: usize,
+}
+
+impl Default for Retained {
+    fn default() -> Self {
+        Self::with_limit(MAX_RETAINED_BYTES)
+    }
+}
+
+impl Retained {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            bytes: 0,
+            items: 0,
+            limit,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), AdapterError> {
+        if bytes > self.limit.saturating_sub(self.bytes) {
+            return Err(AdapterError::new("stream retained too much state"));
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn reserve_item(&mut self, id: &str) -> Result<(), AdapterError> {
+        if self.items >= MAX_RETAINED_ITEMS {
+            return Err(AdapterError::new("stream retains too many items"));
+        }
+        self.reserve(RETAINED_ITEM_OVERHEAD.saturating_add(id.len()))?;
+        self.items += 1;
+        Ok(())
+    }
+}
+
+/// One runtime-decoded source frame. The runtime has already removed SSE
+/// framing, parsed the JSON exactly once, and normalized `[DONE]` into `Done`.
+pub enum ParsedFrame<'a> {
+    Json {
+        event: Option<&'a str>,
+        value: &'a Value,
+    },
+    Done,
+}
+
+/// Output of one target-encoder operation. `semantic` is true only when the
+/// frames carry actual downstream content (or the genuine terminal); a FIFO
+/// placeholder or a usage-only observation is not safe to commit.
+#[derive(Debug, Default)]
+struct Encoded {
+    frames: Vec<Vec<u8>>,
+    semantic: bool,
+    terminal: bool,
+}
+
+impl Encoded {
+    fn new(frames: Vec<Vec<u8>>, semantic: bool) -> Self {
+        Self {
+            frames,
+            semantic,
+            terminal: false,
+        }
+    }
+
+    fn terminal(frames: Vec<Vec<u8>>) -> Self {
+        Self {
+            frames,
+            semantic: true,
+            terminal: true,
+        }
+    }
+}
+
+/// One bounded piece of translated output. A source frame may take multiple
+/// pulls; a single SSE event need not fit in one downstream transport chunk.
+///
+/// `frames` are complete downstream SSE frames, ready to write after the
+/// runtime's header decision. `semantic` is true only when this step contains
+/// actual downstream content (or the genuine terminal); a buffered start or a
+/// usage-only observation is not safe to commit. `terminal` is true only when
+/// the source's genuine completion was converted and the target terminal was
+/// emitted.
+#[derive(Debug, Default)]
+pub struct StreamStep {
+    frames: Vec<Vec<u8>>,
+    pub semantic: bool,
+    pub terminal: bool,
+    /// Only the final frame in a Messages step carries deferred content.
+    lease: Option<BudgetLease>,
+}
+
+impl StreamStep {
+    pub fn wire_len(&self) -> usize {
+        self.frames.iter().map(Vec::len).sum()
+    }
+
+    /// Transfer the reservation without copying; slicing/cloning the Bytes
+    /// retains its owner until the last downstream reference is dropped.
+    pub fn into_frames(self) -> impl Iterator<Item = Bytes> {
+        let Self {
+            frames, mut lease, ..
+        } = self;
+        let last = frames.len().saturating_sub(1);
+        frames.into_iter().enumerate().map(move |(index, frame)| {
+            match if index == last { lease.take() } else { None } {
+                Some(lease) => Bytes::from_owner(LeasedFrame {
+                    bytes: frame,
+                    _lease: lease,
+                }),
+                None => Bytes::from(frame),
+            }
+        })
+    }
+}
+
+/// Translates one streaming response between Chat, Responses and Messages.
+///
+/// `public_model` is the model name the client must observe; `response_id` is
+/// the runtime's stable identity for this response. Generated item IDs use the
+/// source ID when present and a deterministic stream-local fallback otherwise.
+pub struct StreamTranslator {
+    decoder: Decoder,
+    encoder: Encoder,
+    events: std::vec::IntoIter<Event>,
+    /// The source's genuine terminal frame was consumed; no more source frames
+    /// may be pushed.
+    done: bool,
+    finish_pending: bool,
+}
+
+impl StreamTranslator {
+    pub fn new(from: Protocol, to: Protocol, public_model: &str, response_id: &str) -> Self {
+        Self::with_limits(
+            from,
+            to,
+            public_model,
+            response_id,
+            DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+        )
+    }
+
+    /// Build a translator with explicit interleaving limits. `budget` is
+    /// normally one `Arc` shared by the runtime so concurrent streams cannot
+    /// retain more than [`MAX_IN_FLIGHT_WAITING_BYTES`] of waiting payload in
+    /// total. `max_waiting_tool_bytes` applies per stream to tool arguments
+    /// that are waiting behind an earlier block.
+    pub fn with_limits(
+        from: Protocol,
+        to: Protocol,
+        public_model: &str,
+        response_id: &str,
+        max_waiting_tool_bytes: usize,
+        budget: Arc<InFlightByteBudget>,
+    ) -> Self {
+        Self {
+            decoder: Decoder::new(from),
+            encoder: Encoder::new(
+                to,
+                from,
+                public_model,
+                response_id,
+                max_waiting_tool_bytes,
+                budget,
+            ),
+            events: Vec::new().into_iter(),
+            done: false,
+            finish_pending: false,
+        }
+    }
+
+    /// Decode a complete source frame (including validation of terminal
+    /// snapshots), then pull its first output. Drain to `None` before pushing
+    /// the next source frame.
+    pub fn push(&mut self, frame: ParsedFrame<'_>) -> Result<StreamStep, AdapterError> {
+        if self.done {
+            return Err(AdapterError::new(
+                "source stream was used after its terminal frame",
+            ));
+        }
+        if self.events.len() != 0 {
+            return Err(AdapterError::new("translated source frame was not drained"));
+        }
+        let (events, source_terminal) = match frame {
+            ParsedFrame::Json { event, value } => self.decoder.decode(event, value),
+            ParsedFrame::Done => self.decoder.done().map(|events| (events, true)),
+        }
+        .inspect_err(|_| {
+            // A failed stream must not keep waiting payload reserved until the
+            // runtime happens to drop the translator.
+            self.abort();
+        })?;
+        self.events = events.into_iter();
+        self.done = source_terminal;
+        self.finish_pending = source_terminal;
+        Ok(self.drain()?.unwrap_or_default())
+    }
+
+    fn next_output(&mut self) -> Result<Option<Encoded>, AdapterError> {
+        let mut step = self.encoder.drain()?;
+        while step.frames.is_empty() {
+            if let Some(event) = self.events.next() {
+                step = self.encoder.encode(event)?;
+            } else if std::mem::take(&mut self.finish_pending) {
+                step = self.encoder.finish()?;
+            } else {
+                self.events = Vec::new().into_iter();
+                return Ok(None);
+            }
+        }
+        Ok(Some(step))
+    }
+
+    /// Pull the next bounded output after sending the previous step. This
+    /// includes promoted blocks, source-frame fan-out, and terminal closes.
+    pub fn drain(&mut self) -> Result<Option<StreamStep>, AdapterError> {
+        let Some(step) = self.next_output().inspect_err(|_| self.abort())? else {
+            return Ok(None);
+        };
+        Ok(Some(StreamStep {
+            frames: step.frames,
+            semantic: step.semantic,
+            terminal: step.terminal,
+            lease: self.encoder.take_lease(),
+        }))
+    }
+
+    /// Release every deferred reservation immediately. The runtime calls this
+    /// before it awaits a terminal error frame, so a slow client cannot keep
+    /// refused waiting payload charged while the error is queued.
+    pub fn abort(&mut self) {
+        self.done = true;
+        self.events = Vec::new().into_iter();
+        self.finish_pending = false;
+        self.encoder.abort();
+    }
+}
+
+/// Render a runtime-classified stream failure in the downstream protocol's SSE
+/// error envelope. `code` and `message` must already be the runtime's fixed,
+/// sanitized vocabulary; this function only shapes the wire.
+pub fn stream_error_frame(to: Protocol, code: &str, message: &str) -> Vec<u8> {
+    match to {
+        Protocol::OpenAiChat => {
+            let value = json!({
+                "error": {
+                    "message": message,
+                    "type": "api_error",
+                    "param": null,
+                    "code": code,
+                }
+            });
+            encode_event(None, &value.to_string())
+        }
+        Protocol::OpenAiResponses => {
+            let value = json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+                "param": null,
+            });
+            encode_event(Some("error"), &value.to_string())
+        }
+        Protocol::AnthropicMessages => {
+            let value = json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": message,
+                    "code": code,
+                }
+            });
+            encode_event(Some("error"), &value.to_string())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared IR
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finish {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Refusal,
+}
+
+impl Finish {
+    fn chat_reason(self) -> &'static str {
+        match self {
+            Finish::Length => "length",
+            Finish::ToolCalls => "tool_calls",
+            Finish::ContentFilter | Finish::Refusal => "content_filter",
+            Finish::Stop => "stop",
+        }
+    }
+
+    fn messages_reason(self, stop_sequence: Option<&str>) -> &'static str {
+        match self {
+            Finish::Length => "max_tokens",
+            Finish::ToolCalls => "tool_use",
+            Finish::ContentFilter | Finish::Refusal => "refusal",
+            Finish::Stop if stop_sequence.is_some_and(|s| !s.is_empty()) => "stop_sequence",
+            Finish::Stop => "end_turn",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tokens {
+    input: Option<u64>,
+    output: Option<u64>,
+    cached_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl Tokens {
+    fn merge(&mut self, next: Tokens) {
+        if next.input.is_some() {
+            self.input = next.input;
+        }
+        if next.output.is_some() {
+            self.output = next.output;
+        }
+        if next.cached_read.is_some() {
+            self.cached_read = next.cached_read;
+        }
+        if next.cache_write.is_some() {
+            self.cache_write = next.cache_write;
+        }
+        if next.reasoning.is_some() {
+            self.reasoning = next.reasoning;
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.cached_read.is_none()
+            && self.cache_write.is_none()
+            && self.reasoning.is_none()
+    }
+}
+
+/// A source-visible streaming block. IDs are monotonic within one response, so
+/// ordering by ID is ordering by source block start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct BlockId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    Text,
+    Thinking,
+    Tool,
+}
+
+#[derive(Debug)]
+enum Event {
+    Start,
+    /// A source block has genuinely started. It carries no content yet, so a
+    /// target may install a FIFO placeholder without committing the stream.
+    BlockStart {
+        block: BlockId,
+        kind: BlockKind,
+    },
+    Text {
+        block: BlockId,
+        text: String,
+    },
+    Thinking {
+        block: BlockId,
+        text: String,
+    },
+    Signature {
+        block: BlockId,
+        signature: String,
+    },
+    Opaque {
+        block: BlockId,
+        data: String,
+    },
+    ToolStart {
+        block: BlockId,
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolArgs {
+        block: BlockId,
+        index: usize,
+        text: String,
+    },
+    /// The source has genuinely finished this block. EOF alone never produces
+    /// one.
+    BlockEnd {
+        block: BlockId,
+    },
+    Usage(Tokens),
+    Finish {
+        finish: Finish,
+        stop_sequence: Option<String>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Source decoders
+// ---------------------------------------------------------------------------
+
+enum Decoder {
+    Chat(ChatDecoder),
+    Responses(ResponsesDecoder),
+    Messages(MessagesDecoder),
+}
+
+impl Decoder {
+    fn new(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
+            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder {
+                retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
+                ..ResponsesDecoder::default()
+            }),
+            Protocol::AnthropicMessages => Self::Messages(MessagesDecoder::default()),
+        }
+    }
+
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        match self {
+            Decoder::Chat(d) => d.decode(event, value),
+            Decoder::Responses(d) => d.decode(event, value),
+            Decoder::Messages(d) => d.decode(event, value),
+        }
+    }
+
+    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+        match self {
+            Decoder::Chat(d) => d.done(),
+            Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
+                "the source protocol ends with a typed terminal event, not an end marker",
+            )),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChatDecoder {
+    started: bool,
+    finished: bool,
+    refusal: bool,
+    next_tool: usize,
+    next_block: u64,
+    /// Source `tool_calls[].index` -> current tool call identity.
+    tools: BTreeMap<usize, ChatTool>,
+    /// Tool blocks are held open until the genuine finish reason: Chat has no
+    /// per-tool end event, so a later block may not be promoted earlier.
+    open_tools: BTreeSet<BlockId>,
+    content: Option<(BlockId, BlockKind)>,
+    next_generated_id: usize,
+}
+
+#[derive(Clone)]
+struct ChatTool {
+    id: String,
+    ordinal: usize,
+    block: BlockId,
+}
+
+impl ChatDecoder {
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        // Chat streams are untyped `data:` frames. A provider event name is a
+        // protocol disagreement, not something to guess around.
+        if event.is_some() {
+            return Err(AdapterError::new(
+                "openai-chat stream frame carried an unexpected event name",
+            ));
+        }
+        if value.as_str() == Some("[DONE]") {
+            return Ok((self.done()?, true));
+        }
+        let object = as_object(value, "openai-chat stream frame")?;
+        if object.get("error").is_some_and(|v| !v.is_null()) {
+            return Err(AdapterError::new(
+                "upstream reported an openai-chat stream error",
+            ));
+        }
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            events.push(Event::Start);
+        }
+
+        if let Some(raw_choices) = object.get("choices") {
+            let choices = as_array(raw_choices, "choices")?;
+            if choices.len() > 1 {
+                return Err(AdapterError::new(
+                    "openai-chat stream carries more than one choice",
+                ));
+            }
+            if let Some(choice) = choices.first() {
+                events.extend(self.choice(choice)?);
+            }
+        }
+
+        if let Some(usage) = parse_chat_usage(object)? {
+            events.push(Event::Usage(usage));
+        }
+        Ok((events, false))
+    }
+
+    fn allocate_block(&mut self) -> BlockId {
+        let block = BlockId(self.next_block);
+        self.next_block += 1;
+        block
+    }
+
+    fn end_content(&mut self, events: &mut Vec<Event>) {
+        if let Some((block, _)) = self.content.take() {
+            events.push(Event::BlockEnd { block });
+        }
+    }
+
+    fn push_content(&mut self, kind: BlockKind, text: &str, events: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        let block = match self.content {
+            Some((block, open)) if open == kind => block,
+            _ => {
+                self.end_content(events);
+                let block = self.allocate_block();
+                self.content = Some((block, kind));
+                events.push(Event::BlockStart { block, kind });
+                block
+            }
+        };
+        events.push(match kind {
+            BlockKind::Text => Event::Text {
+                block,
+                text: text.to_string(),
+            },
+            BlockKind::Thinking => Event::Thinking {
+                block,
+                text: text.to_string(),
+            },
+            BlockKind::Tool => unreachable!("content helper never opens a tool block"),
+        });
+    }
+
+    fn end_open_blocks(&mut self, events: &mut Vec<Event>) {
+        self.end_content(events);
+        let tools = std::mem::take(&mut self.open_tools);
+        for block in tools {
+            events.push(Event::BlockEnd { block });
+        }
+    }
+
+    fn choice(&mut self, value: &Value) -> Result<Vec<Event>, AdapterError> {
+        let choice = as_object(value, "openai-chat choice")?;
+        let mut events = Vec::new();
+        if let Some(raw_delta) = choice.get("delta") {
+            if !raw_delta.is_null() {
+                let delta = as_object(raw_delta, "openai-chat delta")?;
+                if self.finished && !chat_delta_is_empty(delta) {
+                    return Err(AdapterError::new(
+                        "openai-chat stream carried content after its finish reason",
+                    ));
+                }
+                if let Some(role) = opt_str(delta, "role")? {
+                    if role != "assistant" {
+                        return Err(AdapterError::new("openai-chat delta role is not assistant"));
+                    }
+                }
+                let reasoning = match (delta.get("reasoning_content"), delta.get("reasoning")) {
+                    (Some(_), Some(_)) => {
+                        return Err(AdapterError::new(
+                            "openai-chat delta carries two reasoning fields",
+                        ));
+                    }
+                    (Some(v), None) | (None, Some(v)) => opt_string_value(v, "reasoning")?,
+                    (None, None) => None,
+                };
+                if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
+                    self.push_content(BlockKind::Thinking, text, &mut events);
+                }
+                if let Some(text) = opt_str(delta, "content")? {
+                    self.push_content(BlockKind::Text, text, &mut events);
+                }
+                if let Some(text) = opt_str(delta, "refusal")? {
+                    if !text.is_empty() {
+                        self.refusal = true;
+                        self.push_content(BlockKind::Text, text, &mut events);
+                    }
+                }
+                if let Some(raw_calls) = delta.get("tool_calls") {
+                    events.extend(self.tool_calls(raw_calls)?);
+                }
+            }
+        }
+        if let Some(reason) = opt_str(choice, "finish_reason")? {
+            if !reason.is_empty() {
+                if self.finished {
+                    return Err(AdapterError::new(
+                        "openai-chat stream repeated its finish reason",
+                    ));
+                }
+                let mut finish = chat_finish(reason)?;
+                if self.refusal && finish == Finish::Stop {
+                    finish = Finish::Refusal;
+                }
+                self.finished = true;
+                // Chat has no per-tool end. The genuine finish reason is the
+                // only point where held blocks may be promoted; [DONE] alone
+                // is the success terminal and must not invent an end.
+                self.end_open_blocks(&mut events);
+                events.push(Event::Finish {
+                    finish,
+                    stop_sequence: None,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    fn tool_calls(&mut self, value: &Value) -> Result<Vec<Event>, AdapterError> {
+        let calls = as_array(value, "tool_calls")?;
+        let mut events = Vec::new();
+        for (position, raw) in calls.iter().enumerate() {
+            let call = as_object(raw, "tool call delta")?;
+            if let Some(kind) = opt_str(call, "type")? {
+                if kind != "function" {
+                    return Err(AdapterError::new(
+                        "openai-chat stream carries a non-function tool call",
+                    ));
+                }
+            }
+            let source_index = match call.get("index") {
+                None | Some(Value::Null) => position,
+                Some(_) => opt_u64(call, "index")?
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| AdapterError::new("tool call index is not a valid integer"))?,
+            };
+            let id = opt_str(call, "id")?.unwrap_or("");
+            let mut name = "";
+            let mut args = "";
+            if let Some(raw_function) = call.get("function") {
+                let function = as_object(raw_function, "tool call function")?;
+                name = opt_str(function, "name")?.unwrap_or("");
+                args = opt_str(function, "arguments")?.unwrap_or("");
+            }
+            let known = self.tools.get(&source_index).cloned();
+            let new_call = match &known {
+                None => true,
+                Some(tool) => !id.is_empty() && id != tool.id,
+            };
+            if new_call {
+                if name.is_empty() {
+                    return Err(AdapterError::new(
+                        "openai-chat tool call started without a name",
+                    ));
+                }
+                self.end_content(&mut events);
+                let stable_id = if id.is_empty() {
+                    self.next_generated_id += 1;
+                    format!("call_{}", self.next_generated_id)
+                } else {
+                    id.to_string()
+                };
+                let ordinal = self.next_tool;
+                self.next_tool += 1;
+                let block = self.allocate_block();
+                self.open_tools.insert(block);
+                self.tools.insert(
+                    source_index,
+                    ChatTool {
+                        id: stable_id.clone(),
+                        ordinal,
+                        block,
+                    },
+                );
+                events.push(Event::ToolStart {
+                    block,
+                    index: ordinal,
+                    id: stable_id,
+                    name: name.to_string(),
+                });
+            }
+            let tool = self
+                .tools
+                .get(&source_index)
+                .cloned()
+                .ok_or_else(|| AdapterError::new("tool call state disappeared"))?;
+            if !args.is_empty() {
+                events.push(Event::ToolArgs {
+                    block: tool.block,
+                    index: tool.ordinal,
+                    text: args.to_string(),
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+        if !self.started {
+            return Err(AdapterError::new(
+                "openai-chat stream ended without a start frame",
+            ));
+        }
+        if !self.finished {
+            return Err(AdapterError::new(
+                "openai-chat stream ended without a finish reason",
+            ));
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Default)]
+struct MessagesDecoder {
+    started: bool,
+    finished: bool,
+    open: Option<OpenBlock>,
+    next_index: usize,
+    next_tool: usize,
+}
+
+struct OpenBlock {
+    index: usize,
+    kind: MessagesBlockKind,
+    tool_ordinal: Option<usize>,
+}
+
+impl OpenBlock {
+    fn block_id(&self) -> BlockId {
+        BlockId(self.index as u64)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessagesBlockKind {
+    Text,
+    Thinking,
+    Tool,
+}
+
+impl MessagesDecoder {
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        let object = as_object(value, "anthropic-messages stream frame")?;
+        let kind = req_str(object, "type")?;
+        if let Some(name) = event {
+            if name != kind {
+                return Err(AdapterError::new(
+                    "anthropic-messages event name does not match its data type",
+                ));
+            }
+        }
+        if kind == "ping" {
+            return Ok((Vec::new(), false));
+        }
+        if kind == "error" {
+            return Err(AdapterError::new(
+                "upstream reported an anthropic-messages stream error",
+            ));
+        }
+        if !self.started {
+            if kind != "message_start" {
+                return Err(AdapterError::new(
+                    "anthropic-messages stream did not begin with message_start",
+                ));
+            }
+            return self.start(object).map(|events| (events, false));
+        }
+        match kind {
+            "message_start" => Err(AdapterError::new(
+                "anthropic-messages stream repeated message_start",
+            )),
+            "content_block_start" => self.block_start(object).map(|e| (e, false)),
+            "content_block_delta" => self.block_delta(object).map(|e| (e, false)),
+            "content_block_stop" => self.block_stop(object).map(|e| (e, false)),
+            "message_delta" => self.message_delta(object).map(|e| (e, false)),
+            "message_stop" => {
+                if self.open.is_some() {
+                    return Err(AdapterError::new(
+                        "anthropic-messages message_stop arrived inside an open block",
+                    ));
+                }
+                if !self.finished {
+                    return Err(AdapterError::new(
+                        "anthropic-messages message_stop arrived before a stop reason",
+                    ));
+                }
+                Ok((Vec::new(), true))
+            }
+            _ => Err(AdapterError::new(
+                "anthropic-messages stream event type is not supported",
+            )),
+        }
+    }
+
+    fn start(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        self.started = true;
+        let mut events = vec![Event::Start];
+        if let Some(usage) = parse_messages_usage(event)? {
+            events.push(Event::Usage(usage));
+        }
+        Ok(events)
+    }
+
+    fn block_index(&self, event: &Map<String, Value>) -> Result<usize, AdapterError> {
+        let index = opt_u64(event, "index")?
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| AdapterError::new("content block index is not a valid integer"))?;
+        Ok(index)
+    }
+
+    fn block_start(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        if self.finished {
+            return Err(AdapterError::new(
+                "anthropic-messages content followed message_delta",
+            ));
+        }
+        if self.open.is_some() {
+            return Err(AdapterError::new(
+                "anthropic-messages opened a content block before closing the previous one",
+            ));
+        }
+        let index = self.block_index(event)?;
+        if index != self.next_index {
+            return Err(AdapterError::new(
+                "anthropic-messages content blocks are not contiguous",
+            ));
+        }
+        let block = as_object(
+            event.get("content_block").ok_or_else(|| {
+                AdapterError::new("content_block_start is missing its content_block")
+            })?,
+            "content block",
+        )?;
+        let kind = req_str(block, "type")?;
+        let block_id = BlockId(index as u64);
+        let mut events = Vec::new();
+        match kind {
+            "text" => {
+                self.open = Some(OpenBlock {
+                    index,
+                    kind: MessagesBlockKind::Text,
+                    tool_ordinal: None,
+                });
+                events.push(Event::BlockStart {
+                    block: block_id,
+                    kind: BlockKind::Text,
+                });
+                if let Some(text) = opt_str(block, "text")? {
+                    if !text.is_empty() {
+                        events.push(Event::Text {
+                            block: block_id,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+            "thinking" => {
+                self.open = Some(OpenBlock {
+                    index,
+                    kind: MessagesBlockKind::Thinking,
+                    tool_ordinal: None,
+                });
+                events.push(Event::BlockStart {
+                    block: block_id,
+                    kind: BlockKind::Thinking,
+                });
+                if let Some(text) = opt_str(block, "thinking")? {
+                    if !text.is_empty() {
+                        events.push(Event::Thinking {
+                            block: block_id,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                if let Some(signature) = opt_str(block, "signature")? {
+                    if !signature.is_empty() {
+                        events.push(Event::Signature {
+                            block: block_id,
+                            signature: signature.to_string(),
+                        });
+                    }
+                }
+            }
+            "redacted_thinking" => {
+                self.open = Some(OpenBlock {
+                    index,
+                    kind: MessagesBlockKind::Thinking,
+                    tool_ordinal: None,
+                });
+                let data = req_str(block, "data")?;
+                if data.is_empty() {
+                    return Err(AdapterError::new(
+                        "anthropic-messages redacted_thinking data is empty",
+                    ));
+                }
+                events.push(Event::BlockStart {
+                    block: block_id,
+                    kind: BlockKind::Thinking,
+                });
+                events.push(Event::Opaque {
+                    block: block_id,
+                    data: data.to_string(),
+                });
+            }
+            "tool_use" => {
+                let id = req_str(block, "id")?;
+                let name = req_str(block, "name")?;
+                if let Some(input) = block.get("input") {
+                    let input = as_object(input, "tool_use input")?;
+                    if !input.is_empty() {
+                        return Err(AdapterError::new(
+                            "anthropic-messages tool_use started with complete input",
+                        ));
+                    }
+                }
+                let ordinal = self.next_tool;
+                self.next_tool += 1;
+                self.open = Some(OpenBlock {
+                    index,
+                    kind: MessagesBlockKind::Tool,
+                    tool_ordinal: Some(ordinal),
+                });
+                events.push(Event::ToolStart {
+                    block: block_id,
+                    index: ordinal,
+                    id: if id.is_empty() {
+                        format!("toolu_{ordinal}")
+                    } else {
+                        id.to_string()
+                    },
+                    name: name.to_string(),
+                });
+            }
+            _ => {
+                return Err(AdapterError::new(
+                    "anthropic-messages content block type is not supported",
+                ));
+            }
+        }
+        Ok(events)
+    }
+
+    fn block_delta(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let index = self.block_index(event)?;
+        let open = self.open.as_ref().ok_or_else(|| {
+            AdapterError::new("anthropic-messages delta arrived without an open block")
+        })?;
+        if open.index != index {
+            return Err(AdapterError::new(
+                "anthropic-messages delta targets a block that is not open",
+            ));
+        }
+        let delta = as_object(
+            event
+                .get("delta")
+                .ok_or_else(|| AdapterError::new("content_block_delta is missing its delta"))?,
+            "content block delta",
+        )?;
+        let kind = req_str(delta, "type")?;
+        match kind {
+            "text_delta" => {
+                require_kind(open, MessagesBlockKind::Text)?;
+                let text = opt_str(delta, "text")?.unwrap_or("");
+                if text.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Event::Text {
+                        block: open.block_id(),
+                        text: text.to_string(),
+                    }])
+                }
+            }
+            "thinking_delta" => {
+                require_kind(open, MessagesBlockKind::Thinking)?;
+                let text = opt_str(delta, "thinking")?.unwrap_or("");
+                if text.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Event::Thinking {
+                        block: open.block_id(),
+                        text: text.to_string(),
+                    }])
+                }
+            }
+            "signature_delta" => {
+                require_kind(open, MessagesBlockKind::Thinking)?;
+                let signature = req_str(delta, "signature")?;
+                Ok(vec![Event::Signature {
+                    block: open.block_id(),
+                    signature: signature.to_string(),
+                }])
+            }
+            "input_json_delta" => {
+                require_kind(open, MessagesBlockKind::Tool)?;
+                let ordinal = open.tool_ordinal.ok_or_else(|| {
+                    AdapterError::new("anthropic-messages tool block lost its tool identity")
+                })?;
+                let text = opt_str(delta, "partial_json")?.unwrap_or("");
+                if text.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Event::ToolArgs {
+                        block: open.block_id(),
+                        index: ordinal,
+                        text: text.to_string(),
+                    }])
+                }
+            }
+            "citations_delta" => Err(AdapterError::new(
+                "anthropic-messages citations cannot be converted",
+            )),
+            _ => Err(AdapterError::new(
+                "anthropic-messages delta type is not supported",
+            )),
+        }
+    }
+
+    fn block_stop(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let index = self.block_index(event)?;
+        let open = self.open.as_ref().ok_or_else(|| {
+            AdapterError::new("anthropic-messages closed a block that was not open")
+        })?;
+        if open.index != index {
+            return Err(AdapterError::new(
+                "anthropic-messages content block closed out of order",
+            ));
+        }
+        let block = open.block_id();
+        self.open = None;
+        self.next_index += 1;
+        Ok(vec![Event::BlockEnd { block }])
+    }
+
+    fn message_delta(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        if self.open.is_some() {
+            return Err(AdapterError::new(
+                "anthropic-messages message_delta arrived inside a content block",
+            ));
+        }
+        let mut events = Vec::new();
+        if let Some(usage) = parse_messages_delta_usage(event)? {
+            events.push(Event::Usage(usage));
+        }
+        if let Some(raw_delta) = event.get("delta") {
+            if !raw_delta.is_null() {
+                let delta = as_object(raw_delta, "message_delta delta")?;
+                let reason = opt_str(delta, "stop_reason")?.unwrap_or("");
+                let stop_sequence = opt_str(delta, "stop_sequence")?.map(str::to_string);
+                if !reason.is_empty() {
+                    if self.finished {
+                        return Err(AdapterError::new(
+                            "anthropic-messages stream repeated its stop reason",
+                        ));
+                    }
+                    self.finished = true;
+                    events.push(Event::Finish {
+                        finish: messages_finish(reason)?,
+                        stop_sequence,
+                    });
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+fn require_kind(open: &OpenBlock, expected: MessagesBlockKind) -> Result<(), AdapterError> {
+    if open.kind == expected {
+        Ok(())
+    } else {
+        Err(AdapterError::new(
+            "anthropic-messages delta type does not match its content block",
+        ))
+    }
+}
+
+#[derive(Default)]
+struct ResponsesDecoder {
+    started: bool,
+    finished: bool,
+    refusal: bool,
+    next_tool: usize,
+    next_generated: usize,
+    next_block: u64,
+    /// Responses item id -> stable internal tool ordinal.
+    tools: BTreeMap<String, usize>,
+    items: BTreeMap<String, ResponsesItem>,
+    retained: Retained,
+}
+
+#[derive(Default)]
+struct ResponsesItem {
+    block: Option<BlockId>,
+    block_kind: Option<BlockKind>,
+    block_ended: bool,
+    text: String,
+    text_seen: bool,
+    text_refusal: Option<bool>,
+    thinking: String,
+    thinking_seen: bool,
+    thinking_channel: Option<bool>,
+    /// Function arguments are validated without retaining a second copy: a
+    /// 1 MiB decoder cap must not mask a larger, separately budgeted waiting
+    /// window. Length plus two independent incremental digests detect a final
+    /// snapshot that disagrees with the deltas.
+    args_digest: ArgsDigest,
+    args_seen: bool,
+    opaque_seen: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ArgsDigest {
+    first: u64,
+    second: u64,
+    len: usize,
+}
+
+impl Default for ArgsDigest {
+    fn default() -> Self {
+        Self {
+            first: 0xcbf2_9ce4_8422_2325,
+            second: 0x9e37_79b9_7f4a_7c15,
+            len: 0,
+        }
+    }
+}
+
+impl ArgsDigest {
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.first = (self.first ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            self.second = (self.second ^ u64::from(byte)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+        self.len = self.len.saturating_add(bytes.len());
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let mut other = Self::default();
+        other.update(bytes);
+        other.len == self.len && other.first == self.first && other.second == self.second
+    }
+}
+
+impl ResponsesDecoder {
+    fn allocate_block(&mut self) -> BlockId {
+        let block = BlockId(self.next_block);
+        self.next_block += 1;
+        block
+    }
+
+    fn ensure_block(&mut self, id: &str, kind: BlockKind) -> Result<BlockId, AdapterError> {
+        let existing = self.items.get(id).and_then(|item| item.block);
+        let block = match existing {
+            Some(block) => block,
+            None => {
+                let block = self.allocate_block();
+                self.item(id)?.block = Some(block);
+                block
+            }
+        };
+        let item = self.item(id)?;
+        if item.block_kind.is_some_and(|open| open != kind) {
+            return Err(AdapterError::new(
+                "openai-responses item changed its content channel",
+            ));
+        }
+        item.block_kind = Some(kind);
+        Ok(block)
+    }
+
+    fn end_block(&mut self, id: &str) -> Option<BlockId> {
+        let item = self.items.get_mut(id)?;
+        if item.block_ended {
+            return None;
+        }
+        let block = item.block?;
+        item.block_ended = true;
+        Some(block)
+    }
+
+    fn decode(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        let object = as_object(value, "openai-responses stream event")?;
+        let kind = req_str(object, "type")?;
+        if let Some(name) = event {
+            if name != kind {
+                return Err(AdapterError::new(
+                    "openai-responses event name does not match its data type",
+                ));
+            }
+        }
+        if !self.started {
+            if kind != "response.created" && kind != "response.in_progress" {
+                return Err(AdapterError::new(
+                    "openai-responses stream did not begin with response.created",
+                ));
+            }
+            self.started = true;
+            return Ok((vec![Event::Start], false));
+        }
+        match kind {
+            "response.created" | "response.in_progress" => Ok((Vec::new(), false)),
+            "response.output_item.added" => self.item_added(object).map(|e| (e, false)),
+            "response.content_part.added" | "response.content_part.done" => {
+                check_responses_part(object, kind)?;
+                Ok((Vec::new(), false))
+            }
+            "response.output_text.delta" => self.text_delta(object, false).map(|e| (e, false)),
+            "response.refusal.delta" => self.text_delta(object, true).map(|e| (e, false)),
+            "response.output_text.done" => self.text_done(object, false).map(|e| (e, false)),
+            "response.refusal.done" => self.text_done(object, true).map(|e| (e, false)),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => self
+                .thinking_delta(object, kind == "response.reasoning_text.delta")
+                .map(|e| (e, false)),
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => self
+                .thinking_done(object, kind == "response.reasoning_text.done")
+                .map(|e| (e, false)),
+            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+                check_responses_reasoning_part(object)?;
+                Ok((Vec::new(), false))
+            }
+            "response.function_call_arguments.delta" => self.args_delta(object).map(|e| (e, false)),
+            "response.function_call_arguments.done" => self.args_done(object).map(|e| (e, false)),
+            "response.output_item.done" => self.item_done(object).map(|e| (e, false)),
+            "response.completed" | "response.incomplete" => self.terminal(object, kind),
+            "response.failed" => Err(AdapterError::new(
+                "upstream reported a failed openai-responses stream",
+            )),
+            "error" => Err(AdapterError::new(
+                "upstream reported an openai-responses stream error",
+            )),
+            "response.output_text.annotation.added" => Err(AdapterError::new(
+                "openai-responses citations cannot be converted",
+            )),
+            _ => Err(AdapterError::new(
+                "openai-responses stream event type is not supported",
+            )),
+        }
+    }
+
+    fn item(&mut self, id: &str) -> Result<&mut ResponsesItem, AdapterError> {
+        if !self.items.contains_key(id) {
+            self.retained.reserve_item(id)?;
+            self.items.insert(id.to_string(), ResponsesItem::default());
+        }
+        self.items
+            .get_mut(id)
+            .ok_or_else(|| AdapterError::new("responses item state disappeared"))
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), AdapterError> {
+        self.retained.reserve(bytes)
+    }
+
+    fn item_added(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let item = as_object(
+            event
+                .get("item")
+                .ok_or_else(|| AdapterError::new("output_item.added is missing its item"))?,
+            "output item",
+        )?;
+        let kind = req_str(item, "type")?;
+        match kind {
+            "message" => {
+                let id = req_str(item, "id")?;
+                let block = self.ensure_block(id, BlockKind::Text)?;
+                if let Some(raw) = item.get("content") {
+                    let content = as_array(raw, "message content")?;
+                    for part in content {
+                        let part = as_object(part, "message content part")?;
+                        let part_kind = req_str(part, "type")?;
+                        if part_kind != "output_text" && part_kind != "refusal" {
+                            return Err(AdapterError::new(
+                                "openai-responses output content cannot be converted",
+                            ));
+                        }
+                        let text_key = if part_kind == "refusal" {
+                            "refusal"
+                        } else {
+                            "text"
+                        };
+                        if opt_str(part, text_key)?.is_some_and(|s| !s.is_empty()) {
+                            return Err(AdapterError::new(
+                                "openai-responses output message started with text",
+                            ));
+                        }
+                    }
+                }
+                Ok(vec![Event::BlockStart {
+                    block,
+                    kind: BlockKind::Text,
+                }])
+            }
+            "function_call" => {
+                let item_id = req_str(item, "id")?;
+                let call_id = req_str(item, "call_id")?;
+                let name = req_str(item, "name")?;
+                if opt_str(item, "arguments")?.is_some_and(|s| !s.is_empty()) {
+                    return Err(AdapterError::new(
+                        "openai-responses function call started with arguments",
+                    ));
+                }
+                if self.tools.contains_key(item_id) {
+                    return Err(AdapterError::new(
+                        "openai-responses tool call started twice",
+                    ));
+                }
+                let block = self.ensure_block(item_id, BlockKind::Tool)?;
+                let ordinal = self.next_tool;
+                self.next_tool += 1;
+                self.tools.insert(item_id.to_string(), ordinal);
+                Ok(vec![Event::ToolStart {
+                    block,
+                    index: ordinal,
+                    id: if call_id.is_empty() {
+                        self.generated_tool_id()
+                    } else {
+                        call_id.to_string()
+                    },
+                    name: name.to_string(),
+                }])
+            }
+            "reasoning" => {
+                let id = req_str(item, "id")?;
+                let block = self.ensure_block(id, BlockKind::Thinking)?;
+                if opt_str(item, "encrypted_content")?.is_some_and(|s| !s.is_empty()) {
+                    return Err(AdapterError::new(
+                        "openai-responses reasoning started with sealed content",
+                    ));
+                }
+                for key in ["summary", "content"] {
+                    if let Some(raw) = item.get(key) {
+                        let parts = as_array(raw, "reasoning parts")?;
+                        for part in parts {
+                            let part = as_object(part, "reasoning part")?;
+                            if opt_str(part, "text")?.is_some_and(|s| !s.is_empty()) {
+                                return Err(AdapterError::new(
+                                    "openai-responses reasoning item started with text",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(vec![Event::BlockStart {
+                    block,
+                    kind: BlockKind::Thinking,
+                }])
+            }
+            _ => Err(AdapterError::new(
+                "openai-responses output item type is not supported",
+            )),
+        }
+    }
+
+    fn text_delta(
+        &mut self,
+        event: &Map<String, Value>,
+        refusal: bool,
+    ) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let delta = opt_str(event, "delta")?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Text)?;
+        let item = self.item(item_id)?;
+        match item.text_refusal {
+            Some(prior) if prior != refusal => {
+                return Err(AdapterError::new(
+                    "openai-responses text and refusal deltas conflict",
+                ));
+            }
+            None => item.text_refusal = Some(refusal),
+            _ => {}
+        }
+        if refusal {
+            self.refusal = true;
+        }
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reserve(delta.len())?;
+        let item = self.item(item_id)?;
+        item.text.push_str(delta);
+        item.text_seen = true;
+        Ok(vec![Event::Text {
+            block,
+            text: delta.to_string(),
+        }])
+    }
+
+    fn text_done(
+        &mut self,
+        event: &Map<String, Value>,
+        refusal: bool,
+    ) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let key = if refusal { "refusal" } else { "text" };
+        let text = opt_str(event, key)?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Text)?;
+        if refusal {
+            self.refusal = true;
+        }
+        let item = self.item(item_id)?;
+        match item.text_refusal {
+            Some(prior) if prior != refusal => {
+                return Err(AdapterError::new(
+                    "openai-responses text and refusal channels conflict",
+                ));
+            }
+            None => item.text_refusal = Some(refusal),
+            _ => {}
+        }
+        if item.text_seen {
+            if item.text != text {
+                return Err(AdapterError::new(
+                    "openai-responses complete text does not match its deltas",
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        self.reserve(text.len())?;
+        let item = self.item(item_id)?;
+        item.text_seen = true;
+        item.text.push_str(text);
+        if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![Event::Text {
+                block,
+                text: text.to_string(),
+            }])
+        }
+    }
+
+    fn thinking_delta(
+        &mut self,
+        event: &Map<String, Value>,
+        content: bool,
+    ) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let delta = opt_str(event, "delta")?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Thinking)?;
+        let item = self.item(item_id)?;
+        match item.thinking_channel {
+            Some(prior) if prior != content => {
+                return Err(AdapterError::new(
+                    "openai-responses reasoning summary and content conflict",
+                ));
+            }
+            None => item.thinking_channel = Some(content),
+            _ => {}
+        }
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reserve(delta.len())?;
+        let item = self.item(item_id)?;
+        item.thinking.push_str(delta);
+        item.thinking_seen = true;
+        Ok(vec![Event::Thinking {
+            block,
+            text: delta.to_string(),
+        }])
+    }
+
+    fn thinking_done(
+        &mut self,
+        event: &Map<String, Value>,
+        content: bool,
+    ) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let text = opt_str(event, "text")?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Thinking)?;
+        let item = self.item(item_id)?;
+        match item.thinking_channel {
+            Some(prior) if prior != content => {
+                return Err(AdapterError::new(
+                    "openai-responses reasoning channels conflict",
+                ));
+            }
+            None => item.thinking_channel = Some(content),
+            _ => {}
+        }
+        if item.thinking_seen {
+            if item.thinking != text {
+                return Err(AdapterError::new(
+                    "openai-responses complete reasoning does not match its deltas",
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        self.reserve(text.len())?;
+        let item = self.item(item_id)?;
+        item.thinking_seen = true;
+        item.thinking.push_str(text);
+        if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![Event::Thinking {
+                block,
+                text: text.to_string(),
+            }])
+        }
+    }
+
+    fn args_delta(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let ordinal = *self.tools.get(item_id).ok_or_else(|| {
+            AdapterError::new("openai-responses arguments target an unknown tool call")
+        })?;
+        let delta = opt_str(event, "delta")?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Tool)?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The complete arguments are never retained a second time here: the
+        // incremental digest plus length is enough to validate the complete
+        // argument snapshot later, so a 2 MiB waiting window is not masked by
+        // the decoder's smaller text/reasoning retention cap.
+        let item = self.item(item_id)?;
+        item.args_digest.update(delta.as_bytes());
+        item.args_seen = true;
+        Ok(vec![Event::ToolArgs {
+            block,
+            index: ordinal,
+            text: delta.to_string(),
+        }])
+    }
+
+    fn args_done(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let item_id = req_str(event, "item_id")?;
+        let ordinal = *self.tools.get(item_id).ok_or_else(|| {
+            AdapterError::new("openai-responses arguments target an unknown tool call")
+        })?;
+        let args = opt_str(event, "arguments")?.unwrap_or("");
+        let block = self.ensure_block(item_id, BlockKind::Tool)?;
+        let already_seen = self.items.get(item_id).is_some_and(|item| item.args_seen);
+        if already_seen {
+            let matches = self
+                .items
+                .get(item_id)
+                .is_some_and(|item| item.args_digest.matches(args.as_bytes()));
+            if !matches {
+                return Err(AdapterError::new(
+                    "openai-responses complete arguments do not match their deltas",
+                ));
+            }
+        } else {
+            let item = self.item(item_id)?;
+            item.args_digest.update(args.as_bytes());
+            item.args_seen = true;
+        }
+        let mut events = Vec::new();
+        if !already_seen && !args.is_empty() {
+            events.push(Event::ToolArgs {
+                block,
+                index: ordinal,
+                text: args.to_string(),
+            });
+        }
+        // `function_call_arguments.done` is a validated closure even though
+        // `output_item.done` follows later. The latter validates the same
+        // snapshot and must not emit a second end.
+        if let Some(block) = self.end_block(item_id) {
+            events.push(Event::BlockEnd { block });
+        }
+        Ok(events)
+    }
+
+    fn item_done(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
+        let item = as_object(
+            event
+                .get("item")
+                .ok_or_else(|| AdapterError::new("output_item.done is missing its item"))?,
+            "output item",
+        )?;
+        let id = req_str(item, "id")?;
+        let mut events = self.process_final_item(item)?;
+        if let Some(block) = self.end_block(id) {
+            events.push(Event::BlockEnd { block });
+        }
+        Ok(events)
+    }
+
+    fn process_final_item(
+        &mut self,
+        item: &Map<String, Value>,
+    ) -> Result<Vec<Event>, AdapterError> {
+        let kind = req_str(item, "type")?;
+        let mut events = Vec::new();
+        match kind {
+            "message" => {
+                let id = req_str(item, "id")?;
+                let block = self.ensure_block(id, BlockKind::Text)?;
+                let Some(raw_content) = item.get("content") else {
+                    return Ok(events);
+                };
+                let content = as_array(raw_content, "message content")?;
+                for raw_part in content {
+                    let part = as_object(raw_part, "message content part")?;
+                    let part_kind = req_str(part, "type")?;
+                    let refusal = match part_kind {
+                        "output_text" => false,
+                        "refusal" => true,
+                        _ => {
+                            return Err(AdapterError::new(
+                                "openai-responses output content cannot be converted",
+                            ));
+                        }
+                    };
+                    check_responses_text_part(part, part_kind)?;
+                    let key = if refusal { "refusal" } else { "text" };
+                    let text = opt_str(part, key)?.unwrap_or("");
+                    if let Some(state) = self.items.get(id) {
+                        if state.text_seen {
+                            if state.text != text {
+                                return Err(AdapterError::new(
+                                    "openai-responses final content does not match its deltas",
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                    self.reserve(text.len())?;
+                    if refusal {
+                        self.refusal = true;
+                    }
+                    let state = self.item(id)?;
+                    state.text_seen = true;
+                    state.text.push_str(text);
+                    if refusal {
+                        state.text_refusal = Some(true);
+                    }
+                    if !text.is_empty() {
+                        events.push(Event::Text {
+                            block,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+            "function_call" => {
+                let item_id = req_str(item, "id")?;
+                let call_id = req_str(item, "call_id")?;
+                let name = req_str(item, "name")?;
+                let args = opt_str(item, "arguments")?.unwrap_or("");
+                let block = self.ensure_block(item_id, BlockKind::Tool)?;
+                if !self.tools.contains_key(item_id) {
+                    let ordinal = self.next_tool;
+                    self.next_tool += 1;
+                    self.tools.insert(item_id.to_string(), ordinal);
+                    events.push(Event::ToolStart {
+                        block,
+                        index: ordinal,
+                        id: if call_id.is_empty() {
+                            self.generated_tool_id()
+                        } else {
+                            call_id.to_string()
+                        },
+                        name: name.to_string(),
+                    });
+                }
+                let ordinal = *self
+                    .tools
+                    .get(item_id)
+                    .ok_or_else(|| AdapterError::new("tool call state disappeared"))?;
+                let already_seen = self.items.get(item_id).is_some_and(|state| state.args_seen);
+                if already_seen {
+                    let matches = self
+                        .items
+                        .get(item_id)
+                        .is_some_and(|state| state.args_digest.matches(args.as_bytes()));
+                    if !matches {
+                        return Err(AdapterError::new(
+                            "openai-responses final arguments do not match their deltas",
+                        ));
+                    }
+                } else {
+                    let state = self.item(item_id)?;
+                    state.args_seen = true;
+                    state.args_digest.update(args.as_bytes());
+                    if !args.is_empty() {
+                        events.push(Event::ToolArgs {
+                            block,
+                            index: ordinal,
+                            text: args.to_string(),
+                        });
+                    }
+                }
+            }
+            "reasoning" => {
+                let item_id = req_str(item, "id")?;
+                let block = self.ensure_block(item_id, BlockKind::Thinking)?;
+                let (text, opaque) = responses_reasoning_values(item)?;
+                let prior = self.items.get(item_id);
+                let thinking_seen = prior.is_some_and(|state| state.thinking_seen);
+                let opaque_seen = prior.is_some_and(|state| state.opaque_seen);
+                if thinking_seen {
+                    if prior.is_some_and(|state| state.thinking != text) {
+                        return Err(AdapterError::new(
+                            "openai-responses final reasoning does not match its deltas",
+                        ));
+                    }
+                } else if !text.is_empty() {
+                    self.reserve(text.len())?;
+                    events.push(Event::Thinking {
+                        block,
+                        text: text.clone(),
+                    });
+                }
+                if let Some(ref opaque) = opaque {
+                    if !opaque_seen {
+                        self.reserve(opaque.len())?;
+                        events.push(Event::Opaque {
+                            block,
+                            data: opaque.clone(),
+                        });
+                    }
+                }
+                let state = self.item(item_id)?;
+                if !thinking_seen && !text.is_empty() {
+                    state.thinking_seen = true;
+                    state.thinking.push_str(&text);
+                }
+                if opaque.is_some() && !opaque_seen {
+                    state.opaque_seen = true;
+                }
+            }
+            _ => {
+                return Err(AdapterError::new(
+                    "openai-responses output item type is not supported",
+                ));
+            }
+        }
+        Ok(events)
+    }
+
+    fn terminal(
+        &mut self,
+        event: &Map<String, Value>,
+        kind: &str,
+    ) -> Result<(Vec<Event>, bool), AdapterError> {
+        let response = as_object(
+            event
+                .get("response")
+                .ok_or_else(|| AdapterError::new("terminal event is missing its response"))?,
+            "terminal response",
+        )?;
+        let status = req_str(response, "status")?;
+        if kind == "response.completed" && status != "completed" {
+            return Err(AdapterError::new(
+                "openai-responses completed event did not carry a completed response",
+            ));
+        }
+        if kind == "response.incomplete" && status != "incomplete" {
+            return Err(AdapterError::new(
+                "openai-responses incomplete event did not carry an incomplete response",
+            ));
+        }
+        let mut events = Vec::new();
+        if let Some(raw_output) = response.get("output") {
+            let output = as_array(raw_output, "output")?;
+            for raw_item in output {
+                let item = as_object(raw_item, "output item")?;
+                let id = req_str(item, "id")?;
+                events.extend(self.process_final_item(item)?);
+                if let Some(block) = self.end_block(id) {
+                    events.push(Event::BlockEnd { block });
+                }
+            }
+        }
+        // The final snapshot is authoritative. Any block that streamed but was
+        // not repeated in `output` is still genuinely closed by the source's
+        // own terminal, in source-start order.
+        let mut remaining: Vec<(BlockId, String)> = self
+            .items
+            .iter()
+            .filter_map(|(id, item)| {
+                item.block
+                    .filter(|_| !item.block_ended)
+                    .map(|block| (block, id.clone()))
+            })
+            .collect();
+        remaining.sort_by_key(|(block, _)| *block);
+        for (_, id) in remaining {
+            if let Some(block) = self.end_block(&id) {
+                events.push(Event::BlockEnd { block });
+            }
+        }
+        let finish = responses_finish(response, status, !self.tools.is_empty(), self.refusal)?;
+        if let Some(usage) = parse_responses_usage(response)? {
+            events.push(Event::Usage(usage));
+        }
+        self.finished = true;
+        events.push(Event::Finish {
+            finish,
+            stop_sequence: None,
+        });
+        Ok((events, true))
+    }
+
+    fn generated_tool_id(&mut self) -> String {
+        self.next_generated += 1;
+        format!("call_{}", self.next_generated)
+    }
+}
+
+fn check_responses_part(event: &Map<String, Value>, kind: &str) -> Result<(), AdapterError> {
+    let part = as_object(
+        event
+            .get("part")
+            .ok_or_else(|| AdapterError::new("content part event is missing its part"))?,
+        "content part",
+    )?;
+    let part_kind = req_str(part, "type")?;
+    check_responses_text_part(part, part_kind)?;
+    if kind == "response.content_part.added" {
+        let key = if part_kind == "refusal" {
+            "refusal"
+        } else {
+            "text"
+        };
+        if opt_str(part, key)?.is_some_and(|s| !s.is_empty()) {
+            return Err(AdapterError::new(
+                "openai-responses content part started with text",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_responses_text_part(part: &Map<String, Value>, kind: &str) -> Result<(), AdapterError> {
+    match kind {
+        "output_text" => {
+            if let Some(raw) = part.get("annotations") {
+                if !as_array(raw, "annotations")?.is_empty() {
+                    return Err(AdapterError::new(
+                        "openai-responses citations cannot be converted",
+                    ));
+                }
+            }
+            if let Some(raw) = part.get("logprobs") {
+                if !raw.is_null() && !as_array(raw, "logprobs")?.is_empty() {
+                    return Err(AdapterError::new(
+                        "openai-responses logprobs cannot be converted",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "refusal" => Ok(()),
+        _ => Err(AdapterError::new(
+            "openai-responses content part type is not supported",
+        )),
+    }
+}
+
+fn check_responses_reasoning_part(event: &Map<String, Value>) -> Result<(), AdapterError> {
+    let Some(raw_part) = event.get("part") else {
+        return Ok(());
+    };
+    let part = as_object(raw_part, "reasoning summary part")?;
+    if let Some(kind) = opt_str(part, "type")? {
+        if kind != "summary_text" {
+            return Err(AdapterError::new(
+                "openai-responses reasoning summary part type is not supported",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn responses_reasoning_values(
+    item: &Map<String, Value>,
+) -> Result<(String, Option<String>), AdapterError> {
+    let mut text = String::new();
+    if let Some(raw) = item.get("summary") {
+        for raw_part in as_array(raw, "reasoning summary")? {
+            let part = as_object(raw_part, "reasoning summary part")?;
+            if let Some(kind) = opt_str(part, "type")? {
+                if kind != "summary_text" {
+                    return Err(AdapterError::new(
+                        "openai-responses reasoning summary part type is not supported",
+                    ));
+                }
+            }
+            text.push_str(opt_str(part, "text")?.unwrap_or(""));
+        }
+    } else if let Some(raw) = item.get("content") {
+        for raw_part in as_array(raw, "reasoning content")? {
+            let part = as_object(raw_part, "reasoning content part")?;
+            if let Some(kind) = opt_str(part, "type")? {
+                if kind != "reasoning_text" {
+                    return Err(AdapterError::new(
+                        "openai-responses reasoning content type is not supported",
+                    ));
+                }
+            }
+            text.push_str(opt_str(part, "text")?.unwrap_or(""));
+        }
+    }
+    let opaque = opt_str(item, "encrypted_content")?.map(str::to_string);
+    Ok((text, opaque.filter(|s| !s.is_empty())))
+}
+
+// ---------------------------------------------------------------------------
+// Target encoders
+// ---------------------------------------------------------------------------
+
+enum Encoder {
+    Chat(ChatEncoder),
+    Responses(ResponsesEncoder),
+    Messages(MessagesEncoder),
+}
+
+impl Encoder {
+    fn new(
+        to: Protocol,
+        from: Protocol,
+        public_model: &str,
+        response_id: &str,
+        max_waiting_tool_bytes: usize,
+        budget: Arc<InFlightByteBudget>,
+    ) -> Self {
+        match to {
+            Protocol::OpenAiChat => Self::Chat(ChatEncoder::new(public_model, response_id)),
+            Protocol::OpenAiResponses => {
+                Self::Responses(ResponsesEncoder::new(from, public_model, response_id))
+            }
+            Protocol::AnthropicMessages => Self::Messages(MessagesEncoder::new(
+                from,
+                public_model,
+                response_id,
+                max_waiting_tool_bytes,
+                budget,
+            )),
+        }
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match self {
+            Encoder::Chat(e) => e.encode(event),
+            Encoder::Responses(e) => e.encode(event),
+            Encoder::Messages(e) => e.encode(event),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        match self {
+            Encoder::Chat(e) => e.finish(),
+            Encoder::Responses(e) => e.finish(),
+            Encoder::Messages(e) => e.finish(),
+        }
+    }
+
+    fn drain(&mut self) -> Result<Encoded, AdapterError> {
+        match self {
+            Encoder::Messages(e) => e.drain(),
+            Encoder::Responses(e) => e.drain(),
+            Encoder::Chat(_) => Ok(Encoded::default()),
+        }
+    }
+
+    fn take_lease(&mut self) -> Option<BudgetLease> {
+        if let Encoder::Messages(encoder) = self {
+            encoder.take_lease()
+        } else {
+            None
+        }
+    }
+
+    fn abort(&mut self) {
+        match self {
+            Encoder::Messages(e) => e.abort(),
+            Encoder::Responses(e) => e.abort(),
+            Encoder::Chat(_) => {}
+        }
+    }
+}
+
+/// OpenAI Chat target. Chat can stream interleaved tool argument fragments
+/// natively, so no tool buffering is needed.
+struct ChatEncoder {
+    model: String,
+    id: String,
+    created: i64,
+    started: bool,
+    usage: Tokens,
+    finish: Option<Finish>,
+    generated: usize,
+}
+
+impl ChatEncoder {
+    fn new(public_model: &str, response_id: &str) -> Self {
+        Self {
+            model: public_model.to_string(),
+            id: if response_id.is_empty() {
+                "chatcmpl-stream".to_string()
+            } else {
+                response_id.to_string()
+            },
+            created: now_seconds(),
+            started: false,
+            usage: Tokens::default(),
+            finish: None,
+            generated: 0,
+        }
+    }
+
+    fn ensure_started(&mut self) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.started {
+            return Ok(Vec::new());
+        }
+        self.started = true;
+        let value = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": ""},
+                "finish_reason": null,
+            }],
+        });
+        Ok(vec![json_event(None, &value)])
+    }
+
+    fn chunk(&mut self, delta: Value, finish: Value) -> Result<Vec<Vec<u8>>, AdapterError> {
+        let mut frames = self.ensure_started()?;
+        let value = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        });
+        frames.push(json_event(None, &value));
+        Ok(frames)
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match event {
+            Event::Start | Event::BlockStart { .. } => Ok(Encoded::default()),
+            Event::Text { text, .. } => {
+                let semantic = !text.is_empty();
+                self.chunk(json!({"content": text}), Value::Null)
+                    .map(|frames| Encoded::new(frames, semantic))
+            }
+            Event::Thinking { text, .. } => {
+                let semantic = !text.is_empty();
+                self.chunk(json!({"reasoning_content": text}), Value::Null)
+                    .map(|frames| Encoded::new(frames, semantic))
+            }
+            Event::Signature { .. } => Err(AdapterError::new(
+                "thinking signatures cannot be represented in openai-chat",
+            )),
+            Event::Opaque { .. } => Err(AdapterError::new(
+                "sealed reasoning cannot be represented in openai-chat",
+            )),
+            Event::ToolStart {
+                index, id, name, ..
+            } => {
+                self.generated += 1;
+                let id = if id.is_empty() {
+                    format!("call_{}", self.generated)
+                } else {
+                    id
+                };
+                self.chunk(
+                    json!({"tool_calls": [{
+                        "index": index,
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": ""},
+                    }]}),
+                    Value::Null,
+                )
+                .map(|frames| Encoded::new(frames, true))
+            }
+            Event::ToolArgs { index, text, .. } => {
+                let semantic = !text.is_empty();
+                self.chunk(
+                    json!({"tool_calls": [{
+                        "index": index,
+                        "function": {"arguments": text},
+                    }]}),
+                    Value::Null,
+                )
+                .map(|frames| Encoded::new(frames, semantic))
+            }
+            Event::BlockEnd { .. } => Ok(Encoded::default()),
+            Event::Usage(tokens) => {
+                self.usage.merge(tokens);
+                Ok(Encoded::default())
+            }
+            Event::Finish {
+                finish,
+                stop_sequence: _,
+            } => {
+                if self.finish.replace(finish).is_some() {
+                    return Err(AdapterError::new(
+                        "target openai-chat stream received two finish reasons",
+                    ));
+                }
+                Ok(Encoded::default())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        let finish = self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a finish reason for openai-chat")
+        })?;
+        let mut frames = self.ensure_started()?;
+        frames.extend(self.chunk(json!({}), json!(finish.chat_reason()))?);
+        if !self.usage.is_empty() {
+            let value = json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "created": self.created,
+                "model": self.model,
+                "choices": [],
+                "usage": chat_usage(self.usage),
+            });
+            frames.push(json_event(None, &value));
+        }
+        frames.push(encode_event(None, "[DONE]"));
+        Ok(Encoded::terminal(frames))
+    }
+}
+
+/// Anthropic Messages target. Content blocks are contiguous, so source blocks
+/// are emitted in strict FIFO start order. The head block streams immediately;
+/// every later block retains whole deltas (never coalescing their boundaries)
+/// until each predecessor genuinely ends. A held tool block is opened exactly
+/// once: it is never closed and reopened under the same ID.
+struct MessagesEncoder {
+    from: Protocol,
+    model: String,
+    id: String,
+    started: bool,
+    next_index: usize,
+    queue: VecDeque<BlockId>,
+    blocks: BTreeMap<BlockId, InterleaveBlock>,
+    closed_through: Option<BlockId>,
+    usage: Tokens,
+    finish: Option<Finish>,
+    /// The source terminal was accepted and the target terminal may be
+    /// emitted once the bounded promoted backlog drains.
+    finished: bool,
+    terminal_emitted: bool,
+    stop_sequence: Option<String>,
+    retained: Retained,
+    max_waiting_tool_bytes: usize,
+    waiting_tool_bytes: usize,
+    budget: Arc<InFlightByteBudget>,
+    /// Bytes held by encoder state (block metadata and not-yet-emitted
+    /// payload). Excludes payload already detached into an emitted step.
+    reserved: usize,
+    /// Reserved bytes already detached into the next emitted step, not yet
+    /// returned to the budget because the step may still be in flight.
+    lease_pending: usize,
+    /// Already emitted tool identities. Anthropic tool IDs must be unique, so
+    /// two source IDs that sanitize to the same wire ID are rejected.
+    tool_ids: BTreeSet<String>,
+}
+
+struct InterleaveBlock {
+    kind: BlockKind,
+    tool: Option<BufferedTool>,
+    opaque: Option<String>,
+    target_index: Option<usize>,
+    open: bool,
+    ended: bool,
+    segments: VecDeque<BlockSegment>,
+    /// Leading segments that were retained while this block waited.
+    reserved_segments: usize,
+    /// Shared-budget bytes held for retained payload (segments and opaque).
+    payload_reserved: usize,
+    /// Shared-budget bytes held for block metadata and tool identity.
+    meta_reserved: usize,
+    /// Per-stream waiting tool-argument bytes held by this block.
+    waiting_tool_bytes: usize,
+}
+
+struct BufferedTool {
+    id: String,
+    name: String,
+}
+
+enum BlockSegment {
+    Text(String),
+    Thinking(String),
+    ToolArgs(String),
+    Signature(String),
+}
+
+impl BlockSegment {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text)
+            | Self::Thinking(text)
+            | Self::ToolArgs(text)
+            | Self::Signature(text) => text.len(),
+        }
+    }
+}
+
+impl MessagesEncoder {
+    fn new(
+        from: Protocol,
+        public_model: &str,
+        response_id: &str,
+        max_waiting_tool_bytes: usize,
+        budget: Arc<InFlightByteBudget>,
+    ) -> Self {
+        Self {
+            from,
+            model: public_model.to_string(),
+            id: if response_id.is_empty() {
+                "msg_stream".to_string()
+            } else {
+                response_id.to_string()
+            },
+            started: false,
+            next_index: 0,
+            queue: VecDeque::new(),
+            blocks: BTreeMap::new(),
+            closed_through: None,
+            usage: Tokens::default(),
+            finish: None,
+            finished: false,
+            terminal_emitted: false,
+            stop_sequence: None,
+            retained: Retained::default(),
+            max_waiting_tool_bytes,
+            waiting_tool_bytes: 0,
+            budget,
+            reserved: 0,
+            lease_pending: 0,
+            tool_ids: BTreeSet::new(),
+        }
+    }
+
+    fn ensure_started(&mut self) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.started {
+            return Ok(Vec::new());
+        }
+        self.started = true;
+        let usage = messages_usage(self.usage);
+        let value = json!({
+            "type": "message_start",
+            "message": {
+                "id": self.id,
+                "type": "message",
+                "role": "assistant",
+                "model": self.model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": usage,
+            }
+        });
+        Ok(vec![json_event(Some("message_start"), &value)])
+    }
+
+    fn event(&self, kind: &str, value: Value) -> Vec<u8> {
+        json_event(Some(kind), &value)
+    }
+
+    fn delta_at(&self, index: usize, delta: Value) -> Vec<u8> {
+        let mut event = json!({"type": "content_block_delta", "index": index});
+        event["delta"] = delta;
+        self.event("content_block_delta", event)
+    }
+
+    fn segment_delta(&self, index: usize, segment: BlockSegment) -> Vec<u8> {
+        let (kind, key, text) = match segment {
+            BlockSegment::Text(text) => ("text_delta", "text", text),
+            BlockSegment::Thinking(text) => ("thinking_delta", "thinking", text),
+            BlockSegment::ToolArgs(text) => ("input_json_delta", "partial_json", text),
+            BlockSegment::Signature(text) => ("signature_delta", "signature", text),
+        };
+        let mut delta = json!({"type": kind});
+        delta[key] = Value::String(text);
+        self.delta_at(index, delta)
+    }
+
+    fn overflow(message: &'static str) -> AdapterError {
+        AdapterError::interleave_overflow(message)
+    }
+
+    fn reserve_budget(&mut self, bytes: usize) -> Result<(), AdapterError> {
+        if !self.budget.try_reserve(bytes) {
+            return Err(Self::overflow(
+                "interleaved waiting payload exceeds the shared in-flight budget",
+            ));
+        }
+        self.reserved = self.reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn release_budget(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.reserved = self.reserved.saturating_sub(bytes);
+        self.budget.release(bytes);
+    }
+
+    fn release_all(&mut self) {
+        let bytes = self
+            .reserved
+            .saturating_add(std::mem::take(&mut self.lease_pending));
+        self.reserved = 0;
+        self.budget.release(bytes);
+    }
+
+    fn take_lease(&mut self) -> Option<BudgetLease> {
+        if self.lease_pending == 0 {
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.lease_pending);
+        Some(BudgetLease {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+
+    fn abort(&mut self) {
+        self.blocks.clear();
+        self.queue = VecDeque::new();
+        self.tool_ids.clear();
+        self.closed_through = None;
+        self.waiting_tool_bytes = 0;
+        self.release_all();
+    }
+
+    fn block(&mut self, block: BlockId) -> Result<&mut InterleaveBlock, AdapterError> {
+        self.blocks
+            .get_mut(&block)
+            .ok_or_else(|| AdapterError::new("interleaved block state disappeared"))
+    }
+
+    fn create_block(
+        &mut self,
+        block: BlockId,
+        kind: BlockKind,
+        tool: Option<BufferedTool>,
+    ) -> Result<(), AdapterError> {
+        if self.blocks.contains_key(&block) {
+            return Err(AdapterError::new("source block started twice"));
+        }
+        if self.closed_through.is_some_and(|closed| block <= closed) {
+            return Err(AdapterError::new(
+                "source block was reopened after it ended",
+            ));
+        }
+        if self.blocks.len() >= MAX_INTERLEAVE_BLOCKS {
+            return Err(Self::overflow("too many interleaved source blocks"));
+        }
+        let meta = INTERLEAVE_BLOCK_OVERHEAD
+            + tool
+                .as_ref()
+                .map_or(0, |tool| tool.id.len().saturating_add(tool.name.len()));
+        self.reserve_budget(meta)?;
+        self.blocks.insert(
+            block,
+            InterleaveBlock {
+                kind,
+                tool,
+                opaque: None,
+                target_index: None,
+                open: false,
+                ended: false,
+                segments: VecDeque::new(),
+                reserved_segments: 0,
+                payload_reserved: 0,
+                meta_reserved: meta,
+                waiting_tool_bytes: 0,
+            },
+        );
+        self.queue.push_back(block);
+        Ok(())
+    }
+
+    fn ensure_block(&mut self, block: BlockId, kind: BlockKind) -> Result<(), AdapterError> {
+        if let Some(existing) = self.blocks.get(&block) {
+            if existing.kind != kind {
+                return Err(AdapterError::new(
+                    "source block changed its content channel",
+                ));
+            }
+            return Ok(());
+        }
+        self.create_block(block, kind, None)
+    }
+
+    fn push_segment(
+        &mut self,
+        block: BlockId,
+        kind: BlockKind,
+        segment: BlockSegment,
+    ) -> Result<Encoded, AdapterError> {
+        let text_len = match &segment {
+            BlockSegment::Text(text)
+            | BlockSegment::Thinking(text)
+            | BlockSegment::ToolArgs(text)
+            | BlockSegment::Signature(text) => text.len(),
+        };
+        let is_head = self.queue.front() == Some(&block);
+        {
+            let state = self.block(block)?;
+            if state.kind != kind {
+                return Err(AdapterError::new(
+                    "source delta does not match its content block",
+                ));
+            }
+            if state.ended {
+                return Err(AdapterError::new(
+                    "source delta arrived after its block ended",
+                ));
+            }
+            if matches!(segment, BlockSegment::ToolArgs(_)) && !state.open && state.tool.is_none() {
+                return Err(AdapterError::new(
+                    "tool arguments target an unknown tool block",
+                ));
+            }
+            if state.opaque.is_some() {
+                return Err(AdapterError::new(
+                    "sealed reasoning cannot be followed by streaming deltas",
+                ));
+            }
+            if !is_head && state.segments.len() >= MAX_INTERLEAVE_SEGMENTS {
+                return Err(Self::overflow("too many retained delta fragments"));
+            }
+        }
+        if !is_head {
+            if matches!(segment, BlockSegment::ToolArgs(_))
+                && text_len
+                    > self
+                        .max_waiting_tool_bytes
+                        .saturating_sub(self.waiting_tool_bytes)
+            {
+                return Err(Self::overflow(
+                    "waiting tool arguments exceed the per-stream limit",
+                ));
+            }
+            let charge = text_len.saturating_add(INTERLEAVE_FRAGMENT_OVERHEAD);
+            self.reserve_budget(charge)?;
+            let add_waiting = matches!(segment, BlockSegment::ToolArgs(_));
+            {
+                let state = self.block(block)?;
+                state.payload_reserved = state.payload_reserved.saturating_add(charge);
+                state.reserved_segments = state.reserved_segments.saturating_add(1);
+                if add_waiting {
+                    state.waiting_tool_bytes = state.waiting_tool_bytes.saturating_add(text_len);
+                }
+                state.segments.push_back(segment);
+            }
+            if add_waiting {
+                self.waiting_tool_bytes = self.waiting_tool_bytes.saturating_add(text_len);
+            }
+            Ok(Encoded::default())
+        } else if let Some(index) = self.block(block)?.target_index {
+            debug_assert!(self.block(block)?.segments.is_empty());
+            Ok(Encoded::new(vec![self.segment_delta(index, segment)], true))
+        } else {
+            self.block(block)?.segments.push_back(segment);
+            self.flush_head()
+        }
+    }
+
+    /// Start the head block without formatting any of its pending fragments.
+    fn activate(&mut self, block: BlockId) -> Result<Encoded, AdapterError> {
+        let index = self.next_index;
+        self.next_index += 1;
+        let (kind, tool, opaque, waiting) = {
+            let state = self.block(block)?;
+            state.open = true;
+            state.target_index = Some(index);
+            let waiting = std::mem::take(&mut state.waiting_tool_bytes);
+            (state.kind, state.tool.take(), state.opaque.take(), waiting)
+        };
+        if waiting > 0 {
+            self.waiting_tool_bytes = self.waiting_tool_bytes.saturating_sub(waiting);
+        }
+        let mut frames = self.ensure_started()?;
+        let semantic = tool.is_some() || opaque.is_some();
+        let content_block = match kind {
+            BlockKind::Text => json!({"type": "text", "text": ""}),
+            BlockKind::Thinking => match opaque {
+                Some(data) => {
+                    let charge = {
+                        let state = self.block(block)?;
+                        std::mem::take(&mut state.payload_reserved)
+                    };
+                    // Sealed reasoning moves into the start frame, so its
+                    // reservation follows that frame until it is emitted.
+                    self.detach_payload(charge);
+                    json!({"type": "redacted_thinking", "data": data})
+                }
+                None => json!({"type": "thinking", "thinking": "", "signature": ""}),
+            },
+            BlockKind::Tool => {
+                let tool = tool.ok_or_else(|| AdapterError::new("tool block lost its identity"))?;
+                let charge = tool.id.len() + tool.name.len();
+                self.block(block)?.meta_reserved -= charge;
+                self.detach_payload(charge);
+                let id = if tool.id.is_empty() {
+                    Value::String("toolu_empty".to_string())
+                } else {
+                    Value::String(tool.id)
+                };
+                json!({"type": "tool_use", "id": id, "name": tool.name, "input": {}})
+            }
+        };
+        let mut event = json!({"type": "content_block_start", "index": index});
+        event["content_block"] = content_block;
+        frames.push(self.event("content_block_start", event));
+        Ok(Encoded::new(frames, semantic))
+    }
+
+    fn detach_payload(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.reserved = self.reserved.saturating_sub(bytes);
+        self.lease_pending = self.lease_pending.saturating_add(bytes);
+    }
+
+    fn emit_head_segment(&mut self, block: BlockId) -> Result<Option<Encoded>, AdapterError> {
+        let state = self.block(block)?;
+        let Some(segment) = state.segments.pop_front() else {
+            return Ok(None);
+        };
+        if state.segments.is_empty() {
+            state.segments = VecDeque::new();
+        } else if state.segments.len() <= state.segments.capacity() / 4 {
+            state.segments.shrink_to_fit();
+        }
+        let index = state
+            .target_index
+            .ok_or_else(|| AdapterError::new("interleaved head block lost its target index"))?;
+        let charge = if state.reserved_segments > 0 {
+            state.reserved_segments -= 1;
+            segment.len().saturating_add(INTERLEAVE_FRAGMENT_OVERHEAD)
+        } else {
+            0
+        };
+        state.payload_reserved -= charge;
+        self.detach_payload(charge);
+        Ok(Some(Encoded::new(
+            vec![self.segment_delta(index, segment)],
+            true,
+        )))
+    }
+
+    fn close_block(&mut self, block: BlockId) -> Vec<Vec<u8>> {
+        self.closed_through = Some(
+            self.closed_through
+                .map_or(block, |closed| closed.max(block)),
+        );
+        let Some(state) = self.blocks.get_mut(&block) else {
+            return Vec::new();
+        };
+        let index = state.target_index;
+        let meta = std::mem::take(&mut state.meta_reserved);
+        let payload = std::mem::take(&mut state.payload_reserved);
+        let waiting = std::mem::take(&mut state.waiting_tool_bytes);
+        let open = state.open;
+        debug_assert!(
+            state.segments.is_empty(),
+            "a target block closes only after its segments were emitted"
+        );
+        if waiting > 0 {
+            self.waiting_tool_bytes = self.waiting_tool_bytes.saturating_sub(waiting);
+        }
+        if payload > 0 {
+            self.release_budget(payload);
+        }
+        if meta > 0 {
+            self.release_budget(meta);
+        }
+        match index {
+            Some(index) if open => vec![self.event(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": index}),
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Promote ended head blocks and emit retained payload in bounded steps.
+    /// An empty source block never materializes a target block.
+    fn flush_head(&mut self) -> Result<Encoded, AdapterError> {
+        while let Some(&block) = self.queue.front() {
+            let (open, ended, has_content) = {
+                let state = self.block(block)?;
+                (
+                    state.open,
+                    state.ended,
+                    !state.segments.is_empty() || state.opaque.is_some() || state.tool.is_some(),
+                )
+            };
+            if !open {
+                if has_content {
+                    return self.activate(block);
+                }
+            } else if let Some(delta) = self.emit_head_segment(block)? {
+                return Ok(delta);
+            }
+            if !ended {
+                return Ok(Encoded::default());
+            }
+            let frames = self.close_block(block);
+            self.queue.pop_front();
+            self.blocks.remove(&block);
+            if !frames.is_empty() {
+                return Ok(Encoded::new(frames, false));
+            }
+        }
+        if self.finished && !self.terminal_emitted {
+            self.emit_terminal()
+        } else {
+            Ok(Encoded::default())
+        }
+    }
+
+    fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
+        let finish = self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a stop reason for anthropic-messages")
+        })?;
+        let mut frames = self.ensure_started()?;
+        let stop_sequence = self
+            .stop_sequence
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| Value::String(s.to_string()));
+        frames.push(self.event(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": finish.messages_reason(self.stop_sequence.as_deref()),
+                    "stop_sequence": stop_sequence,
+                },
+                "usage": messages_usage(self.usage),
+            }),
+        ));
+        frames.push(self.event("message_stop", json!({"type": "message_stop"})));
+        self.terminal_emitted = true;
+        Ok(Encoded::terminal(frames))
+    }
+
+    fn drain(&mut self) -> Result<Encoded, AdapterError> {
+        self.flush_head()
+    }
+
+    fn set_opaque(&mut self, block: BlockId, data: String) -> Result<Encoded, AdapterError> {
+        self.ensure_block(block, BlockKind::Thinking)?;
+        let is_head = self.queue.front() == Some(&block);
+        {
+            let state = self.block(block)?;
+            if state.opaque.is_some() {
+                return Err(AdapterError::new("sealed reasoning block started twice"));
+            }
+            if state.ended {
+                return Err(AdapterError::new(
+                    "sealed reasoning arrived after its block ended",
+                ));
+            }
+            if state.open || !state.segments.is_empty() {
+                return Err(AdapterError::new(
+                    "sealed reasoning cannot follow streaming deltas",
+                ));
+            }
+        }
+        if is_head {
+            self.block(block)?.opaque = Some(data);
+            self.flush_head()
+        } else {
+            let charge = data.len().saturating_add(INTERLEAVE_FRAGMENT_OVERHEAD);
+            self.reserve_budget(charge)?;
+            let state = self.block(block)?;
+            state.payload_reserved = state.payload_reserved.saturating_add(charge);
+            state.opaque = Some(data);
+            Ok(Encoded::default())
+        }
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match event {
+            Event::Start => Ok(Encoded::default()),
+            Event::BlockStart { block, kind } => {
+                self.ensure_block(block, kind)?;
+                Ok(Encoded::default())
+            }
+            Event::Text { block, text } => {
+                self.ensure_block(block, BlockKind::Text)?;
+                self.push_segment(block, BlockKind::Text, BlockSegment::Text(text))
+            }
+            Event::Thinking { block, text } => {
+                self.ensure_block(block, BlockKind::Thinking)?;
+                self.push_segment(block, BlockKind::Thinking, BlockSegment::Thinking(text))
+            }
+            Event::Signature { block, signature } => {
+                if self.from != Protocol::AnthropicMessages {
+                    return Err(AdapterError::new(
+                        "thinking signatures cannot be converted between protocols",
+                    ));
+                }
+                self.ensure_block(block, BlockKind::Thinking)?;
+                self.push_segment(
+                    block,
+                    BlockKind::Thinking,
+                    BlockSegment::Signature(signature),
+                )
+            }
+            Event::Opaque { block, data } => {
+                if self.from != Protocol::AnthropicMessages {
+                    return Err(AdapterError::new(
+                        "sealed reasoning cannot be converted between protocols",
+                    ));
+                }
+                self.set_opaque(block, data)
+            }
+            Event::ToolStart {
+                block,
+                index: _,
+                id,
+                name,
+            } => {
+                let id = sanitize_anthropic_tool_id(&id);
+                if !self.tool_ids.insert(id.clone()) {
+                    return Err(AdapterError::new(
+                        "anthropic-messages target cannot represent colliding tool ids",
+                    ));
+                }
+                self.retained.reserve_item(&id)?;
+                self.retained.reserve(name.len())?;
+                self.create_block(block, BlockKind::Tool, Some(BufferedTool { id, name }))?;
+                self.flush_head()
+            }
+            Event::ToolArgs {
+                block,
+                index: _,
+                text,
+            } => {
+                // Already-streamed and waiting arguments are bounded by the
+                // per-stream waiting cap and the shared in-flight budget. They
+                // are not retained encoder state, so the 16 MiB item-state
+                // bound must not reject a configured 16-64 MiB waiting window.
+                self.push_segment(block, BlockKind::Tool, BlockSegment::ToolArgs(text))
+            }
+            Event::BlockEnd { block } => {
+                let Some(state) = self.blocks.get_mut(&block) else {
+                    // An empty source block emitted no content and therefore
+                    // never needed a target block.
+                    return Ok(Encoded::default());
+                };
+                if state.ended {
+                    return Err(AdapterError::new("source block ended twice"));
+                }
+                state.ended = true;
+                self.flush_head()
+            }
+            Event::Usage(tokens) => {
+                self.usage.merge(tokens);
+                Ok(Encoded::default())
+            }
+            Event::Finish {
+                finish,
+                stop_sequence,
+            } => {
+                if self.finish.replace(finish).is_some() {
+                    return Err(AdapterError::new(
+                        "target anthropic-messages stream received two stop reasons",
+                    ));
+                }
+                if let Some(sequence) = stop_sequence {
+                    self.retained.reserve(sequence.len())?;
+                    self.stop_sequence = Some(sequence);
+                }
+                if self
+                    .queue
+                    .iter()
+                    .any(|block| self.blocks.get(block).is_some_and(|state| !state.ended))
+                {
+                    return Err(AdapterError::new(
+                        "source finish arrived before every interleaved block ended",
+                    ));
+                }
+                Ok(Encoded::default())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a stop reason for anthropic-messages")
+        })?;
+        if self.blocks.values().any(|state| !state.ended) {
+            return Err(AdapterError::new(
+                "source stream ended with an open interleaved block",
+            ));
+        }
+        self.finished = true;
+        if self.queue.is_empty() {
+            self.emit_terminal()
+        } else {
+            // Ended blocks still have bounded, reserved payload to emit. The
+            // terminal frames are appended after that backlog by `drain`.
+            Ok(Encoded::default())
+        }
+    }
+}
+
+impl Drop for MessagesEncoder {
+    fn drop(&mut self) {
+        // A stream may be dropped after a transport failure, a malformed
+        // source frame or client cancellation. Every outstanding reservation,
+        // including one detached into a not-yet-emitted step, must return to
+        // the shared budget exactly once.
+        self.release_all();
+    }
+}
+
+/// Responses target. Output items are ordered, while function-call argument
+/// deltas may arrive for any open item; the encoder keeps only the item state
+/// needed for each terminal done event and the final response snapshot.
+struct ResponsesEncoder {
+    from: Protocol,
+    model: String,
+    id: String,
+    created: i64,
+    seq: u64,
+    started: bool,
+    outputs: Vec<Option<Value>>,
+    messages: BTreeMap<BlockId, ResponsesMessage>,
+    reasonings: BTreeMap<BlockId, ResponsesReasoning>,
+    tools: BTreeMap<usize, ResponsesTool>,
+    tool_order: VecDeque<usize>,
+    close: Option<ResponsesClose>,
+    sealed_after_close: Option<String>,
+    finishing: bool,
+    open_at_finish: VecDeque<(usize, BlockId, bool)>,
+    usage: Tokens,
+    finish: Option<Finish>,
+    generated: usize,
+    retained: Retained,
+}
+
+struct ResponsesClose {
+    index: usize,
+    kind: ResponsesCloseKind,
+    phase: u8,
+    semantic: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ResponsesCloseKind {
+    Message,
+    Reasoning,
+    Tool,
+}
+
+struct ResponsesMessage {
+    output_index: usize,
+    id: String,
+    text: String,
+}
+
+struct ResponsesReasoning {
+    output_index: usize,
+    id: String,
+    text: String,
+    part_started: bool,
+}
+
+struct ResponsesTool {
+    output_index: usize,
+    item_id: String,
+    call_id: String,
+    name: String,
+    args: String,
+}
+
+impl ResponsesEncoder {
+    fn new(from: Protocol, public_model: &str, response_id: &str) -> Self {
+        Self {
+            from,
+            model: public_model.to_string(),
+            id: if response_id.is_empty() {
+                "resp_stream".to_string()
+            } else {
+                response_id.to_string()
+            },
+            created: now_seconds(),
+            seq: 0,
+            started: false,
+            outputs: Vec::new(),
+            messages: BTreeMap::new(),
+            reasonings: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            tool_order: VecDeque::new(),
+            close: None,
+            sealed_after_close: None,
+            finishing: false,
+            open_at_finish: VecDeque::new(),
+            usage: Tokens::default(),
+            finish: None,
+            generated: 0,
+            retained: Retained::default(),
+        }
+    }
+
+    fn event(&mut self, kind: &str, fields: Value) -> Vec<u8> {
+        let mut fields = fields;
+        fields["type"] = json!(kind);
+        fields["sequence_number"] = json!(self.seq);
+        self.seq += 1;
+        json_event(Some(kind), &fields)
+    }
+
+    fn event_with_payload(
+        seq: &mut u64,
+        kind: &str,
+        fields: &Value,
+        payload: (&str, &Value),
+    ) -> Vec<u8> {
+        let event_type = json!(kind);
+        let sequence = json!(*seq);
+        *seq += 1;
+        let mut object: BTreeMap<&str, &Value> = fields
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        object.insert(payload.0, payload.1);
+        object.insert("type", &event_type);
+        object.insert("sequence_number", &sequence);
+        json_event(Some(kind), &object)
+    }
+
+    fn snapshot(&self, status: &str, output: Value, extra: Map<String, Value>) -> Value {
+        let mut map = Map::new();
+        map.insert("id".to_string(), Value::String(self.id.clone()));
+        map.insert("object".to_string(), Value::String("response".to_string()));
+        map.insert("created_at".to_string(), json!(self.created));
+        map.insert("status".to_string(), Value::String(status.to_string()));
+        map.insert("model".to_string(), Value::String(self.model.clone()));
+        map.insert("output".to_string(), output);
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+        Value::Object(map)
+    }
+
+    fn ensure_started(&mut self) -> Vec<Vec<u8>> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        let created = self.snapshot("in_progress", json!([]), Map::new());
+        let in_progress = self.snapshot("in_progress", json!([]), Map::new());
+        vec![
+            self.event("response.created", json!({"response": created})),
+            self.event("response.in_progress", json!({"response": in_progress})),
+        ]
+    }
+
+    fn allocate_output(&mut self, id: &str) -> Result<usize, AdapterError> {
+        self.retained.reserve_item(id)?;
+        let index = self.outputs.len();
+        self.outputs.push(None);
+        Ok(index)
+    }
+
+    fn open_message(&mut self, block: BlockId) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.messages.contains_key(&block) {
+            return Ok(Vec::new());
+        }
+        self.generated += 1;
+        let id = format!("msg_{}", self.generated);
+        let output_index = self.allocate_output(&id)?;
+        let item_id = id.clone();
+        self.messages.insert(
+            block,
+            ResponsesMessage {
+                output_index,
+                id,
+                text: String::new(),
+            },
+        );
+        Ok(vec![
+            self.event(
+                "response.output_item.added",
+                json!({
+                    "output_index": output_index,
+                    "item": {
+                        "type": "message",
+                        "id": item_id,
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                }),
+            ),
+            self.event(
+                "response.content_part.added",
+                json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                }),
+            ),
+        ])
+    }
+
+    fn open_reasoning(&mut self, block: BlockId) -> Result<Vec<Vec<u8>>, AdapterError> {
+        if self.reasonings.contains_key(&block) {
+            return Ok(Vec::new());
+        }
+        self.generated += 1;
+        let id = format!("rs_{}", self.generated);
+        let output_index = self.allocate_output(&id)?;
+        let item_id = id.clone();
+        self.reasonings.insert(
+            block,
+            ResponsesReasoning {
+                output_index,
+                id,
+                text: String::new(),
+                part_started: false,
+            },
+        );
+        Ok(vec![self.event(
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": {"type": "reasoning", "id": item_id, "summary": []},
+            }),
+        )])
+    }
+
+    fn close_message(&mut self, message: ResponsesMessage) -> Encoded {
+        let semantic = !message.text.is_empty();
+        let mut item = json!({
+            "type": "message",
+            "id": message.id,
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "annotations": []}],
+        });
+        item["content"][0]["text"] = Value::String(message.text);
+        self.begin_close(
+            message.output_index,
+            item,
+            ResponsesCloseKind::Message,
+            0,
+            semantic,
+        )
+    }
+
+    fn close_reasoning(&mut self, reasoning: ResponsesReasoning) -> Encoded {
+        let semantic = !reasoning.text.is_empty();
+        let mut item = json!({
+            "type": "reasoning",
+            "id": reasoning.id,
+            "summary": [],
+        });
+        if reasoning.part_started {
+            let mut part = json!({"type": "summary_text"});
+            part["text"] = Value::String(reasoning.text);
+            item["summary"] = Value::Array(vec![part]);
+        }
+        self.begin_close(
+            reasoning.output_index,
+            item,
+            ResponsesCloseKind::Reasoning,
+            if reasoning.part_started { 0 } else { 2 },
+            semantic,
+        )
+    }
+
+    fn begin_close(
+        &mut self,
+        index: usize,
+        item: Value,
+        kind: ResponsesCloseKind,
+        phase: u8,
+        semantic: bool,
+    ) -> Encoded {
+        debug_assert!(self.close.is_none());
+        self.outputs[index] = Some(item);
+        self.close = Some(ResponsesClose {
+            index,
+            kind,
+            phase,
+            semantic,
+        });
+        self.drain_close().expect("just staged a close")
+    }
+
+    /// Format at most one copy of an item's potentially large payload per
+    /// pull, borrowing it from the item retained for the terminal snapshot.
+    fn drain_close(&mut self) -> Option<Encoded> {
+        let mut close = self.close.take()?;
+        let index = close.index;
+        let item = self.outputs[index]
+            .as_ref()
+            .expect("staged close owns an item");
+        let (kind, fields, payload) = match (close.kind, close.phase) {
+            (_, 2) => (
+                "response.output_item.done",
+                json!({"output_index": index}),
+                ("item", item),
+            ),
+            (ResponsesCloseKind::Tool, _) => (
+                "response.function_call_arguments.done",
+                json!({"item_id": item["id"], "output_index": index}),
+                ("arguments", &item["arguments"]),
+            ),
+            (ResponsesCloseKind::Message, phase) => {
+                let part = &item["content"][0];
+                let fields =
+                    json!({"item_id": item["id"], "output_index": index, "content_index": 0});
+                if phase == 0 {
+                    ("response.output_text.done", fields, ("text", &part["text"]))
+                } else {
+                    ("response.content_part.done", fields, ("part", part))
+                }
+            }
+            (ResponsesCloseKind::Reasoning, phase) => {
+                let part = &item["summary"][0];
+                let fields =
+                    json!({"item_id": item["id"], "output_index": index, "summary_index": 0});
+                if phase == 0 {
+                    (
+                        "response.reasoning_summary_text.done",
+                        fields,
+                        ("text", &part["text"]),
+                    )
+                } else {
+                    (
+                        "response.reasoning_summary_part.done",
+                        fields,
+                        ("part", part),
+                    )
+                }
+            }
+        };
+        let frame = Self::event_with_payload(&mut self.seq, kind, &fields, payload);
+        let semantic = close.semantic;
+        if close.phase < 2 {
+            close.phase += 1;
+            self.close = Some(close);
+        }
+        Some(Encoded::new(vec![frame], semantic))
+    }
+
+    fn emit_sealed_reasoning(
+        &mut self,
+        data: String,
+        frames: &mut Vec<Vec<u8>>,
+    ) -> Result<(), AdapterError> {
+        self.generated += 1;
+        let id = format!("rs_{}", self.generated);
+        self.retained.reserve(data.len())?;
+        let index = self.allocate_output(&id)?;
+        let mut item = json!({
+            "type": "reasoning",
+            "id": id,
+            "summary": [],
+        });
+        item["encrypted_content"] = Value::String(data);
+        frames.push(self.event(
+            "response.output_item.added",
+            json!({
+                "output_index": index,
+                "item": {
+                    "type": "reasoning",
+                    "id": item["id"],
+                    "summary": [],
+                },
+            }),
+        ));
+        frames.push(Self::event_with_payload(
+            &mut self.seq,
+            "response.output_item.done",
+            &json!({"output_index": index}),
+            ("item", &item),
+        ));
+        self.outputs[index] = Some(item);
+        Ok(())
+    }
+
+    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        match event {
+            Event::Start => Ok(Encoded::default()),
+            Event::BlockStart { block, kind } => {
+                let mut frames = self.ensure_started();
+                match kind {
+                    BlockKind::Text => frames.extend(self.open_message(block)?),
+                    BlockKind::Thinking => frames.extend(self.open_reasoning(block)?),
+                    // Tool blocks have their own start event carrying identity.
+                    BlockKind::Tool => {}
+                }
+                // A FIFO placeholder is not content: it must not commit the
+                // response before any real delta arrives.
+                Ok(Encoded::new(frames, false))
+            }
+            Event::Text { block, text } => {
+                let mut frames = self.ensure_started();
+                if !self.messages.contains_key(&block) {
+                    frames.extend(self.open_message(block)?);
+                }
+                let mut semantic = false;
+                if !text.is_empty() {
+                    self.retained.reserve(text.len())?;
+                    let message = self.messages.get_mut(&block).ok_or_else(|| {
+                        AdapterError::new("openai-responses message state disappeared")
+                    })?;
+                    message.text.push_str(&text);
+                    let item_id = message.id.clone();
+                    let output_index = message.output_index;
+                    frames.push(self.event(
+                        "response.output_text.delta",
+                        json!({
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "content_index": 0,
+                            "delta": text,
+                        }),
+                    ));
+                    semantic = true;
+                }
+                Ok(Encoded::new(frames, semantic))
+            }
+            Event::Thinking { block, text } => {
+                let mut frames = self.ensure_started();
+                if !self.reasonings.contains_key(&block) {
+                    frames.extend(self.open_reasoning(block)?);
+                }
+                let mut semantic = false;
+                if !text.is_empty() {
+                    self.retained.reserve(text.len())?;
+                    let (part_was_started, item_id, output_index) = {
+                        let reasoning = self.reasonings.get_mut(&block).ok_or_else(|| {
+                            AdapterError::new("openai-responses reasoning state disappeared")
+                        })?;
+                        let started = reasoning.part_started;
+                        reasoning.part_started = true;
+                        reasoning.text.push_str(&text);
+                        (started, reasoning.id.clone(), reasoning.output_index)
+                    };
+                    if !part_was_started {
+                        frames.push(self.event(
+                            "response.reasoning_summary_part.added",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "summary_index": 0,
+                                "part": {"type": "summary_text", "text": ""},
+                            }),
+                        ));
+                    }
+                    frames.push(self.event(
+                        "response.reasoning_summary_text.delta",
+                        json!({
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "delta": text,
+                        }),
+                    ));
+                    semantic = true;
+                }
+                Ok(Encoded::new(frames, semantic))
+            }
+            Event::Signature { .. } => Err(AdapterError::new(
+                "thinking signatures cannot be represented in openai-responses",
+            )),
+            Event::Opaque { block, data } => {
+                if self.from != Protocol::OpenAiResponses {
+                    return Err(AdapterError::new(
+                        "sealed reasoning cannot be represented in openai-responses",
+                    ));
+                }
+                // Same-protocol Responses: a sealed reasoning item has no
+                // streaming delta. Reuse an empty placeholder so its FIFO
+                // output index is preserved; otherwise emit a standalone item.
+                let mut frames = self.ensure_started();
+                if let Some(reasoning) = self.reasonings.remove(&block) {
+                    if reasoning.text.is_empty() && !reasoning.part_started {
+                        self.retained.reserve(data.len())?;
+                        let mut item = json!({
+                            "type": "reasoning",
+                            "id": reasoning.id,
+                            "summary": [],
+                        });
+                        item["encrypted_content"] = Value::String(data);
+                        frames.push(Self::event_with_payload(
+                            &mut self.seq,
+                            "response.output_item.done",
+                            &json!({"output_index": reasoning.output_index}),
+                            ("item", &item),
+                        ));
+                        self.outputs[reasoning.output_index] = Some(item);
+                    } else {
+                        let closed = self.close_reasoning(reasoning);
+                        frames.extend(closed.frames);
+                        self.sealed_after_close = Some(data);
+                    }
+                } else {
+                    self.emit_sealed_reasoning(data, &mut frames)?;
+                }
+                Ok(Encoded::new(frames, true))
+            }
+            Event::ToolStart {
+                index, id, name, ..
+            } => {
+                // Keep an earlier text/reasoning placeholder open: a delayed
+                // delta for it must keep its original output index.
+                let mut frames = self.ensure_started();
+                self.generated += 1;
+                let item_id = format!("fc_{}", self.generated);
+                let call_id = if id.is_empty() {
+                    format!("call_{}", self.generated)
+                } else {
+                    id
+                };
+                self.retained.reserve(call_id.len() + name.len())?;
+                let output_index = self.allocate_output(&item_id)?;
+                let tool = ResponsesTool {
+                    output_index,
+                    item_id: item_id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args: String::new(),
+                };
+                self.tools.insert(index, tool);
+                self.tool_order.push_back(index);
+                frames.push(self.event(
+                    "response.output_item.added",
+                    json!({
+                        "output_index": output_index,
+                        "item": {
+                            "type": "function_call",
+                            "id": item_id,
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": "",
+                            "status": "in_progress",
+                        },
+                    }),
+                ));
+                Ok(Encoded::new(frames, true))
+            }
+            Event::ToolArgs { index, text, .. } => {
+                if !self.tools.contains_key(&index) {
+                    return Err(AdapterError::new(
+                        "tool arguments target an unknown openai-responses tool",
+                    ));
+                }
+                self.retained.reserve(text.len())?;
+                let tool = self.tools.get_mut(&index).ok_or_else(|| {
+                    AdapterError::new("tool arguments target an unknown openai-responses tool")
+                })?;
+                tool.args.push_str(&text);
+                let item_id = tool.item_id.clone();
+                let output_index = tool.output_index;
+                Ok(Encoded::new(
+                    vec![self.event(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "delta": text,
+                        }),
+                    )],
+                    !text.is_empty(),
+                ))
+            }
+            Event::BlockEnd { block } => {
+                if let Some(message) = self.messages.remove(&block) {
+                    Ok(self.close_message(message))
+                } else if let Some(reasoning) = self.reasonings.remove(&block) {
+                    Ok(self.close_reasoning(reasoning))
+                } else {
+                    Ok(Encoded::default())
+                }
+            }
+            Event::Usage(tokens) => {
+                self.usage.merge(tokens);
+                Ok(Encoded::default())
+            }
+            Event::Finish {
+                finish,
+                stop_sequence: _,
+            } => {
+                if self.finish.replace(finish).is_some() {
+                    return Err(AdapterError::new(
+                        "target openai-responses stream received two finish reasons",
+                    ));
+                }
+                Ok(Encoded::default())
+            }
+        }
+    }
+
+    fn close_tool(&mut self, tool: ResponsesTool) -> Encoded {
+        let mut item = json!({
+            "type": "function_call",
+            "status": "completed",
+        });
+        item["id"] = Value::String(tool.item_id);
+        item["call_id"] = Value::String(tool.call_id);
+        item["name"] = Value::String(tool.name);
+        item["arguments"] = Value::String(tool.args);
+        self.begin_close(tool.output_index, item, ResponsesCloseKind::Tool, 1, true)
+    }
+
+    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+        self.finish.ok_or_else(|| {
+            AdapterError::new("source stream ended without a finish reason for openai-responses")
+        })?;
+        self.finishing = true;
+        let mut open: Vec<(usize, BlockId, bool)> = self
+            .messages
+            .iter()
+            .map(|(block, message)| (message.output_index, *block, false))
+            .chain(
+                self.reasonings
+                    .iter()
+                    .map(|(block, reasoning)| (reasoning.output_index, *block, true)),
+            )
+            .collect();
+        open.sort_by_key(|(output_index, _, _)| *output_index);
+        self.open_at_finish = open.into();
+        let frames = self.ensure_started();
+        if frames.is_empty() {
+            self.drain()
+        } else {
+            Ok(Encoded::new(frames, false))
+        }
+    }
+
+    fn drain(&mut self) -> Result<Encoded, AdapterError> {
+        if let Some(step) = self.drain_close() {
+            return Ok(step);
+        }
+        if let Some(data) = self.sealed_after_close.take() {
+            let mut frames = Vec::new();
+            self.emit_sealed_reasoning(data, &mut frames)?;
+            return Ok(Encoded::new(frames, true));
+        }
+        if !self.finishing {
+            return Ok(Encoded::default());
+        }
+        while let Some((_, block, reasoning)) = self.open_at_finish.pop_front() {
+            if reasoning {
+                if let Some(reasoning) = self.reasonings.remove(&block) {
+                    return Ok(self.close_reasoning(reasoning));
+                }
+            } else if let Some(message) = self.messages.remove(&block) {
+                return Ok(self.close_message(message));
+            }
+        }
+        while let Some(index) = self.tool_order.pop_front() {
+            if let Some(tool) = self.tools.remove(&index) {
+                return Ok(self.close_tool(tool));
+            }
+        }
+        self.finishing = false;
+        self.emit_terminal()
+    }
+
+    fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
+        let finish = self.finish.expect("finish accepted before terminal drain");
+        let mut output = Vec::with_capacity(self.outputs.len());
+        // Move the retained items into the final snapshot. Cloning here would
+        // briefly double every byte of bounded stream state at completion.
+        for item in std::mem::take(&mut self.outputs) {
+            output.push(item.ok_or_else(|| {
+                AdapterError::new("openai-responses output item was not completed")
+            })?);
+        }
+        let output = Value::Array(output);
+        let (status, reason) = responses_status(finish);
+        let mut extra = Map::new();
+        extra.insert(
+            "incomplete_details".to_string(),
+            reason.map_or(Value::Null, |reason| json!({"reason": reason})),
+        );
+        extra.insert("error".to_string(), Value::Null);
+        if !self.usage.is_empty() {
+            extra.insert("usage".to_string(), responses_usage(self.usage));
+        }
+        let response = self.snapshot(status, output, extra);
+        let kind = if status == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        Ok(Encoded::terminal(vec![Self::event_with_payload(
+            &mut self.seq,
+            kind,
+            &Value::Null,
+            ("response", &response),
+        )]))
+    }
+
+    fn abort(&mut self) {
+        self.outputs = Vec::new();
+        self.messages.clear();
+        self.reasonings.clear();
+        self.tools.clear();
+        self.tool_order = VecDeque::new();
+        self.close = None;
+        self.sealed_after_close = None;
+        self.finishing = false;
+        self.open_at_finish = VecDeque::new();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finish mapping and usage rendering
+// ---------------------------------------------------------------------------
+
+fn chat_finish(reason: &str) -> Result<Finish, AdapterError> {
+    match reason {
+        "stop" => Ok(Finish::Stop),
+        "length" => Ok(Finish::Length),
+        "tool_calls" | "function_call" => Ok(Finish::ToolCalls),
+        "content_filter" => Ok(Finish::ContentFilter),
+        _ => Err(AdapterError::new(
+            "openai-chat stream finish reason is not recognized",
+        )),
+    }
+}
+
+fn messages_finish(reason: &str) -> Result<Finish, AdapterError> {
+    match reason {
+        "end_turn" | "stop_sequence" => Ok(Finish::Stop),
+        "max_tokens" | "model_context_window_exceeded" => Ok(Finish::Length),
+        "tool_use" => Ok(Finish::ToolCalls),
+        "refusal" => Ok(Finish::Refusal),
+        _ => Err(AdapterError::new(
+            "anthropic-messages stop reason is not recognized",
+        )),
+    }
+}
+
+fn responses_finish(
+    response: &Map<String, Value>,
+    status: &str,
+    tool_calls: bool,
+    refusal: bool,
+) -> Result<Finish, AdapterError> {
+    match status {
+        "completed" => {
+            if tool_calls {
+                Ok(Finish::ToolCalls)
+            } else if refusal {
+                Ok(Finish::Refusal)
+            } else {
+                Ok(Finish::Stop)
+            }
+        }
+        "incomplete" => {
+            let reason = response
+                .get("incomplete_details")
+                .and_then(|v| v.as_object())
+                .and_then(|details| details.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match reason {
+                "max_output_tokens" => Ok(Finish::Length),
+                "content_filter" => Ok(Finish::ContentFilter),
+                _ => Err(AdapterError::new(
+                    "openai-responses incomplete reason is not recognized",
+                )),
+            }
+        }
+        "failed" => Err(AdapterError::new(
+            "upstream reported a failed openai-responses stream",
+        )),
+        _ => Err(AdapterError::new(
+            "openai-responses terminal status is not complete",
+        )),
+    }
+}
+
+fn responses_status(finish: Finish) -> (&'static str, Option<&'static str>) {
+    match finish {
+        Finish::Length => ("incomplete", Some("max_output_tokens")),
+        Finish::ContentFilter => ("incomplete", Some("content_filter")),
+        Finish::Stop | Finish::ToolCalls | Finish::Refusal => ("completed", None),
+    }
+}
+
+fn chat_usage(tokens: Tokens) -> Value {
+    let mut usage = Map::new();
+    if let Some(input) = tokens.input {
+        usage.insert("prompt_tokens".to_string(), json!(input));
+    }
+    if let Some(output) = tokens.output {
+        usage.insert("completion_tokens".to_string(), json!(output));
+    }
+    if let (Some(input), Some(output)) = (tokens.input, tokens.output) {
+        usage.insert(
+            "total_tokens".to_string(),
+            json!(input.saturating_add(output)),
+        );
+    }
+    if let Some(cached) = tokens.cached_read {
+        usage.insert(
+            "prompt_tokens_details".to_string(),
+            json!({"cached_tokens": cached}),
+        );
+    }
+    if let Some(reasoning) = tokens.reasoning {
+        usage.insert(
+            "completion_tokens_details".to_string(),
+            json!({"reasoning_tokens": reasoning}),
+        );
+    }
+    // Chat has no standard cache-write counter; dropping it is a protocol
+    // limitation, not a zero. The inclusive prompt_tokens still carries it.
+    Value::Object(usage)
+}
+
+fn responses_usage(tokens: Tokens) -> Value {
+    let mut usage = Map::new();
+    if let Some(input) = tokens.input {
+        usage.insert("input_tokens".to_string(), json!(input));
+    }
+    if let Some(output) = tokens.output {
+        usage.insert("output_tokens".to_string(), json!(output));
+    }
+    if let Some(cached) = tokens.cached_read {
+        usage.insert(
+            "input_tokens_details".to_string(),
+            json!({"cached_tokens": cached}),
+        );
+    }
+    if let Some(reasoning) = tokens.reasoning {
+        usage.insert(
+            "output_tokens_details".to_string(),
+            json!({"reasoning_tokens": reasoning}),
+        );
+    }
+    if let (Some(input), Some(output)) = (tokens.input, tokens.output) {
+        usage.insert(
+            "total_tokens".to_string(),
+            json!(input.saturating_add(output)),
+        );
+    }
+    // Responses has no standard cache-write counter; dropping it is a protocol
+    // limitation, not a zero. The inclusive input_tokens still carries it.
+    Value::Object(usage)
+}
+
+fn messages_usage(tokens: Tokens) -> Value {
+    let mut usage = Map::new();
+    if let Some(input) = tokens.input {
+        let uncached = input
+            .saturating_sub(tokens.cached_read.unwrap_or(0))
+            .saturating_sub(tokens.cache_write.unwrap_or(0));
+        usage.insert("input_tokens".to_string(), json!(uncached));
+    }
+    if let Some(write) = tokens.cache_write {
+        usage.insert("cache_creation_input_tokens".to_string(), json!(write));
+    }
+    if let Some(read) = tokens.cached_read {
+        usage.insert("cache_read_input_tokens".to_string(), json!(read));
+    }
+    if let Some(output) = tokens.output {
+        usage.insert("output_tokens".to_string(), json!(output));
+    }
+    Value::Object(usage)
+}
+
+// ---------------------------------------------------------------------------
+// Source usage parsing
+// ---------------------------------------------------------------------------
+
+fn parse_chat_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, AdapterError> {
+    let Some(raw) = object.get("usage") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let usage = as_object(raw, "chat usage")?;
+    let mut tokens = Tokens {
+        input: opt_u64(usage, "prompt_tokens")?,
+        output: opt_u64(usage, "completion_tokens")?,
+        cache_write: opt_u64(usage, "cache_creation_input_tokens")?,
+        ..Tokens::default()
+    };
+    tokens.cached_read = opt_u64(usage, "prompt_cache_hit_tokens")?;
+    if tokens.cached_read.is_none() {
+        tokens.cached_read = opt_u64(usage, "cache_read_input_tokens")?;
+    }
+    if let Some(details) = usage.get("prompt_tokens_details") {
+        if !details.is_null() {
+            let details = as_object(details, "prompt token details")?;
+            if let Some(cached) = opt_u64(details, "cached_tokens")? {
+                tokens.cached_read = Some(cached);
+            }
+        }
+    }
+    if let Some(details) = usage.get("completion_tokens_details") {
+        if !details.is_null() {
+            let details = as_object(details, "completion token details")?;
+            tokens.reasoning = opt_u64(details, "reasoning_tokens")?;
+        }
+    }
+    if tokens.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(tokens))
+    }
+}
+
+fn parse_messages_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, AdapterError> {
+    let usage = match object.get("message") {
+        Some(message) if !message.is_null() => {
+            let message = as_object(message, "message_start message")?;
+            message.get("usage")
+        }
+        _ => object.get("usage"),
+    };
+    let Some(raw) = usage else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let usage = as_object(raw, "messages usage")?;
+    messages_tokens(usage)
+}
+
+fn parse_messages_delta_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, AdapterError> {
+    let Some(raw) = object.get("usage") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let usage = as_object(raw, "message_delta usage")?;
+    messages_tokens(usage)
+}
+
+fn messages_tokens(usage: &Map<String, Value>) -> Result<Option<Tokens>, AdapterError> {
+    let direct = opt_u64(usage, "input_tokens")?;
+    let cached = opt_u64(usage, "cache_read_input_tokens")?;
+    let write = opt_u64(usage, "cache_creation_input_tokens")?;
+    let output = opt_u64(usage, "output_tokens")?;
+    if direct.is_none() && cached.is_none() && write.is_none() && output.is_none() {
+        return Ok(None);
+    }
+    // Anthropic's input_tokens excludes cache reads and writes. The shared IR
+    // input counter is inclusive, matching Chat and Responses. A frame that
+    // reports only some of the three split counters leaves the inclusive total
+    // unknown; merging that partial observation must not replace a complete
+    // total reported at message_start.
+    let input = match (direct, cached, write) {
+        (Some(base), Some(read), Some(write)) => {
+            match base
+                .checked_add(read)
+                .and_then(|sum| sum.checked_add(write))
+            {
+                Some(input) => Some(input),
+                // A malformed split total invalidates this observation, as in
+                // the pinned codec; it must not become a stream failure.
+                None => return Ok(None),
+            }
+        }
+        _ => None,
+    };
+    Ok(Some(Tokens {
+        input,
+        output,
+        cached_read: cached,
+        cache_write: write,
+        reasoning: None,
+    }))
+}
+
+fn parse_responses_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, AdapterError> {
+    let Some(raw) = object.get("usage") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let usage = as_object(raw, "responses usage")?;
+    let mut tokens = Tokens {
+        input: opt_u64(usage, "input_tokens")?,
+        output: opt_u64(usage, "output_tokens")?,
+        cache_write: opt_u64(usage, "cache_creation_input_tokens")?,
+        ..Tokens::default()
+    };
+    if let Some(details) = usage.get("input_tokens_details") {
+        if !details.is_null() {
+            let details = as_object(details, "input token details")?;
+            tokens.cached_read = opt_u64(details, "cached_tokens")?;
+        }
+    }
+    if let Some(details) = usage.get("output_tokens_details") {
+        if !details.is_null() {
+            let details = as_object(details, "output token details")?;
+            tokens.reasoning = opt_u64(details, "reasoning_tokens")?;
+        }
+    }
+    if tokens.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(tokens))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers and small utilities
+// ---------------------------------------------------------------------------
+
+fn as_object<'a>(
+    value: &'a Value,
+    what: &'static str,
+) -> Result<&'a Map<String, Value>, AdapterError> {
+    value
+        .as_object()
+        .ok_or_else(|| AdapterError::new(format!("{what} is not a JSON object")))
+}
+
+fn as_array<'a>(value: &'a Value, what: &'static str) -> Result<&'a Vec<Value>, AdapterError> {
+    value
+        .as_array()
+        .ok_or_else(|| AdapterError::new(format!("{what} is not a JSON array")))
+}
+
+fn req_str<'a>(object: &'a Map<String, Value>, key: &'static str) -> Result<&'a str, AdapterError> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::new(format!("{key} must be a string")))
+}
+
+fn opt_str<'a>(
+    object: &'a Map<String, Value>,
+    key: &'static str,
+) -> Result<Option<&'a str>, AdapterError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(AdapterError::new(format!("{key} must be a string"))),
+    }
+}
+
+fn opt_string_value<'a>(
+    value: &'a Value,
+    what: &'static str,
+) -> Result<Option<&'a str>, AdapterError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(value) => Ok(Some(value)),
+        _ => Err(AdapterError::new(format!("{what} must be a string"))),
+    }
+}
+
+fn opt_u64(object: &Map<String, Value>, key: &'static str) -> Result<Option<u64>, AdapterError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            if let Some(value) = number.as_u64() {
+                Ok(Some(value))
+            } else if let Some(value) = number.as_i64() {
+                if value >= 0 {
+                    Ok(Some(value as u64))
+                } else {
+                    Err(AdapterError::new(format!("{key} must not be negative")))
+                }
+            } else if let Some(value) = number.as_f64() {
+                if value.is_finite() && value >= 0.0 {
+                    Ok(Some(value as u64))
+                } else {
+                    Err(AdapterError::new(format!(
+                        "{key} must be a non-negative integer"
+                    )))
+                }
+            } else {
+                Err(AdapterError::new(format!("{key} must be an integer")))
+            }
+        }
+        Some(_) => Err(AdapterError::new(format!("{key} must be an integer"))),
+    }
+}
+
+fn chat_delta_is_empty(delta: &Map<String, Value>) -> bool {
+    delta.iter().all(|(key, value)| {
+        key == "role" || value.is_null() || value.as_str().is_some_and(str::is_empty)
+    })
+}
+
+fn sanitize_anthropic_tool_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+            out.push(byte as char);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "toolu_empty".to_string()
+    } else {
+        out
+    }
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::SseDecoder;
+
+    fn run(
+        from: Protocol,
+        to: Protocol,
+        wire: &str,
+    ) -> Result<(Vec<Vec<u8>>, bool, bool), AdapterError> {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(wire.as_bytes());
+        let mut translator = StreamTranslator::new(from, to, "build", "resp_test");
+        let mut frames = Vec::new();
+        let mut semantic = false;
+        let mut terminal = false;
+        for event in events {
+            let data = event.data.trim();
+            if data == "[DONE]" {
+                let step = translator.push(ParsedFrame::Done)?;
+                semantic |= step.semantic;
+                terminal |= step.terminal;
+                frames.extend(step.frames);
+                drain_steps(&mut translator, &mut frames, &mut semantic, &mut terminal)?;
+                continue;
+            }
+            let value: Value = serde_json::from_str(data)
+                .map_err(|_| AdapterError::new("test fixture is not JSON"))?;
+            let step = translator.push(ParsedFrame::Json {
+                event: event.event.as_deref(),
+                value: &value,
+            })?;
+            semantic |= step.semantic;
+            terminal |= step.terminal;
+            frames.extend(step.frames);
+            drain_steps(&mut translator, &mut frames, &mut semantic, &mut terminal)?;
+        }
+        Ok((frames, semantic, terminal))
+    }
+
+    fn drain_steps(
+        translator: &mut StreamTranslator,
+        frames: &mut Vec<Vec<u8>>,
+        semantic: &mut bool,
+        terminal: &mut bool,
+    ) -> Result<(), AdapterError> {
+        while let Some(step) = translator.drain()? {
+            *semantic |= step.semantic;
+            *terminal |= step.terminal;
+            frames.extend(step.frames);
+        }
+        Ok(())
+    }
+
+    fn translate(from: Protocol, to: Protocol, wire: &str) -> (Vec<Vec<u8>>, bool, bool) {
+        run(from, to, wire).unwrap()
+    }
+
+    fn push_wire(
+        translator: &mut StreamTranslator,
+        wire: &str,
+    ) -> Result<(Vec<Vec<u8>>, bool, bool), AdapterError> {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(wire.as_bytes());
+        let mut frames = Vec::new();
+        let mut semantic = false;
+        let mut terminal = false;
+        for event in events {
+            let data = event.data.trim();
+            if data == "[DONE]" {
+                let step = translator.push(ParsedFrame::Done)?;
+                semantic |= step.semantic;
+                terminal |= step.terminal;
+                frames.extend(step.frames);
+                drain_steps(translator, &mut frames, &mut semantic, &mut terminal)?;
+                continue;
+            }
+            let value: Value = serde_json::from_str(data)
+                .map_err(|_| AdapterError::new("test fixture is not JSON"))?;
+            let step = translator.push(ParsedFrame::Json {
+                event: event.event.as_deref(),
+                value: &value,
+            })?;
+            semantic |= step.semantic;
+            terminal |= step.terminal;
+            frames.extend(step.frames);
+            drain_steps(translator, &mut frames, &mut semantic, &mut terminal)?;
+        }
+        Ok((frames, semantic, terminal))
+    }
+
+    fn run_with_limits(
+        from: Protocol,
+        to: Protocol,
+        wire: &str,
+        max_waiting_tool_bytes: usize,
+        budget: Arc<InFlightByteBudget>,
+    ) -> Result<(Vec<Vec<u8>>, bool, bool), AdapterError> {
+        let mut translator = StreamTranslator::with_limits(
+            from,
+            to,
+            "build",
+            "resp_test",
+            max_waiting_tool_bytes,
+            budget,
+        );
+        push_wire(&mut translator, wire)
+    }
+
+    fn push_values(
+        translator: &mut StreamTranslator,
+        frames: &[(Option<&str>, Value)],
+    ) -> Result<(Vec<Vec<u8>>, bool, bool), AdapterError> {
+        let mut out = Vec::new();
+        let mut semantic = false;
+        let mut terminal = false;
+        for (event, value) in frames {
+            let step = translator.push(ParsedFrame::Json {
+                event: *event,
+                value,
+            })?;
+            semantic |= step.semantic;
+            terminal |= step.terminal;
+            out.extend(step.frames);
+            drain_steps(translator, &mut out, &mut semantic, &mut terminal)?;
+        }
+        Ok((out, semantic, terminal))
+    }
+
+    fn chat_frame(value: Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    fn response_frame(name: &str, value: Value) -> String {
+        format!("event: {name}\ndata: {value}\n\n")
+    }
+
+    fn chat_role() -> String {
+        chat_frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant"},
+                "finish_reason": null,
+            }],
+        }))
+    }
+
+    fn chat_tool_call(index: usize, id: &str, name: &str, arguments: &str) -> String {
+        chat_frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }]},
+                "finish_reason": null,
+            }],
+        }))
+    }
+
+    fn chat_text(text: &str) -> String {
+        chat_frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": text},
+                "finish_reason": null,
+            }],
+        }))
+    }
+
+    fn chat_finish(reason: &str) -> String {
+        chat_frame(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+        }))
+    }
+
+    fn response_created() -> String {
+        response_frame(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": "r", "object": "response", "model": "wire",
+                    "status": "in_progress", "output": [],
+                },
+            }),
+        )
+    }
+
+    fn response_message_added(item_id: &str, output_index: usize) -> String {
+        response_frame(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": {
+                    "type": "message", "id": item_id,
+                    "role": "assistant", "content": [],
+                },
+            }),
+        )
+    }
+
+    fn response_text_delta(item_id: &str, output_index: usize, delta: &str) -> String {
+        response_frame(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": item_id, "output_index": output_index,
+                "content_index": 0, "delta": delta,
+            }),
+        )
+    }
+
+    fn response_function_added(
+        item_id: &str,
+        call_id: &str,
+        name: &str,
+        output_index: usize,
+    ) -> String {
+        response_frame(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": {
+                    "type": "function_call", "id": item_id, "call_id": call_id,
+                    "name": name, "arguments": "", "status": "in_progress",
+                },
+            }),
+        )
+    }
+
+    fn response_args_delta(item_id: &str, output_index: usize, delta: &str) -> String {
+        response_frame(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": item_id, "output_index": output_index, "delta": delta,
+            }),
+        )
+    }
+
+    fn response_args_done(item_id: &str, output_index: usize, arguments: &str) -> String {
+        response_frame(
+            "response.function_call_arguments.done",
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": item_id, "output_index": output_index, "arguments": arguments,
+            }),
+        )
+    }
+
+    fn response_output_item_done(item: Value) -> String {
+        response_frame(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "item": item}),
+        )
+    }
+
+    fn response_completed(output: Value) -> String {
+        response_frame(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r", "object": "response", "status": "completed",
+                    "model": "wire", "output": output,
+                },
+            }),
+        )
+    }
+
+    fn function_item(item_id: &str, call_id: &str, name: &str, arguments: &str) -> Value {
+        json!({
+            "type": "function_call", "id": item_id, "call_id": call_id,
+            "name": name, "arguments": arguments, "status": "completed",
+        })
+    }
+
+    fn messages_trace(events: &[(Option<String>, Value)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, value) in events {
+            let object = value.as_object().unwrap();
+            match object.get("type").and_then(Value::as_str) {
+                Some("content_block_start") => {
+                    let index = object.get("index").and_then(Value::as_u64).unwrap();
+                    let block = object
+                        .get("content_block")
+                        .and_then(Value::as_object)
+                        .unwrap();
+                    let kind = block.get("type").and_then(Value::as_str).unwrap();
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                    out.push(format!("start:{index}:{kind}:{id}"));
+                }
+                Some("content_block_delta") => {
+                    let index = object.get("index").and_then(Value::as_u64).unwrap();
+                    let delta = object.get("delta").and_then(Value::as_object).unwrap();
+                    let kind = delta.get("type").and_then(Value::as_str).unwrap();
+                    let text = match kind {
+                        "text_delta" => delta.get("text").and_then(Value::as_str),
+                        "thinking_delta" => delta.get("thinking").and_then(Value::as_str),
+                        "input_json_delta" => delta.get("partial_json").and_then(Value::as_str),
+                        "signature_delta" => delta.get("signature").and_then(Value::as_str),
+                        other => panic!("unknown delta {other}"),
+                    }
+                    .unwrap_or("");
+                    out.push(format!("delta:{index}:{kind}:{text}"));
+                }
+                Some("content_block_stop") => {
+                    let index = object.get("index").and_then(Value::as_u64).unwrap();
+                    out.push(format!("stop:{index}"));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn translated_events(frames: &[Vec<u8>]) -> Vec<(Option<String>, Value)> {
+        let mut decoder = SseDecoder::new();
+        let mut out = Vec::new();
+        for frame in frames {
+            for event in decoder.feed(frame) {
+                if event.data.trim() == "[DONE]" {
+                    out.push((event.event.clone(), Value::String("[DONE]".to_string())));
+                } else {
+                    out.push((
+                        event.event.clone(),
+                        serde_json::from_str(&event.data).unwrap(),
+                    ));
+                }
+            }
+        }
+        for event in decoder.finish() {
+            if event.data.trim() != "[DONE]" {
+                out.push((
+                    event.event.clone(),
+                    serde_json::from_str(&event.data).unwrap(),
+                ));
+            }
+        }
+        out
+    }
+
+    #[derive(Default, Debug)]
+    struct View {
+        model: String,
+        text: String,
+        thinking: String,
+        finish: String,
+        terminal: bool,
+        tools: Vec<(String, String, String)>,
+        usage: Option<Value>,
+    }
+
+    fn chat_view(events: &[(Option<String>, Value)]) -> View {
+        let mut view = View::default();
+        let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        for (_, value) in events {
+            if value.as_str() == Some("[DONE]") {
+                view.terminal = true;
+                continue;
+            }
+            let object = value.as_object().unwrap();
+            if let Some(model) = object.get("model").and_then(Value::as_str) {
+                view.model = model.to_string();
+            }
+            if let Some(usage) = object.get("usage") {
+                if !usage.is_null() {
+                    view.usage = Some(usage.clone());
+                }
+            }
+            let Some(choices) = object.get("choices").and_then(Value::as_array) else {
+                continue;
+            };
+            for choice in choices {
+                if let Some(delta) = choice.get("delta") {
+                    view.text
+                        .push_str(delta.get("content").and_then(Value::as_str).unwrap_or(""));
+                    view.thinking.push_str(
+                        delta
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    );
+                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for call in calls {
+                            let index =
+                                call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let entry = tools.entry(index).or_default();
+                            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                                if !id.is_empty() {
+                                    entry.0 = id.to_string();
+                                }
+                            }
+                            if let Some(function) = call.get("function") {
+                                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                                    if !name.is_empty() {
+                                        entry.1 = name.to_string();
+                                    }
+                                }
+                                entry.2.push_str(
+                                    function
+                                        .get("arguments")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(""),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
+                    if !finish.is_empty() {
+                        view.finish = finish.to_string();
+                    }
+                }
+            }
+        }
+        view.tools = tools.into_values().collect();
+        view
+    }
+
+    fn messages_view(events: &[(Option<String>, Value)]) -> View {
+        let mut view = View::default();
+        let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut usage = Map::new();
+        for (name, value) in events {
+            let object = value.as_object().unwrap();
+            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+            assert_eq!(name.as_deref(), Some(kind), "named event must match type");
+            match kind {
+                "message_start" => {
+                    let message = object.get("message").unwrap().as_object().unwrap();
+                    view.model = message
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(u) = message.get("usage").and_then(Value::as_object) {
+                        for (k, v) in u {
+                            usage.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                "content_block_start" => {
+                    let index = object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let block = object.get("content_block").unwrap().as_object().unwrap();
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        tools.insert(
+                            index,
+                            (
+                                block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                String::new(),
+                            ),
+                        );
+                    }
+                }
+                "content_block_delta" => {
+                    let index = object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let delta = object.get("delta").unwrap().as_object().unwrap();
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => view
+                            .text
+                            .push_str(delta.get("text").and_then(Value::as_str).unwrap_or("")),
+                        Some("thinking_delta") => view
+                            .thinking
+                            .push_str(delta.get("thinking").and_then(Value::as_str).unwrap_or("")),
+                        Some("input_json_delta") => {
+                            if let Some(tool) = tools.get_mut(&index) {
+                                tool.2.push_str(
+                                    delta
+                                        .get("partial_json")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(""),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "message_delta" => {
+                    if let Some(delta) = object.get("delta").and_then(Value::as_object) {
+                        if let Some(reason) = delta.get("stop_reason").and_then(Value::as_str) {
+                            if !reason.is_empty() {
+                                view.finish = reason.to_string();
+                            }
+                        }
+                    }
+                    if let Some(u) = object.get("usage").and_then(Value::as_object) {
+                        for (k, v) in u {
+                            usage.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                "message_stop" => view.terminal = true,
+                _ => {}
+            }
+        }
+        if !usage.is_empty() {
+            view.usage = Some(Value::Object(usage));
+        }
+        view.tools = tools.into_values().collect();
+        view
+    }
+
+    fn messages_blocks(events: &[(Option<String>, Value)]) -> Vec<(String, String)> {
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        for (_, value) in events {
+            let object = value.as_object().unwrap();
+            match object.get("type").and_then(Value::as_str) {
+                Some("content_block_start") => {
+                    let block = object
+                        .get("content_block")
+                        .and_then(Value::as_object)
+                        .unwrap();
+                    let kind = block.get("type").and_then(Value::as_str).unwrap();
+                    blocks.push((kind.to_string(), String::new()));
+                }
+                Some("content_block_delta") => {
+                    let delta = object.get("delta").and_then(Value::as_object).unwrap();
+                    let text = match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => delta.get("text").and_then(Value::as_str),
+                        Some("thinking_delta") => delta.get("thinking").and_then(Value::as_str),
+                        Some("input_json_delta") => {
+                            delta.get("partial_json").and_then(Value::as_str)
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or("");
+                    if let Some(last) = blocks.last_mut() {
+                        last.1.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        blocks
+    }
+
+    fn responses_view(events: &[(Option<String>, Value)]) -> View {
+        let mut view = View::default();
+        let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        for (name, value) in events {
+            let object = value.as_object().unwrap();
+            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+            assert_eq!(name.as_deref(), Some(kind), "named event must match type");
+            if let Some(response) = object.get("response").and_then(Value::as_object) {
+                if let Some(model) = response.get("model").and_then(Value::as_str) {
+                    view.model = model.to_string();
+                }
+                if let Some(usage) = response.get("usage") {
+                    if !usage.is_null() {
+                        view.usage = Some(usage.clone());
+                    }
+                }
+                if let Some(status) = response.get("status").and_then(Value::as_str) {
+                    if !status.is_empty()
+                        && kind != "response.created"
+                        && kind != "response.in_progress"
+                    {
+                        view.finish = status.to_string();
+                    }
+                    if kind == "response.completed" || kind == "response.incomplete" {
+                        view.finish = status.to_string();
+                        view.terminal = true;
+                    }
+                }
+            }
+            match kind {
+                "response.output_item.added" => {
+                    let index = object
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    if let Some(item) = object.get("item").and_then(Value::as_object) {
+                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                            tools.insert(
+                                index,
+                                (
+                                    item.get("call_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    item.get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    String::new(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let index = object
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    if let Some(tool) = tools.get_mut(&index) {
+                        tool.2
+                            .push_str(object.get("delta").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+                "response.output_text.delta" => view
+                    .text
+                    .push_str(object.get("delta").and_then(Value::as_str).unwrap_or("")),
+                "response.reasoning_summary_text.delta" => view
+                    .thinking
+                    .push_str(object.get("delta").and_then(Value::as_str).unwrap_or("")),
+                _ => {}
+            }
+        }
+        view.tools = tools.into_values().collect();
+        view
+    }
+
+    fn view(protocol: Protocol, frames: &[Vec<u8>]) -> View {
+        let events = translated_events(frames);
+        match protocol {
+            Protocol::OpenAiChat => chat_view(&events),
+            Protocol::OpenAiResponses => responses_view(&events),
+            Protocol::AnthropicMessages => messages_view(&events),
+        }
+    }
+
+    #[test]
+    fn text_usage_and_terminal_cross_all_six_pairs() {
+        let chat = concat!(
+            "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alpha \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"omega\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let messages = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_up\",\"model\":\"wire-large\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":7}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"alpha \"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"omega\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":7}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let responses = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"alpha \"}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"omega\"}\n\n",
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"text\":\"alpha omega\"}\n\n",
+            "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"alpha omega\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"alpha omega\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"alpha omega\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}}\n\n"
+        );
+        for (from, wire) in [
+            (Protocol::OpenAiChat, chat),
+            (Protocol::AnthropicMessages, messages),
+            (Protocol::OpenAiResponses, responses),
+        ] {
+            for to in [
+                Protocol::OpenAiChat,
+                Protocol::OpenAiResponses,
+                Protocol::AnthropicMessages,
+            ] {
+                if from == to {
+                    continue;
+                }
+                let (frames, semantic, terminal) = translate(from, to, wire);
+                assert!(semantic, "{from:?}->{to:?} never committed");
+                assert!(terminal, "{from:?}->{to:?} never terminated");
+                let v = view(to, &frames);
+                assert_eq!(v.text, "alpha omega", "{from:?}->{to:?}");
+                assert_eq!(v.model, "build", "{from:?}->{to:?}");
+                // The source's stop reason is translated, not copied: Responses reports
+                // a status, Messages an Anthropic stop reason, Chat a finish reason.
+                let expected_finish = match to {
+                    Protocol::OpenAiChat => "stop",
+                    Protocol::OpenAiResponses => "completed",
+                    Protocol::AnthropicMessages => "end_turn",
+                };
+                assert_eq!(v.finish, expected_finish, "{from:?}->{to:?}");
+                let expected_input = 11;
+                let expected_output = 7;
+                match to {
+                    Protocol::OpenAiChat => {
+                        let usage = v.usage.unwrap();
+                        assert_eq!(usage["prompt_tokens"], expected_input);
+                        assert_eq!(usage["completion_tokens"], expected_output);
+                    }
+                    Protocol::OpenAiResponses => {
+                        let usage = v.usage.unwrap();
+                        assert_eq!(usage["input_tokens"], expected_input);
+                        assert_eq!(usage["output_tokens"], expected_output);
+                    }
+                    Protocol::AnthropicMessages => {
+                        let usage = v.usage.unwrap();
+                        assert_eq!(usage["input_tokens"], expected_input);
+                        assert_eq!(usage["output_tokens"], expected_output);
+                    }
+                }
+            }
+        }
+    }
+
+    fn chat_tool(id: &str, name: &str, arguments: &str, index: usize) -> String {
+        format!(
+            "{{\"index\":{index},\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{arguments}\"}}}}"
+        )
+    }
+
+    #[test]
+    fn interleaved_chat_tool_fragments_convert_without_parsing_early() {
+        let mut wire = String::from(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+        );
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("call_a", "read_file", "", 0)
+        ));
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("", "", "{\\\"path\\\":\\\"", 0)
+        ));
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("call_b", "list_dir", "{\\\"dir\\\":\\\"", 1)
+        ));
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("", "", "a.txt\\\"}", 0)
+        ));
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("", "", "/\\\"}", 1)
+        ));
+        wire.push_str(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        wire.push_str(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+        );
+        wire.push_str("data: [DONE]\n\n");
+
+        for to in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let (frames, semantic, terminal) = translate(Protocol::OpenAiChat, to, &wire);
+            assert!(semantic);
+            assert!(terminal);
+            let v = view(to, &frames);
+            assert_eq!(v.text, "");
+            assert_eq!(
+                v.tools,
+                vec![
+                    (
+                        "call_a".to_string(),
+                        "read_file".to_string(),
+                        "{\"path\":\"a.txt\"}".to_string()
+                    ),
+                    (
+                        "call_b".to_string(),
+                        "list_dir".to_string(),
+                        "{\"dir\":\"/\"}".to_string()
+                    ),
+                ],
+                "{to:?}"
+            );
+            match to {
+                Protocol::AnthropicMessages => {
+                    assert_eq!(v.finish, "tool_use");
+                    let usage = v.usage.unwrap();
+                    assert_eq!(usage["input_tokens"], 3);
+                    assert_eq!(usage["output_tokens"], 4);
+                }
+                Protocol::OpenAiResponses => {
+                    assert_eq!(v.finish, "completed");
+                    let usage = v.usage.unwrap();
+                    assert_eq!(usage["input_tokens"], 3);
+                    assert_eq!(usage["output_tokens"], 4);
+                }
+                Protocol::OpenAiChat => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn long_interleaved_argument_fragments_keep_order_and_content() {
+        let mut wire = String::from(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        );
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("call_a", "alpha", "", 0)
+        ));
+        wire.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
+            chat_tool("call_b", "beta", "", 1)
+        ));
+        // 500 interleaved fragments: A, B, A, B, ... No JSON parse happens
+        // until a target needs the complete object.
+        for step in 0..500 {
+            let (index, id, piece) = if step % 2 == 0 {
+                (0, "A", format!("{step},"))
+            } else {
+                (1, "B", format!("-{step},"))
+            };
+            let call = format!("{{\"index\":{index},\"function\":{{\"arguments\":\"{piece}\"}}}}");
+            wire.push_str(&format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{call}]}},\"finish_reason\":null}}]}}\n\n"
+            ));
+            let _ = id;
+        }
+        wire.push_str(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        wire.push_str("data: [DONE]\n\n");
+
+        for to in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let (frames, _, terminal) = translate(Protocol::OpenAiChat, to, &wire);
+            assert!(terminal);
+            let v = view(to, &frames);
+            assert_eq!(v.tools.len(), 2);
+            assert_eq!(v.tools[0].0, "call_a");
+            assert_eq!(v.tools[0].1, "alpha");
+            assert_eq!(v.tools[1].0, "call_b");
+            assert_eq!(v.tools[1].1, "beta");
+            assert!(
+                v.tools[0].2.starts_with("0,2,4,"),
+                "A fragments stayed in order"
+            );
+            assert!(
+                v.tools[1].2.starts_with("-1,-3,-5,"),
+                "B fragments stayed in order"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_thinking_text_tool_and_cache_usage_cross_to_chat_and_responses() {
+        let wire = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"up\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"carefully\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"search\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"rust\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":42}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        let (frames, semantic, terminal) =
+            translate(Protocol::AnthropicMessages, Protocol::OpenAiChat, wire);
+        assert!(semantic && terminal);
+        let chat = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(chat.thinking, "plan carefully");
+        assert_eq!(chat.text, "answer");
+        assert_eq!(chat.finish, "stop");
+        assert_eq!(
+            chat.tools,
+            vec![(
+                "toolu_x".to_string(),
+                "search".to_string(),
+                "{\"q\":\"rust\"}".to_string()
+            )]
+        );
+        let usage = chat.usage.unwrap();
+        assert_eq!(usage["prompt_tokens"], 115);
+        assert_eq!(usage["completion_tokens"], 42);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 100);
+        // Cache-write tokens are included in prompt_tokens; Chat has no
+        // separate standard counter for them.
+
+        let (frames, semantic, terminal) =
+            translate(Protocol::AnthropicMessages, Protocol::OpenAiResponses, wire);
+        assert!(semantic && terminal);
+        let responses = view(Protocol::OpenAiResponses, &frames);
+        assert_eq!(responses.thinking, "plan carefully");
+        assert_eq!(responses.text, "answer");
+        assert_eq!(responses.finish, "completed");
+        assert_eq!(
+            responses.tools,
+            vec![(
+                "toolu_x".to_string(),
+                "search".to_string(),
+                "{\"q\":\"rust\"}".to_string()
+            )]
+        );
+        let usage = responses.usage.unwrap();
+        assert_eq!(usage["input_tokens"], 115);
+        assert_eq!(usage["output_tokens"], 42);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 100);
+    }
+
+    #[test]
+    fn responses_reasoning_and_interleaved_tools_cross_to_chat_and_messages() {
+        let wire = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"up\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello \"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}\n\n",
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":1,\"summary_index\":0,\"delta\":\"think \"}\n\n",
+            "event: response.reasoning_summary_text.done\n",
+            "data: {\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs_1\",\"output_index\":1,\"summary_index\":0,\"text\":\"think \"}\n\n",
+            "event: response.reasoning_summary_part.done\n",
+            "data: {\"type\":\"response.reasoning_summary_part.done\",\"item_id\":\"rs_1\",\"output_index\":1,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"think \"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think \"}]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"world\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"alpha\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":2,\"delta\":\"{\\\"x\\\":\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"beta\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":2,\"delta\":\"1}\"}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":3,\"delta\":\"{\\\"y\\\":2}\"}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_a\",\"output_index\":2,\"arguments\":\"{\\\"x\\\":1}\"}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_b\",\"output_index\":3,\"arguments\":\"{\\\"y\\\":2}\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"hello world\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"hello world\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"up\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\",\"annotations\":[]}]},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think \"}]},{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":1}\",\"status\":\"completed\"},{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"beta\",\"arguments\":\"{\\\"y\\\":2}\",\"status\":\"completed\"}],\"usage\":{\"input_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":5},\"output_tokens\":9,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n"
+        );
+
+        let expected_tools = vec![
+            (
+                "call_a".to_string(),
+                "alpha".to_string(),
+                "{\"x\":1}".to_string(),
+            ),
+            (
+                "call_b".to_string(),
+                "beta".to_string(),
+                "{\"y\":2}".to_string(),
+            ),
+        ];
+
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiResponses, Protocol::OpenAiChat, wire);
+        assert!(semantic && terminal);
+        let chat = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(chat.text, "hello world");
+        assert_eq!(chat.thinking, "think ");
+        assert_eq!(chat.finish, "tool_calls");
+        assert_eq!(chat.tools, expected_tools);
+        let usage = chat.usage.unwrap();
+        assert_eq!(usage["prompt_tokens"], 20);
+        assert_eq!(usage["completion_tokens"], 9);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 5);
+        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 3);
+
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiResponses, Protocol::AnthropicMessages, wire);
+        assert!(semantic && terminal);
+        let messages = view(Protocol::AnthropicMessages, &frames);
+        assert_eq!(messages.text, "hello world");
+        assert_eq!(messages.thinking, "think ");
+        assert_eq!(messages.finish, "tool_use");
+        assert_eq!(messages.tools, expected_tools);
+        let usage = messages.usage.unwrap();
+        assert_eq!(usage["input_tokens"], 15);
+        assert_eq!(usage["cache_read_input_tokens"], 5);
+        assert_eq!(usage["output_tokens"], 9);
+    }
+
+    #[test]
+    fn messages_target_emits_text_tool_text_as_three_ordered_blocks() {
+        let wire = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"alpha\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"B\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, wire);
+        assert!(semantic && terminal);
+        let events = translated_events(&frames);
+        assert_eq!(
+            messages_blocks(&events),
+            vec![
+                ("text".to_string(), "A".to_string()),
+                ("tool_use".to_string(), "{\"x\":1}".to_string()),
+                ("text".to_string(), "B".to_string()),
+            ],
+            "a later text block must not move the completed tool call after it"
+        );
+    }
+
+    #[test]
+    fn messages_target_true_interleaving_keeps_fifo_and_delta_boundaries_for_chat() {
+        let wire = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(1, "call_b", "beta", ""),
+            chat_tool_call(0, "", "", "a1"),
+            chat_tool_call(1, "", "", "b1"),
+            chat_tool_call(0, "", "", "a2"),
+            chat_finish("tool_calls"),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .join("");
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, &wire);
+        assert!(semantic && terminal);
+        let trace = messages_trace(&translated_events(&frames));
+        assert_eq!(
+            trace,
+            vec![
+                "start:0:tool_use:call_a",
+                "delta:0:input_json_delta:a1",
+                "delta:0:input_json_delta:a2",
+                "stop:0",
+                "start:1:tool_use:call_b",
+                "delta:1:input_json_delta:b1",
+                "stop:1",
+            ],
+            "A starts first and streams immediately; B waits whole for A to end"
+        );
+    }
+
+    #[test]
+    fn messages_target_true_interleaving_keeps_fifo_and_delta_boundaries_for_responses() {
+        let wire = [
+            response_created(),
+            response_function_added("fc_a", "call_a", "alpha", 0),
+            response_function_added("fc_b", "call_b", "beta", 1),
+            response_args_delta("fc_a", 0, "a1"),
+            response_args_delta("fc_b", 1, "b1"),
+            response_args_delta("fc_a", 0, "a2"),
+            response_args_done("fc_a", 0, "a1a2"),
+            response_args_done("fc_b", 1, "b1"),
+            response_completed(json!([
+                function_item("fc_a", "call_a", "alpha", "a1a2"),
+                function_item("fc_b", "call_b", "beta", "b1"),
+            ])),
+        ]
+        .join("");
+        let (frames, semantic, terminal) = translate(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &wire,
+        );
+        assert!(semantic && terminal);
+        let trace = messages_trace(&translated_events(&frames));
+        assert_eq!(
+            trace,
+            vec![
+                "start:0:tool_use:call_a",
+                "delta:0:input_json_delta:a1",
+                "delta:0:input_json_delta:a2",
+                "stop:0",
+                "start:1:tool_use:call_b",
+                "delta:1:input_json_delta:b1",
+                "stop:1",
+            ],
+            "Responses output item identity keeps A's deltas with A and B's with B"
+        );
+    }
+
+    #[test]
+    fn messages_target_holds_later_text_behind_an_earlier_tool() {
+        let wire = [
+            chat_role(),
+            chat_text("pre"),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(0, "", "", "{}"),
+            chat_text("post"),
+            chat_finish("tool_calls"),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .join("");
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, &wire);
+        assert!(semantic && terminal);
+        let trace = messages_trace(&translated_events(&frames));
+        assert_eq!(
+            trace,
+            vec![
+                "start:0:text:",
+                "delta:0:text_delta:pre",
+                "stop:0",
+                "start:1:tool_use:call_a",
+                "delta:1:input_json_delta:{}",
+                "stop:1",
+                "start:2:text:",
+                "delta:2:text_delta:post",
+                "stop:2",
+            ],
+            "Chat cannot end a tool before its genuine finish reason, so later text waits"
+        );
+
+        let wire = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(0, "", "", "a1"),
+            chat_text("mid"),
+            chat_tool_call(0, "", "", "a2"),
+            chat_finish("tool_calls"),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .join("");
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, &wire);
+        assert!(semantic && terminal);
+        assert_eq!(
+            messages_trace(&translated_events(&frames)),
+            vec![
+                "start:0:tool_use:call_a",
+                "delta:0:input_json_delta:a1",
+                "delta:0:input_json_delta:a2",
+                "stop:0",
+                "start:1:text:",
+                "delta:1:text_delta:mid",
+                "stop:1",
+            ],
+            "a text interlude must not close and reopen the tool ID"
+        );
+
+        let wire = [
+            response_created(),
+            response_message_added("msg_0", 0),
+            response_text_delta("msg_0", 0, "pre"),
+            response_function_added("fc_a", "call_a", "alpha", 1),
+            response_args_delta("fc_a", 1, "{}"),
+            response_text_delta("msg_0", 0, "post"),
+            response_output_item_done(json!({
+                "type": "message", "id": "msg_0", "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "prepost", "annotations": []}],
+            })),
+            response_args_done("fc_a", 1, "{}"),
+            response_completed(json!([
+                {
+                    "type": "message", "id": "msg_0", "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "prepost", "annotations": []}],
+                },
+                function_item("fc_a", "call_a", "alpha", "{}"),
+            ])),
+        ]
+        .join("");
+        let (frames, semantic, terminal) = translate(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &wire,
+        );
+        assert!(semantic && terminal);
+        let trace = messages_trace(&translated_events(&frames));
+        assert_eq!(
+            trace,
+            vec![
+                "start:0:text:",
+                "delta:0:text_delta:pre",
+                "delta:0:text_delta:post",
+                "stop:0",
+                "start:1:tool_use:call_a",
+                "delta:1:input_json_delta:{}",
+                "stop:1",
+            ],
+            "an active text item keeps streaming while a later tool waits for its end"
+        );
+    }
+
+    #[test]
+    fn messages_target_does_not_promote_held_blocks_on_eof() {
+        let wire = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(1, "call_b", "beta", ""),
+            chat_tool_call(0, "", "", "a1"),
+        ]
+        .join("");
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+        );
+        let (frames, semantic, terminal) = push_wire(&mut translator, &wire).unwrap();
+        assert!(semantic, "the open block's own output is still a commit");
+        assert!(!terminal, "EOF is not a source terminal");
+        let trace = messages_trace(&translated_events(&frames));
+        assert_eq!(
+            trace,
+            vec!["start:0:tool_use:call_a", "delta:0:input_json_delta:a1",],
+            "B must stay hidden until a genuine end"
+        );
+    }
+
+    #[test]
+    fn same_protocol_messages_stream_preserves_block_order_and_boundaries() {
+        let wire = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"up\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"search\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (frames, semantic, terminal) = translate(
+            Protocol::AnthropicMessages,
+            Protocol::AnthropicMessages,
+            wire,
+        );
+        assert!(semantic && terminal);
+        assert_eq!(
+            messages_trace(&translated_events(&frames)),
+            vec![
+                "start:0:thinking:",
+                "delta:0:thinking_delta:plan",
+                "delta:0:signature_delta:sig",
+                "stop:0",
+                "start:1:text:",
+                "delta:1:text_delta:hi",
+                "stop:1",
+                "start:2:tool_use:toolu_x",
+                "delta:2:input_json_delta:{}",
+                "stop:2",
+            ]
+        );
+    }
+
+    fn chat_waiting_tool(args: &str) -> String {
+        [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(1, "call_b", "beta", ""),
+            chat_tool_call(1, "", "", args),
+        ]
+        .join("")
+    }
+
+    fn chat_end_translator() -> String {
+        [chat_finish("tool_calls"), "data: [DONE]\n\n".to_string()].join("")
+    }
+
+    #[test]
+    fn interleave_waiting_tool_limit_is_typed_exact_and_released() {
+        let at_limit = "x".repeat(8);
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let mut translator = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            8,
+            budget.clone(),
+        );
+        push_wire(&mut translator, &chat_waiting_tool(&at_limit)).unwrap();
+        assert!(budget.used() > 0, "the waiting fragment is reserved");
+        let error = push_wire(&mut translator, &chat_tool_call(1, "", "", "x")).unwrap_err();
+        assert!(error.is_interleave_buffer_overflow());
+        assert_eq!(
+            budget.used(),
+            0,
+            "a failed stream releases reservations immediately"
+        );
+        drop(translator);
+
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let mut translator = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            8,
+            budget.clone(),
+        );
+        push_wire(&mut translator, &chat_waiting_tool(&at_limit)).unwrap();
+        push_wire(&mut translator, &chat_end_translator()).unwrap();
+        assert_eq!(budget.used(), 0, "promotion releases the reservation");
+
+        let over = "x".repeat(9);
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let error = run_with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat_waiting_tool(&over),
+            8,
+            budget.clone(),
+        )
+        .unwrap_err();
+        assert!(error.is_interleave_buffer_overflow());
+        assert_eq!(budget.used(), 0, "a failed stream releases on drop");
+
+        let summed = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alpha", ""),
+            chat_tool_call(1, "call_b", "beta", ""),
+            chat_tool_call(2, "call_c", "gamma", ""),
+            chat_tool_call(1, "", "", "12345"),
+            chat_tool_call(2, "", "", "6789"),
+        ]
+        .join("");
+        let error = run_with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &summed,
+            8,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+        )
+        .unwrap_err();
+        assert!(
+            error.is_interleave_buffer_overflow(),
+            "waiting tool bytes are summed per stream"
+        );
+    }
+
+    #[test]
+    fn shared_in_flight_budget_contends_and_releases() {
+        let args = "x".repeat(2000);
+        let wire = chat_waiting_tool(&args);
+        let budget = Arc::new(InFlightByteBudget::new(4096));
+        let mut first = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            2 * 1024 * 1024,
+            budget.clone(),
+        );
+        push_wire(&mut first, &wire).unwrap();
+        let reserved = budget.used();
+        assert!(reserved > 0);
+
+        let mut second = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test_2",
+            2 * 1024 * 1024,
+            budget.clone(),
+        );
+        let error = push_wire(&mut second, &wire).unwrap_err();
+        assert!(
+            error.is_interleave_buffer_overflow(),
+            "the shared reservation must fail atomically when contended"
+        );
+        drop(second);
+        drop(first);
+        assert_eq!(budget.used(), 0, "drop releases both reservations");
+
+        let mut retry = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test_3",
+            2 * 1024 * 1024,
+            budget.clone(),
+        );
+        push_wire(&mut retry, &wire).unwrap();
+        assert_eq!(budget.used(), reserved);
+        drop(retry);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn shared_budget_counts_waiting_text_and_thinking() {
+        for delta in [
+            json!({"content": "x".repeat(200)}),
+            json!({"reasoning_content": "x".repeat(200)}),
+        ] {
+            let wire = [
+                chat_role(),
+                chat_tool_call(0, "call_a", "alpha", ""),
+                chat_frame(json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": null,
+                    }],
+                })),
+            ]
+            .join("");
+            let budget = Arc::new(InFlightByteBudget::new(300));
+            let error = run_with_limits(
+                Protocol::OpenAiChat,
+                Protocol::AnthropicMessages,
+                &wire,
+                2 * 1024 * 1024,
+                budget.clone(),
+            )
+            .unwrap_err();
+            assert!(
+                error.is_interleave_buffer_overflow(),
+                "waiting text and thinking payload is charged to the shared budget"
+            );
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_stream_releases_interleave_reservations() {
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let mut translator = StreamTranslator::with_limits(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            8,
+            budget.clone(),
+        );
+        push_wire(&mut translator, &chat_waiting_tool("12345678")).unwrap();
+        assert!(budget.used() > 0);
+        let malformed = chat_finish("not-a-finish-reason");
+        let error = push_wire(&mut translator, &malformed).unwrap_err();
+        assert!(!error.is_interleave_buffer_overflow());
+        assert_eq!(
+            budget.used(),
+            0,
+            "a malformed frame releases reservations immediately"
+        );
+        drop(translator);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn responses_arguments_are_validated_without_a_redundant_one_mib_copy() {
+        let big = "x".repeat(1024 * 1024 + 16);
+        let mut events: Vec<(Option<&str>, Value)> = vec![
+            (
+                Some("response.created"),
+                json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": "r", "object": "response", "model": "wire",
+                        "status": "in_progress", "output": [],
+                    },
+                }),
+            ),
+            (
+                Some("response.output_item.added"),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "type": "message", "id": "msg_hold",
+                        "role": "assistant", "content": [],
+                    },
+                }),
+            ),
+            (
+                Some("response.output_text.delta"),
+                json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_hold", "output_index": 0,
+                    "content_index": 0, "delta": "hold",
+                }),
+            ),
+            (
+                Some("response.output_item.added"),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call", "id": "fc_big", "call_id": "call_big",
+                        "name": "store", "arguments": "", "status": "in_progress",
+                    },
+                }),
+            ),
+        ];
+        // Keep each emitted downsteam delta below the test SseDecoder's line
+        // bound while the source decoder's accumulated arguments exceed 1 MiB.
+        for chunk in big.as_bytes().chunks(220_000) {
+            let chunk = std::str::from_utf8(chunk).unwrap();
+            events.push((
+                Some("response.function_call_arguments.delta"),
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_big", "output_index": 1, "delta": chunk,
+                }),
+            ));
+        }
+        events.push((
+            Some("response.function_call_arguments.done"),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_big", "output_index": 1, "arguments": &big,
+            }),
+        ));
+        events.push((
+            Some("response.output_item.done"),
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message", "id": "msg_hold", "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hold", "annotations": []}],
+                },
+            }),
+        ));
+        events.push((
+            Some("response.completed"),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r", "object": "response", "status": "completed",
+                    "model": "wire",
+                    "output": [
+                        {
+                            "type": "message", "id": "msg_hold", "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "hold", "annotations": []}],
+                        },
+                        function_item("fc_big", "call_big", "store", &big),
+                    ],
+                },
+            }),
+        ));
+        let budget = Arc::new(InFlightByteBudget::new(4 * 1024 * 1024));
+        let mut translator = StreamTranslator::with_limits(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            2 * 1024 * 1024,
+            budget.clone(),
+        );
+        let (frames, semantic, terminal) = push_values(&mut translator, &events).unwrap();
+        assert!(semantic && terminal);
+        assert_eq!(budget.used(), 0);
+        let view = view(Protocol::AnthropicMessages, &frames);
+        assert_eq!(view.tools.len(), 1);
+        assert_eq!(view.tools[0].0, "call_big");
+        assert_eq!(view.tools[0].2.len(), big.len());
+    }
+
+    #[test]
+    fn responses_argument_closures_and_final_snapshot_stay_consistent() {
+        let done_mismatch = [
+            response_created(),
+            response_function_added("fc_a", "call_a", "alpha", 0),
+            response_args_delta("fc_a", 0, "ab"),
+            response_args_done("fc_a", 0, "ad"),
+        ]
+        .join("");
+        assert!(run(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &done_mismatch
+        )
+        .is_err());
+
+        let snapshot_mismatch = [
+            response_created(),
+            response_function_added("fc_a", "call_a", "alpha", 0),
+            response_args_delta("fc_a", 0, "ab"),
+            response_args_done("fc_a", 0, "ab"),
+            response_output_item_done(function_item("fc_a", "call_a", "alpha", "ad")),
+        ]
+        .join("");
+        assert!(run(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &snapshot_mismatch
+        )
+        .is_err());
+
+        let late_delta = [
+            response_created(),
+            response_message_added("msg_0", 0),
+            response_text_delta("msg_0", 0, "hold"),
+            response_function_added("fc_a", "call_a", "alpha", 1),
+            response_args_delta("fc_a", 1, "ab"),
+            response_args_done("fc_a", 1, "ab"),
+            response_args_delta("fc_a", 1, "c"),
+        ]
+        .join("");
+        assert!(
+            run(
+                Protocol::OpenAiResponses,
+                Protocol::AnthropicMessages,
+                &late_delta
+            )
+            .is_err(),
+            "a closed tool block must never be continued"
+        );
+    }
+
+    fn responses_decoder_with_limit(limit: usize) -> ResponsesDecoder {
+        ResponsesDecoder {
+            retained: Retained::with_limit(limit),
+            ..ResponsesDecoder::default()
+        }
+    }
+
+    #[test]
+    fn responses_decoder_retention_is_aggregate_across_items_and_metadata() {
+        let created = json!({"type": "response.created"});
+        let mut decoder = responses_decoder_with_limit(256);
+        decoder.decode(Some("response.created"), &created).unwrap();
+        decoder
+            .decode(
+                Some("response.output_item.added"),
+                &json!({
+                    "type": "response.output_item.added",
+                    "item": {"type": "message", "id": "msg_1", "content": []},
+                }),
+            )
+            .unwrap();
+        let delta = "x".repeat(100);
+        decoder
+            .decode(
+                Some("response.output_text.delta"),
+                &json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "delta": delta,
+                }),
+            )
+            .unwrap();
+        let error = decoder
+            .decode(
+                Some("response.output_text.delta"),
+                &json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "delta": delta,
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("retained too much state"));
+    }
+
+    #[test]
+    fn responses_decoder_charges_item_identities() {
+        let created = json!({"type": "response.created"});
+        let mut decoder = responses_decoder_with_limit(400);
+        decoder.decode(Some("response.created"), &created).unwrap();
+        let prefix = "i".repeat(100);
+        decoder
+            .decode(
+                Some("response.output_item.added"),
+                &json!({
+                    "type": "response.output_item.added",
+                    "item": {"type": "message", "id": format!("{prefix}a"), "content": []},
+                }),
+            )
+            .unwrap();
+        let error = decoder
+            .decode(
+                Some("response.output_item.added"),
+                &json!({
+                    "type": "response.output_item.added",
+                    "item": {"type": "message", "id": format!("{prefix}b"), "content": []},
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("retained too much state"));
+    }
+
+    #[test]
+    fn responses_decoder_bounds_item_identities() {
+        let created = json!({"type": "response.created"});
+        let mut decoder = responses_decoder_with_limit(MAX_RESPONSES_DECODER_BYTES);
+        decoder.decode(Some("response.created"), &created).unwrap();
+        for index in 0..MAX_RETAINED_ITEMS {
+            decoder
+                .decode(
+                    Some("response.output_item.added"),
+                    &json!({
+                        "type": "response.output_item.added",
+                        "item": {
+                            "type": "message",
+                            "id": format!("msg_{index}"),
+                            "content": [],
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+        let error = decoder
+            .decode(
+                Some("response.output_item.added"),
+                &json!({
+                    "type": "response.output_item.added",
+                    "item": {"type": "message", "id": "msg_overflow", "content": []},
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("too many items"));
+    }
+
+    #[test]
+    fn responses_encoder_retention_is_aggregate_across_output_channels() {
+        let mut encoder = ResponsesEncoder::new(Protocol::OpenAiChat, "build", "resp_test");
+        encoder.retained = Retained::with_limit(600);
+        encoder.encode(Event::Start).unwrap();
+        encoder
+            .encode(Event::BlockStart {
+                block: BlockId(1),
+                kind: BlockKind::Text,
+            })
+            .unwrap();
+        encoder
+            .encode(Event::Text {
+                block: BlockId(1),
+                text: "x".repeat(200),
+            })
+            .unwrap();
+        let error = encoder
+            .encode(Event::Thinking {
+                block: BlockId(2),
+                text: "y".repeat(200),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("retained too much state"));
+
+        let mut encoder = ResponsesEncoder::new(Protocol::OpenAiChat, "build", "resp_test");
+        encoder.retained = Retained::with_limit(1024);
+        encoder.encode(Event::Start).unwrap();
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(1),
+                index: 0,
+                id: "call_a".to_string(),
+                name: "alpha".to_string(),
+            })
+            .unwrap();
+        encoder
+            .encode(Event::ToolArgs {
+                block: BlockId(1),
+                index: 0,
+                text: "a".repeat(400),
+            })
+            .unwrap();
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(2),
+                index: 1,
+                id: "call_b".to_string(),
+                name: "beta".to_string(),
+            })
+            .unwrap();
+        let error = encoder
+            .encode(Event::ToolArgs {
+                block: BlockId(2),
+                index: 1,
+                text: "b".repeat(400),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("retained too much state"));
+    }
+
+    #[test]
+    fn messages_encoder_retention_bounds_tool_metadata_not_streamed_arguments() {
+        let mut encoder = MessagesEncoder::new(
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+            DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+        );
+        encoder.retained = Retained::with_limit(400);
+        encoder.encode(Event::Start).unwrap();
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(1),
+                index: 0,
+                id: "a".repeat(150),
+                name: "alpha".to_string(),
+            })
+            .unwrap();
+        // Streamed arguments are not retained state and do not consume the
+        // item-state budget.
+        for _ in 0..8 {
+            encoder
+                .encode(Event::ToolArgs {
+                    block: BlockId(1),
+                    index: 0,
+                    text: "a".repeat(100),
+                })
+                .unwrap();
+        }
+        let error = encoder
+            .encode(Event::ToolStart {
+                block: BlockId(2),
+                index: 1,
+                id: "b".repeat(150),
+                name: "beta".to_string(),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("retained too much state"));
+    }
+
+    #[test]
+    fn responses_placeholder_keeps_an_earlier_item_ahead_of_a_later_completed_tool() {
+        let wire = [
+            response_created(),
+            response_message_added("msg_up", 0),
+            response_function_added("fc_a", "call_a", "alpha", 1),
+            response_args_delta("fc_a", 1, "{}"),
+            response_args_done("fc_a", 1, "{}"),
+            response_text_delta("msg_up", 0, "late"),
+            response_output_item_done(json!({
+                "type": "message", "id": "msg_up", "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late", "annotations": []}],
+            })),
+            response_output_item_done(function_item("fc_a", "call_a", "alpha", "{}")),
+            response_completed(json!([
+                {
+                    "type": "message", "id": "msg_up", "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "late", "annotations": []}],
+                },
+                function_item("fc_a", "call_a", "alpha", "{}"),
+            ])),
+        ]
+        .join("");
+        let (frames, semantic, terminal) =
+            translate(Protocol::OpenAiResponses, Protocol::OpenAiResponses, &wire);
+        assert!(semantic && terminal);
+        let events = translated_events(&frames);
+        let added: Vec<(String, usize)> = events
+            .iter()
+            .filter(|(_, value)| {
+                value.get("type").and_then(Value::as_str) == Some("response.output_item.added")
+            })
+            .map(|(_, value)| {
+                (
+                    value
+                        .pointer("/item/type")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string(),
+                    value.get("output_index").and_then(Value::as_u64).unwrap() as usize,
+                )
+            })
+            .collect();
+        assert_eq!(
+            added,
+            vec![("message".to_string(), 0), ("function_call".to_string(), 1)],
+            "source-start placeholders keep FIFO output indices"
+        );
+        let text_delta = events
+            .iter()
+            .find(|(_, value)| {
+                value.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
+            })
+            .map(|(_, value)| value)
+            .unwrap();
+        assert_eq!(
+            text_delta.get("output_index").and_then(Value::as_u64),
+            Some(0),
+            "the delayed text stays on the earlier placeholder"
+        );
+        let completed = events
+            .iter()
+            .find(|(_, value)| {
+                value.get("type").and_then(Value::as_str) == Some("response.completed")
+            })
+            .map(|(_, value)| value)
+            .unwrap();
+        let kinds: Vec<&str> = completed
+            .pointer("/response/output")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|item| item.get("type").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["message", "function_call"]);
+    }
+
+    #[test]
+    fn responses_placeholder_alone_is_not_semantic() {
+        let mut decoder = SseDecoder::new();
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            "build",
+            "r",
+        );
+        let mut step = StreamStep::default();
+        for event in decoder.feed(response_created().as_bytes()) {
+            let value: Value = serde_json::from_str(&event.data).unwrap();
+            step = translator
+                .push(ParsedFrame::Json {
+                    event: event.event.as_deref(),
+                    value: &value,
+                })
+                .unwrap();
+        }
+        assert!(!step.semantic && step.frames.is_empty());
+        for event in decoder.feed(response_message_added("msg_up", 0).as_bytes()) {
+            let value: Value = serde_json::from_str(&event.data).unwrap();
+            step = translator
+                .push(ParsedFrame::Json {
+                    event: event.event.as_deref(),
+                    value: &value,
+                })
+                .unwrap();
+        }
+        assert!(!step.frames.is_empty(), "the placeholder frame is emitted");
+        assert!(!step.semantic, "an empty placeholder must not commit");
+        assert!(!step.terminal);
+    }
+
+    #[test]
+    fn messages_tool_ids_that_sanitize_to_the_same_wire_id_are_rejected() {
+        let mut encoder = MessagesEncoder::new(
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+            DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+        );
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(1),
+                index: 0,
+                id: "call.a".to_string(),
+                name: "alpha".to_string(),
+            })
+            .unwrap();
+        let error = encoder
+            .encode(Event::ToolStart {
+                block: BlockId(2),
+                index: 1,
+                id: "call_a".to_string(),
+                name: "beta".to_string(),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("colliding tool ids"), "{error}");
+    }
+
+    #[test]
+    fn messages_arguments_beyond_the_item_state_bound_stream_or_wait_with_typed_budgets() {
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let cap = 17 * 1024 * 1024;
+        let mut encoder = MessagesEncoder::new(
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+            cap,
+            budget.clone(),
+        );
+        encoder.encode(Event::Start).unwrap();
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(1),
+                index: 0,
+                id: "call_head".to_string(),
+                name: "head".to_string(),
+            })
+            .unwrap();
+        encoder
+            .encode(Event::ToolStart {
+                block: BlockId(2),
+                index: 1,
+                id: "call_wait".to_string(),
+                name: "wait".to_string(),
+            })
+            .unwrap();
+        let chunk = "x".repeat(1024 * 1024);
+        // Already-streamed head arguments exceed MAX_RETAINED_BYTES but are
+        // not retained state.
+        for _ in 0..17 {
+            drop(
+                encoder
+                    .encode(Event::ToolArgs {
+                        block: BlockId(1),
+                        index: 0,
+                        text: chunk.clone(),
+                    })
+                    .unwrap(),
+            );
+        }
+        // Waiting arguments exceed the same bound and rely on the configured
+        // local window plus the shared in-flight budget instead.
+        for _ in 0..17 {
+            drop(
+                encoder
+                    .encode(Event::ToolArgs {
+                        block: BlockId(2),
+                        index: 1,
+                        text: chunk.clone(),
+                    })
+                    .unwrap(),
+            );
+        }
+        assert!(
+            budget.used() > MAX_RETAINED_BYTES,
+            "waiting payload above the item-state bound must still be admitted"
+        );
+        drop(
+            encoder
+                .encode(Event::BlockEnd { block: BlockId(1) })
+                .unwrap(),
+        );
+        drop(encoder.take_lease());
+        loop {
+            let step = encoder.drain().unwrap();
+            let empty = step.frames.is_empty();
+            drop(step);
+            drop(encoder.take_lease());
+            if empty {
+                break;
+            }
+        }
+        drop(
+            encoder
+                .encode(Event::BlockEnd { block: BlockId(2) })
+                .unwrap(),
+        );
+        drop(encoder.take_lease());
+        loop {
+            let step = encoder.drain().unwrap();
+            let empty = step.frames.is_empty();
+            drop(step);
+            drop(encoder.take_lease());
+            if empty {
+                break;
+            }
+        }
+        encoder
+            .encode(Event::Finish {
+                finish: Finish::Stop,
+                stop_sequence: None,
+            })
+            .unwrap();
+        let terminal = encoder.finish().unwrap();
+        assert!(terminal.terminal);
+        drop(terminal);
+        assert_eq!(budget.used(), 0);
+
+        // Above 16 MiB, the configured local and shared caps still report the
+        // typed interleaving refusal rather than a generic retained-state
+        // error.
+        for (local_cap, global_cap) in [
+            (MAX_RETAINED_BYTES, MAX_IN_FLIGHT_WAITING_BYTES),
+            (MAX_IN_FLIGHT_WAITING_BYTES, MAX_RETAINED_BYTES),
+        ] {
+            let budget = Arc::new(InFlightByteBudget::new(global_cap));
+            let mut encoder = MessagesEncoder::new(
+                Protocol::OpenAiChat,
+                "build",
+                "resp_test",
+                local_cap,
+                budget.clone(),
+            );
+            encoder.encode(Event::Start).unwrap();
+            encoder
+                .encode(Event::ToolStart {
+                    block: BlockId(1),
+                    index: 0,
+                    id: "call_head".to_string(),
+                    name: "head".to_string(),
+                })
+                .unwrap();
+            encoder
+                .encode(Event::ToolStart {
+                    block: BlockId(2),
+                    index: 1,
+                    id: "call_wait".to_string(),
+                    name: "wait".to_string(),
+                })
+                .unwrap();
+            let over = "x".repeat(MAX_RETAINED_BYTES + 1);
+            let error = encoder
+                .encode(Event::ToolArgs {
+                    block: BlockId(2),
+                    index: 1,
+                    text: over,
+                })
+                .unwrap_err();
+            assert!(
+                error.is_interleave_buffer_overflow(),
+                "a >16 MiB waiting args refusal must stay typed: {error}"
+            );
+            drop(encoder);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn terminal_snapshot_tool_fallbacks_are_pulled_in_order_for_chat() {
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+        );
+        push_wire(&mut translator, &response_created()).unwrap();
+        let output: Vec<_> = (0..80)
+            .map(|i| function_item(&format!("fc_{i}"), &format!("call_{i}"), "f", "{}"))
+            .collect();
+        let wire = response_completed(json!(output));
+        let mut decoder = SseDecoder::new();
+        let event = decoder.feed(wire.as_bytes()).pop().unwrap();
+        let value = serde_json::from_str(&event.data).unwrap();
+        let mut step = translator
+            .push(ParsedFrame::Json {
+                event: event.event.as_deref(),
+                value: &value,
+            })
+            .unwrap();
+        let mut frames = Vec::new();
+        loop {
+            assert!(
+                step.frames.len() <= 5,
+                "one pull must not format all fallback calls"
+            );
+            frames.extend(step.frames);
+            if step.terminal {
+                break;
+            }
+            step = translator.drain().unwrap().expect("terminal still pending");
+        }
+        assert!(translator.drain().unwrap().is_none());
+        let output = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(output.tools.len(), 80);
+        for (index, (id, name, args)) in output.tools.iter().enumerate() {
+            assert_eq!(id, &format!("call_{index}"));
+            assert_eq!(name, "f");
+            assert_eq!(args, "{}");
+        }
+        assert!(output.terminal);
+    }
+
+    #[test]
+    fn responses_terminal_pulls_tool_closes_before_the_final_snapshot() {
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+        );
+        let args = "\0".repeat(40 * 1024);
+        for i in 0..24 {
+            push_wire(
+                &mut translator,
+                &chat_tool_call(i, &format!("call_{i}"), "f", &args),
+            )
+            .unwrap();
+        }
+        push_wire(&mut translator, &chat_finish("tool_calls")).unwrap();
+        let mut step = translator.push(ParsedFrame::Done).unwrap();
+        let mut done_items = 0;
+        let mut decoder = SseDecoder::new();
+        loop {
+            if step.terminal {
+                assert_eq!(done_items, 24);
+                assert_eq!(step.frames.len(), 1, "snapshot has its own pull");
+                assert!(step.frames[0].starts_with(b"event: response.completed\n"));
+                break;
+            }
+            assert_eq!(step.frames.len(), 1, "only one close frame per pull");
+            assert!(step.frames[0].len() < 250 * 1024);
+            for frame in &step.frames {
+                for event in decoder.feed(frame) {
+                    if event.event.as_deref() == Some("response.output_item.done") {
+                        let value: Value = serde_json::from_str(&event.data).unwrap();
+                        assert_eq!(value["output_index"], done_items);
+                        assert_eq!(value["item"]["arguments"], args);
+                        done_items += 1;
+                    }
+                }
+            }
+            step = translator.drain().unwrap().expect("terminal still pending");
+        }
+        assert!(translator.drain().unwrap().is_none());
+    }
+
+    #[test]
+    fn responses_typed_terminal_pulls_all_open_message_closes_in_order() {
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+        );
+        push_wire(&mut translator, &response_created()).unwrap();
+        for i in 0..20 {
+            let id = format!("up_{i}");
+            push_wire(&mut translator, &response_message_added(&id, i)).unwrap();
+            push_wire(
+                &mut translator,
+                &response_text_delta(&id, i, &format!("text {i}")),
+            )
+            .unwrap();
+        }
+        let value = json!({"type": "response.completed", "response": {"status": "completed", "output": []}});
+        let mut step = translator
+            .push(ParsedFrame::Json {
+                event: Some("response.completed"),
+                value: &value,
+            })
+            .unwrap();
+        let mut frames = Vec::new();
+        while !step.terminal {
+            assert_eq!(step.frames.len(), 1);
+            frames.extend(step.frames);
+            step = translator.drain().unwrap().expect("terminal still pending");
+        }
+        assert_eq!(step.frames.len(), 1);
+        let closes = translated_events(&frames);
+        assert_eq!(closes.len(), 60);
+        for (index, group) in closes.chunks_exact(3).enumerate() {
+            for ((name, value), expected) in group.iter().zip([
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+            ]) {
+                assert_eq!(name.as_deref(), Some(expected));
+                assert_eq!(value["output_index"], index);
+            }
+            assert_eq!(
+                group[2].1["item"]["content"][0]["text"],
+                format!("text {index}")
+            );
+        }
+        assert!(translator.drain().unwrap().is_none());
+    }
+
+    #[test]
+    fn promoted_backlog_stays_reserved_and_drains_in_bounded_steps() {
+        let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
+        let mut translator = StreamTranslator::with_limits(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_test",
+            4 * 1024 * 1024,
+            budget.clone(),
+        );
+        let mut decoder = SseDecoder::new();
+        let mut push = |translator: &mut StreamTranslator, wire: &str| {
+            let mut last = StreamStep::default();
+            for event in decoder.feed(wire.as_bytes()) {
+                let value: Value = serde_json::from_str(&event.data).unwrap();
+                last = translator
+                    .push(ParsedFrame::Json {
+                        event: event.event.as_deref(),
+                        value: &value,
+                    })
+                    .unwrap();
+            }
+            last
+        };
+        push(&mut translator, &response_created());
+        push(
+            &mut translator,
+            &response_function_added("fc_a", "call_a", "alpha", 0),
+        );
+        push(
+            &mut translator,
+            &response_function_added("fc_b", "call_b", "beta", 1),
+        );
+        push(&mut translator, &response_args_delta("fc_a", 0, "{}"));
+        let fragment = "b".repeat(2000);
+        let mut b_args = String::new();
+        for _ in 0..100 {
+            push(&mut translator, &response_args_delta("fc_b", 1, &fragment));
+            b_args.push_str(&fragment);
+        }
+        let waiting_used = budget.used();
+        assert!(waiting_used > 0);
+
+        // Ending A promotes B. The step must be bounded, and B's remaining
+        // payload must stay reserved until it is emitted.
+        let step = push(&mut translator, &response_args_done("fc_a", 0, "{}"));
+        assert!(!step.terminal);
+        assert!(
+            step.frames.len() <= 2,
+            "one source frame emitted too much promoted payload: {}",
+            step.frames.len()
+        );
+        assert!(
+            budget.used() > 0,
+            "the unsent promoted backlog remains charged while the step is held"
+        );
+        drop(step);
+        let delta = loop {
+            let step = translator.drain().unwrap().unwrap();
+            if step.frames[0].starts_with(b"event: content_block_delta\n") {
+                break step;
+            }
+        };
+        let with_delta = budget.used();
+        drop(delta);
+        let after_handoff = budget.used();
+        assert!(
+            after_handoff > 0 && after_handoff < with_delta && with_delta <= waiting_used,
+            "only the emitted slice is released; the backlog remains reserved"
+        );
+        let mut drained = 0;
+        while let Some(step) = translator.drain().unwrap() {
+            assert!(step.frames.len() <= 2);
+            drained += 1;
+            drop(step);
+        }
+        assert!(drained > 0, "the remaining backlog was drained");
+        let Encoder::Messages(encoder) = &translator.encoder else {
+            unreachable!()
+        };
+        assert_eq!(
+            encoder
+                .blocks
+                .get(encoder.queue.front().unwrap())
+                .unwrap()
+                .segments
+                .capacity(),
+            0,
+            "an open promoted block must not retain an empty fragment allocation"
+        );
+        assert!(
+            budget.used() > 0,
+            "B's block metadata remains until it ends"
+        );
+
+        push(&mut translator, &response_args_done("fc_b", 1, &b_args));
+        while translator.drain().unwrap().is_some() {}
+        push(
+            &mut translator,
+            &response_completed(json!([
+                function_item("fc_a", "call_a", "alpha", "{}"),
+                function_item("fc_b", "call_b", "beta", &b_args),
+            ])),
+        );
+        while translator.drain().unwrap().is_some() {}
+        assert_eq!(budget.used(), 0, "terminal drops the last reservation");
+    }
+
+    #[test]
+    fn error_before_semantic_output_does_not_commit_and_truncation_has_no_terminal() {
+        let upstream_error = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"model\":\"up\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"conformance-private\"}}\n\n"
+        );
+        assert!(run(
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            upstream_error
+        )
+        .is_err());
+
+        let truncated = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trunc\",\"model\":\"up\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+        );
+        let (frames, semantic, terminal) =
+            translate(Protocol::AnthropicMessages, Protocol::OpenAiChat, truncated);
+        assert!(semantic, "partial text is committed");
+        assert!(!terminal, "EOF before message_stop is not a terminal");
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.windows(6).any(|w| w == b"[DONE]")),
+            "truncation must not invent [DONE]"
+        );
+        let error =
+            stream_error_frame(Protocol::OpenAiChat, "stream_truncated", "stream truncated");
+        let mut combined = frames;
+        combined.push(error);
+        let events = translated_events(&combined);
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|(_, value)| value
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(Value::as_str))
+                .next(),
+            Some("stream_truncated")
+        );
+    }
+
+    #[test]
+    fn named_event_mismatch_unknown_events_and_bad_terminals_are_errors() {
+        let mismatch = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"up\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
+        );
+        assert!(run(Protocol::OpenAiResponses, Protocol::OpenAiChat, mismatch).is_err());
+
+        let unknown = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"up\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.magic\n",
+            "data: {\"type\":\"response.magic\"}\n\n"
+        );
+        assert!(run(Protocol::OpenAiResponses, Protocol::OpenAiChat, unknown).is_err());
+
+        let duplicate_finish = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(run(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            duplicate_finish
+        )
+        .is_err());
+
+        let missing_finish = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":null}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(run(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            missing_finish
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ping_and_usage_only_frames_are_not_semantic_until_content_arrives() {
+        let wire = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"up\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        // A pre-content 502 case is covered above; here the first semantic step
+        // is the actual text delta, not message_start or ping.
+        let (frames, semantic, terminal) =
+            translate(Protocol::AnthropicMessages, Protocol::OpenAiChat, wire);
+        assert!(semantic);
+        assert!(terminal);
+        let v = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(v.text, "x");
+        assert_eq!(v.finish, "stop");
+    }
+
+    fn protocol_from_id(id: &str) -> Protocol {
+        match id {
+            "openai-chat" => Protocol::OpenAiChat,
+            "openai-responses" => Protocol::OpenAiResponses,
+            "anthropic-messages" => Protocol::AnthropicMessages,
+            other => panic!("unknown fixture protocol {other}"),
+        }
+    }
+
+    fn fixture(id: &str) -> Value {
+        let raw = match id {
+            "response-cross-up-openai-chat-to-anthropic-messages-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-openai-chat-to-anthropic-messages-text-stream.json"
+            ),
+            "response-cross-up-anthropic-messages-to-openai-chat-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-anthropic-messages-to-openai-chat-text-stream.json"
+            ),
+            "response-cross-up-openai-responses-to-openai-chat-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-openai-responses-to-openai-chat-text-stream.json"
+            ),
+            "response-cross-up-openai-chat-to-openai-responses-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-cross-up-openai-chat-to-openai-responses-text-stream.json"
+            ),
+            other => panic!("unknown fixture {other}"),
+        };
+        serde_json::from_str(raw).unwrap()
+    }
+
+    fn fixture_usage(protocol: Protocol, usage: &Value, key: &str) -> Option<i64> {
+        let path: &[&str] = match (protocol, key) {
+            (Protocol::OpenAiChat, "input") => &["prompt_tokens"],
+            (Protocol::OpenAiChat, "output") => &["completion_tokens"],
+            (Protocol::OpenAiChat, "total") => &["total_tokens"],
+            (Protocol::OpenAiChat, "cached") => &["prompt_tokens_details", "cached_tokens"],
+            (Protocol::OpenAiChat, "reasoning") => {
+                &["completion_tokens_details", "reasoning_tokens"]
+            }
+            (Protocol::OpenAiResponses, "input") => &["input_tokens"],
+            (Protocol::OpenAiResponses, "output") => &["output_tokens"],
+            (Protocol::OpenAiResponses, "total") => &["total_tokens"],
+            (Protocol::OpenAiResponses, "cached") => &["input_tokens_details", "cached_tokens"],
+            (Protocol::OpenAiResponses, "reasoning") => {
+                &["output_tokens_details", "reasoning_tokens"]
+            }
+            (Protocol::AnthropicMessages, "input") => &["input_tokens"],
+            (Protocol::AnthropicMessages, "output") => &["output_tokens"],
+            (Protocol::AnthropicMessages, "cached") => &["cache_read_input_tokens"],
+            (Protocol::AnthropicMessages, "cache_write") => &["cache_creation_input_tokens"],
+            _ => &[],
+        };
+        let mut value = usage;
+        for part in path {
+            value = value.get(*part)?;
+        }
+        value.as_i64()
+    }
+
+    #[test]
+    fn pinned_text_stream_fixtures_match_expected_semantics() {
+        for id in [
+            "response-cross-up-openai-chat-to-anthropic-messages-text-stream",
+            "response-cross-up-anthropic-messages-to-openai-chat-text-stream",
+            "response-cross-up-openai-responses-to-openai-chat-text-stream",
+            "response-cross-up-openai-chat-to-openai-responses-text-stream",
+        ] {
+            let case = fixture(id);
+            let from = protocol_from_id(case["upstream"].as_str().unwrap());
+            let to = protocol_from_id(case["client"].as_str().unwrap());
+            let wire = case["upstream_body"].as_str().unwrap();
+            let expect = &case["expect"]["response"];
+            let public_model = case["client_body"]["model"].as_str().unwrap();
+            let (frames, semantic, terminal) = translate(from, to, wire);
+            assert!(semantic, "{id} did not commit");
+            assert!(terminal, "{id} lost its terminal");
+            let v = view(to, &frames);
+            assert_eq!(v.text, expect["text"].as_str().unwrap(), "{id}");
+            assert_eq!(v.model, public_model, "{id}");
+            assert_eq!(v.finish, expect["finish_reason"].as_str().unwrap(), "{id}");
+            let usage = v.usage.unwrap_or(Value::Null);
+            if let Some(expected) = expect.get("usage").and_then(Value::as_object) {
+                for (key, value) in expected {
+                    let want = value.as_i64().unwrap();
+                    assert_eq!(
+                        fixture_usage(to, &usage, key),
+                        Some(want),
+                        "{id}: usage.{key}"
+                    );
+                }
+            }
+        }
+    }
+}

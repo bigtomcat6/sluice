@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use sluice_decision::Protocol;
 
+use crate::conversation;
 use crate::fixture::{self, Case};
 use crate::inventory::{self, Entry, Header, SkipPlan};
 use crate::json::Json;
@@ -18,6 +19,8 @@ use crate::setup::{self, Setup};
 
 pub const EXPECTED_DECISION_CASES: usize = 75;
 pub const EXPECTED_CONVERSATION_CASES: usize = 122;
+pub const EXPECTED_CONVERSATION_EXECUTED: usize = 60;
+pub const EXPECTED_CONVERSATION_SKIPPED: usize = 62;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,
@@ -60,22 +63,22 @@ pub fn load(root: &Path) -> Result<Loaded, String> {
     })
 }
 
-/// Replay every unskipped decision case and verify the manifest and setup plan
-/// describe the corpus exactly.
+/// Replay every decision case and verify the decision inventory, setup plan and
+/// Rust manifest describe it exactly.
 pub fn replay_decisions(loaded: &Loaded) -> Report {
     let mut report = Report::default();
-    let mut all_ids = BTreeSet::new();
     let mut decision_ids = BTreeSet::new();
 
     for entry in &loaded.entries {
-        all_ids.insert(entry.header.id.clone());
-        if is_decision_entry(entry, &mut report.failures) {
-            decision_ids.insert(entry.header.id.clone());
+        if !is_decision_entry(entry, &mut report.failures) {
+            continue;
         }
-        if let Some(reason) = loaded.rust_skip.get(&entry.header.id) {
-            report
-                .skipped
-                .insert(entry.header.id.clone(), reason.clone());
+        decision_ids.insert(entry.header.id.clone());
+        if loaded.rust_skip.contains_key(&entry.header.id) {
+            report.failures.push(format!(
+                "{}: a decision fixture must not be deferred in Rust",
+                entry.header.id
+            ));
             continue;
         }
         match fixture::decode(entry) {
@@ -91,39 +94,17 @@ pub fn replay_decisions(loaded: &Loaded) -> Report {
         }
     }
 
-    let executed: BTreeSet<String> = report.executed.iter().cloned().collect();
-    for id in &decision_ids {
-        if loaded.rust_skip.contains_key(id) {
-            report.failures.push(format!(
-                "{id}: a decision fixture must not be deferred in Rust"
-            ));
-        }
-        if !executed.contains(id) {
-            report
-                .failures
-                .push(format!("{id}: a decision fixture was not replayed"));
-        }
-    }
-
-    let conversation: BTreeSet<String> = all_ids.difference(&decision_ids).cloned().collect();
-    let skipped: BTreeSet<String> = report.skipped.keys().cloned().collect();
-    if skipped != conversation {
-        let missing: Vec<&String> = conversation.difference(&skipped).collect();
-        let extra: Vec<&String> = skipped.difference(&conversation).collect();
-        report.failures.push(format!(
-            "Rust skip plan does not match the conversation corpus: missing {missing:?}, extra {extra:?}"
-        ));
-    }
     if decision_ids.len() != EXPECTED_DECISION_CASES {
         report.failures.push(format!(
             "decision corpus has {} cases, expected {EXPECTED_DECISION_CASES}",
             decision_ids.len()
         ));
     }
-    if conversation.len() != EXPECTED_CONVERSATION_CASES {
+    if report.executed.len() != decision_ids.len() {
         report.failures.push(format!(
-            "conversation corpus has {} cases, expected {EXPECTED_CONVERSATION_CASES}",
-            conversation.len()
+            "decision corpus replayed {} of {} cases",
+            report.executed.len(),
+            decision_ids.len()
         ));
     }
 
@@ -133,13 +114,89 @@ pub fn replay_decisions(loaded: &Loaded) -> Report {
                 "{id}: setup entry is not a decision fixture (dead or cross-family)"
             ));
         }
-        if skipped.contains(id) {
+        if report.skipped.contains_key(id) {
             report
                 .failures
                 .push(format!("{id}: setup entry targets a deferred fixture"));
         }
     }
+    report
+}
 
+/// Replay every unskipped conversation case through the imported pure
+/// conversions and verify the Rust manifest is the exact remaining deferral.
+pub fn replay_conversations(loaded: &Loaded) -> Report {
+    let mut report = Report::default();
+    let mut conversation_ids = BTreeSet::new();
+
+    for entry in &loaded.entries {
+        if is_decision_entry(entry, &mut report.failures) {
+            continue;
+        }
+        conversation_ids.insert(entry.header.id.clone());
+        if let Some(reason) = loaded.rust_skip.get(&entry.header.id) {
+            report
+                .skipped
+                .insert(entry.header.id.clone(), reason.clone());
+            continue;
+        }
+        match fixture::decode(entry) {
+            Ok(case) => {
+                let case_id = case.id().to_owned();
+                for failure in conversation::replay(&case) {
+                    report.failures.push(format!("{case_id}: {failure}"));
+                }
+                report.executed.push(case_id);
+            }
+            Err(error) => report.failures.push(error),
+        }
+    }
+
+    let executed: BTreeSet<String> = report.executed.iter().cloned().collect();
+    let skipped: BTreeSet<String> = report.skipped.keys().cloned().collect();
+    for id in &conversation_ids {
+        if loaded.rust_skip.contains_key(id) {
+            continue;
+        }
+        if !executed.contains(id) {
+            report
+                .failures
+                .push(format!("{id}: a conversation fixture was not replayed"));
+        }
+    }
+    for id in loaded.rust_skip.keys() {
+        if !conversation_ids.contains(id) {
+            report.failures.push(format!(
+                "{id}: Rust skip entry is not a conversation fixture"
+            ));
+        }
+    }
+    if executed.len() + skipped.len() != conversation_ids.len() {
+        report.failures.push(format!(
+            "conversation corpus partition has {} executed + {} deferred != {} cases",
+            executed.len(),
+            skipped.len(),
+            conversation_ids.len()
+        ));
+    }
+    if conversation_ids.len() != EXPECTED_CONVERSATION_CASES {
+        report.failures.push(format!(
+            "conversation corpus has {} cases, expected {EXPECTED_CONVERSATION_CASES}",
+            conversation_ids.len()
+        ));
+    }
+    if executed.len() != EXPECTED_CONVERSATION_EXECUTED {
+        report.failures.push(format!(
+            "conversation corpus replayed {} cases, expected {EXPECTED_CONVERSATION_EXECUTED}",
+            executed.len()
+        ));
+    }
+    if skipped.len() != EXPECTED_CONVERSATION_SKIPPED {
+        report.failures.push(format!(
+            "conversation corpus deferred {} cases, expected {EXPECTED_CONVERSATION_SKIPPED}",
+            skipped.len()
+        ));
+    }
     for (id, reason) in &report.skipped {
         if reason.trim().is_empty() {
             report
@@ -165,14 +222,16 @@ fn is_decision_entry(entry: &Entry, failures: &mut Vec<String>) -> bool {
         Some(members) => members,
         None => return false,
     };
+    let mut found = false;
     for key in ["inbound", "target", "upstream", "client"] {
         if let Some(protocol) = members.get(key).and_then(Json::as_str) {
-            if Protocol::from_id(protocol).is_some() {
-                return true;
+            if Protocol::from_id(protocol).is_none() {
+                return false;
             }
+            found = true;
         }
     }
-    false
+    found
 }
 
 /// Re-exported so the test can name the stable header type without reaching

@@ -41,6 +41,10 @@ fn route<'a>(protocol: Protocol, model: &'a str, grants: &Grants) -> TargetRoute
     }
 }
 
+fn decision_protocol(id: &str) -> Protocol {
+    Protocol::from_id(id).expect("a decision fixture carries a decision protocol")
+}
+
 fn check_pin(upstream: Protocol, model: &str, grants: &Grants, failures: &mut Vec<String>) {
     if let Some(pin) = &grants.gemini_serving_model {
         if upstream != Protocol::GeminiDecisions {
@@ -61,9 +65,11 @@ fn replay_request(case: &RequestCase, grants: &Grants) -> Vec<String> {
         failures.push("decision requests are one complete JSON body, not a stream".to_owned());
         return failures;
     }
-    check_pin(case.target, &case.upstream_model, grants, &mut failures);
-    let target = route(case.target, &case.upstream_model, grants);
-    let translated = match translate_request(case.inbound, &case.client_body.bytes, &target) {
+    let inbound = decision_protocol(&case.inbound);
+    let selected = decision_protocol(&case.target);
+    check_pin(selected, &case.upstream_model, grants, &mut failures);
+    let target = route(selected, &case.upstream_model, grants);
+    let translated = match translate_request(inbound, &case.client_body.bytes, &target) {
         Ok(translated) => translated,
         Err(error) => {
             failures.push(format!(
@@ -83,7 +89,7 @@ fn replay_request(case: &RequestCase, grants: &Grants) -> Vec<String> {
         ));
     }
 
-    let mut headers = base_headers(case.target);
+    let mut headers = base_headers(selected);
     if translated.danger_zone_images {
         headers.insert("typesafe-danger-zone-images".to_owned(), "true".to_owned());
     }
@@ -118,11 +124,13 @@ fn replay_response(case: &ResponseCase, grants: &Grants) -> Vec<String> {
         failures.push("format 2 decision responses are non-streaming".to_owned());
         return failures;
     }
-    check_pin(case.upstream, &case.upstream_model, grants, &mut failures);
-    let target = route(case.upstream, &case.upstream_model, grants);
+    let upstream = decision_protocol(&case.upstream);
+    let client = decision_protocol(&case.client);
+    check_pin(upstream, &case.upstream_model, grants, &mut failures);
+    let target = route(upstream, &case.upstream_model, grants);
 
     // A response is only reached through a representable client request.
-    if let Err(error) = translate_request(case.client, &case.client_body.bytes, &target) {
+    if let Err(error) = translate_request(client, &case.client_body.bytes, &target) {
         failures.push(format!(
             "client request was rejected before any upstream send: {} {}",
             error.status,
@@ -154,9 +162,9 @@ fn replay_response(case: &ResponseCase, grants: &Grants) -> Vec<String> {
     };
 
     let translated = match translate_response(
-        case.upstream,
+        upstream,
         case.upstream_body.as_bytes(),
-        case.client,
+        client,
         &case.client_body.bytes,
         &target,
     ) {
@@ -176,13 +184,15 @@ fn replay_response(case: &ResponseCase, grants: &Grants) -> Vec<String> {
 
 fn replay_error(case: &crate::fixture::ErrorCase, grants: &Grants) -> Vec<String> {
     let mut failures = Vec::new();
-    check_pin(case.upstream, &case.upstream_model, grants, &mut failures);
-    let target = route(case.upstream, &case.upstream_model, grants);
+    let upstream = decision_protocol(&case.upstream);
+    let client = decision_protocol(&case.client);
+    check_pin(upstream, &case.upstream_model, grants, &mut failures);
+    let target = route(upstream, &case.upstream_model, grants);
 
     // Preflight is the actual selector outcome. A rejection here never reaches
     // the send counter; a success counts exactly one send before the upstream
     // body is classified.
-    let preflight = translate_request(case.client, &case.client_body.bytes, &target);
+    let preflight = translate_request(client, &case.client_body.bytes, &target);
     let mut sends = 0u32;
     match (case.format, &preflight) {
         (2, Err(error)) => {
@@ -214,9 +224,9 @@ fn replay_error(case: &crate::fixture::ErrorCase, grants: &Grants) -> Vec<String
                 .expect("format 1 error has an upstream body");
             if (200..300).contains(&upstream_status) {
                 match translate_response(
-                    case.upstream,
+                    upstream,
                     upstream_body.as_bytes(),
-                    case.client,
+                    client,
                     &case.client_body.bytes,
                     &target,
                 ) {
@@ -231,12 +241,8 @@ fn replay_error(case: &crate::fixture::ErrorCase, grants: &Grants) -> Vec<String
                     Err(error) => compare_codec_error(&case.expect, error, &mut failures),
                 }
             } else {
-                let error = translate_error(
-                    case.upstream,
-                    case.client,
-                    upstream_status,
-                    upstream_body.as_bytes(),
-                );
+                let error =
+                    translate_error(upstream, client, upstream_status, upstream_body.as_bytes());
                 compare_upstream_error(
                     &case.expect,
                     error.status,
