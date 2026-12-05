@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-openrouter-decisions-to-system-one-binary-criteria",
+  "description": "Keep a structured state and both binary criteria values intact on the TypeSafe wire.",
+  "inbound": "openrouter-decisions",
+  "target": "system-one",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": {
+      "label": "B"
+    },
+    "questions": {
+      "marked": {
+        "type": "noul",
+        "instructions": {
+          "task": "Check the sample marking."
+        },
+        "criteria": {
+          "true": "B is visible",
+          "false": "B is not visible"
+        }
+      }
+    }
+  },
+  "expect": {
+    "path": "/v1/systemone",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "jev-latest",
+      "state": {
+        "label": "B"
+      },
+      "questions": {
+        "marked": {
+          "type": "noul",
+          "instructions": {
+            "task": "Check the sample marking."
+          },
+          "criteria": {
+            "true": "B is visible",
+            "false": "B is not visible"
+          }
+        }
+      }
+    }
+  }
+}

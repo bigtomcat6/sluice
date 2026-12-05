@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-gemini-decisions-to-openai-decisions-usage",
+  "description": "The documented upstream success lacks required OpenAI accounting; fail closed instead of filling unsupported usage counters with zero.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "I was charged twice for the same subscription.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "needs_billing_refund",
+        "instructions": "Does this request need a billing refund?"
+      }
+    ]
+  },
+  "upstream_status": 200,
+  "upstream_body": "{\"answers\":{\"needs_billing_refund\":{\"type\":\"noul\",\"confidence\":0.97,\"noul\":0.97}},\"usage\":{\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":152}],\"total_input_tokens\":152,\"total_output_tokens\":0,\"total_tokens\":152}}",
+  "expect": {
+    "status": 502,
+    "error_code": "upstream_failed"
+  }
+}

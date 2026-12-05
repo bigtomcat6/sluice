@@ -1,0 +1,26 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-stream-field",
+  "description": "A wire stream field is unsupported even if the submitted value is false.",
+  "upstream": "system-one",
+  "client": "system-one",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?"
+      }
+    },
+    "stream": false
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

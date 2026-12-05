@@ -1,0 +1,16 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-duplicate-map-key",
+  "description": "An escaped spelling of the same question key is a duplicate before map conversion.",
+  "upstream": "system-one",
+  "client": "openrouter-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": "{\"model\":\"build\",\"state\":\"The label is damaged.\",\"questions\":{\"damaged\":{\"type\":\"noul\",\"instructions\":\"First check\"},\"damag\\u0065d\":{\"type\":\"noul\",\"instructions\":\"Second check\"}}}",
+  "expect": {
+    "status": 400,
+    "error_code": "invalid_json",
+    "upstream_sends": 0
+  }
+}

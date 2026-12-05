@@ -1,0 +1,48 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-openai-decisions-to-openrouter-decisions-refusal",
+  "description": "The documented per-question refusal maps by name, without a score, and leaves the other answer intact.",
+  "upstream": "openai-decisions",
+  "client": "openrouter-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "I was charged twice for my subscription this month. Please refund the extra charge.",
+    "questions": {
+      "flagged": {
+        "type": "noul",
+        "instructions": "Does the evidence support the second check?"
+      },
+      "damaged": {
+        "type": "noul",
+        "instructions": "Does the customer report a damaged item?"
+      }
+    }
+  },
+  "upstream_body": "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"damaged\",\"type\":\"predicate\",\"probability\":0.95},{\"name\":\"flagged\",\"type\":\"refusal\"}],\"usage\":{\"input_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":42}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "gpt-6-luna",
+      "answers": {
+        "damaged": {
+          "type": "noul",
+          "noul": 0.95
+        },
+        "flagged": {
+          "type": "refusal"
+        }
+      },
+      "usage": {
+        "input_tokens": 42,
+        "output_tokens": 0,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  }
+}

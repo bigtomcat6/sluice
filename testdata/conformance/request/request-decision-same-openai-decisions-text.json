@@ -1,0 +1,104 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-decision-same-openai-decisions-text",
+  "description": "Native JSON text profile: preserve question values and replace only the model with the configured wire name.",
+  "inbound": "openai-decisions",
+  "target": "openai-decisions",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The sample label is marked B.\nKeep the trailing space. ",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "a_check",
+        "instructions": "Is the label marked B?"
+      },
+      {
+        "type": "score",
+        "name": "m_rating",
+        "instructions": "How legible is the label?",
+        "levels": [
+          {
+            "label": "Unreadable"
+          },
+          {
+            "label": "Legible"
+          }
+        ]
+      },
+      {
+        "type": "choice",
+        "name": "z_route",
+        "instructions": "Which mark appears?",
+        "choices": [
+          {
+            "value": "A",
+            "description": "First letter"
+          },
+          {
+            "value": "B",
+            "description": "Second letter"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "path": "/v1/decisions",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {{provider_key}}"
+    },
+    "absent_headers": [
+      "x-goog-api-key",
+      "x-api-key",
+      "Cookie",
+      "X-Session-Id",
+      "TypeSafe-Danger-Zone-Images",
+      "TypeSafe-Danger-Zone-Long-Context"
+    ],
+    "body": {
+      "model": "gpt-6-luna",
+      "input": "The sample label is marked B.\nKeep the trailing space. ",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "a_check",
+          "instructions": "Is the label marked B?"
+        },
+        {
+          "type": "score",
+          "name": "m_rating",
+          "instructions": "How legible is the label?",
+          "levels": [
+            {
+              "label": "Unreadable"
+            },
+            {
+              "label": "Legible"
+            }
+          ]
+        },
+        {
+          "type": "choice",
+          "name": "z_route",
+          "instructions": "Which mark appears?",
+          "choices": [
+            {
+              "value": "A",
+              "description": "First letter"
+            },
+            {
+              "value": "B",
+              "description": "Second letter"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

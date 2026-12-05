@@ -1,0 +1,29 @@
+{
+  "format": 2,
+  "kind": "error",
+  "id": "error-decision-preflight-binary-criteria",
+  "description": "True/false guidance is semantic and cannot be appended or discarded for a predicate.",
+  "upstream": "openai-decisions",
+  "client": "system-one",
+  "upstream_model": "gpt-6-luna",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "state": "The shipment arrived with a damaged label.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Is the label damaged?",
+        "criteria": {
+          "true": "Labels torn",
+          "false": "Labels intact"
+        }
+      }
+    }
+  },
+  "expect": {
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0
+  }
+}

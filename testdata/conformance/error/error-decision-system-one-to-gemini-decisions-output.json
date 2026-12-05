@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "kind": "error",
+  "id": "error-decision-system-one-to-gemini-decisions-output",
+  "description": "Gemini Decisions reports output tokens as zero; a nonzero System One output cannot be advertised, so fail closed without fabricating a zero.",
+  "upstream": "system-one",
+  "client": "gemini-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "I was charged twice for my subscription this month. Please refund the extra charge.",
+    "questions": {
+      "billing": {
+        "type": "noul",
+        "instructions": "Is this message about billing?"
+      }
+    }
+  },
+  "upstream_status": 200,
+  "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"billing\":{\"type\":\"noul\",\"noul\":0.98}},\"usage\":{\"input_tokens\":120,\"output_tokens\":12}}",
+  "expect": {
+    "status": 502,
+    "error_code": "upstream_failed"
+  }
+}
