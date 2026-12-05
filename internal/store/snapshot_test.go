@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -232,4 +235,161 @@ func TestReadPoolUnderWriteLockAndWritablePoolClosed(t *testing.T) {
 	if err := s.readDB.QueryRow(`SELECT COUNT(*) FROM request_records`).Scan(&n); err != nil || n != 1 {
 		t.Fatal("read pool not independent", err)
 	}
+}
+
+// seedRecentRequests admits total turns and completes every turn after the
+// first inflight ones. The inflight rows therefore have the oldest starts, so
+// a plain newest-N selection would omit exactly the rows the GUI needs.
+func seedRecentRequests(t *testing.T, s *Store, total, inflight int) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 1; i <= total; i++ {
+		in := hotInput(i)
+		in.StartedAtMS = fixtureCreatedAtMS + int64(i)
+		if err := s.StartTurn(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := inflight + 1; i <= total; i++ {
+		finished := fixtureCreatedAtMS + int64(i) + 1
+		if err := s.Complete(ctx, Completion{RequestID: hotInput(i).RequestID, Status: "completed", CommitState: "yes", FinishedAtMS: &finished, Usage: CompletionUsage{State: ptrStoreString("missing")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func recentRequestIDs(d RoutingSnapshotData) []string {
+	ids := make([]string, len(d.RecentRequests))
+	for i := range d.RecentRequests {
+		ids[i] = d.RecentRequests[i].RequestID
+	}
+	return ids
+}
+
+func TestRoutingSnapshotRecentRequestsKeepsAllInflight(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "router.db"))
+	const total, inflight = 60, 5
+	seedRecentRequests(t, s, total, inflight)
+	d, err := s.ReadRoutingSnapshot(context.Background(), fixtureCreatedAtMS+int64(total)+10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.RecentRequests) != maxSnapshotRequests || d.RequestsRetainedTotal != total {
+		t.Fatalf("requests = %d/%d", len(d.RecentRequests), d.RequestsRetainedTotal)
+	}
+	want := make([]string, 0, maxSnapshotRequests)
+	for i := 0; i < maxSnapshotRequests-inflight; i++ {
+		want = append(want, hotInput(total-i).RequestID)
+	}
+	for i := inflight; i >= 1; i-- {
+		want = append(want, hotInput(i).RequestID)
+	}
+	if got := recentRequestIDs(d); !slices.Equal(got, want) {
+		t.Fatalf("recent request order = %v, want %v", got, want)
+	}
+	inflightRows := 0
+	for _, r := range d.RecentRequests {
+		if r.Status == "inflight" {
+			inflightRows++
+		}
+	}
+	if inflightRows != inflight {
+		t.Fatalf("inflight rows = %d, want %d", inflightRows, inflight)
+	}
+	for i := maxSnapshotRequests - inflight; i < maxSnapshotRequests; i++ {
+		if d.RecentRequests[i].Status != "inflight" || d.RecentRequests[i].StartedAtMS != fixtureCreatedAtMS+int64(maxSnapshotRequests-i) {
+			t.Fatalf("inflight row %d = %+v", i, d.RecentRequests[i])
+		}
+	}
+}
+
+func TestRoutingSnapshotRecentRequestsTieOrder(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "router.db"))
+	ctx := context.Background()
+	// Three inflight rows share a start; request_id ascending decides their
+	// order, and they still precede the newer terminal row after final sorting.
+	for _, n := range []int{3, 1, 2} {
+		in := hotInput(n)
+		in.StartedAtMS = fixtureCreatedAtMS + 10
+		if err := s.StartTurn(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newer := hotInput(4)
+	newer.StartedAtMS = fixtureCreatedAtMS + 11
+	if err := s.StartTurn(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	finished := newer.StartedAtMS + 1
+	if err := s.Complete(ctx, Completion{RequestID: newer.RequestID, Status: "completed", CommitState: "yes", FinishedAtMS: &finished, Usage: CompletionUsage{State: ptrStoreString("missing")}}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.ReadRoutingSnapshot(ctx, fixtureCreatedAtMS+20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{newer.RequestID, hotInput(1).RequestID, hotInput(2).RequestID, hotInput(3).RequestID}
+	if got := recentRequestIDs(d); !slices.Equal(got, want) {
+		t.Fatalf("tie order = %v, want %v", got, want)
+	}
+	if d.RecentRequests[0].StartedAtMS != newer.StartedAtMS {
+		t.Fatalf("final order is not started_at descending: %+v", d.RecentRequests)
+	}
+}
+
+func TestRoutingSnapshotRecentRequestsCapsOverLimitInflight(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "router.db"))
+	const total, inflight = 60, 55
+	seedRecentRequests(t, s, total, inflight)
+	d, err := s.ReadRoutingSnapshot(context.Background(), fixtureCreatedAtMS+int64(total)+10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.RecentRequests) != maxSnapshotRequests {
+		t.Fatalf("requests = %d", len(d.RecentRequests))
+	}
+	want := make([]string, 0, maxSnapshotRequests)
+	for i := inflight; i > inflight-maxSnapshotRequests; i-- {
+		want = append(want, hotInput(i).RequestID)
+	}
+	if got := recentRequestIDs(d); !slices.Equal(got, want) {
+		t.Fatalf("over-cap inflight selection = %v, want %v", got, want)
+	}
+	for _, r := range d.RecentRequests {
+		if r.Status != "inflight" {
+			t.Fatalf("over-cap selection kept terminal row %+v", r)
+		}
+	}
+}
+
+func TestRoutingSnapshotRecentRequestsUsesIndexes(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "router.db"))
+	rows, err := s.db.Query("EXPLAIN QUERY PLAN "+recentRequestsSQL(), maxSnapshotRequests, maxSnapshotRequests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []string{"idx_request_records_finished_at", "idx_request_history_order"} {
+		if !strings.Contains(plan, index) {
+			t.Fatalf("plan does not use %s:\n%s", index, plan)
+		}
+	}
+	for _, line := range strings.Split(plan, "\n") {
+		if strings.Contains(line, "SCAN request_records") && !strings.Contains(line, "USING") {
+			t.Fatalf("plan full-scans request_records:\n%s", plan)
+		}
+	}
+	t.Log(plan)
 }

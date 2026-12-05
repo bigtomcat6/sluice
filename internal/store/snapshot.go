@@ -122,9 +122,7 @@ func (s *Store) readRoutingProjection(ctx context.Context, tx *sql.Tx, nowMS int
 		}
 		return a.EndpointID < b.EndpointID
 	})
-	rows, err = tx.QueryContext(ctx, `WITH bounded AS MATERIALIZED (
-		SELECT rowid FROM request_records ORDER BY started_at_ms DESC,request_id ASC LIMIT ?
-	) SELECT `+hotProjection("request_records")+` FROM bounded JOIN request_records ON request_records.rowid=bounded.rowid`, maxSnapshotRequests)
+	rows, err = tx.QueryContext(ctx, recentRequestsSQL(), maxSnapshotRequests, maxSnapshotRequests)
 	if err != nil {
 		return d, err
 	}
@@ -171,6 +169,26 @@ func routingAggregateError(err error) error {
 		return storeErr(CodeSnapshotOverflow, "token aggregate exceeds int64")
 	}
 	return err
+}
+
+// recentRequestsSQL selects the newest inflight requests first, up to the
+// projection cap, then fills the remaining slots with the newest terminal rows.
+// Inflight rows are found through finished_at_ms IS NULL and the rest keeps the
+// existing started_at_ms, request_id history order. Final ordering is applied
+// in Go; more than cap inflight rows therefore leave no terminal rows visible.
+func recentRequestsSQL() string {
+	return `WITH inflight AS MATERIALIZED (
+		SELECT rowid FROM request_records
+		WHERE finished_at_ms IS NULL AND status='inflight'
+		ORDER BY started_at_ms DESC,request_id ASC LIMIT ?
+	), recent AS MATERIALIZED (
+		SELECT rowid FROM request_records
+		WHERE NOT (finished_at_ms IS NULL AND status='inflight')
+		ORDER BY started_at_ms DESC,request_id ASC
+		LIMIT max(0,?-(SELECT COUNT(*) FROM inflight))
+	), bounded AS MATERIALIZED (
+		SELECT rowid FROM inflight UNION ALL SELECT rowid FROM recent
+	) SELECT ` + hotProjection("request_records") + ` FROM bounded JOIN request_records ON request_records.rowid=bounded.rowid`
 }
 
 // Snapshot read bounds (A17.3). The read transaction is capped at 1s even
