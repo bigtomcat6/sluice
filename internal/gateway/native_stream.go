@@ -53,6 +53,13 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	// original bytes with the next data frame. Hold the terminal and trailing
 	// non-data frames until the decoder confirms clean EOF.
 	var rawPending []byte
+	// A Responses reasoning item can receive its sealed content only in the
+	// terminal output snapshot. The shared decoder intentionally validates the
+	// final item against its deltas and does not emit a second opaque event; the
+	// relay recovers that terminal-only value here without changing the shared
+	// codec. Sealed values already emitted for the item are never repeated.
+	reasoningSeen := make(map[string]bool)
+	sealedSeen := make(map[string]bool)
 
 	process := func(frames []protocol.Frame, wire []byte) error {
 		for _, frame := range frames {
@@ -64,7 +71,23 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 					r.observeNativeUsage(frame.Native)
 				}
 			}
-			for _, event := range frame.Events {
+			events := frame.Events
+			if !rawResponses && frame.Terminal &&
+				r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses && r.carry == nil {
+				if extra := terminalSealedReasoning(frame.Native, reasoningSeen, sealedSeen); len(extra) > 0 {
+					events = insertTerminalEvents(events, extra)
+					for _, event := range extra {
+						sealedSeen[event.ID] = true
+					}
+				}
+			}
+			for _, event := range events {
+				if (event.Kind == protocol.EventThinking || event.Kind == protocol.EventOpaque) && event.ID != "" {
+					reasoningSeen[event.ID] = true
+				}
+				if event.Kind == protocol.EventOpaque && event.ID != "" {
+					sealedSeen[event.ID] = true
+				}
 				if (event.Kind == protocol.EventThinking || event.Kind == protocol.EventOpaque) && event.Text != "" {
 					reasoning = true
 					if r.carry != nil {

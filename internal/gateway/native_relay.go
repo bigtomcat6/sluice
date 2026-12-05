@@ -126,6 +126,69 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 	return r.complete()
 }
 
+// terminalSealedReasoning returns the sealed reasoning values that a terminal
+// Responses output snapshot carries for items the client already received but
+// whose output_item.done omitted encrypted_content. The decoder validates this
+// snapshot before the relay sees it, so the parse here is a bounded extraction,
+// not a second shape check. An item the encoder never saw is not synthesized:
+// adding it after later output would violate source order, and its summary was
+// already omitted by the existing terminal handling.
+func terminalSealedReasoning(raw json.RawMessage, reasoningSeen, sealedSeen map[string]bool) []protocol.Event {
+	if len(raw) == 0 || len(reasoningSeen) == 0 {
+		return nil
+	}
+	var event struct {
+		Response struct {
+			Output []struct {
+				Type             string `json:"type"`
+				ID               string `json:"id"`
+				EncryptedContent string `json:"encrypted_content"`
+			} `json:"output"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return nil
+	}
+	var out []protocol.Event
+	for index, item := range event.Response.Output {
+		if item.Type != "reasoning" || item.ID == "" || item.EncryptedContent == "" {
+			continue
+		}
+		if !reasoningSeen[item.ID] || sealedSeen[item.ID] {
+			continue
+		}
+		out = append(out, protocol.Event{
+			Kind:      protocol.EventOpaque,
+			Text:      item.EncryptedContent,
+			ID:        item.ID,
+			ItemIndex: index,
+			Origin:    protocol.OpenAIResponses,
+		})
+	}
+	return out
+}
+
+// insertTerminalEvents places recovered terminal metadata before the finish
+// event so retained reasoning summary text drains first and the encoder sees
+// the sealed value while it can still attach it to the right item.
+func insertTerminalEvents(events, extra []protocol.Event) []protocol.Event {
+	if len(extra) == 0 {
+		return events
+	}
+	at := len(events)
+	for i, event := range events {
+		if event.Kind == protocol.EventFinish {
+			at = i
+			break
+		}
+	}
+	out := make([]protocol.Event, 0, len(events)+len(extra))
+	out = append(out, events[:at]...)
+	out = append(out, extra...)
+	out = append(out, events[at:]...)
+	return out
+}
+
 // withoutResponsesDiagnostics keeps upstream transformation IDs and free text
 // private. The validated decoder already records the finite reasons separately.
 // Return nil when the validated envelope needs no rewrite.
