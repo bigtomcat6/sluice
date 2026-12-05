@@ -5,7 +5,7 @@
 //
 // Entries:
 //
-//	fast         internal Go tests plus the Bun (>= pkgbuild.MinimumBunVersion) pure TUI tests
+//	fast         internal Go tests (internal/app sharded) plus the Bun (>= pkgbuild.MinimumBunVersion) pure TUI tests
 //	integration  the unfiltered offline configured Core fault/security suite and compatibility corpus
 //	race         internal packages plus the integration concurrency/lifecycle allowlist under the
 //	             native race toolchain; --list-units/--unit expose the same coverage as
@@ -39,13 +39,18 @@ import (
 
 const liveGateEnv = "ROUTER_ALLOW_LIVE"
 
-// tests/integration has no t.Parallel (many tests use t.Setenv), so the
-// integration entry splits its top-level tests across this many concurrent
-// test processes instead. integrationShardsEnv overrides it; 1 runs the
-// package in one process exactly like plain `go test`.
+// tests/integration and internal/app have no t.Parallel (many tests use
+// t.Setenv), so their entries split top-level tests across this many concurrent
+// test processes instead. Each environment variable overrides its default; 1
+// runs the package in one process for local diagnosis.
 const (
 	defaultIntegrationShards = 3
 	integrationShardsEnv     = "ROUTER_INTEGRATION_SHARDS"
+	// internal/app runs concurrently with every other ./internal/... package.
+	// It owns the fast critical path, so it gets a separate override rather
+	// than changing the integration suite's shard count as a side effect.
+	defaultInternalAppShards = 3
+	internalAppShardsEnv     = "ROUTER_INTERNAL_APP_SHARDS"
 	// shardPortsEnv hands every shard process its own "lo-hi" loopback port
 	// window (tests/integration/loopback_ports_test.go reads it). The windows
 	// split [shardPortBase, shardPortBase+shardPortSpan), which sits below the
@@ -54,10 +59,19 @@ const (
 	shardPortsEnv = "ROUTER_TEST_SHARD_PORTS"
 	shardPortBase = 20000
 	shardPortSpan = 8000
-	// integrationShardTimeout bounds each shard's test process. The outer
-	// integration job keeps its 30-minute limit; 20m leaves room for a
+	// integrationShardTimeout bounds each integration shard's test process. The
+	// outer integration job keeps its 30-minute limit; 20m leaves room for a
 	// CPU-restricted host after the former 10m Go default expired mid-suite.
 	integrationShardTimeout = "20m"
+	// defaultGoTestTimeout is `go test`'s own default. A sharded internal/app
+	// step uses it (or the GOFLAGS -timeout it inherits) instead of the integration
+	// bound, so sharding does not silently relax or shorten the former whole-package
+	// timeout.
+	defaultGoTestTimeout = "10m"
+	// fastGoGroup marks consecutive fast steps that must run concurrently. The
+	// sharded internal/app process and the aggregate run of every other internal
+	// package overlap; the Bun step stays sequential after both succeed.
+	fastGoGroup = "fast-go-internal"
 )
 
 // bunTestTimeoutEnv is an opt-in per-test timeout for the Bun TUI step, in
@@ -192,6 +206,29 @@ type step struct {
 	// shards > 1 runs a `go test <one package> <flags>` step as that many
 	// concurrent test processes over disjoint sets of top-level tests.
 	shards int
+	// shardEnv is the environment variable that overrides shards. It is also
+	// named in the validation error so a bad value points at the right knob.
+	shardEnv string
+	// shardTimeout bounds each shard's test binary. Empty means keep go test's
+	// own default or the GOFLAGS -timeout the former package command used.
+	shardTimeout string
+	// shardPorts gives each shard its disjoint loopback window. Only packages
+	// whose tests read ROUTER_TEST_SHARD_PORTS opt in; unused environment in
+	// other packages is ambiguous and hides whether isolation is real.
+	shardPorts bool
+	// excludePackages removes module-relative packages from the package
+	// pattern before running. It keeps the printed and executed command on one
+	// explicit package list, so internal/app cannot also run in the aggregate.
+	excludePackages []string
+	// inheritGoFlags forwards GOFLAGS run-only flags (-shuffle, -failfast, -short,
+	// -fullpath, -parallel, -v) to the shard binary. Only fast's sharded
+	// internal/app step sets this; integration/race keep their original behavior
+	// (no GOFLAGS passthrough, explicit timeout and port windows).
+	inheritGoFlags bool
+	// group joins consecutive runnable steps that must run at the same time.
+	// Their output is buffered per step and printed with a heading afterwards;
+	// the entry still fails if either fails.
+	group string
 }
 
 func main() {
@@ -230,6 +267,7 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	steps = fastSteps(steps)
 
 	fmt.Printf("verify: entry=%s go=%s bun=%s\n", entry, runtime.Version(), bunBinary())
 
@@ -247,13 +285,32 @@ func main() {
 
 	ranAny := false
 	overall := 0
-	for _, s := range steps {
+	for i := 0; i < len(steps); {
+		s := steps[i]
 		if s.notRun != "" {
 			fmt.Printf("NOT_RUN %s: %s\n", s.name, s.notRun)
+			i++
 			continue
 		}
 		ranAny = true
-		if err := executeStep(s); err != nil {
+		if s.group == "" {
+			i++
+			if err := executeStep(s); err != nil {
+				overall = 1
+				break
+			}
+			continue
+		}
+		// Consecutive steps in the same group (the two fast Go steps) run
+		// concurrently. Stop selecting further steps only after the whole
+		// group reports, so one failure does not hide its sibling's result.
+		end := i + 1
+		for end < len(steps) && steps[end].group == s.group && steps[end].notRun == "" {
+			end++
+		}
+		err := executeConcurrentGroup(os.Stdout, steps[i:end])
+		i = end
+		if err != nil {
 			overall = 1
 			break
 		}
@@ -275,30 +332,90 @@ func main() {
 // executeStep runs one step and prints its command, result and duration. The
 // error is the command's own failure, not a formatting/setup error.
 func executeStep(s step) error {
-	if s.shards > 0 {
-		shards, err := shardCount(s.shards)
+	return executeStepTo(os.Stdout, os.Stderr, s)
+}
+
+// executeStepTo is executeStep with explicit output destinations. A concurrent
+// group passes one buffer for both, so its steps' output stays attributable;
+// a sequential step keeps stdout and stderr separate exactly as before.
+func executeStepTo(stdout, stderr io.Writer, s step) error {
+	if len(s.excludePackages) > 0 {
+		expanded, err := expandPackageExcludes(s)
 		if err != nil {
-			fmt.Printf("FAIL %s: %v\n", s.name, err)
+			fmt.Fprintf(stdout, "FAIL %s: %v\n", s.name, err)
+			return err
+		}
+		s = expanded
+	}
+	if s.shards > 0 {
+		shards, err := shardCountFor(s.shards, s.shardEnv)
+		if err != nil {
+			fmt.Fprintf(stdout, "FAIL %s: %v\n", s.name, err)
 			return err
 		}
 		if shards > 1 {
-			return executeSharded(s, shards)
+			return executeSharded(stdout, stderr, s, shards)
 		}
 	}
 	start := time.Now()
-	fmt.Printf("RUN %s\n  $ %s\n", s.name, strings.Join(s.args, " "))
+	fmt.Fprintf(stdout, "RUN %s\n  $ %s\n", s.name, strings.Join(s.args, " "))
 	cmd := exec.Command(s.args[0], s.args[1:]...)
 	cmd.Dir = s.dir
 	cmd.Env = append(os.Environ(), s.env...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	elapsed := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		fmt.Printf("FAIL %s (%s): %v\n", s.name, elapsed, err)
+		fmt.Fprintf(stdout, "FAIL %s (%s): %v\n", s.name, elapsed, err)
 		return err
 	}
-	fmt.Printf("PASS %s (%s)\n", s.name, elapsed)
+	fmt.Fprintf(stdout, "PASS %s (%s)\n", s.name, elapsed)
+	return nil
+}
+
+// stepNames joins the group's step names for the immediate group header line.
+func stepNames(steps []step) string {
+	names := make([]string, len(steps))
+	for i, s := range steps {
+		names[i] = s.name
+	}
+	return strings.Join(names, ", ")
+}
+
+// executeConcurrentGroup starts every step at the same time and buffers each
+// step's output, printing it in declaration order once all have finished. This
+// keeps output attributable without an interleaving writer and matches the
+// sharded path's per-shard buffering. It then reports a single aggregate wall
+// time covering every step in the group (the user's PR timing criterion for
+// go-internal) and returns the first failure in declaration order.
+func executeConcurrentGroup(w io.Writer, steps []step) error {
+	start := time.Now()
+	fmt.Fprintf(w, "RUN %s (concurrent: %s)\n", steps[0].group, stepNames(steps))
+	bufs := make([]bytes.Buffer, len(steps))
+	errs := make([]error, len(steps))
+	var wg sync.WaitGroup
+	for i := range steps {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = executeStepTo(&bufs[i], &bufs[i], steps[i])
+		}(i)
+	}
+	wg.Wait()
+	for i, s := range steps {
+		fmt.Fprintf(w, "--- %s output\n", s.name)
+		_, _ = w.Write(bufs[i].Bytes())
+		if errs[i] != nil {
+			fmt.Fprintf(w, "FAIL %s: %v\n", s.name, errs[i])
+		}
+	}
+	fmt.Fprintf(w, "--- %s wall time: %s\n", steps[0].group, time.Since(start).Round(time.Millisecond))
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -350,7 +467,10 @@ func usage() {
        go run ./scripts/verify race --unit <id>
 
 entries:
-  fast         go test ./internal/... + Bun pure API/state/key/render tests
+  fast         go test ./internal/... + Bun pure API/state/key/render tests;
+               internal/app runs as `+strconv.Itoa(defaultInternalAppShards)+` concurrent processes while every
+               other internal package runs concurrently in one (`+internalAppShardsEnv+`=1
+               restores the original single ./internal/... command for local diagnosis)
   integration  go test ./tests/integration (split across `+strconv.Itoa(defaultIntegrationShards)+` processes;
                `+integrationShardsEnv+`=1 runs it in one) + go test ./tests/compatibility
   race         go test -race ./internal/... plus the integration concurrency/
@@ -367,13 +487,57 @@ The live entry is never selected by CI or by any other entry.
 `)
 }
 
+// fastSteps replaces the two concurrent fast Go steps with the original single
+// `go test ./internal/... -count=1` command when ROUTER_INTERNAL_APP_SHARDS=1
+// (or GOFLAGS carries a flag whose output cannot be split across shards). That
+// fallback keeps -p=1 and an aggregate -coverprofile meaningful: one go test
+// driver, exactly as before sharding. The Bun step is untouched.
+func fastSteps(steps []step) []step {
+	if len(steps) == 0 || steps[0].name != "go-internal-app" {
+		return steps
+	}
+	n, err := shardCountFor(defaultInternalAppShards, internalAppShardsEnv)
+	if err != nil || (n != 1 && !goFlagsUnsupportedUnderShards()) {
+		// An invalid override stays for executeStepTo to report as the step's
+		// own FAIL, exactly like the integration shard knob.
+		return steps
+	}
+	rest := steps[1:]
+	if len(rest) > 0 && rest[0].name == "go-internal-other" {
+		rest = rest[1:]
+	}
+	single := step{name: "go-internal", required: true, args: []string{"go", "test", "./internal/...", "-count=1"}}
+	return append([]step{single}, rest...)
+}
+
 // stepsFor returns the ordered steps for one entry. The bool reports whether the
 // entry name is known at all (including live, even when its gate is closed).
 func stepsFor(entry string, allowLive bool) ([]step, bool) {
 	switch entry {
 	case "fast":
 		steps := []step{
-			{name: "go-internal", required: true, args: []string{"go", "test", "./internal/...", "-count=1"}},
+			// internal/app has no t.Parallel and waits on real clocks, so it
+			// occupies most of fast's critical path. Shard it like the
+			// integration suite while every other internal package runs in one
+			// aggregate process at the same time. The Bun step follows both.
+			{
+				name:     "go-internal-app",
+				required: true,
+				args:     []string{"go", "test", "./internal/app", "-count=1"},
+				shards:   defaultInternalAppShards,
+				shardEnv: internalAppShardsEnv,
+				// -shuffle=on etc. reach each app shard via GOFLAGS; output-writing
+				// flags fall back to the single-process command instead of racing.
+				inheritGoFlags: true,
+				group:          fastGoGroup,
+			},
+			{
+				name:            "go-internal-other",
+				required:        true,
+				args:            []string{"go", "test", "./internal/...", "-count=1"},
+				excludePackages: []string{"./internal/app"},
+				group:           fastGoGroup,
+			},
 		}
 		bun := bunBinary()
 		switch {
@@ -408,7 +572,15 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 		return steps, true
 	case "integration":
 		return []step{
-			{name: "go-integration", required: true, args: []string{"go", "test", "./tests/integration", "-count=1"}, shards: defaultIntegrationShards},
+			{
+				name:         "go-integration",
+				required:     true,
+				args:         []string{"go", "test", "./tests/integration", "-count=1"},
+				shards:       defaultIntegrationShards,
+				shardEnv:     integrationShardsEnv,
+				shardTimeout: integrationShardTimeout,
+				shardPorts:   true,
+			},
 			{name: "go-compatibility", required: true, args: []string{"go", "test", "./tests/compatibility", "-count=1"}},
 		}, true
 	case "race":
@@ -484,7 +656,7 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 // integration allowlist stays last, exactly matching the default race entry's
 // three phases.
 func raceUnits() ([]raceUnit, error) {
-	ids, err := listInternalRaceIDs()
+	ids, err := listInternalPackageIDs(raceInternalPattern)
 	if err != nil {
 		return nil, err
 	}
@@ -554,15 +726,16 @@ func raceIntegrationUnit() raceUnit {
 	}
 }
 
-// listInternalRaceIDs asks the go tool for the same package pattern the default
-// race entry tests, then converts module import paths to module-relative IDs.
-func listInternalRaceIDs() ([]string, error) {
-	out, err := exec.Command("go", "list", "-f", "{{.Module.Path}}\t{{.ImportPath}}", raceInternalPattern).Output()
+// listInternalPackageIDs asks the go tool for a package pattern, then converts
+// module import paths to module-relative IDs. The race inventory and fast's
+// exclusion of internal/app share it.
+func listInternalPackageIDs(pattern string) ([]string, error) {
+	out, err := exec.Command("go", "list", "-f", "{{.Module.Path}}\t{{.ImportPath}}", pattern).Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
-			return nil, fmt.Errorf("go list %s: %w: %s", raceInternalPattern, err, strings.TrimSpace(string(exitErr.Stderr)))
+			return nil, fmt.Errorf("go list %s: %w: %s", pattern, err, strings.TrimSpace(string(exitErr.Stderr)))
 		}
-		return nil, fmt.Errorf("go list %s: %w", raceInternalPattern, err)
+		return nil, fmt.Errorf("go list %s: %w", pattern, err)
 	}
 	return parseInternalRaceIDs(string(out))
 }
@@ -591,7 +764,7 @@ func parseInternalRaceIDs(out string) ([]string, error) {
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return nil, fmt.Errorf("go list %s returned no packages", raceInternalPattern)
+		return nil, fmt.Errorf("go list returned no packages")
 	}
 	return ids, nil
 }
@@ -798,17 +971,142 @@ func nativeTUIPackage() string {
 	return ""
 }
 
-// shardCount applies the integrationShardsEnv override to a step's default.
-func shardCount(def int) (int, error) {
-	raw := os.Getenv(integrationShardsEnv)
+// shardCountFor applies envName's override to a step's default shard count.
+func shardCountFor(def int, envName string) (int, error) {
+	raw := os.Getenv(envName)
 	if raw == "" {
 		return def, nil
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 || n > 16 {
-		return 0, fmt.Errorf("%s=%q: want an integer from 1 to 16", integrationShardsEnv, raw)
+		return 0, fmt.Errorf("%s=%q: want an integer from 1 to 16", envName, raw)
 	}
 	return n, nil
+}
+
+// shardTimeout returns the per-process bound for a sharded step. An explicit
+// step value wins (integration keeps its reviewed 20m). Otherwise the former
+// whole-package `go test` timeout is preserved: the last GOFLAGS -timeout when
+// set (go's flag parsing keeps the last occurrence), else Go's 10m default.
+// GOFLAGS entries are -flag=value by definition.
+func shardTimeout(s step) string {
+	if s.shardTimeout != "" {
+		return s.shardTimeout
+	}
+	timeout := defaultGoTestTimeout
+	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
+		if value, ok := strings.CutPrefix(flag, "-timeout="); ok && value != "" {
+			timeout = value
+		}
+	}
+	return timeout
+}
+
+// inheritedShardFlags forwards the run-only go test flags GOFLAGS used to apply
+// to the whole-package process of a step that opts in (inheritGoFlags). Shard
+// binaries are started directly, so only -timeout would otherwise survive.
+// -shuffle is the documented validation switch; the others keep the former
+// GOFLAGS behavior for diagnosis. Flags that write a fixed output path are not
+// forwarded: concurrent shard processes would race on the same file, so a
+// caller that sets one keeps the single-process command.
+func inheritedShardFlags() []string {
+	var flags []string
+	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
+		for _, name := range []string{"shuffle", "failfast", "short", "fullpath", "parallel", "v"} {
+			if flag == "-"+name || strings.HasPrefix(flag, "-"+name+"=") {
+				flags = append(flags, "-test."+strings.TrimPrefix(flag, "-"))
+			}
+		}
+	}
+	return flags
+}
+
+// goFlagsUnsupportedUnderShards reports whether GOFLAGS carries a flag that
+// changes which tests run, how many packages may run at once, or what output
+// path the shard writes. Such a run keeps the original single command instead of
+// sharding, because concurrent shard processes would break or race it.
+func goFlagsUnsupportedUnderShards() bool {
+	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
+		for _, name := range []string{
+			"coverprofile", "cpuprofile", "memprofile", "blockprofile",
+			"mutexprofile", "trace", "outputdir", "o", "json",
+			"bench", "benchtime", "fuzz", "fuzztime", "run", "skip", "list", "p",
+		} {
+			if flag == "-"+name || strings.HasPrefix(flag, "-"+name+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// shardableTestNames extracts the top-level names `-test.run` can select.
+// Benchmarks do not run without -bench and the final `ok <package>` status line
+// is not a test.
+func shardableTestNames(listing string) []string {
+	var names []string
+	for _, line := range strings.Split(listing, "\n") {
+		name := strings.TrimSpace(line)
+		if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// excludePackages removes module-relative package IDs from a package pattern's
+// listing. An exclusion must actually remove a listed package: a typo that
+// silently matches nothing would run the supposedly excluded package twice.
+func excludePackages(ids, exclude []string) ([]string, error) {
+	excluded := make(map[string]bool, len(exclude))
+	for _, id := range exclude {
+		excluded[strings.TrimPrefix(strings.TrimSpace(id), "./")] = true
+	}
+	kept := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !excluded[id] {
+			kept = append(kept, id)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("package exclusion left no packages")
+	}
+	matched := make(map[string]bool, len(exclude))
+	for _, id := range ids {
+		if excluded[id] {
+			matched[id] = true
+		}
+	}
+	for id := range excluded {
+		if !matched[id] {
+			return nil, fmt.Errorf("package exclusion %q matched no package", id)
+		}
+	}
+	return kept, nil
+}
+
+// expandPackageExcludes resolves a `go test ./internal/...` step to one explicit
+// package list without the excluded packages, then keeps every trailing flag.
+func expandPackageExcludes(s step) (step, error) {
+	if len(s.args) < 3 || s.args[0] != "go" || s.args[1] != "test" {
+		return step{}, fmt.Errorf("cannot exclude packages from non-go test args %v", s.args)
+	}
+	kept, err := listInternalPackageIDs(s.args[2])
+	if err != nil {
+		return step{}, err
+	}
+	kept, err = excludePackages(kept, s.excludePackages)
+	if err != nil {
+		return step{}, err
+	}
+	args := []string{s.args[0], s.args[1]}
+	for _, id := range kept {
+		args = append(args, "./"+id)
+	}
+	args = append(args, s.args[3:]...)
+	s.args = args
+	s.excludePackages = nil
+	return s, nil
 }
 
 // dealShards sorts names and deals them round-robin into at most n non-empty
@@ -834,16 +1132,38 @@ func shardPortWindow(i, n int) (lo, hi int) {
 	return lo, lo + width - 1
 }
 
+// shardRunPattern anchors -test.run to exactly one shard's top-level names, so
+// a shard can never run a test dealt to another shard or a prefix match.
+func shardRunPattern(group []string) string {
+	quoted := make([]string, len(group))
+	for k, name := range group {
+		quoted[k] = regexp.QuoteMeta(name)
+	}
+	return "^(" + strings.Join(quoted, "|") + ")$"
+}
+
+// shardArgs builds one shard binary's argv. Only a step that opts in forwards
+// GOFLAGS run-only flags; integration and any future sharded step keep their
+// previous argv bytes.
+func shardArgs(s step, group []string, timeout string, flags []string) []string {
+	args := append([]string{"-test.run", shardRunPattern(group), "-test.paniconexit0", "-test.timeout=" + timeout}, flags...)
+	if s.inheritGoFlags {
+		args = append(args, inheritedShardFlags()...)
+	}
+	return args
+}
+
 // executeSharded compiles the step's package once, lists its tests, fuzz seed
 // corpora and examples, deals them round-robin (sorted by name) into shards and
 // runs every shard as its own test process at the same time. Each process has
-// its own environment, so t.Setenv stays safe. Output is buffered per shard and
-// printed in shard order. Any shard failure, or a package that lists nothing,
-// fails the step.
-func executeSharded(s step, shards int) error {
+// its own environment, so t.Setenv stays safe. `go test -c` still runs the
+// whole-suite vet pass. Output is buffered per shard and printed in shard order.
+// Any shard failure, or a package that lists nothing, fails the step; the
+// failure names every failed shard and the tests that failed there.
+func executeSharded(stdout, stderr io.Writer, s step, shards int) error {
 	start := time.Now()
 	fail := func(err error) error {
-		fmt.Printf("FAIL %s (%s): %v\n", s.name, time.Since(start).Round(time.Millisecond), err)
+		fmt.Fprintf(stdout, "FAIL %s (%s): %v\n", s.name, time.Since(start).Round(time.Millisecond), err)
 		return err
 	}
 	if len(s.args) < 3 || s.args[0] != "go" || s.args[1] != "test" || strings.HasPrefix(s.args[2], "-") || strings.Contains(s.args[2], "...") {
@@ -857,7 +1177,7 @@ func executeSharded(s step, shards int) error {
 		}
 		flags = append(flags, "-test."+strings.TrimPrefix(flag, "-"))
 	}
-	fmt.Printf("RUN %s\n  $ %s (%d shards)\n", s.name, strings.Join(s.args, " "), shards)
+	fmt.Fprintf(stdout, "RUN %s\n  $ %s (%d shards)\n", s.name, strings.Join(s.args, " "), shards)
 
 	tmp, err := os.MkdirTemp("", "verify-shards-")
 	if err != nil {
@@ -868,8 +1188,8 @@ func executeSharded(s step, shards int) error {
 	build := exec.Command("go", "test", "-c", "-o", binary, pkg)
 	build.Dir = s.dir
 	build.Env = append(os.Environ(), s.env...)
-	build.Stdout = os.Stdout
-	build.Stderr = os.Stderr
+	build.Stdout = stdout
+	build.Stderr = stderr
 	if err := build.Run(); err != nil {
 		return fail(fmt.Errorf("compile %s: %w", pkg, err))
 	}
@@ -882,19 +1202,12 @@ func executeSharded(s step, shards int) error {
 	if err != nil {
 		return fail(fmt.Errorf("list %s: %w", pkg, err))
 	}
-	var names []string
-	for _, line := range strings.Split(string(listed), "\n") {
-		name := strings.TrimSpace(line)
-		// Benchmarks do not run without -bench; everything else -test.run
-		// selects (tests, fuzz seed corpora, examples) must be dealt out.
-		if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example") {
-			names = append(names, name)
-		}
-	}
+	names := shardableTestNames(string(listed))
 	if len(names) == 0 {
 		return fail(fmt.Errorf("%s lists no tests", pkg))
 	}
 	groups := dealShards(names, shards)
+	timeout := shardTimeout(s)
 
 	type result struct {
 		out     bytes.Buffer
@@ -905,15 +1218,14 @@ func executeSharded(s step, shards int) error {
 	results := make([]result, len(groups))
 	var wg sync.WaitGroup
 	for i, group := range groups {
-		quoted := make([]string, len(group))
-		for k, name := range group {
-			quoted[k] = regexp.QuoteMeta(name)
-		}
-		args := append([]string{"-test.run", "^(" + strings.Join(quoted, "|") + ")$", "-test.paniconexit0", "-test.timeout=" + integrationShardTimeout}, flags...)
-		cmd := exec.Command(binary, args...)
+		cmd := exec.Command(binary, shardArgs(s, group, timeout, flags)...)
 		cmd.Dir = pkgDir
-		lo, hi := shardPortWindow(i, len(groups))
-		cmd.Env = append(append(os.Environ(), s.env...), fmt.Sprintf("%s=%d-%d", shardPortsEnv, lo, hi))
+		env := append(os.Environ(), s.env...)
+		if s.shardPorts {
+			lo, hi := shardPortWindow(i, len(groups))
+			env = append(env, fmt.Sprintf("%s=%d-%d", shardPortsEnv, lo, hi))
+		}
+		cmd.Env = env
 		cmd.Stdout = &results[i].out
 		cmd.Stderr = &results[i].out
 		wg.Add(1)
@@ -933,17 +1245,44 @@ func executeSharded(s step, shards int) error {
 		status := "ok"
 		if r.err != nil {
 			status = "FAIL: " + r.err.Error()
-			failed = append(failed, strconv.Itoa(i+1))
+			names := failedTestNames(r.out.String())
+			if len(names) > 0 {
+				status += " [" + strings.Join(names, ", ") + "]"
+			}
+			failed = append(failed, fmt.Sprintf("%d (%s, failed tests: %s)", i+1, r.err, strings.Join(names, ", ")))
 		}
-		fmt.Printf("--- shard %d/%d: %d tests, %s, max RSS %s, %s\n", i+1, len(groups), len(groups[i]), r.elapsed, r.maxRSS, status)
-		os.Stdout.Write(r.out.Bytes())
+		fmt.Fprintf(stdout, "--- shard %d/%d: %d tests, %s, max RSS %s, %s\n", i+1, len(groups), len(groups[i]), r.elapsed, r.maxRSS, status)
+		_, _ = stdout.Write(r.out.Bytes())
 	}
 	elapsed := time.Since(start).Round(time.Millisecond)
 	if len(failed) > 0 {
 		err := fmt.Errorf("shard(s) %s failed", strings.Join(failed, ", "))
-		fmt.Printf("FAIL %s (%s): %v\n", s.name, elapsed, err)
+		fmt.Fprintf(stdout, "FAIL %s (%s): %v\n", s.name, elapsed, err)
 		return err
 	}
-	fmt.Printf("PASS %s (%s, %d tests in %d shards)\n", s.name, elapsed, len(names), len(groups))
+	fmt.Fprintf(stdout, "PASS %s (%s, %d tests in %d shards)\n", s.name, elapsed, len(names), len(groups))
 	return nil
+}
+
+// failedTestNames extracts top-level and subtest failure lines so a shard's
+// failure is attributable without reading the buffered output.
+func failedTestNames(out string) []string {
+	var names []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		name, ok := strings.CutPrefix(line, "--- FAIL: ")
+		if !ok {
+			continue
+		}
+		if index := strings.IndexByte(name, ' '); index >= 0 {
+			name = name[:index]
+		}
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names
 }
