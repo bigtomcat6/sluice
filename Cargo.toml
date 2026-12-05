@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/sluice-protocol"]
+members = [
+    "crates/sluice-conformance",
+    "crates/sluice-decision",
+    "crates/sluice-protocol",
+]
 # The Tauri application keeps its own locked dependency graph and target
 # directory. Exclude it explicitly so root cargo commands never build the GUI.
 exclude = ["apps/gui/src-tauri"]

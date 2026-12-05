@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "fixtures": {
+    "request-decision-gemini-decisions-to-openai-decisions-inline-png": {
+      "images": true
+    },
+    "request-decision-openai-decisions-to-gemini-decisions-inline-png": {
+      "images": true
+    },
+    "request-decision-openai-decisions-to-system-one-inline-png": {
+      "images": true
+    },
+    "request-decision-openrouter-decisions-to-system-one-binary-criteria": {
+      "structured": true
+    },
+    "request-decision-system-one-to-openrouter-decisions-binary-criteria": {
+      "structured": true
+    },
+    "response-decision-system-one-to-openrouter-decisions-box": {
+      "images": true,
+      "boxes": true
+    },
+    "response-decision-gemini-decisions-to-openrouter-decisions-noul": {
+      "gemini_serving_model": "gemini-decision-1"
+    },
+    "response-decision-gemini-decisions-to-system-one-noul": {
+      "gemini_serving_model": "gemini-decision-1"
+    }
+  }
+}
