@@ -453,6 +453,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	var last *store.AttemptOutcome
 	var lastResult gateway.RelayResult
 	var lastRealProvider, last503Hint string
+	// corroborations retains this request's candidate ordinary 400/404/5xx
+	// rejections with their dispatch ordinal and configuration generation. It is
+	// applied only if a later attempt succeeds on a different endpoint.
+	var corroborations []*health.Corroboration
 	// lastWasImage distinguishes the last real send's image refusal from an
 	// ordinary upstream failure. ordinaryResult keeps the most recent ordinary
 	// real rejection so a later image refusal cannot mask its 503/429.
@@ -2689,7 +2693,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					// An incomplete body is a neutral exit for health only.
 					healthResult.ErrorCode = gateway.CodeUpstreamReadFailed
 				}
-				d.finishHealth(ctx, ticket, healthResult, ra, sel.SessionHMAC, plain400)
+				if corroboration := d.finishHealth(ctx, ticket, healthResult, ra, sel.SessionHMAC, plain400); corroboration != nil {
+					corroborations = append(corroborations, corroboration)
+				}
 				ticket.Release()
 			}
 			// Only a complete, uncommitted non-2xx can be quota evidence. The
@@ -2946,6 +2952,18 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		// Every other terminal releases it without claiming recovery. The same
 		// success also ends this account's consecutive-failure chain.
 		success := result.TerminalState == gateway.TerminalCompleted && relayErr == nil && result.BusinessSuccess
+		if success && ticket != nil {
+			// A real success on a different endpoint proves an earlier ordinary
+			// 400/404/5xx belonged to that rejected endpoint, not the request.
+			// Each retained rejection is applied once, at its own dispatch
+			// ordinal and configuration generation.
+			successEndpoint := ticket.Endpoint()
+			for _, corroboration := range corroborations {
+				if corroboration.Endpoint() != successEndpoint {
+					corroboration.Apply()
+				}
+			}
+		}
 		d.quotaFreezeSettled(quotaProbe, success)
 		if success {
 			d.quotaFreezeSucceeded(lease.Route, key)

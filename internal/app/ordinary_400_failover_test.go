@@ -53,8 +53,13 @@ func TestOrdinary400SwitchesToNextCandidate(t *testing.T) {
 	if row.Attempts[0].Provider != "fake" || row.Attempts[1].Provider != "b" {
 		t.Fatalf("ordinary 400 attempts = %+v", row.Attempts)
 	}
-	if state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET"); state == "cooling" {
-		t.Fatalf("one ordinary 400 cooled the candidate: %s", state)
+	// The successful alternate proves the rejection was endpoint-specific, so
+	// the rejected endpoint starts its T30 base tier immediately.
+	if state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET"); state != "cooling" {
+		t.Fatalf("success alternate did not corroborate the ordinary 400: %s", state)
+	}
+	if state, _ := finalHealthState(t, d, "b", "large", "KEY_b"); state == "cooling" {
+		t.Fatalf("successful alternate was cooled: %s", state)
 	}
 }
 
@@ -304,57 +309,39 @@ func TestOrdinary400PreferenceKeepsUntouchedOrderAfterPromotedFailure(t *testing
 	}
 }
 
-func TestOrdinary400BatchCoolsAfterThreeSessions(t *testing.T) {
+// A request that ultimately fails never corroborates its own ordinary 400, so
+// the original three-distinct-session gate still decides when that candidate
+// cools.
+func TestOrdinary400FinalFailureStillRequiresThreeSessions(t *testing.T) {
 	clock := &policyClock{at: time.Unix(300000, 0)}
 	var mu sync.Mutex
-	fakeCalls, fallbackCalls := 0, 0
-	d, st := attemptDispatcher(t, 2, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	fakeCalls := 0
+	d, _ := attemptDispatcherWithProviders(t, 1, nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if r.URL.Host == "127.0.0.1:12345" {
-			fakeCalls++
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		}
-		fallbackCalls++
-		return hotResponse(http.StatusOK, hotOK), nil
+		fakeCalls++
+		return hotResponse(http.StatusBadRequest, ordinary400Body), nil
 	}), func(s *seams) { s.now = clock.now })
 
 	for i := 1; i <= 3; i++ {
-		w, err := failoverDispatchSession(d, context.Background(), false, fmt.Sprintf("ordinary-400-session-%d", i))
-		if err != nil || w.Code != http.StatusOK || fallbackCalls != i {
-			t.Fatalf("session %d: status=%d err=%v fallback=%d body=%s", i, w.Code, err, fallbackCalls, w.Body.String())
+		w, err := failoverDispatchSession(d, context.Background(), false, fmt.Sprintf("ordinary-400-final-%d", i))
+		if err == nil || w.Code != http.StatusBadRequest {
+			t.Fatalf("session %d: status=%d err=%v body=%s", i, w.Code, err, w.Body.String())
 		}
 		waitCompletionIdle(t, d.queue)
 		state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET")
 		if i < 3 && state == "cooling" {
-			t.Fatalf("ordinary 400 cooled after %d session(s): %s", i, state)
+			t.Fatalf("a failed ordinary 400 cooled after %d session(s): %s", i, state)
+		}
+		if i == 3 && state != "cooling" {
+			t.Fatalf("three failed ordinary 400 sessions did not cool: %s", state)
 		}
 	}
-	if state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET"); state != "cooling" {
-		t.Fatalf("three ordinary 400 sessions did not cool: %s", state)
-	}
-
 	mu.Lock()
-	beforeFake, beforeFallback := fakeCalls, fallbackCalls
+	got := fakeCalls
 	mu.Unlock()
-	w, err := failoverDispatchSession(d, context.Background(), false, "ordinary-400-session-4")
-	if err != nil || w.Code != http.StatusOK {
-		t.Fatalf("fourth session: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	waitCompletionIdle(t, d.queue)
-	mu.Lock()
-	afterFake, afterFallback := fakeCalls, fallbackCalls
-	mu.Unlock()
-	if afterFake != beforeFake || afterFallback != beforeFallback+1 {
-		t.Fatalf("cooling candidate was probed: fake=%d/%d fallback=%d/%d", beforeFake, afterFake, beforeFallback, afterFallback)
-	}
-	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 4))
-	if readErr != nil || row.Request.AttemptCount != 1 {
-		t.Fatalf("fourth metadata: %+v err=%v", row.Request, readErr)
-	}
-	skips := parseSkips(t, row.Request.FailoverSkips)
-	if len(skips) != 1 || skips[0].Provider != "fake" || skips[0].Reason != "cooling_skip" {
-		t.Fatalf("fourth skips = %+v", skips)
+	if got != 3 {
+		t.Fatalf("fake sends = %d, want 3", got)
 	}
 }
 

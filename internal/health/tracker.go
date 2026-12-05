@@ -82,15 +82,29 @@ type GateResult struct {
 
 type bucket struct{ minute, requests, errors, ttft, count int64 }
 
+type terminalEvidence struct {
+	at       time.Time
+	sequence uint64
+}
+
 type classState struct {
-	terminals        []time.Time // At most the two most recent accepted instants.
+	terminals        []terminalEvidence // At most the two most recent accepted terminals.
 	until            time.Time
 	recovery         bool
 	fence            uint64
 	recoveredThrough uint64
-	// Batched ordinary 400s share the temporary class, but not its failure fence.
+	// tier is the last applied dispatch-ordered rung, independent of the batch.
+	tier int
+	// lastPenaltySeq is the highest dispatch ordinal that applied the standard
+	// cooldown, either immediately or by corroboration.
+	lastPenaltySeq uint64
+	// recoveryFence rules out older corroboration without replacing a newer
+	// terminal observation (fence).
+	recoveryFence uint64
+	// Batched ordinary 400s share the Temporary ladder, but are cleared separately.
 	ordinary400Until         time.Time
-	ordinary400RecoveryFloor uint64
+	ordinary400RecoveryFloor uint64 // Highest contributing dispatch ordinal.
+	ordinary400Tier          int
 }
 
 // clientEvidence keeps the newest verified business success and the newest
@@ -191,6 +205,88 @@ type Ticket struct {
 	dispatched,
 	done,
 	released bool
+}
+
+// Corroboration is one candidate rejection retained at its own dispatch
+// ordinal and configuration generation. Dispatch applies it only after a later
+// success on a different endpoint proves the rejection was endpoint-specific.
+// It is private, memory-only evidence; it never carries a raw credential.
+type Corroboration struct {
+	tracker       *Tracker
+	id            Identity
+	entry         *entry
+	fence         *providerFence
+	invalidBefore uint64
+	sequence      uint64
+	failure       upstream.Failure
+	applied       bool
+}
+
+func (*Corroboration) String() string     { return "health.Corroboration{private}" }
+func (c *Corroboration) GoString() string { return c.String() }
+
+// Endpoint returns the opaque tracker-local identity digest of the rejected
+// endpoint so callers can prove a later success belongs to a different one.
+func (c *Corroboration) Endpoint() string {
+	if c == nil {
+		return ""
+	}
+	return c.id.digest
+}
+
+// Apply settles one retained candidate rejection once. It is a no-op when the
+// immediate dispatch settlement already penalized this exact failure, a newer
+// applied penalty or covering success superseded it, or the endpoint's
+// configuration, credential generation or original entry lifetime changed. It
+// never advances or extends a cooldown that the immediate logic already
+// started.
+func (c *Corroboration) Apply() bool {
+	if c == nil || c.tracker == nil || c.sequence == 0 {
+		return false
+	}
+	t := c.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.applied {
+		return false
+	}
+	c.applied = true
+	pf := t.providers[c.id.provider]
+	if pf == nil || pf != c.fence || pf.invalidBefore != c.invalidBefore ||
+		pf.config != c.id.config || t.active[c.id.provider] != c.id.config {
+		return false
+	}
+	// Bind to the exact entry lifetime: an evicted and recreated identity with
+	// the same digest must not inherit this evidence.
+	e := c.entry
+	if e == nil || e.retired || t.entries[c.id.digest] != e || e.id.credential != c.id.credential {
+		return false
+	}
+	class := e.classes[c.failure.Class]
+	if class == nil {
+		class = &classState{}
+		e.classes[c.failure.Class] = class
+	}
+	// Order only against relevant applied penalties and covering recoveries.
+	// A newer terminal observation that never penalized anything (for example a
+	// out-of-window 404) does not disprove this older evidence.
+	if c.sequence <= max(class.lastPenaltySeq, class.ordinary400RecoveryFloor) || c.sequence < class.recoveryFence {
+		return false
+	}
+	steps := ladderSteps(c.failure.Class, c.failure.Penalty)
+	if steps == nil {
+		return false
+	}
+	now := t.clockLocked()
+	class.tier = class.nextLadderTier(len(steps))
+	class.recovery = true
+	class.lastPenaltySeq = c.sequence
+	// Keep the dispatch-ordered failure fence without replacing newer observations.
+	class.fence = max(class.fence, c.sequence)
+	if until := now.Add(steps[class.tier]); until.After(class.until) {
+		class.until = until
+	}
+	return true
 }
 
 func NewTracker(o Options) *Tracker {
@@ -762,21 +858,33 @@ func (ticket *Ticket) releaseOwnersLocked() {
 	}
 }
 
-func (ticket *Ticket) Finish(r Result) {
+// Endpoint returns the opaque tracker-local identity digest this dispatch
+// targeted, for comparing a later success against retained evidence.
+func (ticket *Ticket) Endpoint() string {
+	if ticket == nil {
+		return ""
+	}
+	return ticket.id.digest
+}
+
+// Finish applies this dispatch's terminal once. It returns retained candidate
+// rejection evidence only for a real ordinary 400/404/5xx that a later success
+// on a different endpoint could corroborate.
+func (ticket *Ticket) Finish(r Result) *Corroboration {
 	if ticket == nil || ticket.tracker == nil {
-		return
+		return nil
 	}
 	t := ticket.tracker
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if ticket.done {
-		return
+		return nil
 	}
 	ticket.done = true
 	ticket.releaseOwnersLocked()
 	claim := &IdentityClaim{id: ticket.id, entry: ticket.entry, credential: ticket.credential, order: ticket.claimOrder}
 	if !t.claimValidLocked(claim) {
-		return
+		return nil
 	}
 	now := t.clockLocked()
 	if ticket.dispatched {
@@ -793,7 +901,7 @@ func (ticket *Ticket) Finish(r Result) {
 		}
 	}
 	if r.Cancelled || r.Local {
-		return
+		return nil
 	}
 	if r.BusinessSuccess {
 		// Success evidence belongs to the exact service and credential, so a
@@ -808,13 +916,14 @@ func (ticket *Ticket) Finish(r Result) {
 		applyRecovery(ticket.entry, r.Recovery.Candidate, ticket.sequence)
 		applyRecovery(ticket.credential, r.Recovery.Credential, ticket.sequence)
 		t.updateFactsLocked(ticket.entry, ticket.sequence, now, r, "healthy")
-		return
+		return nil
 	}
+	penalized := false
 	if r.Ordinary400 && r.Failure.Class != upstream.FailureNone && r.Failure.Penalty != upstream.PenaltyNone && r.Failure.Scope != upstream.ScopeNone {
 		// A plain 400 is candidate-scoped batch evidence, never a per-client
 		// suppression: only three distinct sessions inside the window cool it.
 		if noteOrdinary400(ticket.entry, now, r.SessionDigest, ticket.sequence) {
-			applyOrdinary400Penalty(ticket.entry, now)
+			penalized = applyOrdinary400Penalty(ticket.entry, now)
 		}
 	} else if r.Failure.Class != upstream.FailureNone && r.Failure.Penalty != upstream.PenaltyNone && r.Failure.Scope != upstream.ScopeNone {
 		var target *entry
@@ -845,10 +954,10 @@ func (ticket *Ticket) Finish(r Result) {
 			// tracks client order but never needs to retain pending penalties.
 			noteClientRejection(ticket.credential, now, ticket.sequence, r.ClientDigest, false)
 			if recorded && !scoped {
-				applyFailure(target, ticket.sequence, now, r, true)
+				penalized = applyFailure(target, ticket.sequence, now, r, true)
 			}
 		} else {
-			applyFailure(target, ticket.sequence, now, r, false)
+			penalized = applyFailure(target, ticket.sequence, now, r, false)
 		}
 	}
 	state := "unknown"
@@ -856,6 +965,42 @@ func (ticket *Ticket) Finish(r Result) {
 		state = "auth_error"
 	}
 	t.updateFactsLocked(ticket.entry, ticket.sequence, now, r, state)
+	if penalized || !ticket.dispatched || !corroboratable(r) {
+		return nil
+	}
+	pf := t.providers[ticket.id.provider]
+	invalidBefore := uint64(0)
+	if pf != nil {
+		invalidBefore = pf.invalidBefore
+	}
+	return &Corroboration{
+		tracker:       t,
+		id:            ticket.id,
+		entry:         ticket.entry,
+		fence:         pf,
+		invalidBefore: invalidBefore,
+		sequence:      ticket.sequence,
+		failure:       r.Failure,
+	}
+}
+
+// corroboratable reports the candidate rejection statuses that a later success
+// on a different endpoint may corroborate. Only a real ordinary 400, 404 or 5xx
+// qualifies; provisional stream faults, HTTP 200 envelopes and local exits do
+// not. A 404 keeps its finite classified class (for example a model-not-found
+// model failure) instead of being reclassified as an unknown 404.
+func corroboratable(r Result) bool {
+	if r.Cancelled || r.Local || r.BusinessSuccess || r.Failure.Scope != upstream.ScopeCandidate {
+		return false
+	}
+	switch r.Failure.Class {
+	case upstream.FailureTemporary:
+		return r.Status == http.StatusBadRequest || r.Status == http.StatusRequestTimeout ||
+			r.Status >= 500 && r.Status <= 599
+	case upstream.FailureUnknown404, upstream.FailureModel, upstream.FailureCapability:
+		return r.Status == http.StatusNotFound
+	}
+	return false
 }
 
 func (t *Tracker) updateFactsLocked(e *entry, sequence uint64, now time.Time, r Result, state string) {
