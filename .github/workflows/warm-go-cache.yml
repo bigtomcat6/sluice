@@ -1,0 +1,132 @@
+name: warm-go-cache
+
+# The only writer of the Go build caches that verify.yml restores. It runs
+# exactly on pushes to main, so pull requests and MergeSpan candidates never
+# write a shared cache and fork code cannot enter one. Pull-request runs read
+# the newest main entry through restore-keys and cold-build on a miss.
+#
+# The entries are purpose-scoped so each job restores only what it can use:
+#   go-mod-<sum>-<sha>          locked module downloads, shared by every Go job
+#   go-linux-test-<sum>-<sha>   Linux GOCACHE after building every package and
+#                               test binary that fast and integration compile
+#   go-darwin-build-<sum>-<sha> darwin/amd64 GOCACHE from the same cross-build
+#                               that verify.yml's cross-darwin job runs
+#
+# Every key carries hashFiles('go.sum') before github.sha. The SHA suffix makes
+# the first lookup miss by design; restore-keys then select the newest main
+# entry for that exact dependency hash, and the save adds this commit's entry.
+# A go.sum change never falls back across dependency hashes, so readers get a
+# cold cache and rebuild normally. The Linux and darwin snapshots are separated
+# by clearing GOCACHE after the darwin save, so the Linux entry does not unpack
+# darwin objects and vice versa.
+#
+# Go and Bun are not installed here beyond the pinned Go toolchain. The package
+# set is the main module's `./...`, which covers the default build tags and
+# packages used by fast/integration (internal, tests, apps, scripts and api);
+# the nested tools/hard-audit-v3-go module is not built by those entries.
+# Keep the toolchain pins and the cross-build command in sync with verify.yml:
+# a version or flag mismatch changes Go's build-cache keys and defeats the
+# reuse. The repository allowlist must admit actions/cache/restore and
+# actions/cache/save at the pinned commit below.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+# MergeSpan merges candidates one at a time, so a newer main push supersedes an
+# older warm run; only the newest completed snapshot is useful to restore.
+concurrency:
+  group: warm-go-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-go:
+    name: warm Go caches for main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Restore the Go module cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-mod-${{ hashFiles('go.sum') }}-
+      - name: Restore the darwin/amd64 Go build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-darwin-build-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-darwin-build-${{ hashFiles('go.sum') }}-
+      - name: Install pinned Go toolchain
+        shell: bash
+        env:
+          GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
+          GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
+          GO_VERSION: go1.25.14
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/$GO_ARCHIVE"
+          curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f -- "$archive"
+          go_bin="$RUNNER_TEMP/go/bin/go"
+          [ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \
+            || { printf '::error::unpacked Go is not %s\n' "$GO_VERSION"; exit 1; }
+          [ "$("$go_bin" env GOTOOLCHAIN)" = local ] \
+            || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          "$go_bin" version
+      - name: Download the locked Go modules
+        run: go mod download
+      # The writer is also the first consumer of a previous snapshot. Cache
+      # hits keep this step fast; a miss is a normal cold build.
+      - name: Warm the darwin/amd64 build cache
+        run: CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./...
+      - name: Save the darwin/amd64 build cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-darwin-build-${{ hashFiles('go.sum') }}-${{ github.sha }}
+      # Save first, then reset: this keeps the Linux snapshot free of darwin
+      # objects, so the Linux jobs do not unpack a cache they cannot use.
+      - name: Reset the Go build cache
+        run: go clean -cache
+      - name: Restore the Linux Go build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-test-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-linux-test-${{ hashFiles('go.sum') }}-
+      - name: Warm the Linux package build cache
+        run: go build ./...
+      - name: Warm the Linux test build cache
+        # Compile every test binary without running a test process: -exec
+        # replaces the test binary with /bin/true, and -count=1 bypasses Go's
+        # test-result cache. This covers fast's ./internal/... and integration's
+        # ./tests/integration and ./tests/compatibility with default tags.
+        run: go test -count=1 -exec /bin/true ./...
+      - name: Save the Linux Go build cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-test-${{ hashFiles('go.sum') }}-${{ github.sha }}
+      - name: Save the Go module cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
