@@ -28,20 +28,32 @@ import (
 // capacityClock drives both the dispatcher's now seam and the capacity engine
 // timers. advance releases due callbacks; no test sleeps on wall time.
 type capacityClock struct {
-	mu     sync.Mutex
-	at     time.Time
-	timers []*capacityTimer
-	armed  chan struct{}
+	mu      sync.Mutex
+	at      time.Time
+	timers  []*capacityTimer
+	armed   chan struct{}
+	changed chan struct{}
+	seq     uint64
+	seen    uint64
 }
 
 type capacityTimer struct {
 	at      time.Time
 	fn      func()
+	seq     uint64
 	stopped bool
 }
 
 func newCapacityClock(at time.Time) *capacityClock {
-	return &capacityClock{at: at, armed: make(chan struct{}, 64)}
+	return &capacityClock{at: at, armed: make(chan struct{}, 64), changed: make(chan struct{})}
+}
+
+// notifyLocked wakes every observer that is waiting on a timer-state change.
+// The channel is closed and replaced under the clock mutex, so a registration
+// cannot be lost between a waiter's state check and its block.
+func (c *capacityClock) notifyLocked() {
+	close(c.changed)
+	c.changed = make(chan struct{})
 }
 
 func (c *capacityClock) now() time.Time {
@@ -52,16 +64,21 @@ func (c *capacityClock) now() time.Time {
 
 func (c *capacityClock) after(d time.Duration, fn func()) func() {
 	c.mu.Lock()
-	timer := &capacityTimer{at: c.at.Add(d), fn: fn}
+	c.seq++
+	timer := &capacityTimer{at: c.at.Add(d), fn: fn, seq: c.seq}
 	c.timers = append(c.timers, timer)
-	c.mu.Unlock()
+	// Publish the edge before the state observer can see the timer, so
+	// waitArmed's latch cannot miss a registration that has already happened.
 	select {
 	case c.armed <- struct{}{}:
 	default:
 	}
+	c.notifyLocked()
+	c.mu.Unlock()
 	return func() {
 		c.mu.Lock()
 		timer.stopped = true
+		c.notifyLocked()
 		c.mu.Unlock()
 	}
 }
@@ -75,6 +92,9 @@ func (c *capacityClock) advance(d time.Duration) {
 			timer.stopped = true
 			due = append(due, timer.fn)
 		}
+	}
+	if len(due) > 0 {
+		c.notifyLocked()
 	}
 	c.mu.Unlock()
 	for _, fn := range due {
@@ -92,12 +112,46 @@ func (c *capacityClock) drainArmed() {
 	}
 }
 
+// waitArmed waits until a live timer was registered after the previous
+// observation. It reads the registration itself rather than only the edge
+// notification, so a caller that drains after the dispatch goroutine already
+// armed the clock cannot consume the only proof that the wait exists.
 func (c *capacityClock) waitArmed(t *testing.T) {
 	t.Helper()
-	select {
-	case <-c.armed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("capacity wait was not registered")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.mu.Lock()
+		var live uint64
+		for _, timer := range c.timers {
+			if !timer.stopped && timer.seq > c.seen && timer.seq > live {
+				live = timer.seq
+			}
+		}
+		if live > 0 {
+			c.seen = live
+			c.mu.Unlock()
+			// Keep the edge channel's old one-signal-per-wait contract for the
+			// tests that select on it directly. The drain may already have
+			// consumed this edge; the state check above is the authority.
+			select {
+			case <-c.armed:
+			default:
+			}
+			return
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatal("capacity wait was not registered")
+			return
+		}
+		select {
+		case <-changed:
+		case <-time.After(remaining):
+			t.Fatal("capacity wait was not registered")
+			return
+		}
 	}
 }
 
@@ -106,8 +160,8 @@ func (c *capacityClock) waitArmed(t *testing.T) {
 // its extended deadline; only the dispatcher's own next wait creates it.
 func (c *capacityClock) waitForTimerAfter(t *testing.T, at time.Time) {
 	t.Helper()
-	limit := time.Now().Add(5 * time.Second)
-	for time.Now().Before(limit) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
 		c.mu.Lock()
 		found := false
 		for _, timer := range c.timers {
@@ -116,13 +170,23 @@ func (c *capacityClock) waitForTimerAfter(t *testing.T, at time.Time) {
 				break
 			}
 		}
+		changed := c.changed
 		c.mu.Unlock()
 		if found {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("no live timer at or after %v", at)
+			return
+		}
+		select {
+		case <-changed:
+		case <-time.After(remaining):
+			t.Fatalf("no live timer at or after %v", at)
+			return
+		}
 	}
-	t.Fatalf("no live timer at or after %v", at)
 }
 
 func (c *capacityClock) timerCount() int {
@@ -1569,6 +1633,10 @@ func TestCapacityWaitConfigChange(t *testing.T) {
 	f.limitConcurrency("fake", 1)
 	occupant := f.occupy("o1", "fake", 1)
 	done := f.dispatchAsync(context.Background(), "s1")
+	// Force the CI interleaving: the dispatch registers its wait and arms the
+	// clock before the stale-notification drain. waitArmed must observe the
+	// live registration itself, not only the drained edge signal.
+	f.clock.waitForTimerAfter(t, f.clock.now())
 	f.clock.drainArmed()
 	f.clock.waitArmed(t)
 	f.publish(func(doc *credentials.RouterDocument) { doc.Links = nil })
