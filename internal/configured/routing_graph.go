@@ -678,7 +678,9 @@ func (g *Graph) HasWireModel(provider, wire string) bool {
 }
 
 // VisitWireRouteTargets visits every link and alias that accepts one of the
-// supplied provider/wire pairs, regardless of the currently scheduled plan.
+// supplied provider/wire pairs, regardless of the currently scheduled plan. A
+// provider that declares additional protocols visits each declared wire: the
+// per-wire evidence must see exactly the spellings a request can freeze.
 func (g *Graph) VisitWireRouteTargets(targets map[Upstream]struct{}, visit func(Route)) {
 	providersByModel := make(map[string][]string)
 	tracked := make(map[Upstream]struct{})
@@ -697,9 +699,18 @@ func (g *Graph) VisitWireRouteTargets(targets map[Upstream]struct{}, visit func(
 			}
 		}
 	}
+	visitDeclared := func(route Route) {
+		visit(route)
+		provider := g.providers[route.ProviderID]
+		for _, id := range provider.AdditionalProtocols {
+			if wired, ok := route.WithWireProtocol(id); ok {
+				visit(wired)
+			}
+		}
+	}
 	resolve := func(endpoint, provider, model string) {
 		if route, err := g.RouteTarget(endpoint, provider, model); err == nil {
-			visit(route)
+			visitDeclared(route)
 		}
 	}
 	for id, ep := range g.endpoints {

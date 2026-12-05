@@ -56,17 +56,7 @@ func selectRouteWire(wires map[configured.Upstream]protocol.ID, request gateway.
 	if request.Protocol == protocol.SystemOne {
 		return route, nil
 	}
-	// The only selection rule that consults tools is the official Chat
-	// table's ChatTools switch. Read source tool presence without media
-	// auditing; the candidate's normal validation still owns every media and
-	// structure refusal, with its established error code.
-	needsTools := false
-	if request.Protocol == "" || request.Protocol == protocol.OpenAIChat {
-		if needs, err := protocol.ChatBodyNeedsTools(request.Body); err == nil {
-			needsTools = needs
-		}
-	}
-	return selectWireInto(wires, request, route, needsTools)
+	return selectWireInto(wires, request, route)
 }
 
 // freezeCandidateWires selects and records the effective wire of every frozen
@@ -93,15 +83,35 @@ func freezeCandidateWires(request gateway.ValidatedRequest, graph *configured.Gr
 	return start, nil
 }
 
+// candidateNeedsTools reports the tool requirement of the candidate request
+// after its configured overlays. A client body can be tool-free while the
+// provider or model body adds tools, which is the request the send actually
+// carries. The structural client read stays first so the common no-tools case
+// never assembles a candidate; only a Chat source that could choose either
+// declared wire needs the overlaid answer.
+func candidateNeedsTools(request gateway.ValidatedRequest, route configured.Route) bool {
+	if request.Protocol != "" && request.Protocol != protocol.OpenAIChat {
+		return false
+	}
+	if needs, err := protocol.ChatBodyNeedsTools(request.Body); err == nil && needs {
+		return true
+	}
+	if !route.DeclaresProtocol(protocol.OpenAIChat) || !route.DeclaresProtocol(protocol.OpenAIResponses) {
+		return false
+	}
+	needs, err := gateway.CandidateSourceNeedsTools(request, route)
+	return err == nil && needs
+}
+
 // selectWireInto chooses and records one candidate's effective protocol. The
-// source request and its tool requirement are already frozen; the answer is
-// never recomputed from a later live preference.
-func selectWireInto(wires map[configured.Upstream]protocol.ID, request gateway.ValidatedRequest, route configured.Route, needsTools bool) (configured.Route, error) {
+// source request is already frozen; the overlaid tool requirement and the
+// answer are never recomputed from a later live preference.
+func selectWireInto(wires map[configured.Upstream]protocol.ID, request gateway.ValidatedRequest, route configured.Route) (configured.Route, error) {
 	source := request.Protocol
 	if source == "" {
 		source = protocol.OpenAIChat
 	}
-	id := route.EffectiveProtocol(source, needsTools)
+	id := route.EffectiveProtocol(source, candidateNeedsTools(request, route))
 	if wires != nil {
 		wires[wireKey(route.ProviderID, route.ModelID)] = id
 	}

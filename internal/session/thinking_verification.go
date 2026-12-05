@@ -9,13 +9,44 @@ import (
 
 	"sluice/internal/configured"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
 
-type thinkingIdentity struct{ provider, wire string }
+// thinkingIdentity is one provider, upstream wire model and the declared
+// protocol wire that actually observed the evidence. The same model on a
+// different protocol is a different target for thinking verification.
+type thinkingIdentity struct {
+	provider, wire string
+	protocol       protocol.ID
+}
+
 type thinkingPolicy struct {
 	target configured.Upstream
 	digest [32]byte
+}
+
+func thinkingIdentityFor(route configured.Route) thinkingIdentity {
+	id, _ := route.WireProtocol()
+	return thinkingIdentity{provider: route.ProviderID, wire: route.UpstreamModel, protocol: id}
+}
+
+// routeUsesPreferredWire reports whether the selected wire is the provider's
+// preferred spelling. Only that wire can be confirmed by protocol-less history
+// written before multi-protocol providers existed.
+func routeUsesPreferredWire(route configured.Route) bool {
+	wire, ok := route.WireProtocol()
+	if !ok {
+		return false
+	}
+	if route.API == "" {
+		return true
+	}
+	if route.PreferredProtocol != "" {
+		return wire == route.PreferredProtocol
+	}
+	primary, ok := configured.ProtocolForAPI(route.API)
+	return ok && wire == primary
 }
 
 type thinkingEvidence struct {
@@ -67,12 +98,22 @@ func thinkingConfiguration(route configured.Route) thinkingPolicy {
 	return thinkingPolicy{target, sha256.Sum256(raw)}
 }
 
-func (p thinkingPolicy) matches(view *configured.View, endpoint, model string) bool {
+func (p thinkingPolicy) matches(view *configured.View, endpoint string, route configured.Route) bool {
 	if view == nil {
 		return false
 	}
-	route, err := view.Graph().RouteTarget(endpoint, p.target.Provider, model)
-	return err == nil && thinkingConfiguration(route) == p
+	live, err := view.Graph().RouteTarget(endpoint, p.target.Provider, route.ModelID)
+	if err != nil {
+		return false
+	}
+	// The policy was hashed from the wire this attempt actually selected. A
+	// bare preferred RouteTarget would retire every additional-wire policy.
+	if wire, ok := route.WireProtocol(); ok {
+		if wired, declared := live.WithWireProtocol(wire); declared {
+			live = wired
+		}
+	}
+	return thinkingConfiguration(live) == p
 }
 
 // Called for every publication, including views on which no sends occur.
@@ -98,7 +139,7 @@ func (e *thinkingEvidence) retire(view *configured.View) {
 	e.policies = policies
 	var confirmed map[thinkingIdentity]struct{}
 	for key := range e.confirmed {
-		if view != nil && view.Graph().HasWireModel(key.provider, key.wire) {
+		if thinkingIdentityConfigured(view, key) {
 			if confirmed == nil {
 				confirmed = make(map[thinkingIdentity]struct{})
 			}
@@ -106,6 +147,31 @@ func (e *thinkingEvidence) retire(view *configured.View) {
 		}
 	}
 	e.confirmed = confirmed
+}
+
+// thinkingIdentityConfigured reports whether a publication still configures the
+// exact provider, wire model and declared protocol that observed the evidence.
+func thinkingIdentityConfigured(view *configured.View, key thinkingIdentity) bool {
+	if view == nil || view.Graph() == nil || key.protocol == "" {
+		return false
+	}
+	provider, ok := view.Graph().Provider(key.provider)
+	if !ok || !view.Graph().HasWireModel(key.provider, key.wire) {
+		return false
+	}
+	if provider.API == "" {
+		if key.protocol == protocol.OpenAIChat {
+			return true
+		}
+	} else if id, ok := configured.ProtocolForAPI(provider.API); ok && id == key.protocol {
+		return true
+	}
+	for _, id := range provider.AdditionalProtocols {
+		if id == key.protocol {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Router) ThinkingRefusal(route configured.Route, requirement upstream.ThinkingSendRequirement) *upstream.ThinkingUnsupportedError {
@@ -121,7 +187,7 @@ func (r *Router) ThinkingRefusal(route configured.Route, requirement upstream.Th
 	e := &r.runtime.thinking
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.confirmed[thinkingIdentity{route.ProviderID, route.UpstreamModel}]; ok {
+	if _, ok := e.confirmed[thinkingIdentityFor(route)]; ok {
 		return nil
 	}
 	if len(e.policies) != 0 {
@@ -161,13 +227,18 @@ func (r *Router) ThinkingConfirmed(ctx context.Context, route configured.Route, 
 	if requirement != upstream.ThinkingSendRequired {
 		return false
 	}
-	key := thinkingIdentity{route.ProviderID, route.UpstreamModel}
+	key := thinkingIdentityFor(route)
 	e := &r.runtime.thinking
 	e.mu.Lock()
 	_, confirmed := e.confirmed[key]
 	e.mu.Unlock()
 	if confirmed || r.store == nil {
 		return confirmed
+	}
+	// Durable history has no per-attempt protocol, so it can only prove the
+	// provider's preferred wire. An additional wire builds its own live proof.
+	if !routeUsesPreferredWire(route) {
+		return false
 	}
 	confirmed, err := r.store.HasObservedThinking(ctx, route.ProviderID, route.UpstreamModel)
 	if err != nil || !confirmed {
@@ -180,7 +251,7 @@ func (r *Router) ThinkingConfirmed(ctx context.Context, route configured.Route, 
 }
 
 func (r *Router) CaptureThinkingAttempt(route configured.Route, requirement upstream.ThinkingSendRequirement) ThinkingAttempt {
-	attempt := ThinkingAttempt{identity: thinkingIdentity{route.ProviderID, route.UpstreamModel}}
+	attempt := ThinkingAttempt{identity: thinkingIdentityFor(route)}
 	if requirement != upstream.ThinkingSendRequired {
 		return attempt
 	}
@@ -198,7 +269,7 @@ func (r *Router) CaptureThinkingAttempt(route configured.Route, requirement upst
 		return attempt
 	}
 	g := e.policies[attempt.policy]
-	if g == nil && attempt.policy.matches(r.runtime.Load(), route.EndpointID, route.ModelID) {
+	if g == nil && attempt.policy.matches(r.runtime.Load(), route.EndpointID, route) {
 		g = &thinkingGeneration{identity: attempt.identity}
 		if e.policies == nil {
 			e.policies = make(map[thinkingPolicy]*thinkingGeneration)

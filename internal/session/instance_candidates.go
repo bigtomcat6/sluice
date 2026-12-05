@@ -59,12 +59,6 @@ func freezeInstanceTarget(request gateway.ValidatedRequest, id string, target co
 		if route.Capabilities == nil || !route.Capabilities.Images {
 			return nil, configured.Route{}, gateway.FrozenImageUnsupportedError()
 		}
-		// Admission holds the decision read lock, so this live read is the
-		// admission-time generation; a stale entry from a changed or removed
-		// target never refuses this explicit instance.
-		if r != nil && r.ImageRefused(route, eligibility) {
-			return nil, configured.Route{}, gateway.FrozenImageRefusedError()
-		}
 	}
 	source := request.Protocol
 	if source == "" {
@@ -82,14 +76,19 @@ func freezeInstanceTarget(request gateway.ValidatedRequest, id string, target co
 	if !ok || targetDescriptor.Family != descriptor.Family {
 		return nil, configured.Route{}, &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "the frozen target uses an incompatible protocol family"}
 	}
-	selectionTools := false
-	if request.Protocol == "" || request.Protocol == protocol.OpenAIChat {
-		selectionTools, _ = protocol.ChatBodyNeedsTools(request.Body)
-	}
 	wires := make(map[configured.Upstream]protocol.ID, 1)
-	route, err = selectWireInto(wires, request, route, selectionTools)
+	route, err = selectWireInto(wires, request, route)
 	if err != nil {
 		return nil, configured.Route{}, err
+	}
+	if hasImages {
+		// Image refusal evidence is scoped to the wire that observed it.
+		// Admission holds the decision read lock, so this live read is the
+		// admission-time generation; a stale entry from a changed or removed
+		// target never refuses this explicit instance.
+		if r != nil && r.ImageRefused(route, eligibility) {
+			return nil, configured.Route{}, gateway.FrozenImageRefusedError()
+		}
 	}
 	needsTools, err := gateway.CandidateSourceNeedsTools(request, route)
 	if err != nil {
@@ -181,23 +180,20 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 				preSkips = append(preSkips, ImagePreSkip{Provider: item.Upstream.Provider, Model: item.Upstream.Model, Reason: store.SkipReasonImageUnsupported})
 				continue
 			}
-			if r != nil && r.ImageRefused(item.Route, eligibility) {
+		}
+		// Choose this target's effective wire once, before any evaluation,
+		// credential or capacity work; every later phase reuses the entry.
+		// The official ChatTools rule reads the overlaid candidate request.
+		wireRoute, err := selectWireInto(wires, request, item.Route)
+		if err != nil {
+			return nil, configured.Route{}, err
+		}
+		if hasImages {
+			if r != nil && r.ImageRefused(wireRoute, eligibility) {
 				preSkips = append(preSkips, ImagePreSkip{Provider: item.Upstream.Provider, Model: item.Upstream.Model, Reason: store.SkipReasonImageRefused})
 				continue
 			}
 			imageEligible = true
-		}
-		// Choose this target's effective wire once, before any evaluation,
-		// credential or capacity work; every later phase reuses the entry.
-		// Only the official ChatTools rule needs tool presence, and it applies
-		// only to a Chat source, so selection never runs a media audit.
-		selectionTools := false
-		if request.Protocol == "" || request.Protocol == protocol.OpenAIChat {
-			selectionTools, _ = protocol.ChatBodyNeedsTools(request.Body)
-		}
-		wireRoute, err := selectWireInto(wires, request, item.Route, selectionTools)
-		if err != nil {
-			return nil, configured.Route{}, err
 		}
 		needsTools, err := gateway.CandidateSourceNeedsToolsReuse(cache, request, wireRoute)
 		if err != nil {

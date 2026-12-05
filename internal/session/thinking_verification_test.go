@@ -8,6 +8,7 @@ import (
 
 	"sluice/internal/configured"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 	"sluice/internal/upstream"
 )
@@ -38,6 +39,53 @@ func TestThinkingVerificationSharesWireAliasesAcrossPublication(t *testing.T) {
 	r.runtime.publishCandidate(capacityView(t, in, strings.Repeat("b", 64)))
 	if !r.VerifyThinking(r.CaptureThinkingAttempt(alias, required), gateway.ThinkingZero, true) || r.ThinkingRefusal(alias, required) == nil {
 		t.Fatal("equivalent wire alias did not inherit the existing streak")
+	}
+}
+
+// A proof observed on one declared wire does not confirm another wire of the
+// same provider and upstream model. The second wire must build its own zero
+// streak, while the first wire stays confirmed.
+func TestThinkingVerificationScopesProofToEffectiveWire(t *testing.T) {
+	in := hotInput()
+	in.Endpoints[0].Model, in.Endpoints[0].Models = "deepseek", []string{"deepseek"}
+	in.Providers[0].AdditionalProtocols = []protocol.ID{protocol.OpenAIResponses}
+	view := capacityView(t, in, strings.Repeat("a", 64))
+	r := &Router{runtime: NewRuntime(view)}
+	route, err := view.Graph().RouteTarget("deepseek", "a", "deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, ok := route.WithWireProtocol(protocol.OpenAIChat)
+	if !ok {
+		t.Fatal("chat wire not declared")
+	}
+	responses, ok := route.WithWireProtocol(protocol.OpenAIResponses)
+	if !ok {
+		t.Fatal("responses wire not declared")
+	}
+	const required = upstream.ThinkingSendRequired
+	r.VerifyThinking(r.CaptureThinkingAttempt(chat, required), gateway.ThinkingObserved, false)
+	if r.ThinkingRefusal(chat, required) != nil {
+		t.Fatal("chat wire was not confirmed")
+	}
+	for n := 1; n <= 3; n++ {
+		reject := r.VerifyThinking(r.CaptureThinkingAttempt(responses, required), gateway.ThinkingZero, true)
+		if n < 3 && reject {
+			t.Fatalf("responses wire blocked at zero turn %d", n)
+		}
+		if n == 3 && !reject {
+			t.Fatal("chat proof wrongly confirmed the responses wire")
+		}
+	}
+	if r.ThinkingRefusal(responses, required) == nil || r.ThinkingRefusal(chat, required) != nil {
+		t.Fatal("thinking evidence did not stay on its selected wire")
+	}
+	// An unrelated publication keeps both declared wire policies; visiting only
+	// the preferred spelling would silently drop the Responses block.
+	in.Providers[0].Name = "renamed"
+	r.runtime.publishCandidate(capacityView(t, in, strings.Repeat("b", 64)))
+	if r.ThinkingRefusal(responses, required) == nil || r.ThinkingRefusal(chat, required) != nil {
+		t.Fatal("publication retired the selected wire's thinking evidence")
 	}
 }
 

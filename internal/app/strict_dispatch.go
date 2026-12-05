@@ -73,10 +73,13 @@ func (d *Dispatcher) ResolveCredential(ctx context.Context, frozen strictselecti
 // refused as that same provider; a publication re-checks only the frozen
 // provider. It never returns another provider's ticket.
 func (d *Dispatcher) strictCapacity(ctx context.Context, sel *session.RequestSelection, frozen strictselection.Frozen) (*capacity.Ticket, int, string, *time.Time, error) {
-	if current, _ := d.router.AuthorizeCapacitySnapshot(sel, frozen.Route, frozen.Credential, nil, false); !current {
+	// The frozen binding still carries the preferred spelling. Capacity and
+	// credential identity belong to the wire this turn actually selected.
+	route := sel.Route
+	if current, _ := d.router.AuthorizeCapacitySnapshot(sel, route, frozen.Credential, nil, false); !current {
 		return nil, http.StatusServiceUnavailable, "strict_target_unavailable", nil, allocationConfigChangedError()
 	}
-	ticket, err := d.router.AcquireCapacity(sel, frozen.Route, frozen.Credential)
+	ticket, err := d.router.AcquireCapacity(sel, route, frozen.Credential)
 	if err == nil {
 		return ticket, 0, "", nil, nil
 	}
@@ -85,8 +88,8 @@ func (d *Dispatcher) strictCapacity(ctx context.Context, sel *session.RequestSel
 		return nil, http.StatusServiceUnavailable, "strict_target_unavailable", nil, err
 	}
 	waitCtx, cancel := withDrain(ctx, d.drainWake)
-	target := configured.Upstream{Provider: frozen.ProviderID, Model: frozen.Route.ModelID}
-	resolved := map[configured.Upstream]capacity.Want{target: {CredentialDigest: credentials.CredentialDigest(frozen.Credential), Origin: configured.UpstreamOrigin(frozen.Route.BaseURL)}}
+	target := configured.Upstream{Provider: frozen.ProviderID, Model: route.ModelID}
+	resolved := map[configured.Upstream]capacity.Want{target: {CredentialDigest: credentials.CredentialDigest(frozen.Credential), Origin: configured.UpstreamOrigin(route.BaseURL)}}
 	picked, granted, waitErr := d.router.WaitTargetCapacity(waitCtx, sel, []configured.Upstream{target}, sel.StartedAt.Add(d.waitBudget()), resolved)
 	provider := picked.Provider
 	cause := context.Cause(waitCtx)
@@ -102,12 +105,12 @@ func (d *Dispatcher) strictCapacity(ctx context.Context, sel *session.RequestSel
 		return nil, status, code, nil, waitErr
 	}
 	if errors.Is(waitErr, capacity.ErrRepublished) {
-		if current, _ := d.router.AuthorizeCapacitySnapshot(sel, frozen.Route, frozen.Credential, nil, false); !current {
+		if current, _ := d.router.AuthorizeCapacitySnapshot(sel, route, frozen.Credential, nil, false); !current {
 			return nil, http.StatusServiceUnavailable, "strict_target_unavailable", nil, allocationConfigChangedError()
 		}
 		// A publication changed the limit; re-check the same frozen provider
 		// once. A still-full scope is a capacity terminal, never a reselect.
-		ticket, err = d.router.AcquireCapacity(sel, frozen.Route, frozen.Credential)
+		ticket, err = d.router.AcquireCapacity(sel, route, frozen.Credential)
 		if err == nil {
 			return ticket, 0, "", nil, nil
 		}

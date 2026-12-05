@@ -3821,8 +3821,11 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		return nil, "", refusal
 	}
 	// Select the chosen target's one effective wire before any validation,
-	// credential read or capacity grant. Later sends reuse this spelling.
-	route, err = selectRouteWire(nil, request, route)
+	// credential read or capacity grant. Record it in the frozen plan here so
+	// a publication that drops only the provider's preferred spelling still
+	// fences the admitted wire on the first send.
+	wires := make(map[configured.Upstream]protocol.ID)
+	route, err = selectRouteWire(wires, request, route)
 	if err != nil {
 		return nil, "", err
 	}
@@ -3992,6 +3995,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		hot, hotExpiresAtMS = r.hotProviderInfo(state, graph, route.ModelID)
 	}
 	frozen := freezeAttempts(request, route, plan, ep.Attempts, graph, hot, hotExpiresAtMS, a.images)
+	frozen.wires = wires
 	frozen.initialKey, frozen.initialOrder = key, order
 	frozen.eligibility = a.eligibility
 	a.mu.Lock()
