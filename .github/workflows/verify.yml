@@ -21,18 +21,19 @@ name: verify
 # repository, keep workflow approval enabled for all external contributors.
 #
 # The former monolithic fast job is split so the GUI suite and the darwin/amd64
-# cross-build no longer serialize behind the internal Go tests: fast runs the Go
-# internal suite and the Bun TUI tests, while cross-darwin compiles darwin/amd64
-# and gui runs vue-tsc + vitest, all in parallel. Both new jobs are selected with
-# run_go, like fast and integration.
+# check no longer serialize behind the internal Go tests: fast runs the Go
+# internal suite and the Bun TUI tests, gui runs vue-tsc + vitest, and
+# darwin_amd64 builds the Core natively on a hosted Intel macOS runner. All are
+# selected with run_go, like fast and integration. The Core always links the
+# Rust decision static library, so every Go job first builds that pinned archive
+# with CGO enabled; a CGO-disabled Linux cross-build no longer represents it.
 #
 # Go build caches are restore-only here: pull requests and MergeSpan candidates
 # restore the newest main entry by prefix and never write, so fork code cannot
 # enter a shared cache and a cold miss is an ordinary full build. The writer
-# saves purpose-scoped go-mod-, go-linux-test- and go-darwin-build- entries whose
-# key carries hashFiles('go.sum') before github.sha; a dependency change
-# therefore misses instead of falling back, and each job restores only what it
-# can use.
+# saves purpose-scoped go-mod- and go-linux-test- entries whose key carries
+# hashFiles('go.sum') before github.sha; a dependency change therefore misses
+# instead of falling back. The Rust static-library cache has the same rule.
 #
 # The `changes` job classifies the pull request's changed paths, or a MergeSpan
 # queue candidate's event.before..github.sha update. A track is skipped only
@@ -43,7 +44,7 @@ name: verify
 # `conformance` is the required summary. It always runs after path detection and
 # the verification jobs. A track skipped by path detection is allowed; a
 # selected job that fails, is cancelled, or has no result fails the summary.
-# All selected jobs, including cross-darwin and gui, are checked the same way, so
+# All selected jobs, including darwin_amd64 and gui, are checked the same way, so
 # a GUI or cross-build failure cannot merge behind a green summary. During the
 # bootstrap, a temporary alias keeps the previous integration check name and
 # passes only when this summary succeeds, so the old candidate gate cannot merge
@@ -304,14 +305,17 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           rustc --version
           cargo --version
-      - name: Cache Rust static-library dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+      # Restore-only: main's warm-go-cache job owns writes. A miss is a normal
+      # cold Cargo build, and a PR never writes a shared cache entry.
+      - name: Restore Rust static-library dependencies
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             build/rust-lib/linux-amd64/cargo-target
           key: rust-ffi-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+          fail-on-cache-miss: false
       - name: Build decision static library
         run: go run ./scripts/build-ffi --target linux/amd64
       - name: Install pinned Bun toolchain

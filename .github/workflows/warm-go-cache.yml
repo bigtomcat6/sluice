@@ -7,6 +7,7 @@ name: warm-go-cache
 #
 # The entries are purpose-scoped so each job restores only what it can use:
 #   go-mod-<sum>-<sha>          locked module downloads, shared by every Go job
+#   rust-ffi-<os>-1.94.0-<sum>  Cargo registry and the decision static-library build
 #   go-linux-test-<sum>-<sha>   Linux GOCACHE after building every package and
 #                               test binary that fast and integration compile
 #
@@ -25,7 +26,7 @@ name: warm-go-cache
 # set is the main module's `./...`, which covers the default build tags and
 # packages used by fast/integration (internal, tests, apps, scripts and api);
 # the nested tools/hard-audit-v3-go module is not built by those entries.
-# Keep the toolchain pins and the cross-build command in sync with verify.yml:
+# Keep the toolchain pins and the Core build commands in sync with verify.yml:
 # a version or flag mismatch changes Go's build-cache keys and defeats the
 # reuse. The repository allowlist must admit actions/cache/restore and
 # actions/cache/save at the pinned commit below.
@@ -91,8 +92,24 @@ jobs:
           rustup toolchain install 1.94.0 --profile minimal --no-self-update
           rustc --version
           cargo --version
+      - name: Restore the Rust static-library cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/rust-lib/linux-amd64/cargo-target
+          key: rust-ffi-${{ runner.os }}-1.94.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
       - name: Build the decision static library
         run: RUSTUP_TOOLCHAIN=1.94.0 go run ./scripts/build-ffi --target linux/amd64
+      - name: Save the Rust static-library cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/rust-lib/linux-amd64/cargo-target
+          key: rust-ffi-${{ runner.os }}-1.94.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
       - name: Download the locked Go modules
         run: go mod download
       - name: Restore the Linux Go build cache

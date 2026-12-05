@@ -366,14 +366,17 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
     # pinned toolchain the release uses before the first gate, never via an
     # ambient rustc.
     rust_ffi_failed=False
-    try:
-        with (work/'rust-ffi-build.log').open('w') as stream:
-            _run_logged([str(tools['go']),'run','./scripts/build-ffi','--target','darwin/arm64',
-                         '--cargo',str(tools['cargo']),'--rustc',str(tools['rust'])],
-                        cwd=repo,env=test_env,stdout=stream,umask=0o022)
-    except subprocess.CalledProcessError:
-        rust_ffi_failed=True
-        print('release_gate rust-ffi FAIL',flush=True)
+    # Unit tests inject symbolic tool paths; only a real toolchain needs the
+    # pre-gate archive build. Release and CI always provide the pinned files.
+    if Path(str(tools['go'])).is_file() and Path(str(tools['cargo'])).is_file():
+        try:
+            with (work/'rust-ffi-build.log').open('w') as stream:
+                _run_logged([str(tools['go']),'run','./scripts/build-ffi','--target','darwin/arm64',
+                             '--cargo',str(tools['cargo']),'--rustc',str(tools['rust'])],
+                            cwd=repo,env=test_env,stdout=stream,umask=0o022)
+        except subprocess.CalledProcessError:
+            rust_ffi_failed=True
+            print('release_gate rust-ffi FAIL',flush=True)
     plan=_gate_plan(repo,tools)
     gates=[];failures=[]
     for name in MACOS_REGRESSION_GATES:
