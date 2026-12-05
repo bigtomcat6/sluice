@@ -3990,7 +3990,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current,
 		SessionHMAC: hash, RequestID: requestID, TurnKind: request.TurnKind,
 		Decision: "new_session", StartedAt: receipt, Seq: seq,
-		Body: selected.Body, ThinkingRequirement: selected.Thinking, completed: done, state: state, cell: cell,
+		Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: done, state: state, cell: cell,
 		allocationFacts: facts, allocationRules: allocationRuleIdentities(view, endpoint),
 		allocation: run, eligibility: a.eligibility,
 	}, key, nil

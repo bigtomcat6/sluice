@@ -38,6 +38,7 @@ type requestFacts struct {
 	chatShape                                                                         *gateway.ChatShapeDiagnostic
 	chatToolFrameOrder                                                                *gateway.ChatToolFrameOrderDiagnostic
 	inputTransformations                                                              []string
+	conversionLosses                                                                  []string
 	thinkingVerification                                                              string
 	elapsedDurationFallback                                                           bool
 	upstreamStatus, errorCode, duration, ttft, prompt, cached, output                 any
@@ -74,6 +75,11 @@ func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) 
 			// and any other upstream members are never retained or emitted.
 			args = append(args, "input_transformations", facts.inputTransformations)
 		}
+		if len(facts.conversionLosses) > 0 {
+			// Only the protocol package's fixed loss vocabulary is logged; it
+			// never contains a client key or value.
+			args = append(args, "conversion_losses", facts.conversionLosses)
+		}
 		if facts.thinkingVerification != "" {
 			args = append(args, "thinking_verification", facts.thinkingVerification)
 		}
@@ -98,6 +104,9 @@ func (f *requestFacts) selectRequest(s *session.RequestSelection) {
 	f.provider = s.Route.ProviderID
 	f.model = s.Route.UpstreamModel
 	f.decision = s.Decision
+	if len(s.ConversionLossy) > 0 {
+		f.conversionLosses = append([]string(nil), s.ConversionLossy...)
+	}
 	f.generation = strconv.FormatInt(s.Current.Generation, 10)
 }
 func shortSession(hash string) string {

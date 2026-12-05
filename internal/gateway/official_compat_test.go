@@ -121,20 +121,22 @@ func TestOfficialChatConvertedToolHistoryGate(t *testing.T) {
 	}
 }
 
-func TestOfficialResponsesToChatStoreFalse(t *testing.T) {
+func TestOfficialResponsesToChatStore(t *testing.T) {
 	tests := []struct {
-		name   string
-		body   string
-		stream bool
+		name      string
+		body      string
+		stream    bool
+		wantStore string
 	}{
-		{name: "omitted", body: `{"model":"client","input":"hi","stream":false}`},
-		{name: "explicit false", body: `{"model":"client","input":"hi","stream":false,"store":false}`},
-		{name: "stream", body: `{"model":"client","input":"hi","stream":true}`, stream: true},
+		{name: "omitted", body: `{"model":"client","input":"hi","stream":false}`, wantStore: "false"},
+		{name: "explicit false", body: `{"model":"client","input":"hi","stream":false,"store":false}`, wantStore: "false"},
+		{name: "explicit true", body: `{"model":"client","input":"hi","stream":false,"store":true}`, wantStore: "true"},
+		{name: "stream", body: `{"model":"client","input":"hi","stream":true}`, stream: true, wantStore: "false"},
 		{name: "tool history", body: `{"model":"client","stream":false,"input":[` +
 			`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
 			`{"type":"function_call","call_id":"call_1","name":"f","arguments":"{}"},` +
 			`{"type":"function_call_output","call_id":"call_1","output":"ok"}],` +
-			`"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{}}}],"tool_choice":"auto"}`},
+			`"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{}}}],"tool_choice":"auto"}`, wantStore: "false"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,8 +150,8 @@ func TestOfficialResponsesToChatStoreFalse(t *testing.T) {
 				t.Fatalf("validate: %v", err)
 			}
 			top := officialGatewayBody(t, selected.Body)
-			if raw, exists := top["store"]; !exists || string(raw) != "false" {
-				t.Fatalf("target store = %s (%s)", raw, selected.Body)
+			if raw, exists := top["store"]; !exists || string(raw) != tc.wantStore {
+				t.Fatalf("target store = %s, want %s (%s)", raw, tc.wantStore, selected.Body)
 			}
 			if _, exists := top["max_tokens"]; exists {
 				t.Fatalf("target kept max_tokens (%s)", selected.Body)
@@ -161,18 +163,6 @@ func TestOfficialResponsesToChatStoreFalse(t *testing.T) {
 				}
 			}
 		})
-	}
-
-	body := `{"model":"client","input":"hi","stream":false,"store":true}`
-	selected, err := ValidateSelectedRequestResult(
-		officialGatewayRequest(protocol.OpenAIResponses, body),
-		officialGatewayRoute("openai-compatible", "gpt-5.4", "follow"),
-	)
-	if err != nil {
-		t.Fatalf("store:true was refused before the official stateless policy: %v", err)
-	}
-	if raw := officialGatewayBody(t, selected.Body)["store"]; string(raw) != "false" {
-		t.Fatalf("official Chat target store = %s, want the documented stateless false", raw)
 	}
 
 	// Chat to Chat keeps its own store-free bytes unchanged.

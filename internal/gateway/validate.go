@@ -99,12 +99,19 @@ func (e *Error) SafeReason() string {
 
 func (e *Error) Error() string { return e.Code + ": " + e.Detail }
 
+// unknownFieldLabel is the fixed placeholder recorded when a field-shaped
+// refusal names no field from the known table. It is never a client key.
+const unknownFieldLabel = "unknown field"
+
 // SafeField names the request field of a field-shaped conversion refusal, from
-// the protocol package's fixed table. It is empty for every other failure and
-// for an unknown field, whose client key is never echoed.
+// the protocol package's fixed table, or the fixed unknown-field placeholder
+// when the refused key is outside that table. A client key is never returned.
 func (e *Error) SafeField() string {
 	if e.reason != reasonUnsupportedField {
 		return ""
+	}
+	if e.field == "" {
+		return unknownFieldLabel
 	}
 	return e.field
 }
@@ -119,6 +126,13 @@ func (e *Error) Is(target error) bool {
 
 func errf(code, format string, args ...any) *Error {
 	return &Error{Code: code, Detail: fmt.Sprintf(format, args...)}
+}
+
+// unsupportedFieldErr builds a field-shaped unsupported_feature refusal. The
+// field and message are package-owned constants from a fixed vocabulary; a
+// client key or value is never passed or echoed.
+func unsupportedFieldErr(field, message string) *Error {
+	return &Error{Code: CodeUnsupportedFeature, Detail: message, reason: reasonUnsupportedField, field: field, clientMessage: message}
 }
 
 // ValidatedRequest is an accepted inbound request. Body keeps the original raw

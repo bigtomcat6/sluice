@@ -404,9 +404,11 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 		}
 		req.Messages = appendAssistantParts(req.Messages, part)
 	case "item_reference":
-		return unsupportedf("stateful Responses requests cannot be converted")
+		return unsupportedFieldf("item_reference", "stateful Responses field item_reference cannot be converted")
 	default:
-		return unsupportedf("input item type is not supported")
+		// The item type is client-chosen, so only the owning known field is
+		// named; the key itself is never echoed.
+		return unsupportedFieldf("input", "input contains an unsupported item type")
 	}
 	return nil
 }
@@ -927,7 +929,7 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 			return nil, err
 		}
 		if kind != "function" {
-			return nil, unsupportedf("only client function tools can be converted")
+			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
 		}
 		tool, err := decodeToolDefinitionSchema(item, "parameters", "tool function", "type")
 		if err != nil {

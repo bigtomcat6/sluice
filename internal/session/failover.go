@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
 	"sluice/internal/upstream"
-	"slices"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 const CodeFinalizePending = "session_finalize_pending"
@@ -466,13 +467,13 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 	var selected gateway.SelectedRequest
 	if p.next == 0 && provider == p.initialProvider && target.Model == sel.Route.ModelID {
 		// The admission body is the confirmed final body for this same target.
-		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement}
+		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement, Lossy: sel.ConversionLossy}
 	} else {
 		var e error
 		if p.instance {
 			var evaluation gateway.CandidateEvaluation
 			evaluation, e = gateway.EvaluateCandidate(p.original, route, p.budget)
-			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking}
+			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy}
 			if e == nil && evaluation.NeedsTools && !spec.Tools {
 				return nil, "", &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "the frozen target does not support tools"}
 			}

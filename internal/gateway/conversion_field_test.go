@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
+	"sluice/internal/configured"
 	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
@@ -37,11 +39,80 @@ func TestSelectedProtocolErrorKeepsUnknownFieldAnonymous(t *testing.T) {
 		UnsupportedField: true,
 	})
 	ge := mapped.(*Error)
-	if ge.SafeField() != "" {
-		t.Fatalf("SafeField = %q, want empty", ge.SafeField())
+	if ge.SafeField() != unknownFieldLabel {
+		t.Fatalf("SafeField = %q, want %q", ge.SafeField(), unknownFieldLabel)
 	}
 	if reason := ge.SafeReason(); reason != "request contains an unknown field" {
 		t.Fatalf("SafeReason = %q", reason)
+	}
+}
+
+// A converted body's fixed loss labels survive selection so the request log can
+// record hint_field without carrying any client key or value.
+func TestSelectedRequestRecordsFixedHintLoss(t *testing.T) {
+	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIChat},
+		`{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}],"verbosity":"low","prompt_cache_key":"synthetic-key"}`)
+	selected, err := ValidateSelectedRequestResult(request, matrixTargetRoute(protocol.AnthropicMessages, "follow"))
+	if err != nil {
+		t.Fatalf("hint-only conversion refused: %v", err)
+	}
+	if want := []string{protocol.LossHintField}; !reflect.DeepEqual(selected.Lossy, want) {
+		t.Fatalf("loss labels = %v, want %v", selected.Lossy, want)
+	}
+	if strings.Contains(strings.Join(selected.Lossy, " "), "synthetic-key") {
+		t.Fatalf("loss labels carried a client value: %v", selected.Lossy)
+	}
+}
+
+// A Responses target carries every accepted OpenAI hint, so selection records
+// no drop for the same source when the target is Responses.
+func TestSelectedRequestRecordsNoHintLossForResponsesTarget(t *testing.T) {
+	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIChat},
+		`{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}],"verbosity":"low","prompt_cache_key":"synthetic-key"}`)
+	selected, err := ValidateSelectedRequestResult(request, configured.Route{
+		API: "openai-responses", UpstreamModel: "wire", Limit: configured.Limit{Output: 32768},
+	})
+	if err != nil {
+		t.Fatalf("Responses conversion refused: %v", err)
+	}
+	if len(selected.Lossy) != 0 {
+		t.Fatalf("loss labels = %v, want none", selected.Lossy)
+	}
+}
+
+// Field-shaped refusals for a Responses input item and a hosted tool use the
+// owning fixed-table name, never the client-chosen item or tool type.
+func TestResponsesUnsupportedInputAndHostedToolNameFixedFields(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		field string
+	}{
+		{
+			name:  "input item reference",
+			body:  `{"model":"build","input":[{"type":"item_reference","id":"private-item"}]}`,
+			field: "item_reference",
+		},
+		{
+			name:  "hosted tool call item",
+			body:  `{"model":"build","input":[{"type":"web_search_call_private","id":"private-item"}]}`,
+			field: "input",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateNativeRequest(configured.RequestContext{Protocol: protocol.OpenAIResponses}, []byte(tc.body))
+			var ge *Error
+			if !errors.As(err, &ge) || ge.Code != CodeUnsupportedFeature {
+				t.Fatalf("error = %v, want unsupported_feature", err)
+			}
+			if field := ge.SafeField(); field != tc.field {
+				t.Fatalf("SafeField = %q, want %q", field, tc.field)
+			}
+			if reason := ge.SafeReason(); !strings.Contains(reason, tc.field) || strings.Contains(reason, "private-item") {
+				t.Fatalf("SafeReason = %q", reason)
+			}
+		})
 	}
 }
 

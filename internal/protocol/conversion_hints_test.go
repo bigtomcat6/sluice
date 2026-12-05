@@ -202,6 +202,24 @@ func TestUnsupportedFieldIsNamed(t *testing.T) {
 			wantDetail: "include",
 		},
 		{
+			name:       "input item reference",
+			body:       `{"model":"m1","input":[{"type":"item_reference","id":"private-item"}]}`,
+			wantField:  "item_reference",
+			wantDetail: "item_reference",
+		},
+		{
+			name:       "hosted input item type",
+			body:       `{"model":"m1","input":[{"type":"web_search_call_private","id":"private-item"}]}`,
+			wantField:  "input",
+			wantDetail: "input",
+		},
+		{
+			name:       "hosted tool",
+			body:       `{"model":"m1","input":"hi","tools":[{"type":"web_search_private"}]}`,
+			wantField:  "tools",
+			wantDetail: "tools",
+		},
+		{
 			name:       "unknown field is not echoed",
 			body:       `{"model":"m1","input":"hi","private-extension":true}`,
 			wantField:  "",

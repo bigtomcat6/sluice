@@ -427,8 +427,12 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
 			}
 			lastNew = false
+		case "item_reference":
+			return "", unsupportedFieldErr("item_reference", "stateful Responses field item_reference cannot be converted")
 		default:
-			return "", errf(CodeUnsupportedFeature, "input item type is not supported")
+			// The item type is client-chosen, so only the owning known field is
+			// named; the key itself is never echoed.
+			return "", unsupportedFieldErr("input", "input contains an unsupported item type")
 		}
 	}
 	if calls.pending() > 0 {

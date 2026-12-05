@@ -209,7 +209,7 @@ func (r *Router) RecordTokenRatio(sel *RequestSelection, promptTokens int64) {
 // turn. It reuses the session token-ratio memory exactly like ordinary
 // admission, but freezes no candidates and reads no selection: the caller owns
 // the route and must release the returned function after the turn settles.
-func (r *Router) StrictSelection(hash string, route configured.Route, request gateway.ValidatedRequest, eligibility *EligibilityFence) (*RequestSelection, func(), error) {
+func (r *Router) StrictSelection(hash string, route configured.Route, request gateway.ValidatedRequest, selected gateway.SelectedRequest, eligibility *EligibilityFence) (*RequestSelection, func(), error) {
 	if r == nil {
 		return nil, nil, sessionErr(CodeInternal, "the session router is unavailable")
 	}
@@ -225,8 +225,8 @@ func (r *Router) StrictSelection(hash string, route configured.Route, request ga
 	}
 	sel := &RequestSelection{
 		failover: frozen, Route: route, ClientProtocol: request.Protocol,
-		SessionHMAC: hash, StartedAt: now, Body: request.Body, state: state,
-		eligibility: eligibility,
+		SessionHMAC: hash, StartedAt: now, Body: selected.Body, ThinkingRequirement: selected.Thinking,
+		ConversionLossy: selected.Lossy, state: state, eligibility: eligibility,
 	}
 	return sel, func() { r.release(state) }, nil
 }

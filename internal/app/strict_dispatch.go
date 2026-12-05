@@ -224,7 +224,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 	// waits for that exact target only; a full or republished limit never
 	// selects a different provider. The selection carries the real validated
 	// body so admission estimates tokens like the ordinary path.
-	sel, release, err := d.router.StrictSelection(sessionHMAC, frozen.Route, request, eligibility)
+	sel, release, err := d.router.StrictSelection(sessionHMAC, frozen.Route, request, selected, eligibility)
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, "strict_target_unavailable", "the strict session is unavailable")
 	}

@@ -111,11 +111,11 @@ marker, never with a client error. Other unrepresentable semantics are still
 rejected before send rather than ignored, approximated or emitted as a
 loss-tagged request. A field-shaped refusal names the field from a fixed table;
 an unknown client key is reported only as `unknown field` and is never echoed.
-The request log records the inbound protocol and, when one applies, the refused
-field. A conversion, privacy or
-target-validation failure after admission is a local failure: it ends that
-request without another candidate or a synthetic HTTP-rejection fallback and
-does not erase an earlier real send.
+The request log records the inbound protocol, when one applies the refused
+field, and the fixed conversion loss labels such as `hint_field`. A conversion,
+privacy or target-validation failure after admission is a local failure: it
+ends that request without another candidate or a synthetic HTTP-rejection
+fallback and does not erase an earlier real send.
 
 ### 图片输入（P1 试用范围）
 
@@ -219,14 +219,15 @@ clean EOF, and Ollama `done:true`. A truncation, post-terminal business content,
 invalid UTF-8/JSON, duplicate terminal or a response Content-Type/mode mismatch
 fails without manufacturing a successful terminal or switching candidate.
 
-Responses is stateless only. It accepts the complete input history and explicit
-instructions, with `store` omitted or false; the upstream request is written with
-`store:false`. `store:true` or a non-boolean `store`, `previous_response_id`,
-`conversation`, `item_reference`, hosted prompt references, `background:true` or
-a non-boolean value, non-empty `include`/`stream_options`, and unrepresented
-`reasoning.summary`/`verbosity` controls are rejected before send. There are no
-response retrieval, cancellation, conversation or background-task endpoints;
-generated response/item IDs are wire correlation only, not server-side history.
+Responses is stateless by default. It accepts the complete input history and
+explicit instructions; an omitted `store` is written as `store:false`, while an
+explicit boolean `store` is copied unchanged to the OpenAI target. A non-boolean
+`store`, `previous_response_id`, `conversation`, `prompt`, `item_reference`,
+hosted prompt references, `background:true` or a non-boolean value, an `include`
+entry other than `reasoning.encrypted_content`, and non-empty `stream_options`
+are rejected before send. There are no response retrieval, cancellation,
+conversation or background-task endpoints; generated response/item IDs are wire
+correlation only, not server-side history.
 
 Cross-protocol signed or opaque thinking/tool blocks are rejected. Within one
 protocol a signed block is preserved in that protocol's native representation
