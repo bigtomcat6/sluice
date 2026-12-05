@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-responses-to-gemini-image",
+  "description": "openai-responses request with an inline PNG converts to the gemini upstream wire (stream=false).",
+  "inbound": "openai-responses",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {"type": "input_text", "text": "describe this image"},
+          {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false,
+    "max_output_tokens": 128
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {"text": "describe this image"},
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+          ]
+        }
+      ],
+      "generationConfig": {"maxOutputTokens": 128}
+    },
+    "absent_headers": ["Authorization", "x-api-key"]
+  }
+}

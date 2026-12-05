@@ -1,0 +1,39 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-ollama-thinking-history",
+  "description": "ollama request preserves an assistant thinking string on the same-protocol upstream wire (stream=false).",
+  "inbound": "ollama",
+  "target": "ollama",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "messages": [
+      {"role": "user", "content": "one"},
+      {"role": "assistant", "content": "answer", "thinking": "private thought"},
+      {"role": "user", "content": "two"}
+    ],
+    "model": "build",
+    "options": {"num_predict": 128},
+    "stream": false
+  },
+  "expect": {
+    "path": "/api/chat",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "messages": [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "answer", "thinking": "private thought"},
+        {"role": "user", "content": "two"}
+      ],
+      "model": "wire-large",
+      "options": {"num_predict": 128},
+      "stream": false
+    },
+    "absent_headers": ["x-api-key", "x-goog-api-key"]
+  }
+}

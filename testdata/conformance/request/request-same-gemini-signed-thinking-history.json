@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-gemini-signed-thinking-history",
+  "description": "gemini request preserves a signed thought part on the same-protocol upstream wire (stream=false).",
+  "inbound": "gemini",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {"role": "user", "parts": [{"text": "one"}]},
+      {"role": "model", "parts": [
+        {"text": "private thought", "thought": true, "thoughtSignature": "SYNTHETIC_SIGNATURE"},
+        {"text": "answer"}
+      ]},
+      {"role": "user", "parts": [{"text": "two"}]}
+    ],
+    "generationConfig": {"maxOutputTokens": 128}
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {"role": "user", "parts": [{"text": "one"}]},
+        {"role": "model", "parts": [
+          {"text": "private thought", "thought": true, "thoughtSignature": "SYNTHETIC_SIGNATURE"},
+          {"text": "answer"}
+        ]},
+        {"role": "user", "parts": [{"text": "two"}]}
+      ],
+      "generationConfig": {"maxOutputTokens": 128}
+    },
+    "absent_headers": ["Authorization", "x-api-key"]
+  }
+}

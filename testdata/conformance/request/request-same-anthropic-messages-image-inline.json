@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-anthropic-messages-image-inline",
+  "description": "anthropic-messages request carries one inline PNG image block to the anthropic-messages upstream wire (stream=false).",
+  "inbound": "anthropic-messages",
+  "target": "anthropic-messages",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "describe this image"},
+          {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+        ]
+      }
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/messages",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-api-key": "{{provider_key}}",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {"type": "text", "text": "describe this image"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+          ]
+        }
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": ["Authorization", "x-goog-api-key"]
+  }
+}

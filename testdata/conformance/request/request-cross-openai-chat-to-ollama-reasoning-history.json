@@ -1,0 +1,39 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-cross-openai-chat-to-ollama-reasoning-history",
+  "description": "openai-chat assistant reasoning_content history converts to the ollama thinking field on the upstream wire (stream=false).",
+  "inbound": "openai-chat",
+  "target": "ollama",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {"role": "user", "content": "one"},
+      {"role": "assistant", "content": "answer", "reasoning_content": "private thought"},
+      {"role": "user", "content": "two"}
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/api/chat",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "messages": [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "answer", "thinking": "private thought"},
+        {"role": "user", "content": "two"}
+      ],
+      "model": "wire-large",
+      "options": {"num_predict": 128},
+      "stream": false
+    },
+    "absent_headers": ["x-api-key", "x-goog-api-key"]
+  }
+}
