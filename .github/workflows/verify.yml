@@ -1,21 +1,38 @@
 name: verify
 
 # Reusable verification entries for the Router Core, the read-only TUI, the
-# configuration/verifier scripts and the shared Rust crates. This workflow is
-# callable only: verify-pr.yml is the pull_request entry, and other
-# same-repository callers reuse the same jobs. Every job is offline: no provider
-# DNS, no paid call, no real home/OpenCode auth, no `doctor --live`. The paid
-# live probe is a manual, hard-gated entry (`go run ./scripts/verify
-# --allow-live live`) and is never selected here.
+# configuration/verifier scripts, the Vue GUI and the shared Rust crates. This
+# workflow is callable only: verify-pr.yml is the pull_request and MergeSpan
+# queue entry, and other same-repository callers reuse the same jobs. Every job
+# is offline: no provider DNS, no paid call, no real home/OpenCode auth, no
+# `doctor --live`. The paid live probe is a manual, hard-gated entry (`go run
+# ./scripts/verify --allow-live live`) and is never selected here.
 #
 # Every job runs on GitHub-hosted ubuntu-24.04. Go and Bun are downloaded from
 # their official release URLs and checked against pinned SHA-256 digests. The
-# Rust job uses the hosted Rustup with one pinned toolchain, and the only
-# actions are the repository's commit-pinned actions/checkout and
-# actions/cache. GOTOOLCHAIN=local keeps `go` from downloading a different
-# toolchain. The jobs are read-only (contents:read) and execute untrusted
-# pull-request code only on ephemeral hosted runners. On the public repository,
-# keep workflow approval enabled for all external contributors.
+# Rust job uses the hosted Rustup with one pinned toolchain, and the actions are
+# the repository's commit-pinned actions/checkout,
+# actions/cache (Rust) and actions/cache/restore (Go). The separate
+# warm-go-cache.yml workflow is the only actions/cache/save user and runs only
+# on pushes to main. The repository allowlist must admit both cache sub-actions
+# at the same pinned commit. GOTOOLCHAIN=local keeps `go` from downloading a
+# different toolchain. The jobs are read-only (contents:read) and execute
+# untrusted pull-request code only on ephemeral hosted runners. On the public
+# repository, keep workflow approval enabled for all external contributors.
+#
+# The former monolithic fast job is split so the GUI suite and the darwin/amd64
+# cross-build no longer serialize behind the internal Go tests: fast runs the Go
+# internal suite and the Bun TUI tests, while cross-darwin compiles darwin/amd64
+# and gui runs vue-tsc + vitest, all in parallel. Both new jobs are selected with
+# run_go, like fast and integration.
+#
+# Go build caches are restore-only here: pull requests and MergeSpan candidates
+# restore the newest main entry by prefix and never write, so fork code cannot
+# enter a shared cache and a cold miss is an ordinary full build. The writer
+# saves purpose-scoped go-mod-, go-linux-test- and go-darwin-build- entries whose
+# key carries hashFiles('go.sum') before github.sha; a dependency change
+# therefore misses instead of falling back, and each job restores only what it
+# can use.
 #
 # The `changes` job classifies the pull request's changed paths, or a MergeSpan
 # queue candidate's event.before..github.sha update. A track is skipped only
@@ -26,9 +43,11 @@ name: verify
 # `conformance` is the required summary. It always runs after path detection and
 # the verification jobs. A track skipped by path detection is allowed; a
 # selected job that fails, is cancelled, or has no result fails the summary.
-# During the bootstrap, a temporary alias keeps the previous integration check
-# name and passes only when this summary succeeds, so the old candidate gate
-# cannot merge while Rust or the summary is failing.
+# All selected jobs, including cross-darwin and gui, are checked the same way, so
+# a GUI or cross-build failure cannot merge behind a green summary. During the
+# bootstrap, a temporary alias keeps the previous integration check name and
+# passes only when this summary succeeds, so the old candidate gate cannot merge
+# while Rust or the summary is failing.
 #
 # verify-pr.yml calls these jobs for every pull request event it handles and
 # for every MergeSpan queue candidate; other same-repository callers reuse the
@@ -235,6 +254,26 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
         with:
           persist-credentials: false
+      # Restore-only in this workflow. The key carries go.sum's hash and this
+      # commit's SHA, so a run never matches a cache it could write and a
+      # dependency change cannot reuse an older entry; restore-keys fall back
+      # only within the same go.sum hash, to the newest main entry saved by
+      # warm-go-cache.yml. No hit is a normal cold build (fail-on-cache-miss
+      # stays false).
+      - name: Restore the Go module cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-mod-${{ hashFiles('go.sum') }}-
+      - name: Restore the Linux Go build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-test-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-linux-test-${{ hashFiles('go.sum') }}-
       - name: Install pinned Go toolchain
         shell: bash
         env: &go-toolchain
@@ -257,11 +296,11 @@ jobs:
           "$go_bin" version
       - name: Install pinned Bun toolchain
         shell: bash
-        env:
+        env: &bun-toolchain
           BUN_ARCHIVE: bun-linux-x64.zip
           BUN_ARCHIVE_SHA256: 951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
           BUN_VERSION: 1.3.14
-        run: |
+        run: &install-bun |
           set -euo pipefail
           archive="$RUNNER_TEMP/$BUN_ARCHIVE"
           curl -fsSL --retry 3 -o "$archive" \
@@ -291,12 +330,65 @@ jobs:
           GOFLAGS: -timeout=30m
           ROUTER_BUN_TEST_TIMEOUT_MS: "20000"
         run: go run ./scripts/verify fast
-      # Linux runners cannot run the darwin-only code, so at least compile it.
-      # This used to be a separate `platform` job; folding it in keeps one
-      # hosted job per pull request.
+
+  # Linux runners cannot run the darwin-only code, so at least compile it.
+  # This used to be folded into fast; it is a parallel job now.
+  cross-darwin:
+    name: cross-darwin (darwin/amd64 build)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      # Restore-only in this workflow. The key carries go.sum's hash and this
+      # commit's SHA, so a run never matches a cache it could write and a
+      # dependency change cannot reuse an older entry; restore-keys fall back
+      # only within the same go.sum hash, to the newest main entry saved by
+      # warm-go-cache.yml. No hit is a normal cold build (fail-on-cache-miss
+      # stays false).
+      - name: Restore the Go module cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-mod-${{ hashFiles('go.sum') }}-
+      - name: Restore the darwin/amd64 Go build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-darwin-build-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-darwin-build-${{ hashFiles('go.sum') }}-
+      - name: Install pinned Go toolchain
+        shell: bash
+        env: *go-toolchain
+        run: *install-go
+      # Keep this command byte-for-byte in sync with warm-go-cache.yml: the
+      # writer saves the cache from exactly this cross-build.
       - name: Cross-build darwin/amd64
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./...
-      # The GUI suite lives in this job, not in `verify fast`, which release
+
+  gui:
+    name: gui (vue-tsc + vitest)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Install pinned Bun toolchain
+        shell: bash
+        env: *bun-toolchain
+        run: *install-bun
+      # The GUI suite lives in its own job, not in `verify fast`, which release
       # flows also run. vue-tsc and vitest need Node; the hosted image already
       # provides it on PATH.
       - name: Install locked GUI dependencies
@@ -320,6 +412,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Restore-only in this workflow; writer is warm-go-cache.yml. Keys carry
+      # go.sum's hash and github.sha, so a dependency change misses.
+      - name: Restore the Go module cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-mod-${{ hashFiles('go.sum') }}-
+      - name: Restore the Linux Go build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-test-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-linux-test-${{ hashFiles('go.sum') }}-
       - name: Install pinned Go toolchain
         shell: bash
         env: *go-toolchain
@@ -382,7 +490,7 @@ jobs:
 
   conformance:
     name: conformance
-    needs: [changes, fast, integration, rust]
+    needs: [changes, fast, cross-darwin, gui, integration, rust]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -392,6 +500,8 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           FAST_RESULT: ${{ needs.fast.result }}
+          CROSS_DARWIN_RESULT: ${{ needs.cross-darwin.result }}
+          GUI_RESULT: ${{ needs.gui.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           RUST_RESULT: ${{ needs.rust.result }}
           RUN_GO: ${{ needs.changes.outputs.run_go }}
@@ -430,6 +540,8 @@ jobs:
             || fail "path detection selected no verification track"
 
           check_result fast "$FAST_RESULT" "$RUN_GO"
+          check_result cross-darwin "$CROSS_DARWIN_RESULT" "$RUN_GO"
+          check_result gui "$GUI_RESULT" "$RUN_GO"
           check_result integration "$INTEGRATION_RESULT" "$RUN_GO"
           check_result rust "$RUST_RESULT" "$RUN_RUST"
           printf 'conformance summary: run_go=%s run_rust=%s\n' "$RUN_GO" "$RUN_RUST"
