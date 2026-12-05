@@ -2500,6 +2500,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		} else {
 			options.AbortBeforeSemantic = nil
 		}
+		if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
+			facts.recordConversionLosses(lease.ConversionLossy)
+		}
 		if d.failureDiagnostics != nil && !sel.ManagedFixed() && req.URL.Scheme == "https" {
 			resp, e, tlsFailed = gateway.RoundTripWithTLSObservation(d.roundTrip, req)
 		} else {

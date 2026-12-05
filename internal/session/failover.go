@@ -331,8 +331,10 @@ type AttemptLease struct {
 	ThinkingRequirement upstream.ThinkingSendRequirement
 	Route               configured.Route
 	Body                json.RawMessage
-	Number              int64
-	Reason              string
+	// ConversionLossy holds fixed loss labels for this attempt body, for logging at send.
+	ConversionLossy []string
+	Number          int64
+	Reason          string
 	// Stream is the admission-frozen mode for this logical request. It comes
 	// from the private original, never from the candidate body or target
 	// defaults.
@@ -712,7 +714,7 @@ func (r *Router) acceptAttemptLeaseLocked(sel *RequestSelection, p *failoverRequ
 		next.inflightByAccount[provider]++
 		sel.state.observation.Store(&next)
 	}
-	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
+	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
 }
 func (r *Router) RecordCoolingSkip(ctx context.Context, sel *RequestSelection, provider string, retryAt *time.Time) error {
 	return r.recordSkip(ctx, sel, provider, store.SkipReasonCooling, retryAt)

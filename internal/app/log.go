@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -104,11 +105,19 @@ func (f *requestFacts) selectRequest(s *session.RequestSelection) {
 	f.provider = s.Route.ProviderID
 	f.model = s.Route.UpstreamModel
 	f.decision = s.Decision
-	if len(s.ConversionLossy) > 0 {
-		f.conversionLosses = append([]string(nil), s.ConversionLossy...)
-	}
 	f.generation = strconv.FormatInt(s.Current.Generation, 10)
 }
+
+// recordConversionLosses adds fixed labels once per logical request, only for
+// bodies handed to transport (including failed sends).
+func (f *requestFacts) recordConversionLosses(labels []string) {
+	for _, label := range labels {
+		if !slices.Contains(f.conversionLosses, label) {
+			f.conversionLosses = append(f.conversionLosses, label)
+		}
+	}
+}
+
 func shortSession(hash string) string {
 	if len(hash) != 64 {
 		return ""
@@ -134,7 +143,7 @@ func (f *requestFacts) complete(c store.Completion) {
 	}
 }
 
-// beginError records one admission failure. A field-shaped conversion refusal
+// beginError records one pre-send failure. A field-shaped conversion refusal
 // also names its safe field; every other failure leaves error_field empty.
 func (f *requestFacts) beginError(err error, code string) {
 	f.errorCode = code
