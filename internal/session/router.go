@@ -1233,6 +1233,11 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 		if e != nil {
 			return nil, "", e
 		}
+		// A binding fixes the issuer before any candidate evaluation. With no
+		// binding, the instance freeze itself determines the eligible start.
+		if !missing {
+			r.applyResponsesHistory(&request, nil, graph, endpointID, binding, false, configured.Route{})
+		}
 		instanceFrozen, route, err = freezeInstanceAttempts(request, endpointID, planResult, graph, budget, ep.Attempts, r)
 		if err != nil {
 			if refusal, ok := err.(*ImageAdmissionRefusal); ok {
@@ -1382,6 +1387,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 			if e != nil {
 				return nil, "", e
 			}
+			r.applyResponsesHistory(&request, nil, graph, endpointID, binding, missing, configured.Route{EndpointID: endpointID, ProviderID: fixed.ProviderID, ModelID: fixed.ModelID})
 			frozen, route, err = freezeInstanceTarget(request, endpointID, configured.Upstream{Provider: fixed.ProviderID, Model: fixed.ModelID}, graph, budget, 1, r)
 			if err != nil {
 				return nil, "", err
@@ -1400,6 +1406,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 			if err != nil {
 				return nil, "", err
 			}
+			r.applyResponsesHistory(&request, frozen, graph, endpointID, binding, missing, route)
 			selected, err = gateway.ValidateSelectedRequestResult(request, route)
 			if err != nil {
 				return nil, "", err
@@ -1431,6 +1438,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 			// The admission credential belonged to the incapable start point.
 			key, credentialOrder = "", 0
 		}
+		r.applyResponsesHistory(&request, frozen, graph, endpointID, binding, missing, route)
 		selected, err = gateway.ValidateSelectedRequestResult(request, route)
 		if err != nil {
 			return nil, "", err

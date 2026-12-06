@@ -974,6 +974,7 @@ func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {
 }
 
 func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	dropForeignRequestThinking(req, OpenAIResponses, ctx.losses)
 	if err := ensureRequestSignatures(OpenAIResponses, req); err != nil {
 		return nil, err
 	}
@@ -1236,12 +1237,14 @@ func responsesAssistantItems(input []any, parts []Part, l *losses) ([]any, error
 				continue
 			}
 			if p.Signature != "" || p.Opaque != "" {
+				// A same-origin Responses reasoning item keeps its sealed
+				// payload; any foreign signature was removed before the guard.
 				return nil, unsupportedf("signed thinking cannot be converted")
 			}
 			if p.Text != "" {
-				if err := l.add(LossThinking); err != nil {
-					return nil, err
-				}
+				// Another protocol's historical reasoning text has no Responses
+				// item shape without sealed content.
+				l.note(LossThinking)
 			}
 		case PartToolCall:
 			flush()

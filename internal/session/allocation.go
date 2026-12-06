@@ -286,6 +286,19 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 	if err != nil {
 		return nil, err
 	}
+	sessionBinding := store.TurnBinding{}
+	missing := true
+	if request.Protocol == protocol.OpenAIResponses {
+		if source != nil {
+			sessionBinding, missing = source.binding, source.missing
+		} else {
+			sessionBinding, err = r.store.LoadTurnBinding(ctx, hash, endpoint)
+			missing = storeMissing(err)
+			if err != nil && !missing {
+				return nil, sessionErr("store_unavailable", "the session binding is unavailable")
+			}
+		}
+	}
 	bindings := make(map[string]store.AllocationStep, len(state.Bindings))
 	for _, binding := range state.Bindings {
 		bindings[binding.GroupID] = binding
@@ -357,6 +370,9 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 	if err != nil {
 		return nil, err
 	}
+	// Attach the previous-turn binding, or this frozen start, before any leaf is
+	// evaluated for fit. Every allocation transition reuses the admission copy.
+	r.applyResponsesHistory(&request, nil, graph, endpoint, sessionBinding, missing, startRoute)
 	id, err := r.newID()
 	if err != nil {
 		return nil, sessionErr(CodeInternal, "a local request id could not be generated")

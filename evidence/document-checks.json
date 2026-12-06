@@ -99,7 +99,7 @@
       "detail": "syntax only; not application execution or type-checking"
     },
     {
-      "check": "syntax:json:README.md:854",
+      "check": "syntax:json:README.md:852",
       "status": "PASS",
       "detail": "syntax only; not application execution or type-checking"
     },

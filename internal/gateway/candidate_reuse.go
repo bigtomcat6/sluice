@@ -122,9 +122,8 @@ type candidatePreflight struct {
 }
 
 // candidateBodyKey covers the complete evaluation after reservation: the wire
-// transformation, typed refusal target, fit and capability gates. External
-// account identity is only read by carry replay (which bypasses this cache) and
-// by the caller's per-target eligibility checks.
+// transformation, typed refusal target, fit and capability gates. Responses
+// passthroughs can only share a body if they make the same issuer decision.
 type candidateBodyKey struct {
 	modelID, thinking, upstreamModel, api, baseURL string
 	reasoningField, thinkingStyle, templateID      string
@@ -133,15 +132,16 @@ type candidateBodyKey struct {
 	budget                                         RequestBudget
 	limit                                          configured.Limit
 	capsPresent, tools, images                     bool
+	dropResponsesHistory                           bool
 }
 
-func makeBodyKey(route configured.Route, budget RequestBudget) candidateBodyKey {
+func makeBodyKey(req ValidatedRequest, route configured.Route, budget RequestBudget) candidateBodyKey {
 	k := candidateBodyKey{
 		modelID: route.ModelID, thinking: route.Thinking, upstreamModel: route.UpstreamModel,
 		api: route.API, baseURL: route.BaseURL, reasoningField: route.ReasoningField,
 		thinkingStyle: route.ThinkingStyle, templateID: route.TemplateID,
 		openRouterQuantizations: route.OpenRouterQuantizations, overlays: overlaysFor(route),
-		budget: budget, limit: route.Limit,
+		budget: budget, limit: route.Limit, dropResponsesHistory: rawResponsesCandidate(req, route) && !req.History.Allows(route),
 	}
 	if c := route.Capabilities; c != nil {
 		k.capsPresent, k.tools, k.images = true, c.Tools, c.Images
@@ -153,6 +153,7 @@ func bodyKeyEqual(a, b candidateBodyKey) bool {
 	return a.modelID == b.modelID && a.thinking == b.thinking &&
 		a.upstreamModel == b.upstreamModel && a.api == b.api && a.baseURL == b.baseURL &&
 		a.reasoningField == b.reasoningField && a.thinkingStyle == b.thinkingStyle && a.templateID == b.templateID &&
+		a.dropResponsesHistory == b.dropResponsesHistory &&
 		a.budget == b.budget && a.limit == b.limit && a.capsPresent == b.capsPresent && a.tools == b.tools && a.images == b.images &&
 		slices.Equal(a.openRouterQuantizations, b.openRouterQuantizations) && a.overlays.equal(b.overlays)
 }
@@ -259,7 +260,7 @@ func EvaluateCandidateReuse(cache *RequestEvaluationCache, req ValidatedRequest,
 // reservation. Admission uses it so a fallback does not reserve twice.
 func evaluateCandidateReuseReserved(cache *RequestEvaluationCache, req ValidatedRequest, route configured.Route, budget RequestBudget) (CandidateEvaluation, error) {
 	nativeSource := cache.nativeSource.take(route, req.bodyLimits().HardCapLimit())
-	key := makeBodyKey(route, budget)
+	key := makeBodyKey(req, route, budget)
 	if cache.hasBody && bodyKeyEqual(cache.bodyKey, key) {
 		return cache.full, cache.fullErr
 	}

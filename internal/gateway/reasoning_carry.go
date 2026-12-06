@@ -114,24 +114,52 @@ func carryIssuer(route configured.Route) reasoningcarry.Issuer {
 	return reasoningcarry.Issuer{ProviderID: route.ProviderID, Protocol: string(id), CanonicalURL: base + "/responses", WireModel: route.UpstreamModel, Credential: route.Credential}
 }
 
-func (c *ReasoningCarryRequest) checkTarget(route configured.Route) error {
+func (c *ReasoningCarryRequest) targetCanSeal(route configured.Route) bool {
 	if c == nil || len(c.records) == 0 {
-		return nil
+		return false
 	}
 	id, _ := configured.ProtocolForAPI(route.API)
-	issuer := carryIssuer(route)
-	for _, rec := range c.records {
-		if route.EndpointID != rec.Endpoint || id != protocol.OpenAIResponses || !upstream.IsOfficialTarget(route, id) || issuer != rec.Issuer {
-			return &upstream.ThinkingUnsupportedError{Field: "sealed reasoning issuer", Target: upstream.ThinkingTarget{Protocol: string(id), UpstreamModel: route.UpstreamModel}}
-		}
-	}
-	return nil
+	return id == protocol.OpenAIResponses && upstream.IsOfficialTarget(route, id)
 }
 
-func (c *ReasoningCarryRequest) restore(req *protocol.Request) error {
-	if c == nil || len(c.records) == 0 {
-		return nil
+func (c *ReasoningCarryRequest) sealedRecord(route configured.Route, rec reasoningcarry.Record) bool {
+	if !c.targetCanSeal(route) || route.EndpointID != rec.Endpoint {
+		return false
 	}
+	return carryIssuer(route) == rec.Issuer
+}
+
+func (c *ReasoningCarryRequest) hasSealed(route configured.Route) bool {
+	if c == nil {
+		return false
+	}
+	for _, rec := range c.records {
+		if c.sealedRecord(route, rec) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ReasoningCarryRequest) hasSummary() bool {
+	if c == nil {
+		return false
+	}
+	for _, rec := range c.records {
+		for _, item := range rec.Items {
+			if item.Summary != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *ReasoningCarryRequest) restore(req *protocol.Request, route configured.Route) ([]string, error) {
+	if c == nil || len(c.records) == 0 {
+		return nil, nil
+	}
+	var losses []string
 	var restored int
 	for i := range req.Messages {
 		parts := req.Messages[i].Parts
@@ -157,18 +185,29 @@ func (c *ReasoningCarryRequest) restore(req *protocol.Request) error {
 				rec, ok := c.records[part.ID]
 				if ok {
 					if position != rec.BeforeCall || round != "" && round != rec.Round {
-						return errf(CodeCarryState, carryStateDetail)
+						return nil, errf(CodeCarryState, carryStateDetail)
 					}
 					round = rec.Round
+					sealed := c.sealedRecord(route, rec)
 					for _, item := range rec.Items {
-						out = append(out, protocol.Part{Kind: protocol.PartThinking, Origin: protocol.OpenAIResponses, ID: item.ID, Text: item.Summary, Opaque: item.Ciphertext})
+						restoredPart := protocol.Part{Kind: protocol.PartThinking, Origin: protocol.OpenAIResponses, ID: item.ID, Text: item.Summary}
+						if sealed {
+							restoredPart.Opaque = item.Ciphertext
+						} else {
+							// A foreign target may keep the summary text only.
+							// The ciphertext is valid only for its issuer.
+							losses = mergeLosses(losses, []string{protocol.LossThinkingSignature})
+						}
+						out = append(out, restoredPart)
 					}
 					if rec.HasText && position == textPosition {
 						for j := range text {
 							text[j].Phase, text[j].HasPhase, text[j].PhaseNull = rec.Phase, rec.HasPhase, rec.PhaseNull
 						}
 					}
-					part.ID = rec.Original
+					if sealed {
+						part.ID = rec.Original
+					}
 					restored++
 				}
 				if textPosition < 0 || position == textPosition {
@@ -177,7 +216,7 @@ func (c *ReasoningCarryRequest) restore(req *protocol.Request) error {
 				}
 				position++
 			case protocol.PartToolResult:
-				if rec, ok := c.records[part.CallID]; ok {
+				if rec, ok := c.records[part.CallID]; ok && c.sealedRecord(route, rec) {
 					part.CallID = rec.Original
 				}
 			}
@@ -186,19 +225,22 @@ func (c *ReasoningCarryRequest) restore(req *protocol.Request) error {
 		req.Messages[i].Parts = append(out, text...)
 	}
 	if restored != len(c.records) {
-		return errf(CodeCarryState, carryStateDetail)
+		return nil, errf(CodeCarryState, carryStateDetail)
 	}
-	return nil
+	return losses, nil
 }
 
 // ForSend checks the store immediately before transport. sensitive also covers
 // a deliberate none request that still restores existing sealed history.
 func (c *ReasoningCarryRequest) ForSend(route configured.Route, wire []byte) (capture *ReasoningCarryResponse, sensitive bool, err error) {
-	if err := c.checkTarget(route); err != nil {
-		return nil, false, err
-	}
-	if c == nil || route.API != "openai-responses" || !upstream.IsOfficialTarget(route, protocol.OpenAIResponses) {
+	if c == nil {
 		return nil, false, nil
+	}
+	if route.API != "openai-responses" || !upstream.IsOfficialTarget(route, protocol.OpenAIResponses) {
+		// A target that cannot carry sealed reasoning still sends the body
+		// with that history dropped. Replaying records must not persist
+		// upstream text that may echo the sealed summary.
+		return nil, c.Replaying(), nil
 	}
 	var fields struct {
 		Include   json.RawMessage
@@ -259,6 +301,11 @@ func (c *ReasoningCarryRequest) CheckContext(route configured.Route, wire []byte
 	limit = (requestbudget.Limits{HardCap: limit}).HardCapLimit()
 	if int64(len(wire)) > limit {
 		return errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
+	if !c.hasSealed(route) {
+		// A target that cannot receive the ciphertext has only the ordinary
+		// converted body; nothing extra is restored for this size check.
+		return nil
 	}
 	body := stripInternalCarryInclude(protocol.OpenAIResponses, wire)
 	decoded, err := decodeBudgetRequest(protocol.OpenAIResponses, body, limit)

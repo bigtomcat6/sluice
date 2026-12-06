@@ -170,6 +170,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 	// fast admission path derives each candidate's facts from one request-level
 	// analysis; the full path remains the fallback for any unproven shape.
 	cache := gateway.NewRequestEvaluationCache()
+	unboundHistory := request.Protocol == protocol.OpenAIResponses && request.History == nil
 	// Keep only the current winner's rewritten body; later attempts rebuild.
 	for _, item := range order {
 		if item.Route.Capabilities != nil {
@@ -210,6 +211,11 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 		if needsTools && !item.Spec.Tools {
 			capabilityBlocked = true
 			continue
+		}
+		// Until a start fits, judge each prospective start with its ciphertext.
+		// Once one fits, later candidates strip the history before their fit check.
+		if unboundHistory && len(targets) == 0 {
+			request.History = gateway.NewResponsesHistory(wireRoute, nil, false)
 		}
 		e, deferred, fast, err := gateway.EvaluateCandidateAdmission(cache, request, wireRoute, budget)
 		if err == nil && deferred && r.needsSendEligibilityBody(wireRoute, eligibility) {
@@ -310,6 +316,11 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 			return nil, configured.Route{}, &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "no declared instance supports the complete request"}
 		}
 		return nil, configured.Route{}, gateway.OutputBudgetExceeded()
+	}
+	if unboundHistory {
+		// With only advisory context mismatches, the first viable route is still
+		// the start. Freeze its identity for the later candidates' send-time fit.
+		request.History = gateway.NewResponsesHistory(initial, nil, false)
 	}
 	p := &failoverRequest{original: request, instance: true, targets: targets, budget: budget, initialSelected: selected, fastAdmission: fastAdmission, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts, initialProvider: initial.ProviderID, started: map[string]bool{}, startedTargets: map[configured.Upstream]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), eligibility: eligibility, imagePreSkips: preSkips, imageCapabilities: imageCapabilities, instanceAllocation: instanceAllocationGroups(graph, order, targets), wires: wires}
 	return p, initial, nil

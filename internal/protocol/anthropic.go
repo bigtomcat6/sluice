@@ -615,6 +615,7 @@ func decodeAnthropicOutputConfig(req *Request, raw json.RawMessage) error {
 }
 
 func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	dropForeignRequestThinking(req, AnthropicMessages, ctx.losses)
 	if err := ensureRequestSignatures(AnthropicMessages, req); err != nil {
 		return nil, err
 	}
@@ -808,13 +809,11 @@ func anthropicBlocks(m Message, l *losses) ([]any, error) {
 				blocks = append(blocks, obj().set("type", "redacted_thinking").set("data", p.Opaque))
 			case p.Origin == AnthropicMessages:
 				blocks = append(blocks, obj().set("type", "thinking").set("thinking", p.Text).set("signature", p.Signature))
-			case p.Signature != "" || p.Opaque != "":
-				return nil, unsupportedf("thinking signatures cannot be converted")
 			default:
+				// The foreign signature was removed before the guard. Anthropic
+				// has no history shape for another protocol's thinking text.
 				if p.Text != "" {
-					if err := l.add(LossThinking); err != nil {
-						return nil, err
-					}
+					l.note(LossThinking)
 				}
 			}
 		default:

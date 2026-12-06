@@ -269,13 +269,19 @@ func RouteOverlayBytes(route configured.Route) int64 {
 // for same-protocol targets and otherwise uses the audited protocol codecs,
 // using the stream mode already frozen on the validated request.
 func validateSelectedRequest(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, source *candidateSourceScratch) (SelectedRequest, error) {
-	if checkOutputBound || output != nil {
-		if err := req.Carry.checkTarget(route); err != nil {
-			return SelectedRequest{}, err
-		}
-	}
 	if rawChatCandidate(req, route) {
-		return validateSelectedChat(req, route, checkOutputBound, output)
+		selected, err := validateSelectedChat(req, route, checkOutputBound, output)
+		if err == nil && req.Carry != nil && req.Carry.Replaying() && !req.Carry.hasSealed(route) {
+			// The sealed history exists only in the side record. A target that
+			// is not its issuer sends the client's body without it and records
+			// the loss; no local refusal.
+			losses := []string{protocol.LossThinkingSignature}
+			if req.Carry.hasSummary() {
+				losses = append(losses, protocol.LossThinking)
+			}
+			selected.Lossy = mergeLosses(selected.Lossy, losses)
+		}
+		return selected, err
 	}
 	if rawResponsesCandidate(req, route) {
 		return validateSelectedResponses(req, route, checkOutputBound, output)
@@ -319,6 +325,23 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 		}
 		return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be assembled")
 	}
+	var lossy []string
+	if req.History != nil && !req.History.Allows(route) {
+		// A different account or target cannot decrypt the previous turn's
+		// sealed reasoning. Drop the whole reasoning input item (not just its
+		// ciphertext) and record the loss; every other item stays unchanged.
+		stripped, dropped, textDropped, stripErr := StripResponsesReasoningHistory(body)
+		if stripErr != nil {
+			return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be converted")
+		}
+		if dropped {
+			body = stripped
+			lossy = mergeLosses(lossy, []string{protocol.LossThinkingSignature})
+			if textDropped {
+				lossy = mergeLosses(lossy, []string{protocol.LossThinking})
+			}
+		}
+	}
 	top, err := decodeTopLevel(body)
 	if err != nil {
 		return SelectedRequest{}, configuredError(err)
@@ -356,7 +379,7 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 	if needsTools && route.Capabilities != nil && !route.Capabilities.Tools {
 		return SelectedRequest{}, errCandidateTools
 	}
-	return SelectedRequest{Body: body, Thinking: requirement}, nil
+	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, nil
 }
 
 func validateSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {

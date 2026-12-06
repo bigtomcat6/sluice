@@ -158,7 +158,11 @@ func unsupportedFieldErr(field, message string) *Error {
 // request's shared byte reservation; later stages charge their own
 // representations to it before allocating.
 type ValidatedRequest struct {
-	Carry    *ReasoningCarryRequest
+	Carry *ReasoningCarryRequest
+	// History names the previous-turn signer of sealed Responses input items.
+	// Session admission sets it before candidate validation; nil keeps the raw
+	// same-protocol passthrough behavior for directly constructed requests.
+	History  *ResponsesHistory
 	Model    string
 	Stream   bool
 	Body     json.RawMessage

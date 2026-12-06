@@ -355,6 +355,7 @@ func decodeOllamaTools(raw json.RawMessage) ([]Tool, error) {
 }
 
 func (ollamaCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	dropForeignRequestThinking(req, Ollama, ctx.losses)
 	if err := ensureRequestSignatures(Ollama, req); err != nil {
 		return nil, err
 	}
@@ -491,9 +492,8 @@ func ollamaAssistantMessage(messages []any, parts []Part, response bool, l *loss
 		case PartText:
 			text = append(text, p)
 		case PartThinking:
-			if p.Signature != "" || p.Opaque != "" {
-				return nil, unsupportedf("thinking signatures cannot be converted")
-			}
+			// A foreign signature or sealed payload was removed before the
+			// guard; Ollama keeps the thinking text.
 			if p.Text != "" {
 				thinking = append(thinking, Part{Kind: PartText, Text: p.Text})
 			}

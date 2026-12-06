@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="428" viewBox="0 0 760 428">
+<rect width="100%" height="100%" fill="#fbfaf7"/>
+<text x="24" y="32" font-family="ui-monospace,monospace" font-size="16" font-weight="700" fill="#1b1b1b">conversion_cost: CPU samples by top-of-stack category</text>
+<text x="24" y="50" font-family="ui-monospace,monospace" font-size="11" fill="#555">chat-&gt;responses request loop, release, macOS sample 3s; sanitized, self-contained</text>
+<rect x="250" y="74" width="420" height="22" fill="#356b8c"/>
+<text x="24" y="90" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">serde_json scan/escape</text>
+<text x="676" y="90" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">1002</text>
+<rect x="250" y="120" width="243" height="22" fill="#356b8c"/>
+<text x="24" y="136" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">encode_request (direct writer)</text>
+<text x="499" y="136" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">580</text>
+<rect x="250" y="166" width="214" height="22" fill="#356b8c"/>
+<text x="24" y="182" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">allocator/memory</text>
+<text x="470" y="182" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">511</text>
+<rect x="250" y="212" width="135" height="22" fill="#356b8c"/>
+<text x="24" y="228" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">other Rust/std</text>
+<text x="391" y="228" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">323</text>
+<rect x="250" y="258" width="25" height="22" fill="#356b8c"/>
+<text x="24" y="274" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">hash maps</text>
+<text x="281" y="274" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">62</text>
+<rect x="250" y="304" width="6" height="22" fill="#356b8c"/>
+<text x="24" y="320" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">decode_request (Chat path)</text>
+<text x="262" y="320" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">15</text>
+<rect x="250" y="350" width="3" height="22" fill="#356b8c"/>
+<text x="24" y="366" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">serde_json Value/BTreeMap</text>
+<text x="259" y="366" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">9</text>
+<rect x="250" y="396" width="0" height="22" fill="#356b8c"/>
+<text x="24" y="412" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">encode (Value path)</text>
+<text x="256" y="412" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">1</text>
+</svg>
