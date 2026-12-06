@@ -517,8 +517,8 @@ consistent DB/required sidecars, config and associated installation secrets/stat
 Old schema002 binaries reject 003 (`store_schema_too_new`, exit 3) without mutation.
 There is **no direct downgrade**: returning to an old binary requires separately
 authorized restoration of its matching stopped backup and discards post-backup
-records. Never delete migration rows/tables/checksums to bypass refusal. See
-[migration/recovery evidence](evidence/config-driven-endpoints/migration-recovery.md).
+records. Never delete migration rows/tables/checksums to bypass refusal. See the
+migration/recovery evidence (not included in this repository).
 Control API2, TOML schema2, DB003 and package/native-inventory schema1 are **separate**
 contracts; upgrade the entire API2 application suite, not inventory to schema2.
 
@@ -526,9 +526,8 @@ V2 missing/partial/invalid usage stays unknown (no zero inference). No V2 price
 snapshot, price revision or cash/equivalent estimate is introduced. Native
 Anthropic/Gemini/Responses, multimodal input, arbitrary headers/query-auth,
 hot reload, CRUD, managed secret backends and automatic retry/fallback are absent.
-[Current validation/14 skips](evidence/config-driven-endpoints/validation.md) and
-[handoff/gates](evidence/config-driven-endpoints/final-handoff.md) separate synthetic
-proof from native Linux/Windows, pwsh, real Harness, live/paid and release NOT_RUN.
+Current validation/14 skips and handoff/gates (historical records, not included
+in this repository) separate synthetic proof from native Linux/Windows, pwsh, real Harness, live/paid and release NOT_RUN.
 
 Final raw UTF-8 rejection covers all V2 inbound JSON before Start/dispatch and the
 entire generic raw SSE frame (including comments/id/event/extensions/DONE).
@@ -765,6 +764,6 @@ Metadata recorded after that backup is discarded.
 Do not remove a schema ledger entry, guess historical rows, or edit migration
 checksums to force an old binary to open the new database.
 
-For current candidate validation see [configured-endpoints evidence](evidence/config-driven-endpoints/validation.md).
-[Slice 1 evidence](evidence/modular-foundation/slice-1-readonly-registry.md) is retained
-as historical evidence, not V2 acceptance.
+For current candidate validation see the configured-endpoints evidence (historical
+record, not included in this repository). Slice 1 evidence is retained as
+historical evidence, not V2 acceptance.

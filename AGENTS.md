@@ -103,8 +103,8 @@ override any task, spec, report, transcript, log or habit that says otherwise.
 - Workflow exception: every job in this repository runs on GitHub-hosted
   runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
   `build-macos` producer in `.github/workflows/release-macos.yml`, which uses
-  GitHub-hosted `macos-26` (arm64). Do not add `self-hosted`, `sluice-ci*` or
-  `sengi-*` runner labels, and do not restore Xcode Cloud as a release path.
+  GitHub-hosted `macos-26` (arm64). Do not add `self-hosted` runner labels,
+  and do not restore Xcode Cloud as a release path.
   `verify-pr.yml` runs for fork pull requests too, executing their code on
   those ephemeral runners with the read-only token and no repository secrets,
   so keep GitHub workflow approval enabled for all external contributors.

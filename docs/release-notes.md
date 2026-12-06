@@ -18,8 +18,8 @@
 This section describes the source in this checkout. Nothing here is installed,
 packaged, signed, notarized, migrated into real user state or accepted on a real
 device. Every required offline gate for this source passed on the final
-uncommitted tree and is recorded separately in the acceptance record linked
-below; the optional native TUI packaging step stayed `NOT_RUN`, and the
+uncommitted tree and is recorded separately in the historical acceptance
+record, which is not included in this repository; the optional native TUI packaging step stayed `NOT_RUN`, and the
 record's skips/ignored tests are unchanged. This section remains behavior and
 migration documentation, not an installation or release claim.
 
@@ -116,9 +116,8 @@ migration documentation, not an installation or release claim.
   Unknown accumulated usage remains null.
 
 The Task 18 acceptance record (full gates, leftover-name classification,
-capacity measurement and real-App scope) is
-[the acceptance record](evidence/2026-11-05-routing-policy.md). It records the
-2026-11-11 offline gate results on the final uncommitted source, the complete
+capacity measurement and real-App scope; not included in this repository)
+records the 2026-11-11 offline gate results on the final uncommitted source, the complete
 134-line leftover classification and both capacity measurements. Real App
 acceptance remains `NOT_RUN`, pending explicit user approval.
 
@@ -162,11 +161,11 @@ synthetic fixtures only.
   backoff or Magpie transport/replan was adopted.
 - Upstream rejection messages now use the shared fixed safe templates for the
   default single-dispatch path too (provider prefix plus real status/class), not
-  raw bounded upstream text. See the approved specification §10.2.
+  raw bounded upstream text. See the approved specification §10.2 (internal
+record, not included in this repository).
 
-Current focused evidence is recorded in
-[the 2026-11-04 upstream failure policy evidence](evidence/2026-11-04-upstream-failure-policy.md).
-That evidence records the current status: source implemented, independently
+Current focused evidence is recorded in the 2026-11-04 upstream failure
+policy evidence (not included in this repository). That evidence records the current status: source implemented, independently
 code-reviewed and committed for landing, with full `verify race` and `verify
 integration`, GUI check/build, root TypeScript and native Rust passing on the
 tested commit, but the full `verify fast` entry **mixed at one source SHA** (exit
@@ -190,7 +189,7 @@ policy; privacy failures do not add retry eligibility. Privacy record detail and
 counts describe the final prepared attempt, while durable attempt metadata owns
 all routing attempts.
 
-The [main-integration report](evidence/privacy-masking/2026-10-30-main-integration.md)
+The historical main-integration report (not included in this repository)
 records current-source validation and limitations. Earlier fixed-model tests
 improved the original 20 variants and eight history units, but another plain
 sentence still missed its expected person. The known-value index now allocates
@@ -199,7 +198,7 @@ state pages on demand: shared-prefix explicit arrays fell from about 1.61 GB to
 2.11 GB sampled worker RSS. These are bounded samples, not general accuracy or
 whole-application memory guarantees. Further index optimization is deferred.
 
-The [2026-10-29 report](evidence/privacy-masking/2026-10-29-actual-acceptance.md)
+The historical 2026-10-29 report (not included in this repository)
 keeps its original source/run results. Later model/resource/native results also
 belong to their named source; they are not a native rerun on the integrated
 source. No notarization, package release, active installation or real-account
@@ -271,8 +270,8 @@ This is an **uncommitted dirty candidate based on d5fe3fe**, not a release or
 old-main capability. T0–T17 independent task reviews and T17 required fresh/native
 Mac archive tests passed; final whole-source independent reviewer/tester and user
 acceptance remain **PENDING**. Exact current source/artifact binding, skips,
-failure history and rulings are in [validation](evidence/config-driven-endpoints/validation.md)
-and [handoff](evidence/config-driven-endpoints/final-handoff.md). Synthetic tool
+failure history and rulings are in the historical validation and handoff
+records (not included in this repository). Synthetic tool
 cycles are not actual OpenCode/SDK version, live-provider or publication guarantees.
 Native Linux/Windows, pwsh, real Harness and paid tests remain NOT_RUN. No native
 Anthropic/Responses/multimodal, arbitrary headers/query-auth, hot reload, CRUD,
@@ -287,9 +286,9 @@ but none was published, signed or notarized. This is not a Release Candidate,
 released artifact, or production-ready build. The historical package evidence
 is not included in this repository.
 
-A release candidate requires the T18 live cases and the human pilot in
-[live-smoke.md](evidence/live-smoke.md) and [pilot.md](evidence/pilot.md) to be
-complete. They are not.
+A release candidate requires the T18 live cases and the human pilot
+(historical live-smoke and pilot records, not included in this repository) to
+be complete. They are not.
 
 The earlier `READY_FOR_T18_AUTHORIZATION` framing for the historical pre-D24
 candidate `84d33bbc70ce2214d6af19d8cb3eb53869476a92` is retained as historical
@@ -472,14 +471,14 @@ state `~/Library/Application Support/LocalLLMRouter/state`. Use `--config` /
 
 - [Release matrix](release-matrix.md) — per-target maturity and evidence.
 - [Quickstart](quickstart.md) — canonical CLI usage.
-- [M0 compatibility and packaging probe](evidence/m0-compatibility.md)
+- M0 compatibility and packaging probe (historical record, not included)
   (OpenCode Go historical wire: 8 inference / 11 attempts; OpenRouter 0 / USD
   0.00; `reasoning_details` NOT_RUN).
-- [Live-smoke acceptance record](evidence/live-smoke.md) — schema, required
+- Live-smoke acceptance record (historical record, not included) — schema, required
   cases (all NOT_RUN), authorization template.
-- [Human pilot checklist](evidence/pilot.md) — `PENDING_USER`.
-- [Scope baseline](superpowers/specs/2026-09-20-llm-router-mvp-scope.md) and
-  [implementation plan](superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md).
+- Human pilot checklist (historical record, not included) — `PENDING_USER`.
+- Scope baseline and implementation plan (historical records, not included in
+  this repository).
 - Raw sanitized M0 evidence:
   [`evidence/m0/live-upstream-probe.json`](../evidence/m0/live-upstream-probe.json),
   [`evidence/m0/opentui-packaging.json`](../evidence/m0/opentui-packaging.json).

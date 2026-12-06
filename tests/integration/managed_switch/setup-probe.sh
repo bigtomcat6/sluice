@@ -5,7 +5,7 @@
 # that lockfile, and flattens workspace dependencies for the Bun host import.
 set -eu
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-SOURCE_ROOT=${MODELROUTER_OPENCODE_SOURCE_ROOT:-$HOME/Git/How/How/ModelRouter/.sources}
+SOURCE_ROOT=${MODELROUTER_OPENCODE_SOURCE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/sluice/opencode-sources}
 S=${1:-$SOURCE_ROOT/opencode-v2.4.2}
 P=${2:-$SOURCE_ROOT/opencode-probe-v2.4.2}
 BUN=${BUN_BIN:-/opt/homebrew/bin/bun}

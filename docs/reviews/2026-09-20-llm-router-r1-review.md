@@ -4,7 +4,7 @@
 
 审查方式：**同一编写者的逐项自审 + 可复现静态检查**。没有调用独立审查代理，也没有进行实际产品代码审查、运行时测试、付费上游验证或三操作系统软件验收。
 
-配套：[范围](../superpowers/specs/2026-09-20-llm-router-mvp-scope.md) · [架构](../superpowers/specs/2026-09-20-llm-router-architecture-design.md) · [计划](../superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md) · [检查证据](../../evidence/document-checks.json)
+配套：范围、架构、计划（历史记录，未收入本仓库）· [检查证据](../../evidence/document-checks.json)
 
 ## V01. 审查结论
 

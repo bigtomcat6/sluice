@@ -30,10 +30,10 @@ override the parent. The runner uses `env -i`, a 0700 private root, private
 `HOME`/`XDG`/`TMP`/SQLite/config paths, synthetic credentials only, and
 loopback-only network. The whole run is normally ~15–40 s.
 The OpenCode source defaults to the stable read-only checkout under
-`$HOME/Git/How/How/ModelRouter/.sources/opencode-v2.4.2`; the runner verifies
+`${XDG_CACHE_HOME:-$HOME/.cache}/sluice/opencode-sources/opencode-v2.4.2`; the runner verifies
 the repository is at official tag `v2.4.2` (commit
 `fc31a485317970bcf6be7b431a9830aaef875731`). The dependency probe root defaults
-to the matching `$HOME/Git/How/How/ModelRouter/.sources/opencode-probe-v2.4.2`.
+to the matching `${XDG_CACHE_HOME:-$HOME/.cache}/sluice/opencode-sources/opencode-probe-v2.4.2`.
 
 Optional inputs:
 - `OPENCODE_FIXED_SOURCE`: OpenCode 2.4.2 source root (read-only).
@@ -52,7 +52,7 @@ It is not a general OpenCode installer.
 
 ```sh
 git clone --depth 1 --branch v2.4.2 https://github.com/anomalyco/opencode.git \
-  "$HOME/Git/How/How/ModelRouter/.sources/opencode-v2.4.2"
+  "${XDG_CACHE_HOME:-$HOME/.cache}/sluice/opencode-sources/opencode-v2.4.2"
 sh tests/integration/managed_switch/setup-probe.sh
 ```
 

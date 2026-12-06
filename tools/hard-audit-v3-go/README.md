@@ -1,7 +1,6 @@
 # HARD_AUDIT Go V3 — isolated tooling, Tasks1–5
 
-Authority: `docs/evidence/hard-audit-v3/operational-go-verifier-design.md`
-and `implementation-plan.md` at approved baseline
+Authority: this README and the verifier source, at approved baseline
 `c2211774732d812a1cc5e2084057334807e41fda`. This independent nested module
 uses Go1.24.5 and the standard library only. No root-product commands, external
 Go modules, `go get`, tidy, automatic toolchain acquisition, provider requests,

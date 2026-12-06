@@ -13,8 +13,7 @@ import (
 // unverified markers. It also proves Builtins returns an independent deep copy
 // so callers cannot mutate the frozen constants.
 func TestCatalogFrozenProviders(t *testing.T) {
-	// Evidence: docs/superpowers/specs/2026-10-12-provider-accounts-design.md §3.1
-	// and the inline live-evidence comments in catalog.go.
+	// The inline evidence comments in catalog.go remain the source for each row.
 	want := []struct {
 		id, name, base, wire, style string
 		context, output             int64

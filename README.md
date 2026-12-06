@@ -4,9 +4,7 @@ Privacy masking adds local rules, optional on-device detection, outgoing
 replacement, ordinary/SSE/tool-argument restoration, and a private inspection UI.
 New policies select AstrLink Guard; existing policies without a selector keep
 Privacy Filter Q8. Neither model is downloaded or enabled automatically.
-The [integration report](docs/evidence/privacy-masking/2026-10-30-main-integration.md)
-separates current-source checks from earlier fixed-model, native GUI and resource
-trials. Recognition can miss sensitive values; the near-capacity matcher still
+Recognition can miss sensitive values; the near-capacity matcher still
 has a material memory cost. Packaging/notarization and active installation are
 separate from source integration and have not been completed for this source.
 
@@ -478,8 +476,7 @@ update scheduling stays disabled and an unverified, legacy or incompatible Core
 keeps serving. For an eligible future pairing, continuous traffic keeps the update
 waiting; switching causes a brief unavailable interval. Manager failure pauses
 pending work until recovery; an activated Core is never automatically downgraded.
-See [lifecycle scope and evidence](docs/evidence/independent-core-lifecycle/README.md)
-and [manual package replacement](docs/macos-release.md).
+See [manual package replacement](docs/macos-release.md).
 
 ## C2 configuration, provider/model switch and cache TTL (current source, unreleased)
 
@@ -734,14 +731,13 @@ nothing: start a compatible current Core to settle it, stop it, and rerun. If th
 old build cannot open the current database schema, restore a complete backup of
 the config and state directory taken before this build first started (including
 `router.db`) and start the old build instead; restoring only `router.json` is
-not sufficient. Stopping has the drain/refusal effects in
-[Changing a provider key](docs/quickstart.md#changing-a-provider-key). Offline
-synthetic-state and fake-upstream coverage exists for this path; packaged-Core,
+not sufficient. Stopping has the drain/refusal effects described in quickstart.
+Offline synthetic-state and fake-upstream coverage exists for this path; packaged-Core,
 real-state and cross-version install behavior remain **NOT_RUN**.
 
 ## Routing policy v5: lists, groups and schedules (current source, unreleased)
 
-The routing-policy [acceptance record](docs/evidence/2026-11-05-routing-policy.md)
+The routing-policy acceptance record
 records the 2026-11-11 offline gate results and capacity measurements for that
 tree. Real App acceptance remains **NOT_RUN** pending explicit user approval.
 Earlier feature-specific evidence below does not establish the current tree's
@@ -973,8 +969,7 @@ failing shard names itself and its failed tests in the `FAIL` line.
 `integration` adds `go test ./tests/compatibility -count=1`; `fast` stays offline
 and does not run the corpus. These checks prove current-source fake-upstream
 behavior, not live-provider compatibility, HTTP/2, native/GUI acceptance or a
-full Go 1.25 matrix. See
-[compatibility evidence](docs/evidence/2026-10-27-chat-compatibility.md).
+full Go 1.25 matrix.
 
 ## Usage overview and request export (current source, unreleased)
 
@@ -1014,8 +1009,7 @@ lengths. Complete 72h detail, 1000-day facts and all filter identities take
 priority: exceeding it reports `over_budget` instead of deleting facts, pruning
 filters or truncating writes. Only rebuildable inactive daily caches may be
 evicted and non-essential history prewarm paused; no automatic full VACUUM or
-`max_page_count` is used. See
-[calendar storage and query design](docs/superpowers/specs/2026-11-02-usage-calendar-retention-design.md).
+`max_page_count` is used.
 
 
 - A *logical request* is one parent record; attempt and Provider/model rows are
@@ -1121,8 +1115,8 @@ package step was NOT_RUN, GUI `bun run check` had **1385** tests with
 `cargo test -- --test-threads=1` reported **354 passed / 0 failed / 1 ignored**.
 Those numbers are historical for that tree, not this routing-policy branch.
 
-For this routing-policy tree, the [Task 18 acceptance record](docs/evidence/2026-11-05-routing-policy.md)
-records every required offline gate as PASS on the final uncommitted source,
+For this routing-policy tree, the Task 18 acceptance record records
+every required offline gate as PASS on the final uncommitted source,
 including the full rerun of the two entries whose first attempt failed (the full
 `go test ./...` run and GUI `bun run check`). Only the optional native TUI
 packaging step stayed NOT_RUN (T17 artifact absent); the recorded skips are 39
@@ -1152,8 +1146,7 @@ confirmed in the UI and can be removed locally. All reads support manual and
 independent of local token accounting and never changes routing. See
 [subscription quotas](docs/subscription-quotas.md) for supported URLs, native
 credit units, the OpenDesign login/local-removal limits, cache behavior and
-verification scope, and the [OpenDesign implementation
-evidence](docs/evidence/2026-10-27-opendesign-quota-integration.md). The earlier
+verification scope. The
 [OpenDesign investigation](docs/opendesign-quota-research.md) remains research
 provenance, not product acceptance.
 
@@ -1373,10 +1366,7 @@ That historical candidate did not support native Anthropic/Gemini/Responses,
 multimodal input, arbitrary upstream headers/query-auth, hot reload,
 CRUD/secret backend, automatic discovery, retry/fallback or Router-side tool
 execution; the current source's five-conversation-plus-one-decision boundary is
-above. See
-[validation](docs/evidence/config-driven-endpoints/validation.md),
-[compatibility](docs/evidence/config-driven-endpoints/compatibility.md) and the
-[final handoff / review map](docs/evidence/config-driven-endpoints/final-handoff.md).
+above.
 
 ## Historical D24 status (not evidence for V2)
 
@@ -1489,16 +1479,6 @@ startup and requires a Core restart.
 - [Quickstart](docs/quickstart.md) — canonical CLI usage and exit codes.
 - [Release matrix](docs/release-matrix.md) — per-target native evidence.
 - [Release notes](docs/release-notes.md) — scope, invariants, limitations.
-- [Routing policy v5 acceptance record](docs/evidence/2026-11-05-routing-policy.md)
-  — 2026-11-11 offline gate results, the full leftover classification and both
-  capacity measurements; real-App acceptance is `NOT_RUN` pending user approval.
-- [Live-smoke records](docs/evidence/live-smoke.md) and
-  [pilot checklist](docs/evidence/pilot.md) — gated acceptance, currently
-  `NOT_RUN` / `PENDING_USER`.
-- [Scope baseline](docs/superpowers/specs/2026-09-20-llm-router-mvp-scope.md),
-  [architecture](docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md),
-  [implementation plan](docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md).
-- [M0 probe evidence](docs/evidence/m0-compatibility.md).
 
 ## License
 
@@ -1506,11 +1486,11 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 ### 历史记录与目录辅助导入
 
-使用记录页提供保留期内的分页历史和准入时决策解释；旧记录明确缺少解释，不从当前规则反推。历史升级新增DB004，升级/回滚和验证边界见 [B阶段证据](docs/evidence/2026-10-28-request-history.md)。
+使用记录页提供保留期内的分页历史和准入时决策解释；旧记录明确缺少解释，不从当前规则反推。历史升级新增DB004；升级/回滚和验证边界见本仓库的迁移测试。
 
 模型页可从已保存提供商显式获取 `/models`，并显式刷新 models.dev 资料。目录是声明与标价，不能证明模型权限或实际能力；未知上限需手填，已有值保留。确认后沿用一次配置PUT，不自动选择模型或路由，也不会把提供商自动加入名单。获取/刷新均无重定向或重试；断网仍可手动添加。
 
-应用连接页分别展示本地配置检查与本次Core启动后的流量观察。新打印片段包含`X-ModelRouter-Client: opencode`，这是可伪造的应用声明，只用于观察，不改变权限、session或路由；不会转发给上游。旧接入未带标记时不能归属为OpenCode，可重新预览后自行确认更新。见 [D阶段证据](docs/evidence/2026-10-28-client-diagnostics.md)。
+应用连接页分别展示本地配置检查与本次Core启动后的流量观察。新打印片段包含`X-ModelRouter-Client: opencode`，这是可伪造的应用声明，只用于观察，不改变权限、session或路由；不会转发给上游。旧接入未带标记时不能归属为OpenCode，可重新预览后自行确认更新。
 
 
 ## Passive health and routing attempts

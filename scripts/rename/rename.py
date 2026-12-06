@@ -62,8 +62,6 @@ IDENTITY_RULE = ("local.modelrouter.gui", "local.sluice.gui")
 # explains the manual follow-up.  Globs use fnmatch semantics, so '*' also
 # matches '/' here; every pattern is written with that in mind.
 PROTECTED_GLOBS: Tuple[Tuple[str, str], ...] = (
-    ("docs/evidence/**", "historical evidence; task 4 cleanup decides delete/redact"),
-    ("docs/superpowers/**", "historical plans/specs that cite old commits"),
     ("THIRD_PARTY_NOTICES.md",
      "true third-party attribution: reference repository, commit and product spelling"),
     ("scripts/rename/**",
