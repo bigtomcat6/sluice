@@ -19,8 +19,8 @@ use crate::setup::{self, Setup};
 
 pub const EXPECTED_DECISION_CASES: usize = 75;
 pub const EXPECTED_CONVERSATION_CASES: usize = 185;
-pub const EXPECTED_CONVERSATION_EXECUTED: usize = 91;
-pub const EXPECTED_CONVERSATION_SKIPPED: usize = 94;
+pub const EXPECTED_CONVERSATION_EXECUTED: usize = 123;
+pub const EXPECTED_CONVERSATION_SKIPPED: usize = 62;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,

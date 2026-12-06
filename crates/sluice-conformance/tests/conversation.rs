@@ -76,6 +76,64 @@ fn the_imported_conversation_error_and_hint_cases_are_replayed() {
 }
 
 #[test]
+fn the_imported_multimodal_cases_replay_from_the_shared_corpus() {
+    // Images, documents, audio, tool-result image relocation and Chat reasoning
+    // history are owned by the imported crate for the three native protocols.
+    // Gemini/Ollama multimodal cases stay deferred for another task.
+    let cleared = [
+        "request-cross-anthropic-messages-to-openai-chat-image",
+        "request-cross-anthropic-messages-to-openai-responses-image",
+        "request-cross-anthropic-messages-to-openai-responses-image-url",
+        "request-cross-openai-chat-to-anthropic-messages-image",
+        "request-cross-openai-chat-to-anthropic-messages-image-url",
+        "request-cross-openai-chat-to-openai-responses-image",
+        "request-cross-openai-responses-to-anthropic-messages-image",
+        "request-cross-openai-responses-to-openai-chat-image",
+        "request-same-openai-chat-image-inline",
+        "request-same-openai-chat-image-url",
+        "request-same-openai-chat-reasoning-history",
+        "request-same-openai-chat-tool-image",
+        "request-same-openai-responses-image-inline",
+        "request-same-openai-responses-image-url",
+        "request-same-openai-chat-document-pdf",
+        "request-same-openai-chat-audio-wav",
+        "request-same-openai-chat-audio-mp3",
+        "request-same-openai-chat-document-audio",
+        "request-same-openai-responses-document-pdf",
+        "request-same-openai-responses-document-text",
+        "request-same-openai-responses-document-docx",
+        "request-same-openai-responses-document-url",
+        "request-cross-openai-chat-to-openai-responses-document-pdf",
+        "request-cross-openai-responses-to-openai-chat-document-pdf",
+        "request-cross-openai-chat-to-anthropic-messages-document-pdf",
+        "request-cross-anthropic-messages-to-openai-chat-document-pdf",
+        "request-cross-openai-responses-to-anthropic-messages-document-pdf",
+        "request-cross-anthropic-messages-to-openai-responses-document-pdf",
+        "request-cross-openai-responses-to-anthropic-messages-document-text",
+        "request-cross-anthropic-messages-to-openai-responses-document-text",
+        "request-cross-openai-responses-to-anthropic-messages-document-url",
+        "request-cross-anthropic-messages-to-openai-responses-document-url",
+    ];
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let report = runner::replay_conversations(&loaded);
+    assert!(
+        report.failures.is_empty(),
+        "the cleared multimodal cases must replay: {}",
+        report.failures.join("\n")
+    );
+    for id in cleared {
+        assert!(
+            !loaded.rust_skip.contains_key(id),
+            "{id} must no longer be deferred"
+        );
+        assert!(
+            report.executed.iter().any(|executed| executed == id),
+            "{id} must be replayed"
+        );
+    }
+}
+
+#[test]
 fn success_status_comes_from_the_codec_not_the_expectation() {
     let id = "response-cross-up-openai-chat-to-openai-responses-text";
     let case = response_case(id);
