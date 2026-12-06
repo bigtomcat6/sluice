@@ -149,10 +149,7 @@ func fpDetail(t *testing.T, f *configuredCoreFixture, id string) (control.Histor
 
 func fpLatest(t *testing.T, f *configuredCoreFixture) (control.RoutingRequest, control.Snapshot) {
 	t.Helper()
-	s := configuredFinalSnapshot(t, f)
-	if len(s.RecentRequests) == 0 {
-		t.Fatal("no recent request")
-	}
+	s := configuredTerminalSnapshot(t, f)
 	return s.RecentRequests[0], s
 }
 
@@ -1003,6 +1000,108 @@ func (r *fpBlockingReader) Read(p []byte) (int, error) {
 }
 
 func (r *fpBlockingReader) Close() error { return nil }
+
+// TestFailurePolicyTerminalSnapshotSelectsThisRequest pins the race that
+// configuredTerminalSnapshot closes. A previous request leaves a terminal row;
+// the next request is held in-flight behind it. A snapshot-only wait that only
+// checks the newest row (or a generation published before this turn's admission)
+// can return the previous terminal row. The wait must instead associate the
+// exact request ID, skip the previous terminal and this in-flight row, and
+// return only after the asynchronous completion writer publishes this row's
+// final state.
+func TestFailurePolicyTerminalSnapshotSelectsThisRequest(t *testing.T) {
+	f := newConfiguredCoreFixture(t, hotConfigTemplate)
+	base, stop := startConfiguredCore(t, f)
+	defer stop()
+	fpSetResponse(t, f, "synthetic-chat-key", reply{status: 200, body: configuredWire(t, "final-response.json")})
+	if status, body := fpPostOK(t, base, "FP5-PRIOR-RECORD", fpBody("user", fpPromptSentinel)); status != 200 || string(body) != configuredWire(t, "final-response.json") {
+		t.Fatalf("prior request status=%d body=%q", status, body)
+	}
+	prior := configuredTerminalSnapshot(t, f)
+	priorID := prior.RecentRequests[0].RequestID
+
+	reader := &fpBlockingReader{data: []byte(configuredWire(t, "final-response.json")), started: make(chan struct{}), release: make(chan struct{})}
+	fpSetResponse(t, f, "synthetic-chat-key", reply{status: 200, reader: reader})
+	done := make(chan struct {
+		status int
+		body   []byte
+		err    error
+	}, 1)
+	go func() {
+		status, body, err := fpPost(base, "FP5-CURRENT-RECORD", fpBody("user", fpPromptSentinel), waitBudget(20*time.Second))
+		done <- struct {
+			status int
+			body   []byte
+			err    error
+		}{status, body, err}
+	}()
+	select {
+	case <-reader.started:
+	case <-time.After(waitBudget(5 * time.Second)):
+		close(reader.release)
+		t.Fatal("request never reached the fake upstream")
+	}
+	// Admission persisted this request before the upstream send, so the fixture
+	// can name the exact row while the 1 Hz snapshot cache may still be stale.
+	currentID := configuredNewestRequestID(t, f)
+	if currentID == priorID {
+		close(reader.release)
+		t.Fatalf("landed row did not change: prior=%s current=%s", priorID, currentID)
+	}
+	inFlight := configuredWaitSnapshot(t, func() control.Snapshot { return configuredSnapshot(t, f) }, func(s control.Snapshot) bool {
+		request, ok := configuredRequestByID(s, currentID)
+		return ok && request.Status == "inflight"
+	}, waitBudget(8*time.Second), func(s control.Snapshot) string {
+		return "current request never appeared in-flight: " + configuredRequestState(s, currentID)
+	})
+	// The previous terminal snapshot and the current in-flight snapshot must
+	// both be rejected for this request ID. A newest-row terminal check would
+	// have accepted the previous snapshot.
+	if configuredRequestTerminal(prior, currentID) {
+		close(reader.release)
+		t.Fatal("previous request's terminal row accepted as this request's final record")
+	}
+	if configuredRequestTerminal(inFlight, currentID) {
+		close(reader.release)
+		t.Fatal("in-flight row accepted as this request's final record")
+	}
+	close(reader.release)
+	select {
+	case got := <-done:
+		if got.err != nil || got.status != 200 || string(got.body) != configuredWire(t, "final-response.json") {
+			t.Fatalf("request status=%d err=%v body=%q", got.status, got.err, got.body)
+		}
+	case <-time.After(waitBudget(10 * time.Second)):
+		t.Fatal("request did not complete after release")
+	}
+	terminal := configuredTerminalSnapshot(t, f)
+	latest, ok := configuredRequestByID(terminal, currentID)
+	if !ok || !configuredRequestTerminal(terminal, currentID) || latest.Status != "completed" || latest.AttemptCount != 1 {
+		t.Fatalf("terminal wait returned the wrong record: %s", configuredRequestState(terminal, currentID))
+	}
+
+	// Replay the observed publication order through the same wait: only the
+	// generation carrying this request's final row is accepted.
+	published := []control.Snapshot{prior, inFlight, terminal}
+	calls := 0
+	replayed := configuredWaitTerminal(t, func() control.Snapshot {
+		s := published[min(calls, len(published)-1)]
+		calls++
+		return s
+	}, currentID, waitBudget(8*time.Second))
+	if calls != len(published) {
+		t.Fatalf("terminal wait accepted snapshot %d of %d", calls, len(published))
+	}
+	if request, ok := configuredRequestByID(replayed, currentID); !ok || !configuredRequestTerminal(replayed, currentID) || request.RequestID != latest.RequestID {
+		t.Fatalf("replayed wait returned a different record: %s", configuredRequestState(replayed, currentID))
+	}
+	// A snapshot that already carries the final row returns immediately, with no
+	// newer sequence required.
+	calls = 0
+	if got := configuredWaitTerminal(t, func() control.Snapshot { calls++; return terminal }, currentID, waitBudget(8*time.Second)); calls != 1 || got.Sequence != terminal.Sequence {
+		t.Fatalf("already-final snapshot was not returned immediately: calls=%d", calls)
+	}
+}
 
 // TestFailurePolicyLateCompletionKeepsNewestHead holds one older request at its
 // fallback response, lets a newer head complete on the admitted provider, and
