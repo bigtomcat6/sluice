@@ -1,32 +1,25 @@
 {
   "format": 1,
   "kind": "request",
-  "id": "request-decision-openai-decisions-to-system-one-inline-png",
-  "description": "For the explicitly image-enabled TypeSafe preview target, inline PNG becomes a named JSON asset with the target-specific image opt-in.",
-  "inbound": "openai-decisions",
+  "id": "request-decision-gemini-decisions-to-system-one-inline-png",
+  "description": "For an explicitly image-enabled TypeSafe target, Gemini inline PNG becomes a named JSON asset with the target-specific image opt-in.",
+  "inbound": "gemini-decisions",
   "target": "system-one",
   "upstream_model": "jev-preview",
   "stream": false,
   "client_body": {
     "model": "build",
-    "input": [
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "input_image",
-            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
-          }
-        ]
-      }
-    ],
-    "questions": [
-      {
-        "type": "predicate",
-        "name": "photo",
+    "input": {
+      "type": "image",
+      "mime_type": "image/png",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg=="
+    },
+    "questions": {
+      "photo": {
+        "type": "noul",
         "instructions": "Is a red rectangle visible?"
       }
-    ]
+    }
   },
   "expect": {
     "path": "/v1/systemone",

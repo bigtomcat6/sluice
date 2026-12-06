@@ -171,6 +171,9 @@ func runDecisionError(t *testing.T, c *conformanceErrorCase) {
 		if envelope.code != c.Expect.ErrorCode {
 			t.Fatalf("client error code=%q want %q body=%s", envelope.code, c.Expect.ErrorCode, raw)
 		}
+		if c.Expect.ErrorMessage != nil && envelope.message != *c.Expect.ErrorMessage {
+			t.Fatalf("client error message=%q want %q body=%s", envelope.message, *c.Expect.ErrorMessage, raw)
+		}
 		return
 	}
 	decisionUpstreamReply(t, f, c.UpstreamStatus, c.UpstreamBody)
@@ -185,6 +188,9 @@ func runDecisionError(t *testing.T, c *conformanceErrorCase) {
 	if c.Expect.ErrorCode != "" && envelope.code != c.Expect.ErrorCode {
 		t.Fatalf("client error code=%q want %q body=%s", envelope.code, c.Expect.ErrorCode, raw)
 	}
+	if c.Expect.ErrorMessage != nil && envelope.message != *c.Expect.ErrorMessage {
+		t.Fatalf("client error message=%q want %q body=%s", envelope.message, *c.Expect.ErrorMessage, raw)
+	}
 	for _, forbidden := range c.Expect.ForbiddenSubstrings {
 		if bytes.Contains(raw, []byte(forbidden)) {
 			t.Fatalf("client body leaked %q: %s", forbidden, raw)
@@ -195,7 +201,7 @@ func runDecisionError(t *testing.T, c *conformanceErrorCase) {
 func TestDecisionCapabilityGrantIsRequiredAndTargetScoped(t *testing.T) {
 	var imageCase *conformanceRequestCase
 	for _, c := range loadConformanceReplayCases(t) {
-		if c.request != nil && c.id == "request-decision-openai-decisions-to-system-one-inline-png" {
+		if c.request != nil && c.id == "request-decision-gemini-decisions-to-system-one-inline-png" {
 			imageCase = c.request
 			break
 		}
@@ -240,6 +246,7 @@ func TestDecisionCapabilityGrantIsRequiredAndTargetScoped(t *testing.T) {
 func TestDecisionDirectedPairCoverage(t *testing.T) {
 	entries := loadConformanceInventory(t)
 	requestPairs := map[[2]string]bool{}
+	preflightPairs := map[[2]string]bool{}
 	responsePairs := map[[2]string]bool{}
 	for _, entry := range entries {
 		if !strings.Contains(entry.id, "-decision-") {
@@ -250,6 +257,9 @@ func TestDecisionDirectedPairCoverage(t *testing.T) {
 			Target   string `json:"target"`
 			Upstream string `json:"upstream"`
 			Client   string `json:"client"`
+			Expect   struct {
+				UpstreamSends *int `json:"upstream_sends"`
+			} `json:"expect"`
 		}
 		if json.Unmarshal(entry.raw, &value) != nil {
 			continue
@@ -260,14 +270,32 @@ func TestDecisionDirectedPairCoverage(t *testing.T) {
 		if value.Upstream != "" {
 			responsePairs[[2]string{value.Upstream, value.Client}] = true
 		}
+		if value.Client != "" && value.Expect.UpstreamSends != nil && *value.Expect.UpstreamSends == 0 {
+			preflightPairs[[2]string{value.Client, value.Upstream}] = true
+		}
 	}
 	wires := []string{"system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"}
+	// OpenAI Decisions requires six usage counters in every successful reply.
+	// These upstream schemas cannot express at least one of them, so admission
+	// rejects the pair before any send instead of failing after a 2xx reply.
+	usageBlocked := map[[2]string]bool{
+		{"openai-decisions", "system-one"}:           true,
+		{"openai-decisions", "gemini-decisions"}:     true,
+		{"openai-decisions", "openrouter-decisions"}: true,
+	}
 	for _, from := range wires {
 		for _, to := range wires {
 			if from == to {
 				continue
 			}
-			if !requestPairs[[2]string{from, to}] {
+			pair := [2]string{from, to}
+			if usageBlocked[pair] {
+				if !preflightPairs[pair] {
+					t.Fatalf("missing preflight refusal for blocked pair %s -> %s", from, to)
+				}
+				continue
+			}
+			if !requestPairs[pair] {
 				t.Fatalf("missing directed request pair %s -> %s", from, to)
 			}
 		}

@@ -224,15 +224,17 @@ Format 2 is restricted to two non-streaming assertions:
 - **`kind: error`, preflight:** retain `upstream`, `client`, `upstream_model`,
   `stream: false`, and `client_body`, omit `upstream_status` and
   `upstream_body`; require `expect.status`, `expect.error_code`, and
-  `expect.upstream_sends: 0`. The harness must observe no upstream send, not
-  simulate one with status 0. `client_body` is a JSON object, or a JSON string
-  whose decoded bytes are the raw request body when testing ill-formed or
-  duplicate-key JSON. The string itself must not be sent as a JSON value.
+  `expect.upstream_sends: 0`. An optional `expect.error_message` asserts the
+  exact public diagnostic; a format-1 decision response error may use the same
+  field. The harness must observe no upstream send, not simulate one with
+  status 0. `client_body` is a JSON object, or a JSON string whose decoded
+  bytes are the raw request body when testing ill-formed or duplicate-key JSON.
+  The string itself must not be sent as a JSON value.
 
 A format-2 runner must strictly validate the case shape and reject unknown
-fields. Keep new fields out of format 1; defer cases by exact ID until a
-runner supports the requisite wire and assertion, and remove the corresponding
-skip in the change that adds replay support.
+fields. Do not add fields that change the format-1 wire shape; defer cases by
+exact ID until a runner supports the requisite wire and assertion, and remove
+the corresponding skip in the change that adds replay support.
 
 ### Exact format-2 comparison
 

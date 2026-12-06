@@ -60,6 +60,33 @@ func decisionOpenRouterBody() json.RawMessage {
 	return json.RawMessage(`{"model":"build","state":"task","questions":{"q":{"type":"noul","instructions":"?"}}}`)
 }
 
+func TestDecisionPreflightDiagnosticOmitsConfiguredQuestionName(t *testing.T) {
+	var sends atomic.Int64
+	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		sends.Add(1)
+		return hotResponse(200, `{}`), nil
+	})
+	provider := systemOneDispatchProvider("a", "gemini-decisions", "m1")
+	provider.Body = map[string]json.RawMessage{"questions": json.RawMessage(`{
+		"q":{"type":"noul","instructions":"?"},
+		"` + decisionOverlaySecret + `":{"type":"noul","instructions":"?","criteria":{"true":{"description":"synthetic"}}}
+	}`)}
+	d, _, _ := newSystemOneDispatchHarness(t, rt, []configured.ProviderSpec{provider},
+		[]configured.EndpointSpec{systemOneDispatchEndpoint("build", []string{"a"}, []routepolicy.Card{{Provider: "a"}}, 1)}, routepolicy.Policy{})
+	w, err := decisionClientDispatch(d, protocol.OpenRouterDecisions, decisionOpenRouterBody())
+	var envelope struct {
+		Error struct{ Code, Message string }
+	}
+	const want = `question 2 field "criteria.true" must be a string on gemini-decisions`
+	if decodeErr := json.Unmarshal(w.Body.Bytes(), &envelope); decodeErr != nil || err == nil ||
+		w.Code != http.StatusBadRequest || envelope.Error.Code != "unsupported_feature" || envelope.Error.Message != want {
+		t.Fatalf("status=%d body=%s err=%v decode=%v", w.Code, w.Body.String(), err, decodeErr)
+	}
+	if strings.Contains(w.Body.String(), decisionOverlaySecret) || sends.Load() != 0 {
+		t.Fatalf("preflight sent %d requests or exposed overlay text: %s", sends.Load(), w.Body.String())
+	}
+}
+
 // decisionRequestID reads the one request row recorded by the harness.
 func decisionRequestID(t *testing.T, db *sql.DB) string {
 	t.Helper()

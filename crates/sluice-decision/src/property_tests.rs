@@ -1,7 +1,7 @@
 //! Deterministic randomized correspondence and parser-robustness tests.
 
 use crate::json::{JsonDoc, Node, Out, PARSE_COUNT};
-use crate::model::{Capabilities, Protocol, TargetRoute};
+use crate::model::{Capabilities, ErrorCode, Protocol, TargetRoute};
 use crate::request::QuestionKind;
 use crate::{translate_error, translate_request, translate_response};
 
@@ -401,8 +401,29 @@ fn randomized_requests_round_trip_with_matching_questions() {
         for source in protocols {
             let body = request_body(source, &request);
             for target in protocols {
-                let forward = translate_request(source, &body, &route(target, "wire-model"))
-                    .unwrap_or_else(|err| panic!("seed {seed} {source:?}->{target:?}: {err:?}"));
+                let forward = match translate_request(source, &body, &route(target, "wire-model")) {
+                    Ok(forward) => forward,
+                    Err(err) => {
+                        // OpenAI Decisions ingress must match OpenAI response
+                        // usage accounting; every other wire schema lacks at
+                        // least one required counter, so preflight rejects
+                        // the pair before any send.
+                        if source == Protocol::OpenAiDecisions
+                            && target != Protocol::OpenAiDecisions
+                        {
+                            assert!(
+                                err.code == ErrorCode::UnsupportedFeature,
+                                "seed {seed} {source:?}->{target:?}: {err:?}"
+                            );
+                            assert!(
+                                err.diagnostic.is_some(),
+                                "seed {seed} {source:?}->{target:?}: {err:?}"
+                            );
+                            continue;
+                        }
+                        panic!("seed {seed} {source:?}->{target:?}: {err:?}")
+                    }
+                };
                 assert_translation(
                     target,
                     &forward.body,
@@ -411,11 +432,26 @@ fn randomized_requests_round_trip_with_matching_questions() {
                     source == target,
                 );
 
-                let back =
-                    translate_request(target, &forward.body, &route(source, "roundtrip-model"))
-                        .unwrap_or_else(|err| {
-                            panic!("seed {seed} {target:?}->{source:?} back: {err:?}")
-                        });
+                let back = match translate_request(
+                    target,
+                    &forward.body,
+                    &route(source, "roundtrip-model"),
+                ) {
+                    Ok(back) => back,
+                    Err(err)
+                        if target == Protocol::OpenAiDecisions
+                            && source != Protocol::OpenAiDecisions =>
+                    {
+                        assert!(
+                            err.code == ErrorCode::UnsupportedFeature && err.diagnostic.is_some(),
+                            "seed {seed} {target:?}->{source:?} back: {err:?}"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        panic!("seed {seed} {target:?}->{source:?} back: {err:?}")
+                    }
+                };
                 assert_translation(
                     source,
                     &back.body,
@@ -730,14 +766,8 @@ fn randomized_binary_response_numbers_are_preserved() {
                     &binary_client_body(client),
                     &target,
                 );
-                let must_succeed = match client {
-                    Protocol::OpenAiDecisions => upstream == Protocol::OpenAiDecisions,
-                    Protocol::GeminiDecisions => matches!(
-                        upstream,
-                        Protocol::GeminiDecisions | Protocol::OpenAiDecisions
-                    ),
-                    Protocol::SystemOne | Protocol::OpenRouterDecisions => true,
-                };
+                let must_succeed =
+                    client != Protocol::OpenAiDecisions || upstream == Protocol::OpenAiDecisions;
                 match result {
                     Ok(translated) => {
                         assert!(
@@ -751,6 +781,14 @@ fn randomized_binary_response_numbers_are_preserved() {
                         );
                         if client == Protocol::GeminiDecisions {
                             let doc = parse(&translated.body);
+                            assert_eq!(
+                                get(doc.root(), "usage").contains("total_tokens"),
+                                matches!(
+                                    upstream,
+                                    Protocol::GeminiDecisions | Protocol::OpenAiDecisions
+                                ),
+                                "Gemini total must be present only when reported by {upstream:?}"
+                            );
                             let answer = get(get(doc.root(), "answers"), "check");
                             let confidence: f64 = get(answer, "confidence")
                                 .as_str()

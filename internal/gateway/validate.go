@@ -64,6 +64,9 @@ const (
 	reasonFrozenImageUnsupported
 	reasonFrozenImageRefused
 	reasonUnsupportedField
+	// reasonDecisionConversion carries the decision codec's fixed public
+	// diagnostic (question, field, limit) as the client message.
+	reasonDecisionConversion
 )
 
 // SafeReason returns only fixed allowlisted text, or empty for other failures.
@@ -85,7 +88,7 @@ func (e *Error) SafeReason() string {
 		return "the frozen instance does not support images"
 	case reasonFrozenImageRefused:
 		return "the frozen instance was recorded as unable to read images"
-	case reasonUnsupportedField:
+	case reasonUnsupportedField, reasonDecisionConversion:
 		return e.clientMessage
 	}
 	switch e.Code {
@@ -109,6 +112,11 @@ const unknownFieldLabel = "unknown field"
 // the protocol package's fixed table, or the fixed unknown-field placeholder
 // when the refused key is outside that table. A client key is never returned.
 func (e *Error) SafeField() string {
+	if e.reason == reasonDecisionConversion {
+		// The codec's diagnostic already names the field; an absent field must
+		// stay absent instead of reading as an unknown client key.
+		return e.field
+	}
 	if e.reason != reasonUnsupportedField {
 		return ""
 	}

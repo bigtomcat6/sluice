@@ -1,8 +1,8 @@
 {
-  "format": 1,
+  "format": 2,
   "kind": "error",
   "id": "error-decision-gemini-decisions-to-openai-decisions-usage",
-  "description": "The documented upstream success lacks required OpenAI accounting; fail closed instead of filling unsupported usage counters with zero.",
+  "description": "Preflight: the Gemini response schema cannot express the OpenAI cache-write usage counter, so reject before any send instead of failing after an upstream success.",
   "upstream": "gemini-decisions",
   "client": "openai-decisions",
   "upstream_model": "gemini-decision-1",
@@ -18,10 +18,10 @@
       }
     ]
   },
-  "upstream_status": 200,
-  "upstream_body": "{\"answers\":{\"needs_billing_refund\":{\"type\":\"noul\",\"confidence\":0.97,\"noul\":0.97}},\"usage\":{\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":152}],\"total_input_tokens\":152,\"total_output_tokens\":0,\"total_tokens\":152}}",
   "expect": {
-    "status": 502,
-    "error_code": "upstream_failed"
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0,
+    "error_message": "openai-decisions requires response usage fields the selected gemini-decisions response cannot express: input_tokens_details.cache_write_tokens; the request was rejected before any upstream send"
   }
 }

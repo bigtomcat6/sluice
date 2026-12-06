@@ -59,6 +59,10 @@ func (r *relayRun) failDecision(err error) (RelayResult, error) {
 		message := "the upstream decision response could not be represented"
 		if status == 400 && code == "content_blocked" {
 			message = "the upstream decision response was blocked"
+		} else if codec := decisionErrorDetail(err); codec != "" {
+			// A transient omission names the exact usage or answer field; no
+			// upstream bytes or request values cross this boundary.
+			message = codec
 		}
 		body := r.errorBody(status, code, message)
 		if !r.committer.commitLocal(status, "") {
@@ -70,6 +74,15 @@ func (r *relayRun) failDecision(err error) (RelayResult, error) {
 		r.res.BytesForwarded += int64(len(body))
 	}
 	return r.fail(code, "decision response translation failed")
+}
+
+// decisionErrorDetail returns the codec's fixed public diagnostic, or empty.
+func decisionErrorDetail(err error) string {
+	var codec *decisions.Error
+	if errors.As(err, &codec) {
+		return codec.Detail
+	}
+	return ""
 }
 
 // decisionFailure maps the codec outcome and the fixed FFI transport failures
