@@ -1223,6 +1223,18 @@ impl PlanState {
             generation: self.generation.to_string(),
         })
     }
+    fn target_for_route_protocols(&self, store: &SettingsStore) -> Result<(u64, PathBuf), Code> {
+        // Use the editor's authority without restoring or changing editor state.
+        let path = if self.editor_restored {
+            self.selected.clone().filter(|_| self.chosen)
+        } else {
+            store.opencode_target_path()?
+        };
+        Ok((
+            self.generation,
+            path.ok_or(Code::OpencodeSelectionRequired)?,
+        ))
+    }
 }
 fn default_target_path(store: &SettingsStore) -> Result<PathBuf, Code> {
     let path = directory(store)?.join("opencode.json");

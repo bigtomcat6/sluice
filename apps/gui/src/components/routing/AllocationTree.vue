@@ -6,7 +6,10 @@ import type { ConfigDocument } from "../../control/config-client";
 import { compactDecimalString, compactIntegerString, compactNumber } from "../../control/compact-number";
 import { localDateTime } from "../../control/display";
 import { allocationModeText, instanceName, providerName } from "../../routepure";
+import { candidateProtocol, protocolBadgeTitle, protocolLabel } from "../../routing/protocol";
 import { sourceText } from "../../routing/order";
+import type { RouteProtocol } from "../../transport/opencode-config";
+import ProtocolBadge from "./ProtocolBadge.vue";
 import StatusTag from "../StatusTag.vue";
 
 // T32: this is only a read-only projection of the decoded C5 preview and
@@ -16,7 +19,7 @@ import StatusTag from "../StatusTag.vue";
 // finalize_pending as a confirmed binding.
 // `doc` is only a name lookup for the saved configuration; a running-session
 // observation has no config document at hand, so ids stay verbatim there.
-const props = defineProps<{ doc?: ConfigDocument; preview?: AllocationPreview; observation?: AllocationObservation; compact?: boolean }>();
+const props = defineProps<{ doc?: ConfigDocument; preview?: AllocationPreview; observation?: AllocationObservation; compact?: boolean; routeProtocol?: RouteProtocol | null; routeModel?: string }>();
 
 const groupName = (id: string) => props.doc?.groups.find(group => group.id === id)?.name ?? id;
 const scheduleName = (id: string) => props.doc?.schedules.find(schedule => schedule.id === id)?.name ?? id;
@@ -34,6 +37,12 @@ const cardNameOf = (card: { provider: string; model?: string } | { group: string
 // The declared card name. A provider node's card is the provider; a group
 // node's card is the same group its group_id names.
 const nodeName = (node: AllocationNodeWire) => cardNameOf(node.card);
+function nodeProtocol(node: AllocationNodeWire) {
+  if (!props.routeProtocol || !props.doc || node.kind !== "provider" || !("provider" in node.card)) return null;
+  const candidate = candidateProtocol(props.doc, { provider: node.card.provider, ...(node.card.model === undefined ? {} : { model: node.card.model }) }, props.routeModel ?? "", props.routeProtocol);
+  if (!candidate || candidate.supported) return null;
+  return { label: protocolLabel(candidate.protocol), title: protocolBadgeTitle(nodeName(node), candidate.protocol, props.routeProtocol) };
+}
 const comparisonText = { ratio: "按并发占用比例比较", count: "按占用数量比较", ordered: "按声明顺序参考", bound: "按已确认分支参考" } as const;
 const conditionText = { matched: "命中", not_matched: "未命中", unavailable: "时段不可用" } as const;
 const flatTrace = (trace: ConditionTrace): ConditionTrace[] => [trace, ...(trace.children ?? []).flatMap(flatTrace)];
@@ -155,7 +164,7 @@ const memberText = (member: { kind: "provider" | "group"; id: string }) => {
           :data-route-entry="row.parent === null && routeEntry?.key === row.node.key ? '' : undefined"
           :data-node-comparison="decisionOf(row.node.key)?.comparison ?? ''"
           :class="`at-depth-${Math.min(row.depth, 6)}`">
-          <div class="at-head"><span class="at-name">{{ nodeName(row.node) }}</span><StatusTag class="at-kind">{{ kindText(row.node) }}</StatusTag>
+          <div class="at-head"><span class="at-name">{{ nodeName(row.node) }}</span><ProtocolBadge v-if="nodeProtocol(row.node)" :label="nodeProtocol(row.node)!.label" :title="nodeProtocol(row.node)!.title" /><StatusTag class="at-kind">{{ kindText(row.node) }}</StatusTag>
             <StatusTag v-if="row.backup" class="at-backup" tone="warning" data-backup>后备路径</StatusTag>
             <StatusTag v-if="row.entry" class="at-entry" data-entry>参考当前入口</StatusTag>
             <StatusTag v-if="decisionOf(row.node.key)" class="at-entry" :data-comparison="decisionOf(row.node.key)!.comparison">本节点{{ comparisonText[decisionOf(row.node.key)!.comparison] }}</StatusTag>

@@ -7,12 +7,15 @@ import type { useRouteDraft } from "../../composables/useRouteDraft";
 import { cardName, INSTANCE_TRIAL_NOTE, instanceSpecLabel, modelName, nameError, offers, providerName } from "../../routepure";
 import { addCard, cardKey, modelsFor, moveCard, notParticipating, pinChoices, removeCard } from "../../routing/list-edit";
 import { firstTry, groupTargetFor, markOrder, orderName, sourceText, whenLabel } from "../../routing/order";
+import { candidateProtocol, groupProtocolSummary, protocolBadgeTitle, protocolLabel, resolveRouteProtocol, routeProtocolLabel } from "../../routing/protocol";
+import type { RouteProtocolProjection } from "../../transport/opencode-config";
 import BrandLogo from "../BrandLogo.vue";
 import ActualOrder from "./ActualOrder.vue";
+import ProtocolBadge from "./ProtocolBadge.vue";
 import SegmentedControl from "../SegmentedControl.vue";
 import StatusTag from "../StatusTag.vue";
 
-const props = defineProps<{ flow: ReturnType<typeof useRouteDraft>; document: ConfigDocument; routeId: string; debounce?: number }>();
+const props = defineProps<{ flow: ReturnType<typeof useRouteDraft>; document: ConfigDocument; routeId: string; debounce?: number; routeProtocols?: readonly RouteProtocolProjection[] | null }>();
 const emit = defineEmits<{ incompatible: [providers: string[]] }>();
 const { edit, busy, projected, capabilitiesReady, capabilityReason, unlimitedAttemptsSupported } = props.flow;
 const isNew = computed(() => edit.value?.region === "new");
@@ -43,6 +46,10 @@ function setTimeoutSeconds(value: string) {
   else e.intent.first_token_timeout = { mode: "custom", seconds: Number.NaN as unknown as number };
 }
 const model = computed(() => link.value?.model ?? edit.value?.intent.model ?? "");
+// A create draft has no saved route yet, so it must not borrow a projection
+// that happens to use the same placeholder id.
+const routeProtocol = computed(() => isNew.value ? null : resolveRouteProtocol(doc.value, link.value, props.routeProtocols));
+const routeProtocolName = computed(() => routeProtocol.value ? routeProtocolLabel(routeProtocol.value) : "");
 // A new route starts on the explicit min instance plane. An existing link
 // keeps its saved spec_mode; undefined means the un-converted legacy plane.
 // Allocation routes keep their separate scheduler mode and are not touched here.
@@ -132,6 +139,19 @@ const targetOf = (c: Card) => "group" in c ? groupTargetFor(doc.value, routing.v
 // The group keeps the row's identity and controls; the name is its actual
 // target, in the same format as the pipeline target pill.
 const nameOf = (c: Card) => { const t = targetOf(c); return t ? orderName(doc.value, { provider: t.provider.id, model: t.model }) : cardName(doc.value, c); };
+// The route protocol comes only from the OpenCode projection. A candidate keeps
+// the wire it actually sends; a group badge summarizes only unsupported members.
+function rowProtocol(c: Card) {
+  if (!routeProtocol.value || !("provider" in c)) return null;
+  const candidate = candidateProtocol(doc.value, c, link.value?.model ?? model.value, routeProtocol.value);
+  if (!candidate || candidate.supported) return null;
+  return { label: protocolLabel(candidate.protocol), title: protocolBadgeTitle(nameOf(c), candidate.protocol, routeProtocol.value) };
+}
+function groupBadge(c: Card) {
+  const group = groupOf(c);
+  if (!group || !routeProtocol.value) return null;
+  return groupProtocolSummary(doc.value, group, link.value?.model ?? model.value, routeProtocol.value);
+}
 const unsupported = (c: Card) => reachableProviders(doc.value, [c]).filter(p => doc.value.providers.some(x => x.id === p) && !offers(doc.value, p, model.value));
 const specOf = (c: Card) => "provider" in c && c.model !== undefined ? instanceSpecLabel(doc.value, c.provider, c.model) : null;
 function summary(c: Card) {
@@ -230,7 +250,7 @@ function onPreview(r: RoutePreview | null) { preview.value = r; }
     </div>
     <div class="ta-cols">
       <div class="ta-main">
-        <div class="ta-sub"><h3>名单</h3><label class="ta-mode"><span>聚合</span><select data-route-mode :value="specMode ?? 'legacy'" :aria-label="`${name} 的聚合模式`" :disabled="busy" @change="setSpecMode(($event.target as HTMLSelectElement).value)"><option value="legacy" :disabled="instanceMode && !isNew">legacy（未转换）</option><option value="min">min</option><option value="max">max</option></select></label><span class="muted">从上到下依次尝试 · 拖动或用按钮排序 · 选中后 Alt+↑/↓ 也能移动</span></div>
+        <div class="ta-sub"><h3>名单</h3><span v-if="routeProtocol" class="ta-protocol" data-route-protocol>路由协议 <StatusTag tone="muted" class="ta-protocol-value">{{ routeProtocolName }}</StatusTag><span class="muted">· 来自 opencode 配置</span></span><label class="ta-mode"><span>聚合</span><select data-route-mode :value="specMode ?? 'legacy'" :aria-label="`${name} 的聚合模式`" :disabled="busy" @change="setSpecMode(($event.target as HTMLSelectElement).value)"><option value="legacy" :disabled="instanceMode && !isNew">legacy（未转换）</option><option value="min">min</option><option value="max">max</option></select></label><span class="muted">从上到下依次尝试 · 拖动或用按钮排序 · 选中后 Alt+↑/↓ 也能移动</span></div>
         <p class="ta-mode-note" data-mode-note>{{ modeNote }}</p>
         <p class="ta-mode-note" data-trial-note>{{ INSTANCE_TRIAL_NOTE }}</p>
         <ol ref="listEl" class="ta-list" :aria-label="`${name} 的名单`" data-route-list>
@@ -243,7 +263,7 @@ function onPreview(r: RoutePreview | null) { preview.value = r; }
             </span>
             <span v-else-if="groupOf(c) || 'group' in c" class="ta-gicon" aria-hidden="true"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7 3h8a2 2 0 0 1 2 2v8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></span>
             <BrandLogo v-else class="ta-logo" type="service" :id="serviceOf(c)?.id ?? ''" :name="serviceOf(c)?.name" :preset="serviceOf(c)?.preset" :base-url="serviceOf(c)?.base_url" />
-            <div class="ta-txt"><span class="ta-nm"><span>{{ nameOf(c) }}</span><StatusTag v-if="groupOf(c)" class="ta-kind">{{ groupKind(c) }}<template v-if="groupOf(c)!.kind !== 'allocation'"> · {{ specModeOf(groupOf(c)!) ?? 'legacy' }}</template></StatusTag><StatusTag v-else-if="'group' in c" class="ta-kind bad" tone="danger">已不存在</StatusTag><StatusTag v-if="instanceMode && 'provider' in c && c.model !== undefined" class="ta-kind" data-instance-tag>实例</StatusTag></span>
+            <div class="ta-txt"><span class="ta-nm"><span>{{ nameOf(c) }}</span><StatusTag v-if="groupOf(c)" class="ta-kind">{{ groupKind(c) }}<template v-if="groupOf(c)!.kind !== 'allocation'"> · {{ specModeOf(groupOf(c)!) ?? 'legacy' }}</template></StatusTag><StatusTag v-else-if="'group' in c" class="ta-kind bad" tone="danger">已不存在</StatusTag><StatusTag v-if="instanceMode && 'provider' in c && c.model !== undefined" class="ta-kind" data-instance-tag>实例</StatusTag><ProtocolBadge v-if="rowProtocol(c)" :label="rowProtocol(c)!.label" :title="rowProtocol(c)!.title" /><ProtocolBadge v-if="groupBadge(c)" :label="groupBadge(c)!.text" :title="groupBadge(c)!.title" /></span>
               <label v-if="instanceMode && 'provider' in c && !c.model" class="ta-assign"><span>选具体模型</span><select :value="''" :aria-label="`为 ${pn(c.provider)} 选择具体模型`" :disabled="busy" data-pick-model @change="assignModel(i, ($event.target as HTMLSelectElement).value)"><option value="" disabled>请选择…</option><option v-for="m in modelOptions(c, i)" :key="m.id" :value="m.id" :disabled="m.taken">{{ modelName(doc, m.id) }}{{ m.taken ? '（已在名单）' : '' }}</option></select></label>
               <span v-else-if="specOf(c)" class="ta-spec" data-instance-spec>{{ specOf(c)!.explicit ? '独立规格' : '未实体化 · 当前生效' }} · {{ specOf(c)!.text }}</span>
               <span v-if="groupOf(c)" class="muted">{{ summary(c) }}</span><span v-if="groupOf(c) && nowLine(i)" class="ta-nowline">{{ nowLine(i) }}</span>
@@ -286,7 +306,7 @@ function onPreview(r: RoutePreview | null) { preview.value = r; }
           <SegmentedControl class="ta-attempt-choice" size="sm" label="最多尝试几个提供商" :model-value="String(attempts)" :options="attemptOptions" @update:model-value="v => setAttempts(Number(v))" />
           <p class="muted">{{ attempts === 1 ? '只发一次。冷却中的提供商仍会跳过，不算次数。' : attempts === -1 ? '尝试直到名单用尽或遇到不可重试的结果；冷却中的直接跳过，不算次数。' : `最多真正发出 ${attempts} 次；冷却中的直接跳过，不算次数。` }}</p>
         </div>
-        <ActualOrder :flow="flow" :doc="doc" :route-id="previewId" :link="link" :pin="pin" :debounce="debounce" @result="onPreview" @incompatible="emit('incompatible', $event)" />
+        <ActualOrder :flow="flow" :doc="doc" :route-id="previewId" :link="link" :pin="pin" :debounce="debounce" :route-protocol="routeProtocol" @result="onPreview" @incompatible="emit('incompatible', $event)" />
       </div>
     </div>
   </div>
@@ -311,6 +331,8 @@ function onPreview(r: RoutePreview | null) { preview.value = r; }
 .ta-main { flex: 999 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .ta-side { flex: 1 1 250px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
 .ta-sub { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; } .ta-sub h3, .ta-attempts h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.ta-protocol { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; color: var(--muted-text); }
+.ta-protocol-value { font-size: 11px; font-weight: 600; line-height: 18px; }
 .ta-mode { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted-text); } .ta-mode select { min-width: 0; font: inherit; font-size: 12px; }
 .ta-mode-note { margin: 0; font-size: 12px; color: var(--muted-text); overflow-wrap: anywhere; }
 .ta-assign { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--danger); } .ta-assign select { min-width: 0; font: inherit; font-size: 12px; }

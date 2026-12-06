@@ -10,11 +10,12 @@ import BrandLogo from "../BrandLogo.vue";
 import ModelArea from "./ModelArea.vue";
 import TargetArea from "./TargetArea.vue";
 import type { ProviderRecency } from "../../control/routing-decode";
+import type { RouteProtocolProjection } from "../../transport/opencode-config";
 import "./route-dialog.css";
 
 export type DialogArea = "model" | "target";
 export type CloseKind = "apply" | "discard" | "stash";
-const props = defineProps<{ routeId: string; area: DialogArea; origin: DOMRect; flow: ReturnType<typeof useRouteDraft>; document: ConfigDocument; disabled: boolean; leaving?: DOMRect | null; extraIncompatible?: string[] }>();
+const props = defineProps<{ routeId: string; area: DialogArea; origin: DOMRect; flow: ReturnType<typeof useRouteDraft>; document: ConfigDocument; disabled: boolean; leaving?: DOMRect | null; extraIncompatible?: string[]; routeProtocols?: readonly RouteProtocolProjection[] | null }>();
 const emit = defineEmits<{ close: [kind: CloseKind]; closed: [] }>();
 const { edit, busy, message, changes, projected } = props.flow;
 const reduced = prefersReducedMotion();
@@ -114,7 +115,7 @@ onUnmounted(() => { clearTimeout(fallback); reads.abort(); });
           </button>
         </section>
         <section class="rd-area" :class="{ on: active === 'target' }" data-area-section="target" aria-label="目标">
-          <div class="rd-full right" :inert="active !== 'target' || undefined"><slot name="target" :active="active === 'target'"><TargetArea :flow="flow" :document="document" :route-id="routeId" @incompatible="previewIncompatible = $event" /></slot></div>
+          <div class="rd-full right" :inert="active !== 'target' || undefined"><slot name="target" :active="active === 'target'"><TargetArea :flow="flow" :document="document" :route-id="routeId" :route-protocols="routeProtocols" @incompatible="previewIncompatible = $event" /></slot></div>
           <button class="rd-strip" type="button" data-strip="target" :tabindex="active === 'target' ? -1 : 0" :aria-hidden="active === 'target' || undefined" aria-label="展开目标区域" @click="setArea('target')">
             <span v-for="(c, i) in ordered" :key="cardKey(c)" class="rd-slot" :class="{ bad: badCard(c), pin: 'provider' in c && c.provider === pin }" :data-strip-item="listRowKey(c)">
               <BrandLogo v-if="service(c)" class="rd-logo" type="service" :id="service(c)!.id" :name="service(c)!.name" :preset="service(c)!.preset" :base-url="service(c)!.base_url" /><span v-else class="rd-dot" aria-hidden="true">组</span><span class="rd-n">{{ i + 1 }}</span>

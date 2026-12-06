@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-opencode-config-peek"
+description = "Enables the opencode_config_peek command without any pre-configured scope."
+commands.allow = ["opencode_config_peek"]
+
+[[permission]]
+identifier = "deny-opencode-config-peek"
+description = "Denies the opencode_config_peek command without any pre-configured scope."
+commands.deny = ["opencode_config_peek"]
