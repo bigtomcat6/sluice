@@ -16,7 +16,13 @@ pub struct SseEvent {
 pub enum SseItem {
     Event(SseEvent),
     Truncated,
+    /// The stream began with a UTF-8 byte-order mark. Decoders that forward
+    /// wire bytes cannot represent it as a field, so it is rejected at its
+    /// exact position instead of being silently stripped or mis-framed.
+    LeadingBom,
 }
+
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// Incremental SSE parser handling split chunks, CR/LF/CRLF, comments,
 /// multi-line `data` fields, and a bounded line/event size.
@@ -27,10 +33,16 @@ pub struct SseDecoder {
     data_truncated: bool,
     skip_line: bool,
     finished: bool,
+    bom_checked: bool,
+    bom_rejected: bool,
     truncated_events: u64,
 }
 
 impl SseDecoder {
+    /// Creates a legacy decoder that accepts a leading byte-order mark as
+    /// ordinary bytes (the baseline behavior). Use [`SseDecoder::new_relay`] for
+    /// the strict relay precommit mode that rejects the BOM at its exact
+    /// position.
     pub fn new() -> Self {
         Self {
             pending: Vec::new(),
@@ -39,6 +51,24 @@ impl SseDecoder {
             data_truncated: false,
             skip_line: false,
             finished: false,
+            bom_checked: true,
+            bom_rejected: false,
+            truncated_events: 0,
+        }
+    }
+
+    /// Creates a strict decoder for the validated relay precommit. The decoder
+    /// rejects a leading UTF-8 byte-order mark before any frame is dispatched.
+    pub fn new_relay() -> Self {
+        Self {
+            pending: Vec::new(),
+            event: None,
+            data: String::new(),
+            data_truncated: false,
+            skip_line: false,
+            finished: false,
+            bom_checked: false,
+            bom_rejected: false,
             truncated_events: 0,
         }
     }
@@ -57,7 +87,27 @@ impl SseDecoder {
     /// Bounds are enforced on the logical line/event, so the same wire bytes
     /// produce the same items regardless of how they were split into chunks.
     pub fn feed_ordered(&mut self, chunk: &[u8]) -> Vec<SseItem> {
+        if self.bom_rejected {
+            return Vec::new();
+        }
         self.pending.extend_from_slice(chunk);
+        // A leading BOM is resolved before any line is framed. Wait for a
+        // partial prefix so a chunk split inside the mark is not mistaken for
+        // ordinary bytes.
+        if !self.bom_checked {
+            if self.pending.len() >= BYTE_ORDER_MARK.len() {
+                self.bom_checked = true;
+                if self.pending.starts_with(BYTE_ORDER_MARK) {
+                    self.pending.clear();
+                    self.bom_rejected = true;
+                    return vec![SseItem::LeadingBom];
+                }
+            } else if !self.pending.is_empty() && !BYTE_ORDER_MARK.starts_with(&self.pending) {
+                self.bom_checked = true;
+            } else {
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
         loop {
             let Some(pos) = self.pending.iter().position(|b| *b == b'\n' || *b == b'\r') else {
@@ -229,7 +279,7 @@ fn events_only(items: Vec<SseItem>) -> Vec<SseEvent> {
         .into_iter()
         .filter_map(|item| match item {
             SseItem::Event(event) => Some(event),
-            SseItem::Truncated => None,
+            SseItem::Truncated | SseItem::LeadingBom => None,
         })
         .collect()
 }
@@ -325,6 +375,40 @@ mod tests {
             assert!(events.is_empty(), "chunk size {chunk_size}");
             assert_eq!(decoder.truncated_events(), 1, "chunk size {chunk_size}");
         }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_rejected_only_by_the_relay_decoder() {
+        let wire = b"\xEF\xBB\xBF: prelude\n\ndata: {\"ok\":1}\n\n".to_vec();
+        for split in [wire.len(), 1, 2, 3, 4] {
+            let mut decoder = SseDecoder::new_relay();
+            let mut items = decoder.feed_ordered(&wire[..split]);
+            items.extend(decoder.feed_ordered(&wire[split..]));
+            assert_eq!(
+                items,
+                vec![SseItem::LeadingBom],
+                "split at {split} must reject the BOM before dispatch"
+            );
+        }
+        // The legacy decoder keeps its baseline behavior: the BOM is just a
+        // prefix of the first line, which is then ignored like any unknown
+        // field, and later frames still arrive.
+        for split in [wire.len(), 1, 2, 3, 4] {
+            let mut decoder = SseDecoder::new();
+            let mut items = decoder.feed_ordered(&wire[..split]);
+            items.extend(decoder.feed_ordered(&wire[split..]));
+            assert_eq!(
+                items,
+                vec![SseItem::Event(SseEvent {
+                    event: None,
+                    data: "{\"ok\":1}".to_owned(),
+                })],
+                "split at {split} must keep the legacy BOM handling"
+            );
+        }
+        let mut decoder = SseDecoder::new_relay();
+        assert!(decoder.feed(b"data: {\"ok\":1}\n\n").len() == 1);
+        assert_eq!(decoder.truncated_events(), 0);
     }
 
     #[test]

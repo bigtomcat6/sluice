@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-gemini-audio-mp3",
+  "description": "gemini request carries one inline MP3 inlineData part to the gemini upstream wire (stream=false).",
+  "inbound": "gemini",
+  "target": "gemini",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "transcribe this audio"
+          },
+          {
+            "inlineData": {
+              "mimeType": "audio/mp3",
+              "data": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMQAAAAAAAAAAAAAA/+M4wAAAAAAAAAAAAEluZm8AAAAPAAAABQAAAkAAgICAgICAgICAgICAgICAgICAgKCgoKCgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4ODg4P//////////////////////////AAAAAExhdmM2Mi4yOAAAAAAAAAAAAAAAACQEUAAAAAAAAAJAYJ2/bAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+MYxAAK+I7FuUMAAqoFKLbQHd3d3P4iIifu7u//1wMDA3NQQOIg+D78EHXf4Y4DfpDHLv5zp93SJoc4WcQ3/GVEJRyhC3+D/+MYxA8QmUKQAZRQAG8H6ge5ABlxEnAPiYDmR1gd6mHvgGgCQCorCKC6//IR6KpEPh8ab//5CgNCUJA1/4lOg1UA/6JFzcZv/+MYxAcOGS6MoZU4APzInCgLkimAZNRgjyJaBhZSi5yIA2wAwQ2hWP/xsAwsDgqT//88nJoAHf+NA8d/+U0qHACl2AA8z/6q/+MYxAkOsJq1ucYQAb+iRJKnNqq3zMzzSIBAIBIkSJxI6KCuBQV2QK4KCvCgrwUK8FFdBRXhQrwo7wp/xf+aTEFNRTMuMTAw/+MYxAkAAANIAAAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+            }
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 128
+    }
+  },
+  "expect": {
+    "path": "/v1beta/models/wire-large:generateContent",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "x-goog-api-key": "{{provider_key}}"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "transcribe this audio"
+            },
+            {
+              "inlineData": {
+                "mimeType": "audio/mp3",
+                "data": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMQAAAAAAAAAAAAAA/+M4wAAAAAAAAAAAAEluZm8AAAAPAAAABQAAAkAAgICAgICAgICAgICAgICAgICAgKCgoKCgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4ODg4P//////////////////////////AAAAAExhdmM2Mi4yOAAAAAAAAAAAAAAAACQEUAAAAAAAAAJAYJ2/bAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+MYxAAK+I7FuUMAAqoFKLbQHd3d3P4iIifu7u//1wMDA3NQQOIg+D78EHXf4Y4DfpDHLv5zp93SJoc4WcQ3/GVEJRyhC3+D/+MYxA8QmUKQAZRQAG8H6ge5ABlxEnAPiYDmR1gd6mHvgGgCQCorCKC6//IR6KpEPh8ab//5CgNCUJA1/4lOg1UA/6JFzcZv/+MYxAcOGS6MoZU4APzInCgLkimAZNRgjyJaBhZSi5yIA2wAwQ2hWP/xsAwsDgqT//88nJoAHf+NA8d/+U0qHACl2AA8z/6q/+MYxAkOsJq1ucYQAb+iRJKnNqq3zMzzSIBAIBIkSJxI6KCuBQV2QK4KCvCgrwUK8FFdBRXhQrwo7wp/xf+aTEFNRTMuMTAw/+MYxAkAAANIAAAAAKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+              }
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 128
+      }
+    },
+    "absent_headers": [
+      "Authorization",
+      "x-api-key"
+    ]
+  }
+}

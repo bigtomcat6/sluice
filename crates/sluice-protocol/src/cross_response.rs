@@ -481,6 +481,10 @@ fn chat_usage(usage: Usage) -> Value {
 // OpenAI Responses
 // ---------------------------------------------------------------------------
 
+pub(crate) fn validate_native_responses(body: &Value) -> Result<(), AdapterError> {
+    decode_responses(body).map(|_| ())
+}
+
 fn decode_responses(body: &Value) -> Result<SemanticResponse, AdapterError> {
     let top = as_object(body, "response must be an object")?;
     if member(top, "error").is_some() {

@@ -18,9 +18,9 @@ use crate::replay;
 use crate::setup::{self, Setup};
 
 pub const EXPECTED_DECISION_CASES: usize = 75;
-pub const EXPECTED_CONVERSATION_CASES: usize = 153;
-pub const EXPECTED_CONVERSATION_EXECUTED: usize = 65;
-pub const EXPECTED_CONVERSATION_SKIPPED: usize = 88;
+pub const EXPECTED_CONVERSATION_CASES: usize = 185;
+pub const EXPECTED_CONVERSATION_EXECUTED: usize = 91;
+pub const EXPECTED_CONVERSATION_SKIPPED: usize = 94;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,
