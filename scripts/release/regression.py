@@ -58,29 +58,47 @@ class Evidence:
                'cwd':str(cwd.relative_to(self.repo)),'environment':settings}
         return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
-    def reuse(self,name,args,cwd,env):
+    def _artifacts(self,paths):
+        recorded=[]
+        try:
+            for path in paths:
+                path=Path(path)
+                if path.is_symlink() or not path.is_file():return None
+                recorded.append({'path':str(path.relative_to(self.repo)),
+                                 'sha256':build_macos.sha256(path)})
+        except (OSError,ValueError):return None
+        return recorded
+
+    def reuse(self,name,args,cwd,env,artifacts=()):
         self.check_source()
         if name in self.force:return False
         receipt,log=build_macos.receipt_paths(self.work,name)
         if receipt.is_symlink() or log.is_symlink():return False
+        expected=self._artifacts(artifacts)
+        if artifacts and expected is None:return False
         try:
             if receipt.stat().st_size>16384:return False
             record=json.loads(receipt.read_text())
             return (isinstance(record,dict) and record.get('exit')==0
                     and record.get('key')==self.key(args,cwd,env)
-                    and record.get('log_sha256')==build_macos.sha256(log))
+                    and record.get('log_sha256')==build_macos.sha256(log)
+                    and (not artifacts or record.get('artifacts')==expected))
         except (OSError,ValueError):return False
 
     def invalidate(self,name):
         receipt,_=build_macos.receipt_paths(self.work,name)
         receipt.unlink(missing_ok=True)
 
-    def record(self,name,args,cwd,env):
+    def record(self,name,args,cwd,env,artifacts=()):
         self.check_source()
         receipt,log=build_macos.receipt_paths(self.work,name)
         record={'exit':0,'context':self.context,
                 'key':self.key(args,cwd,env),
                 'log_sha256':build_macos.sha256(log)}
+        if artifacts:
+            recorded=self._artifacts(artifacts)
+            if recorded is None:raise ReleaseError('regression_artifact_missing')
+            record['artifacts']=recorded
         receipt.parent.mkdir(mode=0o700,exist_ok=True)
         with tempfile.NamedTemporaryFile(mode='w',dir=receipt.parent,delete=False) as stream:
             json.dump(record,stream,sort_keys=True);temporary=Path(stream.name)

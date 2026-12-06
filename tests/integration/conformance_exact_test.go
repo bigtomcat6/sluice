@@ -211,6 +211,10 @@ func TestFormatTwoLoaderRejectsAmbiguousDocuments(t *testing.T) {
 		formatTwoResponseFixture("response-exact-trailing", `{"model":"fixture-model","answers":[]}`,
 			`{"model":"fixture-model","answers":[]}`)+` {"extra":true}`,
 		"trailing data")
+	requireStrictConformanceFailure(t, "response", "response-exact-malformed-suffix",
+		formatTwoResponseFixture("response-exact-malformed-suffix", `{"model":"fixture-model","answers":[]}`,
+			`{"model":"fixture-model","answers":[]}`)+` {`,
+		"malformed JSON")
 	requireStrictConformanceFailure(t, "response", "response-exact-exponent",
 		formatTwoResponseFixture("response-exact-exponent", `{"model":"fixture-model","answers":[]}`,
 			`{"model":"fixture-model","answers":[],"usage":{"total":1e999999999999999999999999}}`),

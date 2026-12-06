@@ -450,8 +450,27 @@ func validateFormatTwoFields(t conformanceTestFatal, path, prefix string, object
 }
 
 type conformanceSkipEntry struct {
-	ID     string `json:"id"`
-	Reason string `json:"reason"`
+	ID     string
+	Reason string
+}
+
+// decodeConformanceSkipString decodes an id or reason value without letting
+// encoding/json's wording ("cannot unmarshal number ...") escape the loader.
+func decodeConformanceSkipString(language string, entry int, field string, raw json.RawMessage) (string, error) {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return "", fmt.Errorf("%s skip manifest entry %d: %s: malformed JSON", language, entry, field)
+	}
+	if value == nil {
+		return "", nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s skip manifest entry %d: %s must be a JSON string", language, entry, field)
+	}
+	return text, nil
 }
 
 // parseConformanceSkips strictly decodes one language's skip manifest. JSON
@@ -483,13 +502,15 @@ func parseConformanceSkips(language string, raw []byte, known map[string]bool) (
 		}
 		var entry conformanceSkipEntry
 		if raw, ok := values["id"]; ok {
-			if err := json.Unmarshal(raw, &entry.ID); err != nil {
-				return nil, fmt.Errorf("%s skip manifest entry %d: id: %v", language, i, err)
+			entry.ID, err = decodeConformanceSkipString(language, i, "id", raw)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if raw, ok := values["reason"]; ok {
-			if err := json.Unmarshal(raw, &entry.Reason); err != nil {
-				return nil, fmt.Errorf("%s skip manifest entry %d: reason: %v", language, i, err)
+			entry.Reason, err = decodeConformanceSkipString(language, i, "reason", raw)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if entry.ID == "" {
@@ -569,11 +590,25 @@ func decodeConformanceObject(raw []byte) (map[string]json.RawMessage, error) {
 	if _, err := decoder.Token(); err != nil {
 		return nil, conformanceDecodeError(err)
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("trailing data")
+	if err := conformanceTrailing(decoder); err != nil {
+		return nil, err
 	}
 	return values, nil
+}
+
+// conformanceTrailing distinguishes a complete additional JSON value from a
+// malformed suffix. Both are rejected, but the loader owns which diagnostic is
+// reported: a truncated `{` after a complete value is malformed JSON, not
+// trailing data.
+func conformanceTrailing(decoder *json.Decoder) error {
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("trailing data")
+		}
+		return conformanceDecodeError(err)
+	}
+	return nil
 }
 
 // decodeConformanceArray reads one JSON array of raw elements. The caller then
@@ -601,11 +636,56 @@ func decodeConformanceArray(raw []byte) ([]json.RawMessage, error) {
 	if _, err := decoder.Token(); err != nil {
 		return nil, conformanceDecodeError(err)
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("trailing data")
+	if err := conformanceTrailing(decoder); err != nil {
+		return nil, err
 	}
 	return entries, nil
+}
+
+func conformanceHeaderString(values map[string]json.RawMessage, key string) (*string, error) {
+	raw, ok := values[key]
+	if !ok {
+		return nil, nil
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("%s: malformed JSON", key)
+	}
+	if value == nil {
+		return nil, nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return nil, fmt.Errorf("%s must be a JSON string", key)
+	}
+	return &text, nil
+}
+
+func conformanceHeaderFormat(values map[string]json.RawMessage) (*int, error) {
+	raw, ok := values["format"]
+	if !ok {
+		return nil, nil
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("format: malformed JSON")
+	}
+	if value == nil {
+		return nil, nil
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return nil, fmt.Errorf("format must be a JSON integer")
+	}
+	parsed, err := strconv.Atoi(number.String())
+	if err != nil {
+		return nil, fmt.Errorf("format must be a JSON integer")
+	}
+	return &parsed, nil
 }
 
 func conformanceHeaderOf(raw []byte) (conformanceHeader, error) {
@@ -620,29 +700,21 @@ func conformanceHeaderOf(raw []byte) (conformanceHeader, error) {
 			}
 		}
 	}
-	var format *int
-	if raw, ok := values["format"]; ok {
-		if err := json.Unmarshal(raw, &format); err != nil {
-			return conformanceHeader{}, fmt.Errorf("format: %v", err)
-		}
+	format, err := conformanceHeaderFormat(values)
+	if err != nil {
+		return conformanceHeader{}, err
 	}
-	var kind *string
-	if raw, ok := values["kind"]; ok {
-		if err := json.Unmarshal(raw, &kind); err != nil {
-			return conformanceHeader{}, fmt.Errorf("kind: %v", err)
-		}
+	kind, err := conformanceHeaderString(values, "kind")
+	if err != nil {
+		return conformanceHeader{}, err
 	}
-	var id *string
-	if raw, ok := values["id"]; ok {
-		if err := json.Unmarshal(raw, &id); err != nil {
-			return conformanceHeader{}, fmt.Errorf("id: %v", err)
-		}
+	id, err := conformanceHeaderString(values, "id")
+	if err != nil {
+		return conformanceHeader{}, err
 	}
-	var description *string
-	if raw, ok := values["description"]; ok {
-		if err := json.Unmarshal(raw, &description); err != nil {
-			return conformanceHeader{}, fmt.Errorf("description: %v", err)
-		}
+	description, err := conformanceHeaderString(values, "description")
+	if err != nil {
+		return conformanceHeader{}, err
 	}
 	var missing []string
 	if format == nil {
@@ -670,15 +742,188 @@ func conformanceHeaderOf(raw []byte) (conformanceHeader, error) {
 
 func decodeConformance(t conformanceTestFatal, path string, raw []byte, target any) {
 	t.Helper()
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	if err := decodeConformanceStrict(raw, target); err != nil {
 		t.Fatalf("conformance fixture %s: %v", path, err)
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		t.Fatalf("conformance fixture %s: trailing data", path)
+}
+
+// decodeConformanceStrict walks the known fixture schema instead of relying on
+// encoding/json's wording for unknown fields and type mismatches. Malformed and
+// trailing JSON keep the loader's own diagnostics, and every object level
+// rejects duplicate and unknown keys before a value is assigned.
+func decodeConformanceStrict(raw []byte, target any) error {
+	value := reflect.ValueOf(target)
+	if value.Kind() != reflect.Pointer || value.IsNil() {
+		return errors.New("internal: conformance target must be a non-nil pointer")
 	}
+	return decodeConformanceValue(raw, value.Elem(), "")
+}
+
+var conformanceRawMessageType = reflect.TypeOf(json.RawMessage{})
+
+func conformanceSchemaError(path, format string, args ...any) error {
+	message := fmt.Sprintf(format, args...)
+	if path == "" {
+		return errors.New(message)
+	}
+	return fmt.Errorf("%s: %s", strings.TrimSuffix(path, "."), message)
+}
+
+func conformanceStructFields(target reflect.Type) map[string]int {
+	fields := make(map[string]int, target.NumField())
+	for i := 0; i < target.NumField(); i++ {
+		field := target.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		name := strings.Split(field.Tag.Get("json"), ",")[0]
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = field.Name
+		}
+		fields[name] = i
+	}
+	return fields
+}
+
+func decodeConformanceValue(raw []byte, target reflect.Value, path string) error {
+	if target.Type() == conformanceRawMessageType {
+		target.SetBytes(append([]byte(nil), raw...))
+		return nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		target.SetZero()
+		return nil
+	}
+	switch target.Kind() {
+	case reflect.Pointer:
+		target.Set(reflect.New(target.Type().Elem()))
+		return decodeConformanceValue(raw, target.Elem(), path)
+	case reflect.Interface:
+		var decoded any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&decoded); err != nil {
+			return conformanceDecodeError(err)
+		}
+		target.Set(reflect.ValueOf(decoded))
+		return nil
+	case reflect.Struct:
+		values, err := decodeConformanceObject(raw)
+		if err != nil {
+			return err
+		}
+		fields := conformanceStructFields(target.Type())
+		for key, value := range values {
+			index, ok := fields[key]
+			if !ok {
+				return conformanceSchemaError(path, "unknown field %q", key)
+			}
+			if err := decodeConformanceValue(value, target.Field(index), path+key+"."); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if target.Type().Key().Kind() != reflect.String {
+			return fmt.Errorf("internal: unsupported conformance map key %s", target.Type().Key())
+		}
+		values, err := decodeConformanceObject(raw)
+		if err != nil {
+			return err
+		}
+		result := reflect.MakeMapWithSize(target.Type(), len(values))
+		for key, value := range values {
+			item := reflect.New(target.Type().Elem()).Elem()
+			if err := decodeConformanceValue(value, item, path+key+"."); err != nil {
+				return err
+			}
+			mapKey := reflect.ValueOf(key)
+			if mapKey.Type() != target.Type().Key() {
+				mapKey = mapKey.Convert(target.Type().Key())
+			}
+			result.SetMapIndex(mapKey, item)
+		}
+		target.Set(result)
+		return nil
+	case reflect.Slice:
+		entries, err := decodeConformanceArray(raw)
+		if err != nil {
+			return err
+		}
+		result := reflect.MakeSlice(target.Type(), len(entries), len(entries))
+		for i, entry := range entries {
+			if err := decodeConformanceValue(entry, result.Index(i), fmt.Sprintf("%s%d.", path, i)); err != nil {
+				return err
+			}
+		}
+		target.Set(result)
+		return nil
+	default:
+		return decodeConformancePrimitive(raw, target, path)
+	}
+}
+
+func decodeConformancePrimitive(raw []byte, target reflect.Value, path string) error {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return conformanceDecodeError(err)
+	}
+	if value == nil {
+		target.SetZero()
+		return nil
+	}
+	switch target.Kind() {
+	case reflect.String:
+		text, ok := value.(string)
+		if !ok {
+			return conformanceSchemaError(path, "must be a JSON string")
+		}
+		target.SetString(text)
+	case reflect.Bool:
+		boolean, ok := value.(bool)
+		if !ok {
+			return conformanceSchemaError(path, "must be a JSON boolean")
+		}
+		target.SetBool(boolean)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		number, ok := value.(json.Number)
+		if !ok {
+			return conformanceSchemaError(path, "must be a JSON integer")
+		}
+		parsed, err := strconv.ParseInt(number.String(), 10, target.Type().Bits())
+		if err != nil {
+			return conformanceSchemaError(path, "must be a JSON integer")
+		}
+		target.SetInt(parsed)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		number, ok := value.(json.Number)
+		if !ok {
+			return conformanceSchemaError(path, "must be a JSON unsigned integer")
+		}
+		parsed, err := strconv.ParseUint(number.String(), 10, target.Type().Bits())
+		if err != nil {
+			return conformanceSchemaError(path, "must be a JSON unsigned integer")
+		}
+		target.SetUint(parsed)
+	case reflect.Float32, reflect.Float64:
+		number, ok := value.(json.Number)
+		if !ok {
+			return conformanceSchemaError(path, "must be a JSON number")
+		}
+		parsed, err := strconv.ParseFloat(number.String(), target.Type().Bits())
+		if err != nil {
+			return conformanceSchemaError(path, "must be a JSON number")
+		}
+		target.SetFloat(parsed)
+	default:
+		return fmt.Errorf("internal: unsupported conformance field type %s", target.Type())
+	}
+	return nil
 }
 
 func validateConformanceProtocol(t conformanceTestFatal, path, field string, id protocol.ID, family protocol.Family) {

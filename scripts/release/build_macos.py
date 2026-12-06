@@ -237,6 +237,12 @@ MACOS_REGRESSION_GATES = ['gui-types','gui-build','rust-tests','gui-tests','rele
 # the same JSON. A complete run is 8 gates plus rust-ffi.
 RUST_FFI_GATE = 'rust-ffi'
 GO_LINK_GATES = frozenset({'go-fast','go-integration','go-platform'})
+# The rust-ffi receipt is reusable only while the linked archive and the cgo
+# header generated next to the Core agree with the bytes that were recorded.
+# Otherwise a resume in a clean worktree could report a pass for a library the
+# next Go link does not have.
+RUST_FFI_ARTIFACTS = ('build/rust-lib/darwin-arm64/libsluice_ffi.a',
+                      'internal/decisions/ffi_archive_default_darwin_arm64.h')
 GATE_HEARTBEAT_SECONDS = 60
 
 
@@ -379,13 +385,15 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
     # recorded and cannot be hidden by another failing gate or become PASS.
     plan=_gate_plan(repo,tools)
     include_rust_ffi=bool(selected & GO_LINK_GATES)
-    ordered=([RUST_FFI_GATE] if include_rust_ffi else [])+MACOS_REGRESSION_GATES
+    ordered=[RUST_FFI_GATE]+MACOS_REGRESSION_GATES
     gates=[];failures=[]
     for name in ordered:
-        selected_here=name in selected or name == RUST_FFI_GATE
+        selected_here=name in selected or (name == RUST_FFI_GATE and include_rust_ffi)
         commands,cwd=plan[name]
-        if evidence is not None and evidence.reuse(name,commands,cwd,test_env):
-            gates.append({'name':name,'exit':0,'source':'reused'})
+        artifacts=tuple(repo/path for path in RUST_FFI_ARTIFACTS) if name == RUST_FFI_GATE else ()
+        if evidence is not None and evidence.reuse(name,commands,cwd,test_env,artifacts):
+            log=work/(name+'.log')
+            gates.append({'name':name,'exit':0,'source':'reused','log':log.name})
             print('release_gate '+name+' REUSED',flush=True)
             continue
         if not selected_here:continue
@@ -413,7 +421,7 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
             gates.append(entry)
             failures.append(name)
             continue
-        if evidence is not None:evidence.record(name,commands,cwd,test_env)
+        if evidence is not None:evidence.record(name,commands,cwd,test_env,artifacts)
         gates.append(entry)
         print('release_gate '+name+' PASS',flush=True)
     if evidence is not None:evidence.check_source()
@@ -422,8 +430,11 @@ def verify_release(repo: Path, tools: dict, work: Path, env: dict, *, selected=N
                  'source_clean':True,'gates':gates}
         print('release_regression_summary '+json.dumps(summary,separators=(',',':')),flush=True)
         raise ReleaseError('release_regression_failed')
-    expected=len(MACOS_REGRESSION_GATES)+(1 if include_rust_ffi else 0)
-    result={'status':'passed' if len(gates)==expected else 'partial',
+    required={RUST_FFI_GATE,*MACOS_REGRESSION_GATES}
+    complete=(len(gates)==len(required)
+              and {entry['name'] for entry in gates}==required
+              and all(entry['exit']==0 for entry in gates))
+    result={'status':'passed' if complete else 'partial',
             'commit':env.get('ROUTER_COMMIT'),'source_clean':True,'gates':gates}
     (work/'verification.json').write_text(json.dumps(result,indent=2)+'\n')
     return result

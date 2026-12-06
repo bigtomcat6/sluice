@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
@@ -171,13 +170,7 @@ func (p *exactJSONParser) parseObject(depth int) (exactJSONValue, error) {
 }
 
 func (p *exactJSONParser) expectEOF() error {
-	if _, err := p.decoder.Token(); err != io.EOF {
-		if err == nil {
-			return errors.New("trailing data")
-		}
-		return fmt.Errorf("trailing data: %w", err)
-	}
-	return nil
+	return conformanceTrailing(p.decoder)
 }
 
 func parseExactJSONNumber(raw string) (exactNumber, error) {
