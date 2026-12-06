@@ -16,8 +16,6 @@
 
 use serde_json::{json, Map, Number, Value};
 
-use std::borrow::Cow;
-
 use crate::adapter::AdapterError;
 use crate::media::{self, AudioPart, DocumentPart, ImagePart, DOCUMENT_PDF, DOCUMENT_TEXT};
 use crate::protocol::Protocol;
@@ -287,14 +285,22 @@ pub fn decode_request(
 ) -> Result<RequestIr, AdapterError> {
     let model = snapshot.model().unwrap_or_default();
     let mut ir = RequestIr::from_source(stream, model);
-    if from == Protocol::OpenAiResponses {
-        validate_responses_profile(&|key| snapshot.raw_field(key), responses_stream(snapshot))
-            .map_err(AdapterError::invalid_admission)?;
-    }
+    let responses_input = if from == Protocol::OpenAiResponses {
+        Some(
+            validate_responses_profile(&|key| snapshot.raw_field(key), responses_stream(snapshot))
+                .map_err(AdapterError::invalid_admission)?,
+        )
+    } else {
+        None
+    };
     ensure_supported_top_level(from, snapshot)?;
     match from {
         Protocol::OpenAiChat => decode_chat(snapshot, &mut ir)?,
-        Protocol::OpenAiResponses => decode_responses(snapshot, &mut ir)?,
+        Protocol::OpenAiResponses => decode_responses(
+            snapshot,
+            &mut ir,
+            responses_input.expect("Responses admission parsed its input"),
+        )?,
         Protocol::AnthropicMessages => decode_messages(snapshot, &mut ir)?,
     }
     // Every source form is normalized here. Chat rejects a result that names
@@ -318,8 +324,30 @@ pub fn encode_request(
     model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
-    serde_json::to_vec(&encode_request_value(to, ir, model, overrides)?)
-        .map_err(|_| AdapterError::new("converted request could not be encoded"))
+    let value = encode_request_value(to, ir, model, overrides)?;
+    let hint = json_size_hint(&value);
+    let mut out = Vec::with_capacity(hint.saturating_add(4096));
+    serde_json::to_writer(&mut out, &value)
+        .map_err(|_| AdapterError::new("converted request could not be encoded"))?;
+    Ok(out)
+}
+
+fn json_size_hint(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => number.to_string().len(),
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |total, item| {
+            total.saturating_add(json_size_hint(item) + 1)
+        }),
+        Value::Object(members) => members.iter().fold(2usize, |total, (key, item)| {
+            total
+                .saturating_add(key.len() + 3)
+                .saturating_add(json_size_hint(item) + 1)
+        }),
+    }
 }
 
 /// Encode a request for callers that must inspect the effective target
@@ -349,8 +377,10 @@ pub fn passthrough_responses(
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
     let stream = responses_stream(snapshot);
-    validate_responses_profile(&|key| snapshot.raw_field(key), stream)
-        .map_err(AdapterError::invalid_admission)?;
+    if overrides.is_empty() {
+        validate_responses_profile(&|key| snapshot.raw_field(key), stream)
+            .map_err(AdapterError::invalid_admission)?;
+    }
     if upstream_model.is_empty() {
         return Err(AdapterError::new("upstream model is required").invalid_admission());
     }
@@ -395,7 +425,7 @@ fn responses_stream(snapshot: &RequestSnapshot<'_>) -> bool {
 fn validate_responses_profile<'a>(
     field: &impl Fn(&str) -> Option<&'a str>,
     stream: bool,
-) -> Result<(), AdapterError> {
+) -> Result<Value, AdapterError> {
     let read = |key| field(key).map(|raw| parse_json_value(raw, key)).transpose();
     for key in [
         "previous_response_id",
@@ -449,7 +479,8 @@ fn validate_responses_profile<'a>(
         }
     }
     let input = read("input")?.ok_or_else(|| AdapterError::new("input is required"))?;
-    validate_responses_turn(&input)
+    validate_responses_turn(&input)?;
+    Ok(input)
 }
 
 fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
@@ -480,7 +511,10 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                 ) {
                     return Err(AdapterError::new("message role is not supported"));
                 }
-                validate_native_responses_content(item.get("content"))?;
+                validate_native_responses_content(
+                    item.get("content"),
+                    item.get("role").and_then(Value::as_str) == Some("user"),
+                )?;
             }
             "reasoning" => {
                 if !pending.is_empty() {
@@ -523,7 +557,7 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                         "tool result matches no outstanding tool call",
                     ));
                 }
-                validate_native_responses_content(item.get("output"))?;
+                validate_native_responses_content(item.get("output"), false)?;
             }
             "item_reference" => {
                 return Err(AdapterError::new(
@@ -539,22 +573,205 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
     Ok(())
 }
 
-fn validate_native_responses_content(content: Option<&Value>) -> Result<(), AdapterError> {
-    if !content.is_some_and(|value| {
-        value.is_string()
-            || value.as_array().is_some_and(|parts| {
-                parts.iter().all(|part| {
-                    part.get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| !kind.is_empty())
-                })
-            })
-    }) {
+fn validate_native_responses_content(
+    content: Option<&Value>,
+    user: bool,
+) -> Result<(), AdapterError> {
+    let Some(content) = content else {
         return Err(AdapterError::new(
             "Responses content must be a string or an array of typed parts",
         ));
+    };
+    if content.is_string() {
+        return Ok(());
+    }
+    let parts = as_array(content, "content")?;
+    for part in parts {
+        let part = as_object(part, "content part")?;
+        let kind = required_str(part, "type", "content part type")?;
+        if kind.is_empty() {
+            return Err(AdapterError::new("content part type is not supported"));
+        }
+        match kind.as_str() {
+            "input_image" => {
+                if !user {
+                    return Err(AdapterError::new(
+                        "image content is only supported in a user message",
+                    )
+                    .unsupported_media());
+                }
+                validate_native_responses_image(part)?;
+            }
+            "input_file" => {
+                if !user {
+                    return Err(AdapterError::new(
+                        "document content is only supported in a user message",
+                    )
+                    .unsupported_media());
+                }
+                validate_native_responses_document(part)?;
+            }
+            "input_audio" | "image" | "file" | "audio" | "video" | "output_image" => {
+                return Err(
+                    AdapterError::new("media content type is not supported").unsupported_media()
+                )
+            }
+            _ => {}
+        }
     }
     Ok(())
+}
+
+fn validate_native_responses_image(part: &Map<String, Value>) -> Result<(), AdapterError> {
+    if part
+        .keys()
+        .any(|key| !matches!(key.as_str(), "type" | "image_url" | "detail"))
+    {
+        return Err(
+            AdapterError::new("image content part contains an unsupported field")
+                .unsupported_media(),
+        );
+    }
+    let Some(raw_reference) = part.get("image_url") else {
+        return Err(AdapterError::new("image content part source is required"));
+    };
+    let Some(reference) = raw_reference.as_str() else {
+        return Err(AdapterError::new("image_url must be a string"));
+    };
+    let detail = native_image_detail(part)?;
+    media::validate_image_wire_source(reference, &detail)
+}
+
+fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), AdapterError> {
+    if part.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "type" | "file_data" | "file_url" | "filename" | "detail"
+        )
+    }) {
+        return Err(
+            AdapterError::new("document content part contains an unsupported field")
+                .unsupported_media(),
+        );
+    }
+    let has_data = part.contains_key("file_data");
+    let has_url = part.contains_key("file_url");
+    if has_data && has_url {
+        return Err(AdapterError::new(
+            "document content part names more than one source",
+        ));
+    }
+    if !has_data && !has_url {
+        return Err(AdapterError::new(
+            "document content part source is required",
+        ));
+    }
+    let filename = native_optional_wire_string(part, "filename", "file filename")?;
+    let detail = native_document_detail(part)?;
+    if has_data {
+        let reference = native_required_wire_string(part, "file_data", "file data")?;
+        media::validate_document_wire_data(&reference, &filename, &detail, false)?;
+        let media_type = media::document_wire_media_type(&reference)?.unwrap_or_default();
+        if !responses_document_media_type(media_type) {
+            return Err(
+                AdapterError::new("document media type is not supported").unsupported_media()
+            );
+        }
+        if !detail.is_empty() && media_type != DOCUMENT_PDF {
+            return Err(
+                AdapterError::new("document detail applies only to PDF").unsupported_media()
+            );
+        }
+    } else {
+        let reference = native_required_wire_string(part, "file_url", "file URL")?;
+        media::validate_document_values("", "", &reference, &filename, "", "", &detail, None)?;
+        if !detail.is_empty() && document_file_extension(&filename).as_deref() != Some("pdf") {
+            return Err(
+                AdapterError::new("document detail applies only to PDF").unsupported_media()
+            );
+        }
+    }
+    if let Some(extension) = document_file_extension(&filename) {
+        if !responses_document_extension(&extension) {
+            return Err(
+                AdapterError::new("document filename extension is not supported")
+                    .unsupported_media(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn native_image_detail(part: &Map<String, Value>) -> Result<String, AdapterError> {
+    match part.get("detail") {
+        None => Ok(String::new()),
+        Some(Value::Null) => {
+            Err(AdapterError::new("image detail cannot be null").unsupported_media())
+        }
+        Some(raw) => {
+            let detail = as_str(raw, "input_image detail")?;
+            if !media::valid_image_detail(detail) {
+                return Err(AdapterError::new("image detail is not supported").unsupported_media());
+            }
+            Ok(detail.to_owned())
+        }
+    }
+}
+
+fn native_document_detail(part: &Map<String, Value>) -> Result<String, AdapterError> {
+    match part.get("detail") {
+        None => Ok(String::new()),
+        Some(Value::Null) => {
+            Err(AdapterError::new("document detail cannot be null").unsupported_media())
+        }
+        Some(raw) => {
+            let detail = as_str(raw, "document detail")?;
+            if !media::valid_image_detail(detail) {
+                return Err(
+                    AdapterError::new("document detail is not supported").unsupported_media()
+                );
+            }
+            Ok(detail.to_owned())
+        }
+    }
+}
+
+fn native_required_wire_string(
+    part: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, AdapterError> {
+    let Some(raw) = part.get(key) else {
+        return Err(AdapterError::new(format!("{what} is required")));
+    };
+    if raw.is_null() {
+        return Err(AdapterError::new(format!("{what} cannot be null")));
+    }
+    let value = as_str(raw, what)?;
+    if value.is_empty() {
+        return Err(AdapterError::new(format!("{what} must not be empty")));
+    }
+    Ok(value.to_owned())
+}
+
+fn native_optional_wire_string(
+    part: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, AdapterError> {
+    match part.get(key) {
+        None => Ok(String::new()),
+        Some(raw) => {
+            if raw.is_null() {
+                return Err(AdapterError::new(format!("{what} cannot be null")));
+            }
+            let value = as_str(raw, what)?;
+            if value.is_empty() {
+                return Err(AdapterError::new(format!("{what} must not be empty")));
+            }
+            Ok(value.to_owned())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,14 +793,18 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
 
     let raw_messages = json_field(snapshot, "messages")?
         .ok_or_else(|| AdapterError::new("messages is required"))?;
-    let messages = as_array(&raw_messages, "messages")?;
+    let mut messages = match raw_messages {
+        Value::Array(messages) => messages,
+        _ => return Err(AdapterError::new("messages must be an array")),
+    };
     if messages.is_empty() {
         return Err(AdapterError::new("messages must not be empty"));
     }
+    normalize_chat_messages(&mut messages);
     let mut calls = std::collections::BTreeMap::<String, String>::new();
     let mut answered = std::collections::BTreeSet::<String>::new();
-    for raw in messages {
-        decode_chat_message(raw, ir, &mut calls, &mut answered)?;
+    for mut raw in messages {
+        decode_chat_message(&mut raw, ir, &mut calls, &mut answered)?;
     }
 
     if let Some(raw) = json_field(snapshot, "tools")? {
@@ -645,14 +866,14 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
 }
 
 fn decode_chat_message(
-    raw: &Value,
+    raw: &mut Value,
     ir: &mut RequestIr,
     calls: &mut std::collections::BTreeMap<String, String>,
     answered: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), AdapterError> {
-    let message = as_object(raw, "message")?;
+    let message = as_object_mut(raw, "message")?;
     let role = required_str(message, "role", "message role")?;
-    let content = member(message, "content");
+    let content = message.remove("content").filter(|value| !value.is_null());
     match role.as_str() {
         "system" | "developer" => {
             ensure_only(message, &["role", "content"], "message")?;
@@ -743,7 +964,7 @@ fn decode_chat_message(
             if call_id.is_empty() || !answered.insert(call_id.clone()) {
                 return Err(AdapterError::new("tool call has no unique earlier call"));
             }
-            let content_is_array = content.is_some_and(Value::is_array);
+            let content_is_array = content.as_ref().is_some_and(Value::is_array);
             let content = match content {
                 Some(raw) => decode_chat_content(raw, false)?,
                 None => Vec::new(),
@@ -767,25 +988,34 @@ fn decode_chat_message(
     Ok(())
 }
 
-fn decode_chat_content(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart>, AdapterError> {
-    if let Some(text) = raw.as_str() {
-        return Ok(vec![RequestPart::Text(text.to_string())]);
+fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>, AdapterError> {
+    if let Value::String(text) = raw {
+        return Ok(vec![RequestPart::Text(text)]);
     }
-    let items = as_array(raw, "content")?;
+    let mut items = match raw {
+        Value::Array(items) => items,
+        _ => return Err(AdapterError::new("content must be an array")),
+    };
     let mut parts = Vec::new();
-    for raw_item in items {
-        let item = as_object(raw_item, "content part")?;
+    for mut raw_item in items.drain(..) {
+        let item = as_object_mut(&mut raw_item, "content part")?;
         let kind = required_str(item, "type", "content part type")?;
         match kind.as_str() {
             "text" => {
                 ensure_only(item, &["type", "text"], "content part")?;
-                let text = required_str(item, "text", "text part")?;
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text(take_required_string(
+                    item,
+                    "text",
+                    "text part",
+                )?));
             }
             "refusal" => {
                 ensure_only(item, &["type", "refusal"], "content part")?;
-                let text = required_str(item, "refusal", "refusal part")?;
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text(take_required_string(
+                    item,
+                    "refusal",
+                    "refusal part",
+                )?));
             }
             "image_url" if allow_media => {
                 parts.push(RequestPart::Image(decode_chat_image(item)?));
@@ -805,41 +1035,43 @@ fn decode_chat_content(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
     Ok(parts)
 }
 
-fn decode_chat_image(item: &Map<String, Value>) -> Result<ImagePart, AdapterError> {
+fn decode_chat_image(item: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(item, &["type", "image_url"], "content part")?;
-    let raw_image = member(item, "image_url")
-        .ok_or_else(|| AdapterError::new("image_url part requires image_url"))?;
-    let image = as_object(raw_image, "image_url")?;
-    ensure_only(image, &["url", "detail"], "image_url")?;
-    let url = required_str(image, "url", "image_url url")?;
-    let detail = strict_image_detail(image, "image detail")?;
-    media::image_from_wire_source(&url, &detail)
+    let Some(Value::Object(mut image)) = item.remove("image_url") else {
+        return Err(AdapterError::new("image_url part requires image_url"));
+    };
+    ensure_only(&image, &["url", "detail"], "image_url")?;
+    let url = take_required_string(&mut image, "url", "image_url url")?;
+    let detail = take_optional_detail(&mut image, "image detail")?;
+    media::image_from_wire_source_owned(url, detail)
 }
 
-fn decode_chat_document(item: &Map<String, Value>) -> Result<DocumentPart, AdapterError> {
+fn decode_chat_document(item: &mut Map<String, Value>) -> Result<DocumentPart, AdapterError> {
     ensure_only(item, &["type", "file"], "content part")?;
-    let raw_file = member(item, "file")
-        .ok_or_else(|| AdapterError::new("document content part source is required"))?;
-    let file = as_object(raw_file, "file")?;
-    ensure_only(file, &["file_data", "filename"], "file")?;
-    let filename = document_wire_string(file, "filename", "file filename", false)?;
-    let reference = document_wire_string(file, "file_data", "file data", true)?;
-    let document = media::document_from_wire_data(&reference, &filename, "", true)?;
+    let Some(Value::Object(mut file)) = item.remove("file") else {
+        return Err(AdapterError::new(
+            "document content part source is required",
+        ));
+    };
+    ensure_only(&file, &["file_data", "filename"], "file")?;
+    let filename = take_optional_string(&mut file, "filename", "file filename")?;
+    let reference = take_required_string(&mut file, "file_data", "file data")?;
+    let document = media::document_from_wire_data_owned(reference, filename, String::new(), true)?;
     if document.media_type != DOCUMENT_PDF {
         return Err(AdapterError::new("Chat file only supports PDF"));
     }
     Ok(document)
 }
 
-fn decode_chat_audio(item: &Map<String, Value>) -> Result<AudioPart, AdapterError> {
+fn decode_chat_audio(item: &mut Map<String, Value>) -> Result<AudioPart, AdapterError> {
     ensure_only(item, &["type", "input_audio"], "content part")?;
-    let raw_audio = member(item, "input_audio")
-        .ok_or_else(|| AdapterError::new("input_audio part requires input_audio"))?;
-    let audio = as_object(raw_audio, "input_audio")?;
-    ensure_only(audio, &["data", "format"], "input_audio")?;
-    let data = document_wire_string(audio, "data", "audio data", true)?;
-    let format = document_wire_string(audio, "format", "audio format", true)?;
-    media::audio_from_chat(&data, &format)
+    let Some(Value::Object(mut audio)) = item.remove("input_audio") else {
+        return Err(AdapterError::new("input_audio part requires input_audio"));
+    };
+    ensure_only(&audio, &["data", "format"], "input_audio")?;
+    let data = take_required_string(&mut audio, "data", "audio data")?;
+    let format = take_required_string(&mut audio, "format", "audio format")?;
+    media::audio_from_chat_owned(data, format)
 }
 
 fn decode_chat_tool_call(raw: &Value) -> Result<ToolCallPart, AdapterError> {
@@ -996,6 +1228,7 @@ fn decode_chat_response_format(raw: &Value) -> Result<RequestFormat, AdapterErro
 fn decode_responses(
     snapshot: &RequestSnapshot<'_>,
     ir: &mut RequestIr,
+    raw_input: Value,
 ) -> Result<(), AdapterError> {
     for key in ["previous_response_id", "conversation", "prompt"] {
         if snapshot.raw_value(key).is_some() {
@@ -1066,18 +1299,17 @@ fn decode_responses(
         }
     }
 
-    let raw_input =
-        json_field(snapshot, "input")?.ok_or_else(|| AdapterError::new("input is required"))?;
-    if let Some(text) = raw_input.as_str() {
-        ir.messages.push(RequestMessage {
+    match raw_input {
+        Value::String(text) => ir.messages.push(RequestMessage {
             role: RequestRole::User,
-            parts: vec![RequestPart::Text(text.to_string())],
-        });
-    } else {
-        let items = as_array(&raw_input, "input")?;
-        for raw in items {
-            decode_responses_item(raw, ir)?;
+            parts: vec![RequestPart::Text(text)],
+        }),
+        Value::Array(items) => {
+            for raw in items {
+                decode_responses_item(raw, ir)?;
+            }
         }
+        _ => return Err(AdapterError::new("input must be an array")),
     }
     if ir.messages.is_empty() {
         return Err(AdapterError::new("input must contain a conversation turn"));
@@ -1153,18 +1385,21 @@ fn decode_responses(
     Ok(())
 }
 
-fn decode_responses_item(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
-    let item = as_object(raw, "input item")?;
-    let mut kind = optional_str(item, "type", "input item type")?;
-    if kind.is_empty() && member(item, "role").is_some() {
+fn decode_responses_item(raw: Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
+    let mut item = match raw {
+        Value::Object(item) => item,
+        _ => return Err(AdapterError::new("input item must be an object")),
+    };
+    let mut kind = optional_str(&item, "type", "input item type")?;
+    if kind.is_empty() && member(&item, "role").is_some() {
         kind = "message".to_string();
     }
     match kind.as_str() {
-        "message" => decode_responses_message(item, ir),
-        "function_call" => decode_responses_call(item, ir),
-        "function_call_output" => decode_responses_call_output(item, ir),
+        "message" => decode_responses_message(&mut item, ir),
+        "function_call" => decode_responses_call(&item, ir),
+        "function_call_output" => decode_responses_call_output(&mut item, ir),
         "reasoning" => {
-            let part = decode_responses_reasoning_item(item)?;
+            let part = decode_responses_reasoning_item(&item)?;
             append_assistant_part(ir, part);
             Ok(())
         }
@@ -1176,7 +1411,7 @@ fn decode_responses_item(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
 }
 
 fn decode_responses_message(
-    item: &Map<String, Value>,
+    item: &mut Map<String, Value>,
     ir: &mut RequestIr,
 ) -> Result<(), AdapterError> {
     let role = required_str(item, "role", "message role")?;
@@ -1208,8 +1443,10 @@ fn decode_responses_message(
     } else {
         ensure_only(item, &["type", "role", "content"], "message")?;
     }
-    let raw_content =
-        member(item, "content").ok_or_else(|| AdapterError::new("message content is required"))?;
+    let raw_content = item
+        .remove("content")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| AdapterError::new("message content is required"))?;
     let parts = decode_responses_content(raw_content, role == "user")?;
     match role.as_str() {
         "system" | "developer" => {
@@ -1237,16 +1474,19 @@ fn decode_responses_message(
 }
 
 fn decode_responses_content(
-    raw: &Value,
+    raw: Value,
     allow_media: bool,
 ) -> Result<Vec<RequestPart>, AdapterError> {
-    if let Some(text) = raw.as_str() {
-        return Ok(vec![RequestPart::Text(text.to_string())]);
+    if let Value::String(text) = raw {
+        return Ok(vec![RequestPart::Text(text)]);
     }
-    let items = as_array(raw, "content")?;
+    let mut items = match raw {
+        Value::Array(items) => items,
+        _ => return Err(AdapterError::new("content must be an array")),
+    };
     let mut parts = Vec::new();
-    for raw_item in items {
-        let item = as_object(raw_item, "content part")?;
+    for mut raw_item in items.drain(..) {
+        let item = as_object_mut(&mut raw_item, "content part")?;
         let kind = required_str(item, "type", "content part type")?;
         match kind.as_str() {
             "input_text" | "output_text" => {
@@ -1256,18 +1496,27 @@ fn decode_responses_content(
                         return Err(AdapterError::new("content citations cannot be converted"));
                     }
                 }
-                let text = required_str(item, "text", "text part")?;
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text(take_required_string(
+                    item,
+                    "text",
+                    "text part",
+                )?));
             }
             "text" => {
                 ensure_only(item, &["type", "text"], "content part")?;
-                let text = required_str(item, "text", "text part")?;
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text(take_required_string(
+                    item,
+                    "text",
+                    "text part",
+                )?));
             }
             "refusal" => {
                 ensure_only(item, &["type", "refusal"], "content part")?;
-                let text = required_str(item, "refusal", "refusal part")?;
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text(take_required_string(
+                    item,
+                    "refusal",
+                    "refusal part",
+                )?));
             }
             "input_image" if allow_media => {
                 parts.push(RequestPart::Image(decode_responses_image(item)?));
@@ -1284,14 +1533,14 @@ fn decode_responses_content(
     Ok(parts)
 }
 
-fn decode_responses_image(item: &Map<String, Value>) -> Result<ImagePart, AdapterError> {
+fn decode_responses_image(item: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(item, &["type", "image_url", "detail"], "image part")?;
-    let reference = required_str(item, "image_url", "input_image image_url")?;
-    let detail = strict_image_detail(item, "input_image detail")?;
-    media::image_from_wire_source(&reference, &detail)
+    let reference = take_required_string(item, "image_url", "input_image image_url")?;
+    let detail = take_optional_detail(item, "input_image detail")?;
+    media::image_from_wire_source_owned(reference, detail)
 }
 
-fn decode_responses_document(item: &Map<String, Value>) -> Result<DocumentPart, AdapterError> {
+fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPart, AdapterError> {
     ensure_only(
         item,
         &["type", "file_data", "file_url", "filename", "detail"],
@@ -1309,17 +1558,17 @@ fn decode_responses_document(item: &Map<String, Value>) -> Result<DocumentPart, 
             "document content part source is required",
         ));
     }
-    let filename = document_wire_string(item, "filename", "file filename", false)?;
-    let detail = document_wire_detail(item)?;
+    let filename = take_optional_string(item, "filename", "file filename")?;
+    let detail = take_document_detail(item)?;
     let document = if has_data {
-        let reference = document_wire_string(item, "file_data", "file data", true)?;
-        let document = media::document_from_wire_data(&reference, &filename, &detail, false)?;
+        let reference = take_required_string(item, "file_data", "file data")?;
+        let document = media::document_from_wire_data_owned(reference, filename, detail, false)?;
         if document.media_type != DOCUMENT_PDF && !document.detail.is_empty() {
             return Err(AdapterError::new("document detail applies only to PDF"));
         }
         document
     } else {
-        let reference = document_wire_string(item, "file_url", "file URL", true)?;
+        let reference = take_required_string(item, "file_url", "file URL")?;
         DocumentPart {
             url: reference,
             filename,
@@ -1369,44 +1618,147 @@ fn document_file_extension(name: &str) -> Option<String> {
 }
 
 fn responses_document_media_type(media_type: &str) -> bool {
-    matches!(
-        media_type,
-        DOCUMENT_PDF
-            | DOCUMENT_TEXT
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/msword"
-            | "application/rtf"
-            | "text/rtf"
-            | "text/markdown"
-            | "text/html"
-            | "text/csv"
-            | "application/csv"
-            | "text/tsv"
-            | "application/json"
-            | "text/xml"
-    )
+    const TYPES: &[&str] = &[
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+        "text/csv",
+        "application/csv",
+        "text/tsv",
+        "text/x-iif",
+        "application/x-iif",
+        "application/vnd.google-apps.spreadsheet",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/msword",
+        "application/rtf",
+        "text/rtf",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.apple.pages",
+        "application/vnd.google-apps.document",
+        "application/vnd.apple.iwork",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.apple.keynote",
+        "application/vnd.google-apps.presentation",
+        "application/javascript",
+        "application/typescript",
+        "text/xml",
+        "text/x-shellscript",
+        "text/x-rst",
+        "text/x-makefile",
+        "text/x-lisp",
+        "text/x-asm",
+        "text/vbscript",
+        "text/css",
+        "message/rfc822",
+        "application/x-sql",
+        "application/x-scala",
+        "application/x-rust",
+        "application/x-powershell",
+        "text/x-diff",
+        "text/x-patch",
+        "application/x-patch",
+        "text/plain",
+        "text/markdown",
+        "text/x-java",
+        "text/x-script.python",
+        "text/x-python",
+        "text/x-c",
+        "text/x-c++",
+        "text/x-golang",
+        "text/html",
+        "text/x-php",
+        "application/x-php",
+        "application/x-httpd-php",
+        "application/x-httpd-php-source",
+        "text/x-ruby",
+        "text/x-sh",
+        "text/x-bash",
+        "application/x-bash",
+        "text/x-zsh",
+        "text/x-tex",
+        "text/x-csharp",
+        "application/json",
+        "text/x-typescript",
+        "text/javascript",
+        "text/x-go",
+        "text/x-rust",
+        "text/x-scala",
+        "text/x-kotlin",
+        "text/x-swift",
+        "text/x-lua",
+        "text/x-r",
+        "text/x-julia",
+        "text/x-perl",
+        "text/x-objectivec",
+        "text/x-objectivec++",
+        "text/x-erlang",
+        "text/x-elixir",
+        "text/x-haskell",
+        "text/x-clojure",
+        "text/x-groovy",
+        "text/x-dart",
+        "text/x-awk",
+        "application/x-awk",
+        "text/jsx",
+        "text/tsx",
+        "text/x-handlebars",
+        "text/x-mustache",
+        "text/x-ejs",
+        "text/x-jinja2",
+        "text/x-liquid",
+        "text/x-erb",
+        "text/x-twig",
+        "text/x-pug",
+        "text/x-jade",
+        "text/x-tmpl",
+        "text/x-cmake",
+        "text/x-dockerfile",
+        "text/x-gradle",
+        "text/x-ini",
+        "text/x-properties",
+        "text/x-protobuf",
+        "application/x-protobuf",
+        "text/x-sql",
+        "text/x-sass",
+        "text/x-scss",
+        "text/x-less",
+        "text/x-hcl",
+        "text/x-terraform",
+        "application/x-terraform",
+        "text/x-toml",
+        "application/x-toml",
+        "application/graphql",
+        "application/x-graphql",
+        "text/x-graphql",
+        "application/x-ndjson",
+        "application/json5",
+        "application/x-json5",
+        "text/x-yaml",
+        "application/toml",
+        "application/x-yaml",
+        "application/yaml",
+        "text/x-astro",
+        "text/srt",
+        "application/x-subrip",
+        "text/x-subrip",
+        "text/vtt",
+        "text/x-vcard",
+        "text/calendar",
+    ];
+    TYPES.contains(&media_type)
 }
 
 fn responses_document_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "pdf"
-            | "doc"
-            | "docx"
-            | "dot"
-            | "odt"
-            | "rtf"
-            | "txt"
-            | "text"
-            | "md"
-            | "markdown"
-            | "html"
-            | "htm"
-            | "csv"
-            | "tsv"
-            | "json"
-            | "xml"
-    )
+    const EXTENSIONS: &[&str] = &[
+        "pdf", "xla", "xlb", "xlc", "xlm", "xls", "xlsx", "xlt", "xlw", "csv", "tsv", "iif", "doc",
+        "docx", "dot", "odt", "rtf", "pot", "ppa", "pps", "ppt", "pptx", "pwz", "wiz", "asm",
+        "bat", "c", "cc", "conf", "cpp", "css", "cxx", "def", "dic", "eml", "h", "hh", "htm",
+        "html", "ics", "ifb", "in", "js", "json", "ksh", "list", "log", "markdown", "md", "mht",
+        "mhtml", "mime", "mjs", "nws", "pl", "py", "rst", "s", "sql", "srt", "text", "txt", "vcf",
+        "vtt", "xml",
+    ];
+    EXTENSIONS.contains(&extension)
 }
 
 fn decode_responses_call(
@@ -1434,7 +1786,7 @@ fn decode_responses_call(
 }
 
 fn decode_responses_call_output(
-    item: &Map<String, Value>,
+    item: &mut Map<String, Value>,
     ir: &mut RequestIr,
 ) -> Result<(), AdapterError> {
     ensure_only(
@@ -1443,7 +1795,8 @@ fn decode_responses_call_output(
         "function call output",
     )?;
     let call_id = required_str(item, "call_id", "function_call_output call_id")?;
-    let output = member(item, "output")
+    let output = item
+        .remove("output")
         .ok_or_else(|| AdapterError::new("function_call_output output is required"))?;
     let content = decode_responses_content(output, false)?;
     let part = RequestPart::ToolResult(ToolResultPart {
@@ -1641,7 +1994,10 @@ fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result
 
     let raw_messages = json_field(snapshot, "messages")?
         .ok_or_else(|| AdapterError::new("messages is required"))?;
-    let messages = as_array(&raw_messages, "messages")?;
+    let messages = match raw_messages {
+        Value::Array(messages) => messages,
+        _ => return Err(AdapterError::new("messages must be an array")),
+    };
     if messages.is_empty() {
         return Err(AdapterError::new("messages must not be empty"));
     }
@@ -1692,54 +2048,66 @@ fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError>
     Ok(parts)
 }
 
-fn decode_messages_message(raw: &Value) -> Result<RequestMessage, AdapterError> {
-    let message = as_object(raw, "message")?;
-    ensure_only(message, &["role", "content"], "message")?;
-    let role = required_str(message, "role", "message role")?;
+fn decode_messages_message(raw: Value) -> Result<RequestMessage, AdapterError> {
+    let mut message = match raw {
+        Value::Object(message) => message,
+        _ => return Err(AdapterError::new("message must be an object")),
+    };
+    ensure_only(&message, &["role", "content"], "message")?;
+    let role = required_str(&message, "role", "message role")?;
     let role = match role.as_str() {
         "user" => RequestRole::User,
         "assistant" => RequestRole::Assistant,
         _ => return Err(AdapterError::new("message role is not recognized")),
     };
-    let raw_content = member(message, "content")
+    let raw_content = message
+        .remove("content")
+        .filter(|value| !value.is_null())
         .ok_or_else(|| AdapterError::new("message content is required"))?;
     let parts = decode_messages_content(raw_content, role == RequestRole::User)?;
     Ok(RequestMessage { role, parts })
 }
 
 fn decode_messages_content(
-    raw: &Value,
+    raw: Value,
     allow_media: bool,
 ) -> Result<Vec<RequestPart>, AdapterError> {
-    if let Some(text) = raw.as_str() {
-        return Ok(vec![RequestPart::Text(text.to_string())]);
+    if let Value::String(text) = raw {
+        return Ok(vec![RequestPart::Text(text)]);
     }
-    let blocks = as_array(raw, "content")?;
+    let mut blocks = match raw {
+        Value::Array(blocks) => blocks,
+        _ => return Err(AdapterError::new("content must be an array")),
+    };
     let mut parts = Vec::new();
-    for raw_block in blocks {
+    for raw_block in blocks.drain(..) {
         let part = decode_messages_block(raw_block, allow_media)?;
         parts.push(part);
     }
     Ok(parts)
 }
 
-fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, AdapterError> {
-    let block = as_object(raw, "content block")?;
-    let kind = required_str(block, "type", "content block type")?;
+fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, AdapterError> {
+    let mut block = match raw {
+        Value::Object(block) => block,
+        _ => return Err(AdapterError::new("content block must be an object")),
+    };
+    let kind = required_str(&block, "type", "content block type")?;
     match kind.as_str() {
         "text" => {
-            ensure_only(block, &["type", "text"], "text block")?;
-            Ok(RequestPart::Text(required_str(
-                block,
+            ensure_only(&block, &["type", "text"], "text block")?;
+            Ok(RequestPart::Text(take_required_string(
+                &mut block,
                 "text",
                 "text block",
             )?))
         }
         "tool_use" => {
-            ensure_only(block, &["type", "id", "name", "input"], "tool_use")?;
-            let id = required_str(block, "id", "tool_use id")?;
-            let name = required_str(block, "name", "tool_use name")?;
-            let input = member(block, "input")
+            ensure_only(&block, &["type", "id", "name", "input"], "tool_use")?;
+            let id = required_str(&block, "id", "tool_use id")?;
+            let name = required_str(&block, "name", "tool_use name")?;
+            let input = block
+                .remove("input")
                 .ok_or_else(|| AdapterError::new("tool_use input must be an object"))?;
             if !input.is_object() {
                 return Err(AdapterError::new("tool_use input must be an object"));
@@ -1747,23 +2115,23 @@ fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, 
             Ok(RequestPart::ToolCall(ToolCallPart {
                 id,
                 name,
-                args: Some(input.clone()),
+                args: Some(input),
                 args_text: String::new(),
             }))
         }
         "tool_result" => {
             ensure_only(
-                block,
+                &block,
                 &["type", "tool_use_id", "content", "is_error"],
                 "tool_result",
             )?;
-            let call_id = required_str(block, "tool_use_id", "tool_result tool_use_id")?;
-            let content = match member(block, "content") {
+            let call_id = required_str(&block, "tool_use_id", "tool_result tool_use_id")?;
+            let content = match block.remove("content") {
                 Some(raw) => decode_messages_tool_content(raw)?,
                 None => Vec::new(),
             };
             let is_error =
-                optional_bool(block, "is_error", "tool_result is_error")?.unwrap_or(false);
+                optional_bool(&block, "is_error", "tool_result is_error")?.unwrap_or(false);
             Ok(RequestPart::ToolResult(ToolResultPart {
                 call_id,
                 name: String::new(),
@@ -1773,9 +2141,9 @@ fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, 
             }))
         }
         "thinking" => {
-            ensure_only(block, &["type", "thinking", "signature"], "thinking block")?;
-            let text = optional_str(block, "thinking", "thinking text")?;
-            let signature = optional_str(block, "signature", "thinking signature")?;
+            ensure_only(&block, &["type", "thinking", "signature"], "thinking block")?;
+            let text = optional_str(&block, "thinking", "thinking text")?;
+            let signature = optional_str(&block, "signature", "thinking signature")?;
             Ok(RequestPart::Thinking(ThinkingPart {
                 text,
                 id: String::new(),
@@ -1785,8 +2153,8 @@ fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, 
             }))
         }
         "redacted_thinking" => {
-            ensure_only(block, &["type", "data"], "redacted_thinking")?;
-            let data = required_str(block, "data", "redacted_thinking data")?;
+            ensure_only(&block, &["type", "data"], "redacted_thinking")?;
+            let data = required_str(&block, "data", "redacted_thinking data")?;
             Ok(RequestPart::Thinking(ThinkingPart {
                 text: String::new(),
                 id: String::new(),
@@ -1795,8 +2163,10 @@ fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, 
                 origin: Some(Protocol::AnthropicMessages),
             }))
         }
-        "image" if allow_media => Ok(RequestPart::Image(decode_messages_image(block)?)),
-        "document" if allow_media => Ok(RequestPart::Document(decode_messages_document(block)?)),
+        "image" if allow_media => Ok(RequestPart::Image(decode_messages_image(&mut block)?)),
+        "document" if allow_media => {
+            Ok(RequestPart::Document(decode_messages_document(&mut block)?))
+        }
         "image" | "document" | "search_result" => {
             Err(AdapterError::new("multimodal content cannot be converted"))
         }
@@ -1804,22 +2174,22 @@ fn decode_messages_block(raw: &Value, allow_media: bool) -> Result<RequestPart, 
     }
 }
 
-fn decode_messages_image(block: &Map<String, Value>) -> Result<ImagePart, AdapterError> {
+fn decode_messages_image(block: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(block, &["type", "source"], "image block")?;
-    let raw_source = member(block, "source")
-        .ok_or_else(|| AdapterError::new("image block source is required"))?;
-    let source = as_object(raw_source, "image source")?;
-    let kind = required_str(source, "type", "image source type")?;
+    let Some(Value::Object(mut source)) = block.remove("source") else {
+        return Err(AdapterError::new("image block source is required"));
+    };
+    let kind = required_str(&source, "type", "image source type")?;
     let mut part = ImagePart::default();
     match kind.as_str() {
         "base64" => {
-            ensure_only(source, &["type", "media_type", "data"], "image source")?;
-            part.media_type = required_str(source, "media_type", "image media type")?;
-            part.data = required_str(source, "data", "image data")?;
+            ensure_only(&source, &["type", "media_type", "data"], "image source")?;
+            part.media_type = take_required_string(&mut source, "media_type", "image media type")?;
+            part.data = take_required_string(&mut source, "data", "image data")?;
         }
         "url" => {
-            ensure_only(source, &["type", "url"], "image source")?;
-            part.url = required_str(source, "url", "image url")?;
+            ensure_only(&source, &["type", "url"], "image source")?;
+            part.url = take_required_string(&mut source, "url", "image url")?;
         }
         "file" => return Err(AdapterError::new("image file sources cannot be converted")),
         _ => return Err(AdapterError::new("image source type is not supported")),
@@ -1828,50 +2198,50 @@ fn decode_messages_image(block: &Map<String, Value>) -> Result<ImagePart, Adapte
     Ok(part)
 }
 
-fn decode_messages_document(block: &Map<String, Value>) -> Result<DocumentPart, AdapterError> {
+fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPart, AdapterError> {
     ensure_only(
         block,
         &["type", "source", "title", "context", "citations"],
         "document block",
     )?;
     let mut document = DocumentPart {
-        title: document_wire_string(block, "title", "document title", false)?,
-        context: document_wire_string(block, "context", "document context", false)?,
+        title: take_optional_string(block, "title", "document title")?,
+        context: take_optional_string(block, "context", "document context")?,
         citations_enabled: document_citations(block)?,
         ..DocumentPart::default()
     };
-    let raw_source = member(block, "source")
-        .ok_or_else(|| AdapterError::new("document block source is required"))?;
-    let source = as_object(raw_source, "document source")?;
-    let kind = required_str(source, "type", "document source type")?;
+    let Some(Value::Object(mut source)) = block.remove("source") else {
+        return Err(AdapterError::new("document block source is required"));
+    };
+    let kind = required_str(&source, "type", "document source type")?;
     match kind.as_str() {
         "base64" => {
-            ensure_only(source, &["type", "media_type", "data"], "document source")?;
+            ensure_only(&source, &["type", "media_type", "data"], "document source")?;
             let media_type =
-                document_wire_string(source, "media_type", "document media type", true)?;
+                take_required_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_PDF {
                 return Err(AdapterError::new(
                     "document base64 source only supports PDF",
                 ));
             }
             document.media_type = media_type;
-            document.data = document_wire_string(source, "data", "document data", true)?;
+            document.data = take_required_string(&mut source, "data", "document data")?;
         }
         "text" => {
-            ensure_only(source, &["type", "media_type", "data"], "document source")?;
+            ensure_only(&source, &["type", "media_type", "data"], "document source")?;
             let media_type =
-                document_wire_string(source, "media_type", "document media type", true)?;
+                take_required_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_TEXT {
                 return Err(AdapterError::new(
                     "document text source only supports text/plain",
                 ));
             }
             document.media_type = media_type;
-            document.data = document_wire_string(source, "data", "document text", true)?;
+            document.data = take_required_string(&mut source, "data", "document text")?;
         }
         "url" => {
-            ensure_only(source, &["type", "url"], "document source")?;
-            document.url = document_wire_string(source, "url", "document URL", true)?;
+            ensure_only(&source, &["type", "url"], "document source")?;
+            document.url = take_required_string(&mut source, "url", "document URL")?;
         }
         _ => return Err(AdapterError::new("document source type is not supported")),
     }
@@ -1879,14 +2249,17 @@ fn decode_messages_document(block: &Map<String, Value>) -> Result<DocumentPart, 
     Ok(document)
 }
 
-fn decode_messages_tool_content(raw: &Value) -> Result<Vec<RequestPart>, AdapterError> {
-    if let Some(text) = raw.as_str() {
-        return Ok(vec![RequestPart::Text(text.to_string())]);
+fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterError> {
+    if let Value::String(text) = raw {
+        return Ok(vec![RequestPart::Text(text)]);
     }
-    let blocks = as_array(raw, "tool result content")?;
+    let mut blocks = match raw {
+        Value::Array(blocks) => blocks,
+        _ => return Err(AdapterError::new("tool result content must be an array")),
+    };
     let mut parts = Vec::new();
-    for raw_block in blocks {
-        let block = as_object(raw_block, "tool result block")?;
+    for mut raw_block in blocks.drain(..) {
+        let block = as_object_mut(&mut raw_block, "tool result block")?;
         ensure_only(block, &["type", "text"], "tool result block")?;
         let kind = required_str(block, "type", "tool result block type")?;
         if kind != "text" {
@@ -1894,7 +2267,7 @@ fn decode_messages_tool_content(raw: &Value) -> Result<Vec<RequestPart>, Adapter
                 "tool result content cannot be represented",
             ));
         }
-        parts.push(RequestPart::Text(required_str(
+        parts.push(RequestPart::Text(take_required_string(
             block,
             "text",
             "tool result text",
@@ -2003,60 +2376,6 @@ fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), 
 // ---------------------------------------------------------------------------
 // Media and document field helpers
 
-/// Read an optional image detail. Absence stays absent; an explicit null or an
-/// unrecognized value is refused rather than folded back into absence.
-fn strict_image_detail(object: &Map<String, Value>, what: &str) -> Result<String, AdapterError> {
-    match object.get("detail") {
-        None => Ok(String::new()),
-        Some(Value::Null) => Err(AdapterError::new(format!("{what} cannot be null"))),
-        Some(raw) => {
-            let detail = as_str(raw, what)?;
-            if !media::valid_image_detail(detail) {
-                return Err(AdapterError::new("image detail is not supported"));
-            }
-            Ok(detail.to_owned())
-        }
-    }
-}
-
-/// Read a present document member strictly. Explicit null and an explicit empty
-/// string are refused when present; absence is only allowed for metadata.
-fn document_wire_string(
-    object: &Map<String, Value>,
-    key: &str,
-    what: &str,
-    required: bool,
-) -> Result<String, AdapterError> {
-    let Some(raw) = object.get(key) else {
-        if required {
-            return Err(AdapterError::new(format!("{what} is required")));
-        }
-        return Ok(String::new());
-    };
-    if raw.is_null() {
-        return Err(AdapterError::new(format!("{what} cannot be null")));
-    }
-    let value = as_str(raw, what)?;
-    if value.is_empty() {
-        return Err(AdapterError::new(format!("{what} must not be empty")));
-    }
-    Ok(value.to_owned())
-}
-
-fn document_wire_detail(object: &Map<String, Value>) -> Result<String, AdapterError> {
-    match object.get("detail") {
-        None => Ok(String::new()),
-        Some(Value::Null) => Err(AdapterError::new("document detail cannot be null")),
-        Some(raw) => {
-            let detail = as_str(raw, "document detail")?;
-            if !media::valid_image_detail(detail) {
-                return Err(AdapterError::new("document detail is not supported"));
-            }
-            Ok(detail.to_owned())
-        }
-    }
-}
-
 /// Citations admit only the omitted form or an explicit `{"enabled":false}`.
 /// `true` is refused before send, never rewritten to false.
 fn document_citations(object: &Map<String, Value>) -> Result<Option<bool>, AdapterError> {
@@ -2086,65 +2405,45 @@ fn document_citations(object: &Map<String, Value>) -> Result<Option<bool>, Adapt
 // ---------------------------------------------------------------------------
 // Chat tool-image normalization
 
-/// Move Chat tool-result images into a trailing user message, exactly as the
-/// gateway does before admission. This keeps the same-protocol wire output
-/// lossless while leaving the tool-result slot text-only for other protocols.
-pub fn normalize_chat_tool_images(body: &[u8]) -> Result<Cow<'_, [u8]>, AdapterError> {
-    if !body.windows(6).any(|window| window == b"\"tool\"")
-        || !body.windows(11).any(|window| window == b"\"image_url\"")
-    {
-        return Ok(Cow::Borrowed(body));
-    }
-    let mut value: Value = match serde_json::from_slice(body) {
-        Ok(value) => value,
-        Err(_) => return Ok(Cow::Borrowed(body)),
-    };
-    let Some(top) = value.as_object_mut() else {
-        return Ok(Cow::Borrowed(body));
-    };
-    let messages = match top.remove("messages") {
-        Some(Value::Array(items)) => items,
-        Some(other) => {
-            top.insert("messages".into(), other);
-            return Ok(Cow::Borrowed(body));
-        }
-        None => return Ok(Cow::Borrowed(body)),
-    };
+/// Move Chat tool-result images into one user message after the complete
+/// tool-result run. The shared strict request decode calls this only after the
+/// messages array has been parsed once; values move instead of being copied.
+fn normalize_chat_messages(messages: &mut Vec<Value>) {
     let mut out = Vec::with_capacity(messages.len() + 1);
     let mut pending: Vec<Value> = Vec::new();
-    let mut changed = false;
 
     let flush = |out: &mut Vec<Value>, pending: &mut Vec<Value>| {
         if pending.is_empty() {
             return;
         }
-        let user = json!({"role": "user", "content": std::mem::take(pending)});
-        out.push(user);
+        let mut user = Map::new();
+        user.insert("role".into(), Value::String("user".into()));
+        user.insert("content".into(), Value::Array(std::mem::take(pending)));
+        out.push(Value::Object(user));
     };
 
-    for message in &messages {
+    for mut message in std::mem::take(messages) {
         let role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or_default();
         if role != "tool" {
+            // Only a completed non-tool turn ends the whole tool-result run.
             flush(&mut out, &mut pending);
-            out.push(message.clone());
+            out.push(message);
             continue;
         }
-        let Some(content) = message.get("content") else {
-            flush(&mut out, &mut pending);
-            out.push(message.clone());
+        let Some(object) = message.as_object_mut() else {
+            out.push(message);
             continue;
         };
-        if !content.is_array() {
-            flush(&mut out, &mut pending);
-            out.push(message.clone());
+        let Some(content) = object.remove("content") else {
+            out.push(message);
             continue;
-        }
-        let Some(parts) = content.as_array() else {
-            flush(&mut out, &mut pending);
-            out.push(message.clone());
+        };
+        let Value::Array(parts) = content else {
+            object.insert("content".into(), content);
+            out.push(message);
             continue;
         };
         let mut images = Vec::new();
@@ -2152,35 +2451,25 @@ pub fn normalize_chat_tool_images(body: &[u8]) -> Result<Cow<'_, [u8]>, AdapterE
         for part in parts {
             let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
             if kind == "image_url" {
-                images.push(part.clone());
+                images.push(part);
             } else {
-                rest.push(part.clone());
+                rest.push(part);
             }
         }
         if images.is_empty() {
-            out.push(message.clone());
+            object.insert("content".into(), Value::Array(rest));
+            out.push(message);
             continue;
         }
-        changed = true;
         pending.extend(images);
         if rest.is_empty() {
             rest.push(json!({"type": "text", "text": "Images from this tool result follow."}));
         }
-        let mut normalized = message.clone();
-        if let Some(object) = normalized.as_object_mut() {
-            object.insert("content".into(), Value::Array(rest));
-        }
-        out.push(normalized);
+        object.insert("content".into(), Value::Array(rest));
+        out.push(message);
     }
     flush(&mut out, &mut pending);
-    if !changed {
-        top.insert("messages".into(), Value::Array(messages));
-        return Ok(Cow::Borrowed(body));
-    }
-    top.insert("messages".into(), Value::Array(out));
-    let encoded = serde_json::to_vec(&value)
-        .map_err(|_| AdapterError::new("normalized request could not be encoded"))?;
-    Ok(Cow::Owned(encoded))
+    *messages = out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2239,7 +2528,10 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                     } else {
                         Value::String(text)
                     };
-                    messages.push(json!({"role": "user", "content": wire}));
+                    let mut message = Map::new();
+                    message.insert("role".into(), Value::String("user".into()));
+                    message.insert("content".into(), wire);
+                    messages.push(Value::Object(message));
                 }
             }
             RequestRole::Assistant => {
@@ -2387,7 +2679,10 @@ fn chat_image_content(image: &ImagePart) -> Result<Value, AdapterError> {
     if !image.detail.is_empty() {
         source.insert("detail".into(), Value::String(image.detail.clone()));
     }
-    Ok(json!({"type": "image_url", "image_url": Value::Object(source)}))
+    let mut out = Map::new();
+    out.insert("type".into(), Value::String("image_url".into()));
+    out.insert("image_url".into(), Value::Object(source));
+    Ok(Value::Object(out))
 }
 
 fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError> {
@@ -2410,7 +2705,10 @@ fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError>
     if !document.filename.is_empty() {
         file.insert("filename".into(), Value::String(document.filename.clone()));
     }
-    Ok(json!({"type": "file", "file": Value::Object(file)}))
+    let mut out = Map::new();
+    out.insert("type".into(), Value::String("file".into()));
+    out.insert("file".into(), Value::Object(file));
+    Ok(Value::Object(out))
 }
 
 fn chat_audio_content(audio: &AudioPart) -> Result<Value, AdapterError> {
@@ -3186,7 +3484,10 @@ fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
         source.insert("media_type".into(), Value::String(image.media_type.clone()));
         source.insert("data".into(), Value::String(image.data.clone()));
     }
-    Ok(json!({"type": "image", "source": Value::Object(source)}))
+    let mut block = Map::new();
+    block.insert("type".into(), Value::String("image".into()));
+    block.insert("source".into(), Value::Object(source));
+    Ok(Value::Object(block))
 }
 
 fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterError> {
@@ -3525,6 +3826,77 @@ fn as_object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>,
     value
         .as_object()
         .ok_or_else(|| AdapterError::new(format!("{what} must be an object")))
+}
+
+fn as_object_mut<'a>(
+    value: &'a mut Value,
+    what: &str,
+) -> Result<&'a mut Map<String, Value>, AdapterError> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| AdapterError::new(format!("{what} must be an object")))
+}
+
+fn take_required_string(
+    object: &mut Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, AdapterError> {
+    match object.remove(key) {
+        None | Some(Value::Null) => Err(AdapterError::new(format!("{what} is required"))),
+        Some(Value::String(value)) if value.is_empty() => {
+            Err(AdapterError::new(format!("{what} must not be empty")))
+        }
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+    }
+}
+
+fn take_optional_string(
+    object: &mut Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, AdapterError> {
+    match object.remove(key) {
+        None => Ok(String::new()),
+        Some(Value::Null) => Err(AdapterError::new(format!("{what} cannot be null"))),
+        Some(Value::String(value)) if value.is_empty() => {
+            Err(AdapterError::new(format!("{what} must not be empty")))
+        }
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+    }
+}
+
+fn take_optional_detail(
+    object: &mut Map<String, Value>,
+    what: &str,
+) -> Result<String, AdapterError> {
+    match object.remove("detail") {
+        None => Ok(String::new()),
+        Some(Value::Null) => Err(AdapterError::new(format!("{what} cannot be null"))),
+        Some(Value::String(value)) => {
+            if !media::valid_image_detail(&value) {
+                return Err(AdapterError::new("image detail is not supported"));
+            }
+            Ok(value)
+        }
+        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+    }
+}
+
+fn take_document_detail(object: &mut Map<String, Value>) -> Result<String, AdapterError> {
+    match object.remove("detail") {
+        None => Ok(String::new()),
+        Some(Value::Null) => Err(AdapterError::new("document detail cannot be null")),
+        Some(Value::String(value)) => {
+            if !media::valid_image_detail(&value) {
+                return Err(AdapterError::new("document detail is not supported"));
+            }
+            Ok(value)
+        }
+        Some(_) => Err(AdapterError::new("document detail must be a string")),
+    }
 }
 
 fn as_array<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>, AdapterError> {
@@ -4595,5 +4967,104 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn chat_tool_images_move_only_after_the_full_parallel_batch() {
+        let raw = r#"{"model":"build","stream":false,"messages":[{"role":"user","content":"use the tools"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_img","type":"function","function":{"name":"read_image","arguments":"{}"}},{"id":"call_text","type":"function","function":{"name":"read_text","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_img","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}]},{"role":"tool","tool_call_id":"call_text","content":"second result"},{"role":"user","content":"describe"}]}"#;
+        let ir = decode_raw(raw, Protocol::OpenAiChat, false).expect("tool history decodes");
+        assert_eq!(ir.messages.len(), 5, "{:?}", ir.messages);
+        match ir.messages[2].parts.as_slice() {
+            [RequestPart::ToolResult(first), RequestPart::ToolResult(second)] => {
+                assert!(matches!(first.content.as_slice(), [RequestPart::Text(_)]));
+                assert!(matches!(second.content.as_slice(), [RequestPart::Text(_)]));
+            }
+            other => panic!("both tool results must stay together: {other:?}"),
+        }
+        assert!(matches!(
+            ir.messages[3].parts.as_slice(),
+            [RequestPart::Image(_)]
+        ));
+        assert!(matches!(
+            ir.messages[4].parts.as_slice(),
+            [RequestPart::Text(text)] if text == "describe"
+        ));
+    }
+
+    #[test]
+    fn chat_tool_images_are_not_normalized_before_strict_validation() {
+        let raw = r#"{"model":"build","messages":[{"role":"user","content":[{"type":"image_url","type":"image_url","image_url":{"url":"https://example.test/image.png"}}]}]}"#;
+        let error = decode_raw(raw, Protocol::OpenAiChat, false)
+            .expect_err("a duplicate content-part key must fail strict validation");
+        assert!(
+            error.to_string().contains("repeats an object key"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn responses_native_media_uses_shared_admission() {
+        let missing_source = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]}"#;
+        let (snapshot, _, _) =
+            RequestSnapshot::parse(missing_source, Protocol::OpenAiResponses).unwrap();
+        let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect_err("input_image with only file_id is rejected");
+        assert!(error.is_unsupported_media(), "{error}");
+        assert!(!error.is_invalid_admission(), "{error}");
+
+        let unsupported = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"x","format":"wav"}}]}]}"#;
+        let (snapshot, _, _) =
+            RequestSnapshot::parse(unsupported, Protocol::OpenAiResponses).unwrap();
+        let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect_err("input_audio is outside the Responses matrix");
+        assert!(error.is_unsupported_media(), "{error}");
+        assert!(!error.is_invalid_admission(), "{error}");
+
+        let bad_base64 = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,not-base64"}]}]}"#;
+        let (snapshot, _, _) =
+            RequestSnapshot::parse(bad_base64, Protocol::OpenAiResponses).unwrap();
+        let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect_err("malformed image bytes are an invalid payload");
+        assert!(error.is_invalid_admission(), "{error}");
+
+        let unsupported_mime = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/gif;base64,R0lGODlhAQABAAAAACw="}]}]}"#;
+        let (snapshot, _, _) =
+            RequestSnapshot::parse(unsupported_mime, Protocol::OpenAiResponses).unwrap();
+        let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect_err("GIF is outside the supported image media types");
+        assert!(
+            error.is_unsupported_media(),
+            "unsupported={} invalid={} {error}",
+            error.is_unsupported_media(),
+            error.is_invalid_admission()
+        );
+        assert!(!error.is_invalid_admission(), "{error}");
+    }
+
+    #[test]
+    fn responses_document_extension_guide_matches_the_shared_table() {
+        let body = json!({
+            "model": "build",
+            "max_output_tokens": 128,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                    "filename": "report.log"
+                }]
+            }]
+        });
+        let target = convert(body, Protocol::OpenAiResponses, Protocol::OpenAiChat, false);
+        assert_eq!(target["messages"][0]["content"][0]["type"], "file");
+        assert_eq!(
+            target["messages"][0]["content"][0]["file"]["file_data"],
+            "JVBERi0xLjQK"
+        );
+        assert_eq!(
+            target["messages"][0]["content"][0]["file"]["filename"],
+            "report.log"
+        );
     }
 }

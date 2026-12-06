@@ -73,6 +73,8 @@ enum AdapterErrorKind {
     InvalidAdmission,
     /// A malformed, unsupported or otherwise invalid protocol shape.
     Protocol,
+    /// A source form the target protocol can recognize but cannot accept.
+    UnsupportedMedia,
     /// A bounded interleaving buffer could not accept more retained bytes.
     InterleaveBufferOverflow,
 }
@@ -107,13 +109,25 @@ impl AdapterError {
     }
 
     pub(crate) fn invalid_admission(mut self) -> Self {
-        self.kind = AdapterErrorKind::InvalidAdmission;
+        if self.kind != AdapterErrorKind::UnsupportedMedia {
+            self.kind = AdapterErrorKind::InvalidAdmission;
+        }
+        self
+    }
+
+    pub(crate) fn unsupported_media(mut self) -> Self {
+        self.kind = AdapterErrorKind::UnsupportedMedia;
         self
     }
 
     /// The Responses request failed native admission, not just cross-wire conversion.
     pub fn is_invalid_admission(&self) -> bool {
         self.kind == AdapterErrorKind::InvalidAdmission
+    }
+
+    /// The source names media the target protocol recognizes but cannot accept.
+    pub fn is_unsupported_media(&self) -> bool {
+        self.kind == AdapterErrorKind::UnsupportedMedia
     }
 }
 

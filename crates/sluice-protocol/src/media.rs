@@ -59,145 +59,179 @@ pub struct AudioPart {
 
 impl ImagePart {
     pub fn validate(&self) -> Result<(), AdapterError> {
-        if !self.detail.is_empty() && !valid_image_detail(&self.detail) {
-            return Err(error("image detail is not supported"));
-        }
-        if !self.url.is_empty() {
-            if !self.data.is_empty() || !self.media_type.is_empty() {
-                return Err(error("image part names more than one source"));
-            }
-            return validate_media_reference(&self.url);
-        }
-        if self.data.is_empty() || self.media_type.is_empty() {
-            return Err(error(
-                "image part must name a URL or inline data with a media type",
-            ));
-        }
-        validate_inline_image(&self.media_type, &self.data)
+        validate_image_values(&self.media_type, &self.data, &self.url, &self.detail)
     }
 }
 
 impl DocumentPart {
     pub fn validate(&self) -> Result<(), AdapterError> {
-        if !self.url.is_empty() {
-            if !self.data.is_empty() || !self.media_type.is_empty() {
-                return Err(error("document names more than one source"));
-            }
-            validate_media_reference(&self.url)?;
-        } else {
-            if self.data.is_empty() || self.media_type.is_empty() {
-                return Err(error(
-                    "document must name a URL or inline data with a media type",
-                ));
-            }
-            validate_document_media_type(&self.media_type)?;
-            validate_inline_document(&self.media_type, &self.data)?;
-        }
-        validate_filename(&self.filename)?;
-        for (field, value) in [("title", &self.title), ("context", &self.context)] {
-            if value.contains('\0') {
-                return Err(error(format!("document {field} contains a null character")));
-            }
-        }
-        if !self.detail.is_empty() {
-            if !valid_image_detail(&self.detail) {
-                return Err(error("document detail is not supported"));
-            }
-            if self.url.is_empty() && self.media_type != DOCUMENT_PDF {
-                return Err(error("document detail applies only to PDF"));
-            }
-        }
-        if let Some(enabled) = self.citations_enabled {
-            if enabled {
-                return Err(error("document citations cannot be enabled"));
-            }
-            if self.url.is_empty()
-                && self.media_type != DOCUMENT_PDF
-                && self.media_type != DOCUMENT_TEXT
-            {
-                return Err(error(
-                    "document citations are not supported for this media type",
-                ));
-            }
-        }
-        Ok(())
+        validate_document_values(
+            &self.media_type,
+            &self.data,
+            &self.url,
+            &self.filename,
+            &self.title,
+            &self.context,
+            &self.detail,
+            self.citations_enabled,
+        )
     }
 }
 
 impl AudioPart {
     pub fn validate(&self) -> Result<(), AdapterError> {
-        if self.data.is_empty() {
-            return Err(error("audio data is required"));
-        }
-        if self.format.is_empty() == self.media_type.is_empty() {
-            return Err(error("audio must name exactly one native wire label"));
-        }
-        let media_type = if self.format.is_empty() {
-            match self.media_type.as_str() {
-                AUDIO_WAV | AUDIO_MP3 | AUDIO_MPEG => self.media_type.as_str(),
-                _ => return Err(error("audio media type is not supported")),
-            }
-        } else {
-            match self.format.as_str() {
-                AUDIO_FORMAT_WAV => AUDIO_WAV,
-                AUDIO_FORMAT_MP3 => AUDIO_MP3,
-                _ => return Err(error("audio format is not supported")),
-            }
-        };
-        if self.data.starts_with("data:") {
-            return Err(error("inline audio data must be bare base64"));
-        }
-        let need = audio_header_bytes(media_type);
-        let header = decode_base64_prefix(&self.data, need)?;
-        if !audio_header_matches(media_type, &header) {
-            return Err(error("audio data does not match its format"));
-        }
-        Ok(())
+        validate_audio_values(&self.media_type, &self.data, &self.format)
     }
 }
 
-/// Map one image wire source to exactly one IR source. A data URL is unwrapped
-/// without re-encoding; any other string stays the original URL.
-pub(crate) fn image_from_wire_source(
-    reference: &str,
+pub(crate) fn validate_image_values(
+    media_type: &str,
+    data: &str,
+    url: &str,
     detail: &str,
+) -> Result<(), AdapterError> {
+    if !detail.is_empty() && !valid_image_detail(detail) {
+        return Err(unsupported("image detail is not supported"));
+    }
+    if !url.is_empty() {
+        if !data.is_empty() || !media_type.is_empty() {
+            return Err(error("image part names more than one source"));
+        }
+        return validate_media_reference(url);
+    }
+    if data.is_empty() || media_type.is_empty() {
+        return Err(error(
+            "image part must name a URL or inline data with a media type",
+        ));
+    }
+    validate_inline_image(media_type, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_document_values(
+    media_type: &str,
+    data: &str,
+    url: &str,
+    filename: &str,
+    title: &str,
+    context: &str,
+    detail: &str,
+    citations_enabled: Option<bool>,
+) -> Result<(), AdapterError> {
+    if !url.is_empty() {
+        if !data.is_empty() || !media_type.is_empty() {
+            return Err(error("document names more than one source"));
+        }
+        validate_media_reference(url)?;
+    } else {
+        if data.is_empty() || media_type.is_empty() {
+            return Err(error(
+                "document must name a URL or inline data with a media type",
+            ));
+        }
+        validate_document_media_type(media_type)?;
+        validate_inline_document(media_type, data)?;
+    }
+    validate_filename(filename)?;
+    for (field, value) in [("title", title), ("context", context)] {
+        if value.contains('\0') {
+            return Err(error(format!("document {field} contains a null character")));
+        }
+    }
+    if !detail.is_empty() {
+        if !valid_image_detail(detail) {
+            return Err(unsupported("document detail is not supported"));
+        }
+        if url.is_empty() && media_type != DOCUMENT_PDF {
+            return Err(unsupported("document detail applies only to PDF"));
+        }
+    }
+    if let Some(enabled) = citations_enabled {
+        if enabled {
+            return Err(unsupported("document citations cannot be enabled"));
+        }
+        if url.is_empty() && media_type != DOCUMENT_PDF && media_type != DOCUMENT_TEXT {
+            return Err(unsupported(
+                "document citations are not supported for this media type",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_audio_values(
+    media_type: &str,
+    data: &str,
+    format: &str,
+) -> Result<(), AdapterError> {
+    if data.is_empty() {
+        return Err(error("audio data is required"));
+    }
+    if format.is_empty() == media_type.is_empty() {
+        return Err(error("audio must name exactly one native wire label"));
+    }
+    let media_type = if format.is_empty() {
+        match media_type {
+            AUDIO_WAV | AUDIO_MP3 | AUDIO_MPEG => media_type,
+            _ => return Err(unsupported("audio media type is not supported")),
+        }
+    } else {
+        match format {
+            AUDIO_FORMAT_WAV => AUDIO_WAV,
+            AUDIO_FORMAT_MP3 => AUDIO_MP3,
+            _ => return Err(unsupported("audio format is not supported")),
+        }
+    };
+    if data.starts_with("data:") {
+        return Err(unsupported("inline audio data must be bare base64"));
+    }
+    let need = audio_header_bytes(media_type);
+    let header = decode_base64_prefix(data, need)?;
+    if !audio_header_matches(media_type, &header) {
+        return Err(error("audio data does not match its format"));
+    }
+    Ok(())
+}
+
+/// Owned image source: a data URL is unwrapped in place so the payload is
+/// moved, not copied, into the IR.
+pub(crate) fn image_from_wire_source_owned(
+    mut reference: String,
+    detail: String,
 ) -> Result<ImagePart, AdapterError> {
     let part = if reference.starts_with("data:") {
-        let (media_type, data) = parse_image_data_url(reference)?;
+        let (media_type, data) = parse_image_data_url_owned(&mut reference)?;
         ImagePart {
             media_type,
             data,
             url: String::new(),
-            detail: detail.to_owned(),
+            detail,
         }
     } else {
         ImagePart {
             media_type: String::new(),
             data: String::new(),
-            url: reference.to_owned(),
-            detail: detail.to_owned(),
+            url: reference,
+            detail,
         }
     };
     part.validate()?;
     Ok(part)
 }
 
-/// Map one document data URL (or a bare PDF string when the source protocol
-/// allows it) to exactly one IR source. `text/plain` is decoded to raw text
-/// because that is the IR's explicit text form.
-pub(crate) fn document_from_wire_data(
-    reference: &str,
-    filename: &str,
-    detail: &str,
+pub(crate) fn document_from_wire_data_owned(
+    mut reference: String,
+    filename: String,
+    detail: String,
     allow_bare_pdf: bool,
 ) -> Result<DocumentPart, AdapterError> {
     let mut part = DocumentPart {
-        filename: filename.to_owned(),
-        detail: detail.to_owned(),
+        filename,
+        detail,
         ..DocumentPart::default()
     };
     if reference.starts_with("data:") {
-        let (media_type, payload) = parse_document_data_url(reference)?;
+        let (media_type, payload) = parse_document_data_url_owned(&mut reference)?;
         if media_type == DOCUMENT_TEXT {
             let raw = decode_base64_all(&payload)?;
             part.media_type = media_type;
@@ -209,7 +243,7 @@ pub(crate) fn document_from_wire_data(
         }
     } else if allow_bare_pdf {
         part.media_type = DOCUMENT_PDF.to_owned();
-        part.data = reference.to_owned();
+        part.data = reference;
     } else {
         return Err(error("document data URL is not recognized"));
     }
@@ -217,14 +251,100 @@ pub(crate) fn document_from_wire_data(
     Ok(part)
 }
 
-pub(crate) fn audio_from_chat(data: &str, format: &str) -> Result<AudioPart, AdapterError> {
+pub(crate) fn audio_from_chat_owned(
+    data: String,
+    format: String,
+) -> Result<AudioPart, AdapterError> {
     let part = AudioPart {
         media_type: String::new(),
-        data: data.to_owned(),
-        format: format.to_owned(),
+        data,
+        format,
     };
     part.validate()?;
     Ok(part)
+}
+
+/// Validate one image wire source without materializing an IR part.
+pub(crate) fn validate_image_wire_source(
+    reference: &str,
+    detail: &str,
+) -> Result<(), AdapterError> {
+    if reference.starts_with("data:") {
+        let (media_type, data) = parse_image_data_url(reference)?;
+        validate_image_values(media_type, data, "", detail)
+    } else {
+        validate_image_values("", "", reference, detail)
+    }
+}
+
+/// Validate one document wire source without materializing an IR part.
+pub(crate) fn validate_document_wire_data(
+    reference: &str,
+    filename: &str,
+    detail: &str,
+    allow_bare_pdf: bool,
+) -> Result<(), AdapterError> {
+    if reference.starts_with("data:") {
+        let (media_type, payload) = parse_document_data_url(reference)?;
+        if media_type == DOCUMENT_TEXT {
+            let raw = decode_base64_all(payload)?;
+            let data = std::str::from_utf8(&raw)
+                .map_err(|_| error("inline document text is not valid UTF-8"))?;
+            validate_document_values(media_type, data, "", filename, "", "", detail, None)
+        } else {
+            validate_document_values(media_type, payload, "", filename, "", "", detail, None)
+        }
+    } else if allow_bare_pdf {
+        validate_document_values(DOCUMENT_PDF, reference, "", filename, "", "", detail, None)
+    } else {
+        Err(error("document data URL is not recognized"))
+    }
+}
+
+/// The media type a document data URL declares, without decoding its payload.
+pub(crate) fn document_wire_media_type(reference: &str) -> Result<Option<&str>, AdapterError> {
+    if !reference.starts_with("data:") {
+        return Ok(None);
+    }
+    let (media_type, _) = parse_document_data_url(reference)?;
+    Ok(Some(media_type))
+}
+
+fn parse_image_data_url_owned(raw: &mut String) -> Result<(String, String), AdapterError> {
+    let comma = data_url_comma(raw, "image")?;
+    let media_type = match &raw["data:".len()..comma] {
+        "image/jpeg;base64" => IMAGE_JPEG,
+        "image/png;base64" => IMAGE_PNG,
+        "image/webp;base64" => IMAGE_WEBP,
+        _ => {
+            return Err(unsupported(
+                "image data URL media type or encoding is not supported",
+            ))
+        }
+    }
+    .to_owned();
+    raw.drain(..=comma);
+    Ok((media_type, std::mem::take(raw)))
+}
+
+fn parse_document_data_url_owned(raw: &mut String) -> Result<(String, String), AdapterError> {
+    let comma = data_url_comma(raw, "document")?;
+    let Some(media_type) = raw["data:".len()..comma].strip_suffix(";base64") else {
+        return Err(unsupported("document data URL encoding is not supported"));
+    };
+    validate_document_media_type(media_type)?;
+    let media_type = media_type.to_owned();
+    raw.drain(..=comma);
+    Ok((media_type, std::mem::take(raw)))
+}
+
+fn data_url_comma(raw: &str, what: &str) -> Result<usize, AdapterError> {
+    let rest = raw
+        .strip_prefix("data:")
+        .ok_or_else(|| error(format!("{what} data URL is not recognized")))?;
+    rest.find(',')
+        .map(|comma| comma + "data:".len())
+        .ok_or_else(|| error(format!("{what} data URL has no payload")))
 }
 
 /// Validate one ordinary absolute HTTPS media reference. The string is never
@@ -239,24 +359,48 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
     {
         return Err(error("media URL contains an invalid character"));
     }
-    let Some(rest) = reference.strip_prefix("https://") else {
-        if reference.contains(':') {
-            return Err(error("media URL scheme is not supported"));
-        }
+    let Some((scheme, rest)) = reference.split_once(':') else {
         return Err(error("media URL must be absolute"));
     };
-    if rest.contains('#') || rest.contains('@') {
+    if scheme.is_empty() || scheme.contains('/') {
+        return Err(error("media URL must be absolute"));
+    }
+    if scheme != "https" {
+        return Err(unsupported("media URL scheme is not supported"));
+    }
+    let Some(rest) = rest.strip_prefix("//") else {
+        return Err(error("media URL must be absolute"));
+    };
+    if rest.contains('#') {
         return Err(error(
             "media URL must be absolute HTTPS without userinfo or fragment",
         ));
     }
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
+    if authority.contains('@') {
+        return Err(error(
+            "media URL must be absolute HTTPS without userinfo or fragment",
+        ));
+    }
+    let host = authority_host(authority)?;
+    if provider_file_url(host, &rest[authority_end..]) {
+        return Err(unsupported("media URL names a provider file resource"));
+    }
+    Ok(())
+}
+
+fn authority_host(authority: &str) -> Result<&str, AdapterError> {
     let host = if let Some(after) = authority.strip_prefix('[') {
-        after
-            .split_once(']')
-            .map(|(host, _)| host)
-            .ok_or_else(|| error("media URL must be absolute HTTPS without userinfo or fragment"))?
+        let (host, rest) = after.split_once(']').ok_or_else(|| {
+            error("media URL must be absolute HTTPS without userinfo or fragment")
+        })?;
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return Err(error(
+                "media URL must be absolute HTTPS without userinfo or fragment",
+            ));
+        }
+        host
     } else {
         authority.split(':').next().unwrap_or_default()
     };
@@ -265,28 +409,91 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
             "media URL must be absolute HTTPS without userinfo or fragment",
         ));
     }
-    if provider_file_url(host, &rest[authority_end..]) {
-        return Err(error("media URL names a provider file resource"));
-    }
-    Ok(())
+    Ok(host)
 }
 
 /// A path on a known provider host that addresses a Files API resource is not
-/// an ordinary public URL. Classification never decodes or normalizes the path.
+/// an ordinary public URL. Classification decodes the path twice but never
+/// normalizes the reference the caller sends.
 fn provider_file_url(host: &str, rest: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let path = rest.split('?').next().unwrap_or_default();
+    let known = matches!(
+        host.as_str(),
+        "api.openai.com" | "api.anthropic.com" | "generativelanguage.googleapis.com"
+    );
+    if !known {
+        return false;
+    }
+    let raw_path = rest.split('?').next().unwrap_or_default();
+    let Some(decoded) = percent_decode(raw_path) else {
+        return true;
+    };
+    if percent_decode(&decoded).as_deref() != Some(decoded.as_str()) {
+        return true;
+    }
+    if decoded
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\' || byte == b';')
+    {
+        return true;
+    }
+    if !path_is_clean(&decoded) {
+        return true;
+    }
     let files = |path: &str| path == "/v1/files" || path.starts_with("/v1/files/");
     match host.as_str() {
-        "api.openai.com" | "api.anthropic.com" => files(path),
+        "api.openai.com" | "api.anthropic.com" => files(&decoded),
         "generativelanguage.googleapis.com" => {
-            files(path)
-                || path == "/v1beta/files"
-                || path.starts_with("/v1beta/files/")
-                || path.starts_with("/upload/")
+            files(&decoded)
+                || decoded == "/v1beta/files"
+                || decoded.starts_with("/v1beta/files/")
+                || decoded.starts_with("/upload/")
         }
         _ => false,
     }
+}
+
+/// Decode `%HH` escapes once. `None` means the path is not unambiguously
+/// classifiable and must be refused on a known provider host.
+fn percent_decode(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn path_is_clean(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    if path.is_empty() || path.ends_with('/') {
+        return false;
+    }
+    let mut components = path.split('/');
+    if path.starts_with('/') {
+        components.next();
+    }
+    components.all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
 pub(crate) fn valid_image_detail(detail: &str) -> bool {
@@ -296,7 +503,7 @@ pub(crate) fn valid_image_detail(detail: &str) -> bool {
 fn validate_inline_image(media_type: &str, data: &str) -> Result<(), AdapterError> {
     let need = image_header_bytes(media_type)?;
     if data.starts_with("data:") {
-        return Err(error("inline image data must be bare base64"));
+        return Err(unsupported("inline image data must be bare base64"));
     }
     let header = decode_base64_prefix(data, need)?;
     if !image_header_matches(media_type, &header) {
@@ -310,7 +517,7 @@ fn image_header_bytes(media_type: &str) -> Result<usize, AdapterError> {
         IMAGE_JPEG => Ok(3),
         IMAGE_PNG => Ok(PNG_SIGNATURE.len()),
         IMAGE_WEBP => Ok(12),
-        _ => Err(error("image media type is not supported")),
+        _ => Err(unsupported("image media type is not supported")),
     }
 }
 
@@ -325,7 +532,7 @@ fn image_header_matches(media_type: &str, raw: &[u8]) -> bool {
     }
 }
 
-fn parse_image_data_url(raw: &str) -> Result<(String, String), AdapterError> {
+fn parse_image_data_url(raw: &str) -> Result<(&'static str, &str), AdapterError> {
     let rest = raw
         .strip_prefix("data:")
         .ok_or_else(|| error("image data URL is not recognized"))?;
@@ -338,15 +545,15 @@ fn parse_image_data_url(raw: &str) -> Result<(String, String), AdapterError> {
         "image/png;base64" => IMAGE_PNG,
         "image/webp;base64" => IMAGE_WEBP,
         _ => {
-            return Err(error(
+            return Err(unsupported(
                 "image data URL media type or encoding is not supported",
             ))
         }
     };
-    Ok((media_type.to_owned(), payload[1..].to_owned()))
+    Ok((media_type, &payload[1..]))
 }
 
-fn parse_document_data_url(raw: &str) -> Result<(String, String), AdapterError> {
+fn parse_document_data_url(raw: &str) -> Result<(&str, &str), AdapterError> {
     let rest = raw
         .strip_prefix("data:")
         .ok_or_else(|| error("document data URL is not recognized"))?;
@@ -355,10 +562,10 @@ fn parse_document_data_url(raw: &str) -> Result<(String, String), AdapterError> 
         .ok_or_else(|| error("document data URL has no payload"))?;
     let (meta, payload) = rest.split_at(comma);
     let Some(media_type) = meta.strip_suffix(";base64") else {
-        return Err(error("document data URL encoding is not supported"));
+        return Err(unsupported("document data URL encoding is not supported"));
     };
     validate_document_media_type(media_type)?;
-    Ok((media_type.to_owned(), payload[1..].to_owned()))
+    Ok((media_type, &payload[1..]))
 }
 
 fn validate_document_media_type(media_type: &str) -> Result<(), AdapterError> {
@@ -374,7 +581,7 @@ fn validate_document_media_type(media_type: &str) -> Result<(), AdapterError> {
         return Err(error("document media type is not valid"));
     }
     match kind {
-        "image" | "audio" | "video" => Err(error("document media type is not supported")),
+        "image" | "audio" | "video" => Err(unsupported("document media type is not supported")),
         _ => Ok(()),
     }
 }
@@ -402,7 +609,7 @@ fn validate_inline_document(media_type: &str, data: &str) -> Result<(), AdapterE
         return Ok(());
     }
     if data.starts_with("data:") {
-        return Err(error("inline document data must be bare base64"));
+        return Err(unsupported("inline document data must be bare base64"));
     }
     let need = if media_type == DOCUMENT_PDF {
         PDF_SIGNATURE.len()
@@ -556,6 +763,10 @@ fn error(message: impl Into<String>) -> AdapterError {
     AdapterError::new(message)
 }
 
+fn unsupported(message: impl Into<String>) -> AdapterError {
+    AdapterError::new(message).unsupported_media()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,8 +788,19 @@ mod tests {
     #[test]
     fn rejects_provider_file_references_but_keeps_signed_urls() {
         assert!(validate_media_reference("https://api.openai.com/v1/files/file-1").is_err());
+        assert!(validate_media_reference("https://api.openai.com/v1/%66iles/file-1").is_err());
+        assert!(validate_media_reference("https://api.openai.com/v1/files%2Ffile-1").is_err());
+        assert!(validate_media_reference("https://api.openai.com/v1/%2566iles/file-1").is_err());
+        assert!(validate_media_reference("https://api.openai.com/v1/other").is_ok());
         assert!(
             validate_media_reference("https://files.example.test/report.pdf?sig=synthetic").is_ok()
+        );
+        assert!(validate_media_reference(
+            "https://images.example.test/synthetic.png?sig=user@example.test"
+        )
+        .is_ok());
+        assert!(
+            validate_media_reference("https://user@images.example.test/synthetic.png").is_err()
         );
         assert!(validate_media_reference("http://files.example.test/report.pdf").is_err());
     }

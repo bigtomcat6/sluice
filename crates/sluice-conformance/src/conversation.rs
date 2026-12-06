@@ -22,9 +22,7 @@ use sluice_protocol::adapter::{
     classify, classify_body, classify_event, Adapter, AdapterError, AdapterRequest, AuthKind,
     Capabilities, DeclarativeAdapter, Outcome, UpstreamResponse,
 };
-use sluice_protocol::cross_request::{
-    decode_request, encode_request, normalize_chat_tool_images, passthrough_responses,
-};
+use sluice_protocol::cross_request::{decode_request, encode_request, passthrough_responses};
 use sluice_protocol::cross_response::translate_response;
 use sluice_protocol::cross_stream::{ParsedFrame, StreamTranslator};
 use sluice_protocol::error_map::{
@@ -85,27 +83,14 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
         }
     };
 
-    let normalized = if inbound == Protocol::OpenAiChat {
-        match normalize_chat_tool_images(&case.client_body.bytes) {
-            Ok(body) => Some(body),
+    let (snapshot, _, parsed_stream) =
+        match RequestSnapshot::parse(&case.client_body.bytes, inbound) {
+            Ok(parsed) => parsed,
             Err(error) => {
-                failures.push(format!("client body could not be normalized: {error}"));
+                failures.push(format!("client body did not parse: {error}"));
                 return failures;
             }
-        }
-    } else {
-        None
-    };
-    let client_body = normalized
-        .as_deref()
-        .unwrap_or(case.client_body.bytes.as_slice());
-    let (snapshot, _, parsed_stream) = match RequestSnapshot::parse(client_body, inbound) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            failures.push(format!("client body did not parse: {error}"));
-            return failures;
-        }
-    };
+        };
     if parsed_stream != case.stream {
         failures.push(format!(
             "client body stream={parsed_stream} but the fixture declares {}",
@@ -278,13 +263,7 @@ fn preflight_client_request(
     client: Protocol,
     upstream: Protocol,
 ) -> Result<(), String> {
-    let normalized = if client == Protocol::OpenAiChat {
-        normalize_chat_tool_images(&case.client_body.bytes)
-            .map_err(|error| format!("client body could not be normalized: {error}"))?
-    } else {
-        std::borrow::Cow::Borrowed(case.client_body.bytes.as_slice())
-    };
-    let (snapshot, _, _) = RequestSnapshot::parse(&normalized, client)
+    let (snapshot, _, _) = RequestSnapshot::parse(&case.client_body.bytes, client)
         .map_err(|error| format!("client body did not parse: {error}"))?;
     if client == upstream && upstream == Protocol::OpenAiResponses {
         passthrough_responses(&snapshot, &case.upstream_model, &BodyOverrides::default())
