@@ -46,6 +46,23 @@ func eventSignedContentRepresentable(target ID, ev Event) bool {
 	return ev.GeminiPart != nil || ev.Kind == EventToolStart
 }
 
+// dropForeignRequestThinking removes a previous turn's sealed or signed
+// reasoning that another protocol issued. Such a signature or ciphertext is
+// valid only for the target that produced it, so a failover candidate drops it
+// and reports the loss instead of refusing the whole request. Response
+// encoders and every other signed part keep the strict refusal.
+func dropForeignRequestThinking(req *Request, target ID, l *losses) {
+	for mi := range req.Messages {
+		for pi := range req.Messages[mi].Parts {
+			p := &req.Messages[mi].Parts[pi]
+			if p.Kind == PartThinking && p.Origin != target && (p.Signature != "" || p.Opaque != "") {
+				l.note(LossThinkingSignature)
+				p.Signature, p.Opaque = "", ""
+			}
+		}
+	}
+}
+
 func ensurePartSignatures(target ID, parts []Part) error {
 	for _, p := range parts {
 		if !signedPartRepresentable(target, p) {

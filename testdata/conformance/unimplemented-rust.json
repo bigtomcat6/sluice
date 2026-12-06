@@ -1,1 +1,14 @@
-[]
+[
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-reasoning-history",
+    "reason": "Rust request replay does not implement cross-protocol historical reasoning loss yet"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-reasoning-history",
+    "reason": "Rust request replay does not implement cross-protocol historical reasoning loss yet"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-thinking-history",
+    "reason": "Rust request replay does not implement cross-protocol historical reasoning loss yet"
+  }
+]

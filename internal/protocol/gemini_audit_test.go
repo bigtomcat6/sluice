@@ -288,8 +288,9 @@ func TestGeminiCodecRejectsForeignSemantics(t *testing.T) {
 		})
 	}
 
-	// Foreign signed thinking and unrepresentable tool arguments are refused,
-	// never repaired or stripped.
+	// A foreign thinking signature is dropped before the Gemini guard: Gemini
+	// cannot replay another protocol's signed thinking, and the request still
+	// carries the conversation. The text has no Gemini history shape either.
 	signed := Request{
 		Model: "g",
 		Messages: []Message{{
@@ -297,9 +298,14 @@ func TestGeminiCodecRejectsForeignSemantics(t *testing.T) {
 			Parts: []Part{{Kind: PartThinking, Text: "TH", Signature: "SIG", Origin: AnthropicMessages}},
 		}},
 	}
-	if _, _, err := EncodeRequest(Gemini, &signed, RequestOptions{}); err == nil {
-		t.Fatal("foreign thinking signature was stripped into Gemini")
+	outSigned, lossSigned, err := EncodeRequest(Gemini, &signed, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("foreign thinking signature was refused: %v", err)
 	}
+	if bytes.Contains(outSigned, []byte("SIG")) || bytes.Contains(outSigned, []byte("TH")) {
+		t.Fatalf("foreign thinking crossed into Gemini: %s", outSigned)
+	}
+	eqStrings(t, "gemini foreign thinking loss", lossSigned, []string{LossThinking, LossThinkingSignature})
 	brokenArgs := Request{
 		Model:    "g",
 		Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartText, Text: "x"}}}, {Role: RoleAssistant, Parts: []Part{{Kind: PartToolCall, ID: "c", Name: "f", ArgsText: "{"}}}},

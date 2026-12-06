@@ -1067,7 +1067,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	// prior real terminal untouched whenever the resend cannot be dispatched.
 	tryShort429Retry := func() (bool, error) {
 		if unlimited || short429Tried || cursorDriven || hasAllocation || sel.AllocationFacts() != nil ||
-			sel.ActualScope() == "allocation" || ordinal >= sel.AttemptLimit() || !canSend() {
+			sel.ActualScope() == "allocation" || ordinal >= sel.AttemptLimit() || !canSend() || carryRequest.Replaying() {
 			return false, nil
 		}
 		target, candidate, ok := earliestShort429Candidate(sel.FailoverTargets(), short429Evidence)
@@ -2562,12 +2562,50 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			options.AbortBeforeSemantic = nil
 		}
 		if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
-			facts.recordConversionLosses(lease.ConversionLossy)
+			facts.recordAttemptConversionLosses(lease.ConversionLossy)
+		}
+		var invalidRetry *invalidEncryptedRetry
+		roundTrip := http.RoundTripper(d.roundTrip)
+		if upstreamProtocol == protocol.OpenAIResponses && !sel.ManagedFixed() {
+			// The same target may return one exact invalid_encrypted_content
+			// 400 for sealed history from another issuer. Hide that unit from
+			// health and retry the same target once without the history.
+			invalidRetry = &invalidEncryptedRetry{base: d.roundTrip, body: append([]byte(nil), sentBody...), authorize: func() bool {
+				// External sources can revoke or replace a key without a router
+				// publication. Resolve outside the decision lock and never switch
+				// this already admitted send to a different credential.
+				resolved, err := d.resolveCredential(attemptCtx, lease.Route.Credential)
+				if err != nil || resolved != key || d.quotaFreezeCandidateGate(lease.Route, key) != nil {
+					return false
+				}
+				if d.privacyService != nil {
+					p, _ := root.Value(privacyPolicyKey{}).(privacy.Policy)
+					if d.privacyService.CheckDetectorEpoch(p) != nil {
+						return false
+					}
+				}
+				return d.router.AttemptSendAllowed(sel, lease.Route.ProviderID, lease.Route.ModelID) &&
+					!d.isDraining() && attemptCtx.Err() == nil && attemptCommit.AbortCode() == "" && gate.CanSwitch()
+			}, onRetry: func(clean []byte, textDropped bool) {
+				sentBody, options.SentBody = clean, clean
+				losses := slices.Clone(lease.ConversionLossy)
+				if !slices.Contains(losses, protocol.LossThinkingSignature) {
+					losses = append(losses, protocol.LossThinkingSignature)
+				}
+				if textDropped && !slices.Contains(losses, protocol.LossThinking) {
+					losses = append(losses, protocol.LossThinking)
+				}
+				if facts, ok := ctx.Value(requestLogKey{}).(*requestFacts); ok {
+					facts.recordUpstreamProtocol(string(upstreamProtocol))
+					facts.recordAttemptConversionLosses(losses)
+				}
+			}}
+			roundTrip = invalidRetry
 		}
 		if d.failureDiagnostics != nil && !sel.ManagedFixed() && req.URL.Scheme == "https" {
-			resp, e, tlsFailed = gateway.RoundTripWithTLSObservation(d.roundTrip, req)
+			resp, e, tlsFailed = gateway.RoundTripWithTLSObservation(roundTrip, req)
 		} else {
-			resp, e = d.roundTrip.RoundTrip(req)
+			resp, e = roundTrip.RoundTrip(req)
 		}
 		abortWatch.stop()
 		if gate.Terminal() {
@@ -2696,6 +2734,12 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			// ordinary classification, and an already committed response never
 			// feeds this evidence.
 			complete := readErr == nil && gate.CanSwitch() && attemptCtx.Err() == nil && root.Err() == nil
+			// A first invalid_encrypted_content unit is a request-history
+			// mismatch, not endpoint illness. The retry wrapper has already
+			// hidden and retried it when a clean body existed. A later repeat
+			// is an ordinary 400.
+			invalidContent := observation.InvalidEncryptedContent
+			invalidHandled := invalidContent && invalidRetry != nil && invalidRetry.Retried()
 			// Proven unknown-field rejections outrank image prose, including when
 			// a late completion can no longer publish learning for its target.
 			learned := complete && d.learnUnknownFieldFromSend(lease.Route, observation.UnknownField, sentBody, sel.LearnedTarget(lease.Route))
@@ -2785,12 +2829,13 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			// context, image-refusal, decision-safety and learned unknown-field
 			// vetoes stay terminal. A fixed managed target never changes its
 			// behavior.
-			plain400 := !sel.ManagedFixed() && readErr == nil && !decisionSafety &&
+			plain400 := !sel.ManagedFixed() && readErr == nil && !decisionSafety && (!invalidContent || invalidHandled) &&
 				ordinary400(resp.StatusCode, result.Failure, observation, learned, imageRefusal)
-			if learned || imageRefusal || decisionSafety {
+			if learned || imageRefusal || decisionSafety || invalidContent && !invalidHandled {
 				// Count the real send, but report no upstream outcome to passive
-				// health. An image refusal or a documented safety block is not
-				// account/provider illness.
+				// health. An image refusal, a documented safety block or a
+				// first unretried sealed-history mismatch is not account or
+				// provider illness.
 				abandonHealth(ticket)
 			} else {
 				healthResult := result
@@ -2880,7 +2925,11 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			if plain400Retry {
 				ordinary400Switched = true
 			}
-			retryable := imageRetry || plain400Retry || !learned && !carryRequest.Replaying() && canSend() && readErr == nil && canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety
+			// A replay may now move to a different frozen target: a candidate that is
+			// not the sealed issuer sends the request without that history. The
+			// one ordinary-400 and image-refusal resends keep their existing
+			// carry guard.
+			retryable := imageRetry || plain400Retry || !learned && canSend() && readErr == nil && canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety
 			var localCode string
 			if !retryable && attemptCtx.Err() == nil {
 				switch {

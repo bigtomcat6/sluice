@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -373,10 +374,12 @@ func TestSelectedNativeExactness(t *testing.T) {
 
 	signature := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
 		`{"model":"router","max_tokens":10,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"synthetic-signature"}]}]}`)
-	if _, err := ValidateSelectedRequest(signature, chatTarget); err == nil {
-		t.Fatal("foreign thinking signature converted")
-	} else {
-		wantSelectedCode(t, err, CodeUnsupportedFeature)
+	selectedSignature, signatureErr := ValidateSelectedRequestResult(signature, chatTarget)
+	if signatureErr != nil {
+		t.Fatalf("foreign thinking signature was refused instead of dropped: %v", signatureErr)
+	}
+	if bytes.Contains(selectedSignature.Body, []byte("synthetic-signature")) || !slices.Contains(selectedSignature.Lossy, protocol.LossThinkingSignature) {
+		t.Fatalf("foreign thinking signature was not dropped and recorded: %s %v", selectedSignature.Body, selectedSignature.Lossy)
 	}
 
 	forced := selectedChatRequest(t, `{"model":"router","messages":[{"role":"user","content":"x"}],`+

@@ -433,7 +433,7 @@ func EvaluateCandidateAdmission(cache *RequestEvaluationCache, req ValidatedRequ
 	// Keep the one assembled top for this candidate's deferred materialization.
 	// Every candidate owns its own rewrite; a different candidate key must
 	// rebuild, and the slot is replaced rather than accumulated.
-	cache.deferredKey = makeBodyKey(route, budget)
+	cache.deferredKey = makeBodyKey(req, route, budget)
 	cache.deferredTop = top
 	cache.deferredSend = thinking
 	cache.deferredOK = true
@@ -471,7 +471,7 @@ func MaterializeCandidateAdmissionBody(cache *RequestEvaluationCache, req Valida
 		evaluation, err := evaluateCandidateReuseReserved(cache, req, route, budget)
 		return evaluation.Body, evaluation.Thinking, err
 	}
-	key := makeBodyKey(route, budget)
+	key := makeBodyKey(req, route, budget)
 	var top map[string]json.RawMessage
 	var thinking upstream.ThinkingSendRequirement
 	var err error

@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"context"
-	"sluice/internal/privacy"
 	"net/http/httptest"
+	"sluice/internal/privacy"
 	"testing"
 )
 

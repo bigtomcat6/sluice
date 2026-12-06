@@ -324,17 +324,29 @@ func TestMessagesCodecRejectsLoss(t *testing.T) {
 		t.Fatalf("audited image shape: %+v", parts)
 	}
 
-	// Signed or sealed thinking history cannot cross protocols without
-	// same-origin proof; the encoder refuses instead of stripping it.
+	// Signed thinking history is dropped when it leaves Messages: its
+	// signature is only valid for Anthropic, and a failover target must still
+	// receive the conversation. A Chat route with a reasoning field keeps the
+	// text and reports only the signature loss.
 	signed := []byte(`{"model":"m1","max_tokens":64,"messages":[
 		{"role":"assistant","content":[{"type":"thinking","thinking":"TH","signature":"SIG"}]},
 		{"role":"user","content":"Q"}]}`)
-	if _, err := ConvertRequest(AnthropicMessages, OpenAIResponses, signed, RequestOptions{}); err == nil {
-		t.Fatal("signed thinking crossed protocols")
+	crossed, err := ConvertRequest(AnthropicMessages, OpenAIResponses, signed, RequestOptions{})
+	if err != nil {
+		t.Fatalf("signed thinking history was refused: %v", err)
 	}
-	if _, err := ConvertRequest(AnthropicMessages, OpenAIChat, signed, RequestOptions{ChatReasoningField: "reasoning_content"}); err == nil {
-		t.Fatal("signed thinking crossed into Chat")
+	if bytes.Contains(crossed.Body, []byte("SIG")) || bytes.Contains(crossed.Body, []byte("TH")) {
+		t.Fatalf("signed thinking crossed protocols: %s", crossed.Body)
 	}
+	eqStrings(t, "responses signed thinking loss", crossed.Lossy, []string{LossThinking, LossThinkingSignature})
+	withField, err := ConvertRequest(AnthropicMessages, OpenAIChat, signed, RequestOptions{ChatReasoningField: "reasoning_content"})
+	if err != nil {
+		t.Fatalf("signed thinking history into Chat was refused: %v", err)
+	}
+	if !bytes.Contains(withField.Body, []byte(`"reasoning_content":"TH"`)) || bytes.Contains(withField.Body, []byte("SIG")) {
+		t.Fatalf("Chat reasoning history was not preserved: %s", withField.Body)
+	}
+	eqStrings(t, "chat signed thinking loss", withField.Lossy, []string{LossThinkingSignature})
 	if _, err := ConvertResponse(AnthropicMessages, OpenAIChat,
 		[]byte(`{"id":"m","type":"message","role":"assistant","model":"m1","content":[{"type":"thinking","thinking":"TH","signature":"SIG"},{"type":"text","text":"Hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"cache_creation_input_tokens":1,"cache_read_input_tokens":1,"output_tokens":1}}`),
 		ResponseOptions{}); err == nil {

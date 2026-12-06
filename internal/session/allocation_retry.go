@@ -244,7 +244,7 @@ func (r *Router) BeginAllocationRetry(ctx context.Context, sel *RequestSelection
 	if err := sel.allocationFacts.attemptOpen(); err != nil {
 		return nil, "", err
 	}
-	if !r.attemptSendAllowed(sel, provider) {
+	if !r.AttemptSendAllowed(sel, provider) {
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen attempt changed")
 	}
 	number := p.next + 1
@@ -271,7 +271,7 @@ func (r *Router) BeginAllocationRetry(ctx context.Context, sel *RequestSelection
 		}
 		return nil, "", err
 	}
-	if !r.attemptSendAllowed(sel, provider) {
+	if !r.AttemptSendAllowed(sel, provider) {
 		return abandon(sessionErr(CodeConfigConflict, "the frozen attempt changed"))
 	}
 	// The pre-store fence can only inspect the memory publication before the
