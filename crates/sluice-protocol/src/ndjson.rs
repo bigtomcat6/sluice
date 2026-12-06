@@ -33,47 +33,52 @@ impl NdjsonDecoder {
     }
 
     /// Feed a chunk and return complete lines in stream order. A trailing
-    /// partial line is retained for the next chunk.
+    /// partial line is retained for the next chunk. Once a line crosses the
+    /// bound its remaining bytes are scanned and discarded without copying, so
+    /// one oversized line produces exactly one [`NdjsonItem::Truncated`] no
+    /// matter where the chunks split it.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<NdjsonItem> {
-        self.pending.extend_from_slice(chunk);
         let mut out = Vec::new();
+        let mut rest = chunk;
         loop {
-            let Some(pos) = self.pending.iter().position(|b| *b == b'\n') else {
-                if self.pending.len() > MAX_NDJSON_LINE_BYTES {
+            if self.skip_line {
+                let Some(pos) = rest.iter().position(|b| *b == b'\n') else {
+                    return out;
+                };
+                self.skip_line = false;
+                rest = &rest[pos + 1..];
+                continue;
+            }
+            let Some(pos) = rest.iter().position(|b| *b == b'\n') else {
+                if self.pending.len() + rest.len() > MAX_NDJSON_LINE_BYTES {
                     self.pending.clear();
                     self.skip_line = true;
                     self.truncated_lines += 1;
                     out.push(NdjsonItem::Truncated);
+                } else {
+                    self.pending.extend_from_slice(rest);
                 }
-                break;
+                return out;
             };
-            let over_bound = pos > MAX_NDJSON_LINE_BYTES;
-            let mut line: Vec<u8> = if over_bound {
-                Vec::new()
-            } else {
-                self.pending[..pos].to_vec()
-            };
-            self.pending.drain(..=pos);
-            if self.skip_line {
-                self.skip_line = false;
-                continue;
-            }
+            let over_bound = self.pending.len() + pos > MAX_NDJSON_LINE_BYTES;
             if over_bound {
+                self.pending.clear();
                 self.truncated_lines += 1;
                 out.push(NdjsonItem::Truncated);
-                continue;
+            } else {
+                self.pending.extend_from_slice(&rest[..pos]);
+                let mut line = std::mem::take(&mut self.pending);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if !line.is_empty() {
+                    out.push(NdjsonItem::Line(
+                        String::from_utf8_lossy(&line).into_owned(),
+                    ));
+                }
             }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                continue;
-            }
-            out.push(NdjsonItem::Line(
-                String::from_utf8_lossy(&line).into_owned(),
-            ));
+            rest = &rest[pos + 1..];
         }
-        out
     }
 
     /// At EOF a non-empty remainder is a complete final line without its
@@ -176,5 +181,57 @@ mod tests {
                 "split {split}"
             );
         }
+    }
+
+    #[test]
+    fn one_oversized_line_reports_exactly_one_truncation_at_any_segmentation() {
+        let mut wire = Vec::new();
+        wire.extend(std::iter::repeat_n(b'x', MAX_NDJSON_LINE_BYTES * 5));
+        wire.push(b'\n');
+        wire.extend_from_slice(b"{\"ok\":2}\n");
+        for split in [
+            wire.len(),
+            MAX_NDJSON_LINE_BYTES,
+            MAX_NDJSON_LINE_BYTES / 2,
+            4096,
+        ] {
+            let items = collect(&wire.chunks(split).collect::<Vec<&[u8]>>());
+            assert_eq!(
+                items,
+                vec![NdjsonItem::Truncated, NdjsonItem::Line("{\"ok\":2}".into())],
+                "split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_partial_line_stays_bounded_while_discarding() {
+        let mut decoder = NdjsonDecoder::new();
+        let oversized = vec![b'x'; MAX_NDJSON_LINE_BYTES * 4];
+        let mut items = Vec::new();
+        for chunk in oversized.chunks(MAX_NDJSON_LINE_BYTES / 2) {
+            items.extend(decoder.feed(chunk));
+            assert!(
+                decoder.pending.len() <= MAX_NDJSON_LINE_BYTES,
+                "pending grew to {} bytes",
+                decoder.pending.len()
+            );
+        }
+        assert_eq!(items, vec![NdjsonItem::Truncated]);
+        items.extend(decoder.feed(b"\n{\"ok\":3}\n"));
+        items.extend(decoder.finish());
+        assert_eq!(
+            items,
+            vec![NdjsonItem::Truncated, NdjsonItem::Line("{\"ok\":3}".into())]
+        );
+    }
+
+    #[test]
+    fn overlong_partial_line_at_eof_reports_one_truncation() {
+        let mut decoder = NdjsonDecoder::new();
+        let mut items = decoder.feed(&vec![b'x'; MAX_NDJSON_LINE_BYTES + 1]);
+        items.extend(decoder.finish());
+        items.extend(decoder.finish());
+        assert_eq!(items, vec![NdjsonItem::Truncated]);
     }
 }

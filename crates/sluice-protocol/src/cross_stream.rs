@@ -38,8 +38,9 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::adapter::AdapterError;
+use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
-use crate::sse::encode_event;
+use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
 
 fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -566,6 +567,8 @@ enum Event {
     Text {
         block: BlockId,
         text: String,
+        /// A Gemini `thoughtSignature` attached to this visible text part.
+        signature: Option<String>,
     },
     Thinking {
         block: BlockId,
@@ -584,6 +587,8 @@ enum Event {
         index: usize,
         id: String,
         name: String,
+        /// A Gemini `thoughtSignature` attached to this function-call part.
+        signature: Option<String>,
     },
     ToolArgs {
         block: BlockId,
@@ -645,9 +650,7 @@ impl Decoder {
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
                 "the source protocol ends with a typed terminal event, not an end marker",
             )),
-            Decoder::Gemini(_) => Err(AdapterError::new(
-                "gemini source stream ended without a finish reason",
-            )),
+            Decoder::Gemini(d) => d.done(),
             Decoder::Ollama(d) => d.done(),
         }
     }
@@ -752,6 +755,7 @@ impl ChatDecoder {
             BlockKind::Text => Event::Text {
                 block,
                 text: text.to_string(),
+                signature: None,
             },
             BlockKind::Thinking => Event::Thinking {
                 block,
@@ -897,6 +901,7 @@ impl ChatDecoder {
                     index: ordinal,
                     id: stable_id,
                     name: name.to_string(),
+                    signature: None,
                 });
             }
             let tool = self
@@ -1074,6 +1079,7 @@ impl MessagesDecoder {
                         events.push(Event::Text {
                             block: block_id,
                             text: text.to_string(),
+                            signature: None,
                         });
                     }
                 }
@@ -1153,6 +1159,7 @@ impl MessagesDecoder {
                         id.to_string()
                     },
                     name: name.to_string(),
+                    signature: None,
                 });
             }
             _ => {
@@ -1191,6 +1198,7 @@ impl MessagesDecoder {
                     Ok(vec![Event::Text {
                         block: open.block_id(),
                         text: text.to_string(),
+                        signature: None,
                     }])
                 }
             }
@@ -1563,6 +1571,7 @@ impl ResponsesDecoder {
                         call_id.to_string()
                     },
                     name: name.to_string(),
+                    signature: None,
                 }])
             }
             "reasoning" => {
@@ -1628,6 +1637,7 @@ impl ResponsesDecoder {
         Ok(vec![Event::Text {
             block,
             text: delta.to_string(),
+            signature: None,
         }])
     }
 
@@ -1671,6 +1681,7 @@ impl ResponsesDecoder {
             Ok(vec![Event::Text {
                 block,
                 text: text.to_string(),
+                signature: None,
             }])
         }
     }
@@ -1878,6 +1889,7 @@ impl ResponsesDecoder {
                         events.push(Event::Text {
                             block,
                             text: text.to_string(),
+                            signature: None,
                         });
                     }
                 }
@@ -1901,6 +1913,7 @@ impl ResponsesDecoder {
                             call_id.to_string()
                         },
                         name: name.to_string(),
+                        signature: None,
                     });
                 }
                 let ordinal = *self
@@ -2179,6 +2192,24 @@ impl GeminiDecoder {
             self.started = true;
             events.push(Event::Start);
         }
+        if self.finished {
+            if let Some(raw_candidates) = chunk.get("candidates") {
+                if !as_array(raw_candidates, "candidates")?.is_empty() {
+                    return Err(AdapterError::new(
+                        "gemini stream carried content after its finish reason",
+                    ));
+                }
+            }
+            if chunk.get("promptFeedback").is_some() {
+                return Err(AdapterError::new(
+                    "gemini stream carried prompt feedback after its finish reason",
+                ));
+            }
+            if let Some(tokens) = gemini_tokens_from_value(value) {
+                events.push(Event::Usage(tokens));
+            }
+            return Ok((events, false));
+        }
         if let Some(raw_candidates) = chunk.get("candidates") {
             let candidates = as_array(raw_candidates, "candidates")?;
             if candidates.len() > 1 {
@@ -2199,8 +2230,10 @@ impl GeminiDecoder {
                                     .get("thought")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
-                                let signature = opt_str(part, "thoughtSignature")?;
-                                if thought || signature.is_some() {
+                                let signature = opt_str(part, "thoughtSignature")?
+                                    .filter(|signature| !signature.is_empty())
+                                    .map(str::to_string);
+                                if thought {
                                     let block = self.block();
                                     if let Some(block) = content_open.take() {
                                         events.push(Event::BlockEnd { block });
@@ -2215,18 +2248,13 @@ impl GeminiDecoder {
                                             text: text.to_string(),
                                         });
                                     }
-                                    if let Some(signature) =
-                                        signature.filter(|signature| !signature.is_empty())
-                                    {
-                                        events.push(Event::Signature {
-                                            block,
-                                            signature: signature.to_string(),
-                                        });
+                                    if let Some(signature) = signature {
+                                        events.push(Event::Signature { block, signature });
                                     }
                                     events.push(Event::BlockEnd { block });
                                     continue;
                                 }
-                                if !text.is_empty() {
+                                if !text.is_empty() || signature.is_some() {
                                     let block = match content_open {
                                         Some(block) => block,
                                         None => {
@@ -2242,12 +2270,16 @@ impl GeminiDecoder {
                                     events.push(Event::Text {
                                         block,
                                         text: text.to_string(),
+                                        signature,
                                     });
                                 }
                                 continue;
                             }
                             if let Some(raw_call) = part.get("functionCall") {
                                 let call = as_object(raw_call, "functionCall")?;
+                                let signature = opt_str(part, "thoughtSignature")?
+                                    .filter(|signature| !signature.is_empty())
+                                    .map(str::to_string);
                                 let block = self.block();
                                 let index = self.next_tool;
                                 self.next_tool += 1;
@@ -2263,6 +2295,7 @@ impl GeminiDecoder {
                                     index,
                                     id: id.to_string(),
                                     name: name.to_string(),
+                                    signature,
                                 });
                                 let arguments =
                                     call.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -2298,10 +2331,37 @@ impl GeminiDecoder {
                 }
             }
         }
+        if let Some(raw_feedback) = chunk.get("promptFeedback") {
+            let feedback = as_object(raw_feedback, "promptFeedback")?;
+            let blocked =
+                opt_str(feedback, "blockReason")?.is_some_and(|reason| !reason.is_empty());
+            if blocked {
+                if self.finished {
+                    return Err(AdapterError::new("gemini stream finish reason repeated"));
+                }
+                self.finished = true;
+                events.push(Event::Finish {
+                    finish: Finish::ContentFilter,
+                    stop_sequence: None,
+                });
+            }
+        }
         if let Some(tokens) = gemini_tokens_from_value(value) {
             events.push(Event::Usage(tokens));
         }
-        Ok((events, self.finished))
+        Ok((events, false))
+    }
+
+    /// Gemini has no typed end marker: a clean framed EOF after the finish
+    /// reason (or a prompt block) is the genuine terminal. An EOF without one
+    /// is a truncated stream and never a success.
+    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+        if !self.started || !self.finished {
+            return Err(AdapterError::new(
+                "gemini source stream ended without a finish reason",
+            ));
+        }
+        Ok(Vec::new())
     }
 
     fn block(&mut self) -> BlockId {
@@ -2394,6 +2454,7 @@ impl OllamaDecoder {
                 events.push(Event::Text {
                     block,
                     text: text.to_string(),
+                    signature: None,
                 });
                 events.push(Event::BlockEnd { block });
             }
@@ -2424,6 +2485,7 @@ impl OllamaDecoder {
                         index,
                         id: id.to_string(),
                         name: name.to_string(),
+                        signature: None,
                     });
                     events.push(Event::ToolArgs {
                         block,
@@ -2669,7 +2731,14 @@ impl ChatEncoder {
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match event {
             Event::Start | Event::BlockStart { .. } => Ok(Encoded::default()),
-            Event::Text { text, .. } => {
+            Event::Text {
+                text, signature, ..
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in openai-chat",
+                    ));
+                }
                 let semantic = !text.is_empty();
                 self.chunk(json!({"content": text}), Value::Null)
                     .map(|frames| Encoded::new(frames, semantic))
@@ -2686,8 +2755,17 @@ impl ChatEncoder {
                 "sealed reasoning cannot be represented in openai-chat",
             )),
             Event::ToolStart {
-                index, id, name, ..
+                index,
+                id,
+                name,
+                signature,
+                ..
             } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in openai-chat",
+                    ));
+                }
                 self.generated += 1;
                 let id = if id.is_empty() {
                     format!("call_{}", self.generated)
@@ -3324,7 +3402,16 @@ impl MessagesEncoder {
                 self.ensure_block(block, kind)?;
                 Ok(Encoded::default())
             }
-            Event::Text { block, text } => {
+            Event::Text {
+                block,
+                text,
+                signature,
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in anthropic-messages",
+                    ));
+                }
                 self.ensure_block(block, BlockKind::Text)?;
                 self.push_segment(block, BlockKind::Text, BlockSegment::Text(text))
             }
@@ -3358,7 +3445,13 @@ impl MessagesEncoder {
                 index: _,
                 id,
                 name,
+                signature,
             } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in anthropic-messages",
+                    ));
+                }
                 let id = sanitize_anthropic_tool_id(&id);
                 if !self.tool_ids.insert(id.clone()) {
                     return Err(AdapterError::new(
@@ -3841,7 +3934,16 @@ impl ResponsesEncoder {
                 // response before any real delta arrives.
                 Ok(Encoded::new(frames, false))
             }
-            Event::Text { block, text } => {
+            Event::Text {
+                block,
+                text,
+                signature,
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in openai-responses",
+                    ));
+                }
                 let mut frames = self.ensure_started();
                 if !self.messages.contains_key(&block) {
                     frames.extend(self.open_message(block)?);
@@ -3949,8 +4051,17 @@ impl ResponsesEncoder {
                 Ok(Encoded::new(frames, true))
             }
             Event::ToolStart {
-                index, id, name, ..
+                index,
+                id,
+                name,
+                signature,
+                ..
             } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in openai-responses",
+                    ));
+                }
                 // Keep an earlier text/reasoning placeholder open: a delayed
                 // delta for it must keep its original output index.
                 let mut frames = self.ensure_started();
@@ -4164,6 +4275,7 @@ struct StreamCall {
     id: String,
     name: String,
     args: String,
+    signature: Option<String>,
 }
 
 struct GeminiEncoder {
@@ -4195,7 +4307,12 @@ impl GeminiEncoder {
         }
     }
 
-    fn chunk(&self, parts: Vec<Value>, finish: Option<&str>, final_frame: bool) -> Vec<u8> {
+    fn chunk(
+        &self,
+        parts: Vec<Value>,
+        finish: Option<&str>,
+        final_frame: bool,
+    ) -> Result<Vec<u8>, AdapterError> {
         let mut candidate = Map::new();
         candidate.insert("content".into(), json!({"role": "model", "parts": parts}));
         if let Some(reason) = finish {
@@ -4216,7 +4333,17 @@ impl GeminiEncoder {
         if !self.id.is_empty() {
             body.insert("responseId".into(), Value::String(self.id.clone()));
         }
-        json_event(None, &Value::Object(body))
+        let frame = json_event(None, &Value::Object(body));
+        let line = frame
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(frame.len());
+        if line > MAX_SSE_LINE_BYTES {
+            return Err(AdapterError::new(
+                "gemini stream frame exceeds the reader line bound",
+            ));
+        }
+        Ok(frame)
     }
 
     fn flush_calls(&mut self) -> Result<Vec<Vec<u8>>, AdapterError> {
@@ -4232,10 +4359,14 @@ impl GeminiEncoder {
             }
             function.insert("name".into(), Value::String(call.name.clone()));
             function.insert("args".into(), args);
-            parts.push(json!({"functionCall": function}));
+            let mut part = json!({"functionCall": function});
+            if let Some(signature) = call.signature {
+                part["thoughtSignature"] = Value::String(signature);
+            }
+            parts.push(part);
             self.closed.insert(call.index);
         }
-        Ok(vec![self.chunk(parts, None, false)])
+        Ok(vec![self.chunk(parts, None, false)?])
     }
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
@@ -4245,14 +4376,24 @@ impl GeminiEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
-            Event::Text { text, .. } => {
+            Event::Text {
+                text, signature, ..
+            } => {
                 let mut frames = self.flush_calls()?;
-                frames.push(self.chunk(vec![json!({"text": text})], None, false));
+                let mut part = json!({"text": text});
+                if let Some(signature) = signature {
+                    part["thoughtSignature"] = Value::String(signature);
+                }
+                frames.push(self.chunk(vec![part], None, false)?);
                 Ok(Encoded::new(frames, true))
             }
             Event::Thinking { text, .. } => {
                 let mut frames = self.flush_calls()?;
-                frames.push(self.chunk(vec![json!({"text": text, "thought": true})], None, false));
+                frames.push(self.chunk(
+                    vec![json!({"text": text, "thought": true})],
+                    None,
+                    false,
+                )?);
                 Ok(Encoded::new(frames, true))
             }
             Event::Signature { signature, .. } => {
@@ -4261,14 +4402,18 @@ impl GeminiEncoder {
                     vec![json!({"text": "", "thoughtSignature": signature})],
                     None,
                     false,
-                ));
+                )?);
                 Ok(Encoded::new(frames, true))
             }
             Event::Opaque { .. } => Err(AdapterError::new(
                 "sealed reasoning cannot be represented in gemini",
             )),
             Event::ToolStart {
-                index, id, name, ..
+                index,
+                id,
+                name,
+                signature,
+                ..
             } => {
                 if self.closed.contains(&index) || self.calls.iter().any(|call| call.index == index)
                 {
@@ -4276,11 +4421,15 @@ impl GeminiEncoder {
                 }
                 self.retained.reserve_item(&id)?;
                 self.retained.reserve(name.len())?;
+                if let Some(signature) = &signature {
+                    self.retained.reserve(signature.len())?;
+                }
                 self.calls.push(StreamCall {
                     index,
                     id,
                     name,
                     args: String::new(),
+                    signature,
                 });
                 Ok(Encoded::default())
             }
@@ -4322,7 +4471,7 @@ impl GeminiEncoder {
             AdapterError::new("source stream ended without a finish reason for gemini")
         })?;
         let mut frames = self.flush_calls()?;
-        frames.push(self.chunk(Vec::new(), Some(gemini_finish_reason(finish)), true));
+        frames.push(self.chunk(Vec::new(), Some(gemini_finish_reason(finish)), true)?);
         Ok(Encoded::terminal(frames))
     }
 }
@@ -4384,7 +4533,7 @@ impl OllamaEncoder {
         }
     }
 
-    fn line(&self, message: Value, done: bool) -> Vec<u8> {
+    fn line(&self, message: Value, done: bool) -> Result<Vec<u8>, AdapterError> {
         let mut value = Map::new();
         value.insert("model".into(), Value::String(self.model.clone()));
         value.insert("created_at".into(), Value::String(String::new()));
@@ -4411,7 +4560,7 @@ impl OllamaEncoder {
         Ok(vec![self.line(
             json!({"role": "assistant", "content": "", "tool_calls": calls}),
             false,
-        )])
+        )?])
     }
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
@@ -4421,9 +4570,16 @@ impl OllamaEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
-            Event::Text { text, .. } => {
+            Event::Text {
+                text, signature, ..
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in ollama",
+                    ));
+                }
                 let mut frames = self.flush_calls()?;
-                frames.push(self.line(json!({"role": "assistant", "content": text}), false));
+                frames.push(self.line(json!({"role": "assistant", "content": text}), false)?);
                 Ok(Encoded::new(frames, true))
             }
             Event::Thinking { text, .. } => {
@@ -4431,15 +4587,24 @@ impl OllamaEncoder {
                 frames.push(self.line(
                     json!({"role": "assistant", "content": "", "thinking": text}),
                     false,
-                ));
+                )?);
                 Ok(Encoded::new(frames, true))
             }
             Event::Signature { .. } | Event::Opaque { .. } => Err(AdapterError::new(
                 "thinking signatures cannot be represented in ollama",
             )),
             Event::ToolStart {
-                index, id, name, ..
+                index,
+                id,
+                name,
+                signature,
+                ..
             } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in ollama",
+                    ));
+                }
                 if self.closed.contains(&index) || self.calls.iter().any(|call| call.index == index)
                 {
                     return Err(AdapterError::new("ollama tool call started twice"));
@@ -4451,6 +4616,7 @@ impl OllamaEncoder {
                     id,
                     name,
                     args: String::new(),
+                    signature: None,
                 });
                 Ok(Encoded::default())
             }
@@ -4516,7 +4682,7 @@ impl OllamaEncoder {
         if let Some(output) = self.usage.output {
             final_line.insert("eval_count".into(), Value::from(output));
         }
-        frames.push(ndjson_line(&Value::Object(final_line)));
+        frames.push(ndjson_line(&Value::Object(final_line))?);
         Ok(Encoded::terminal(frames))
     }
 }
@@ -4531,10 +4697,16 @@ fn parse_call_arguments(text: &str) -> Result<Value, AdapterError> {
         .ok_or_else(|| AdapterError::new("tool arguments must be one JSON object"))
 }
 
-fn ndjson_line(value: &Value) -> Vec<u8> {
+fn ndjson_line(value: &Value) -> Result<Vec<u8>, AdapterError> {
     let mut out = serde_json::to_vec(value).expect("JSON value always serializes");
+    let line = out.len();
     out.push(b'\n');
-    out
+    if line > MAX_NDJSON_LINE_BYTES {
+        return Err(AdapterError::new(
+            "ollama stream line exceeds the reader line bound",
+        ));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4956,10 +5128,12 @@ mod tests {
         let mut frames = Vec::new();
         let mut semantic = false;
         let mut terminal = false;
+        let mut saw_done = false;
         for event in events {
             let data = event.data.trim();
             if data == "[DONE]" {
                 let step = translator.push(ParsedFrame::Done)?;
+                saw_done = true;
                 semantic |= step.semantic;
                 terminal |= step.terminal;
                 frames.extend(step.frames);
@@ -4972,6 +5146,15 @@ mod tests {
                 event: event.event.as_deref(),
                 value: &value,
             })?;
+            semantic |= step.semantic;
+            terminal |= step.terminal;
+            frames.extend(step.frames);
+            drain_steps(&mut translator, &mut frames, &mut semantic, &mut terminal)?;
+        }
+        // Gemini's genuine terminal is the clean framed EOF after its finish
+        // reason, not the frame that carried the reason.
+        if from == Protocol::Gemini && !saw_done {
+            let step = translator.push(ParsedFrame::Done)?;
             semantic |= step.semantic;
             terminal |= step.terminal;
             frames.extend(step.frames);
@@ -6699,6 +6882,7 @@ mod tests {
             .encode(Event::Text {
                 block: BlockId(1),
                 text: "x".repeat(200),
+                signature: None,
             })
             .unwrap();
         let error = encoder
@@ -6718,6 +6902,7 @@ mod tests {
                 index: 0,
                 id: "call_a".to_string(),
                 name: "alpha".to_string(),
+                signature: None,
             })
             .unwrap();
         encoder
@@ -6733,6 +6918,7 @@ mod tests {
                 index: 1,
                 id: "call_b".to_string(),
                 name: "beta".to_string(),
+                signature: None,
             })
             .unwrap();
         let error = encoder
@@ -6762,6 +6948,7 @@ mod tests {
                 index: 0,
                 id: "a".repeat(150),
                 name: "alpha".to_string(),
+                signature: None,
             })
             .unwrap();
         // Streamed arguments are not retained state and do not consume the
@@ -6781,6 +6968,7 @@ mod tests {
                 index: 1,
                 id: "b".repeat(150),
                 name: "beta".to_string(),
+                signature: None,
             })
             .unwrap_err();
         assert!(error.to_string().contains("retained too much state"));
@@ -6914,6 +7102,7 @@ mod tests {
                 index: 0,
                 id: "call.a".to_string(),
                 name: "alpha".to_string(),
+                signature: None,
             })
             .unwrap();
         let error = encoder
@@ -6922,6 +7111,7 @@ mod tests {
                 index: 1,
                 id: "call_a".to_string(),
                 name: "beta".to_string(),
+                signature: None,
             })
             .unwrap_err();
         assert!(error.to_string().contains("colliding tool ids"), "{error}");
@@ -6945,6 +7135,7 @@ mod tests {
                 index: 0,
                 id: "call_head".to_string(),
                 name: "head".to_string(),
+                signature: None,
             })
             .unwrap();
         encoder
@@ -6953,6 +7144,7 @@ mod tests {
                 index: 1,
                 id: "call_wait".to_string(),
                 name: "wait".to_string(),
+                signature: None,
             })
             .unwrap();
         let chunk = "x".repeat(1024 * 1024);
@@ -7049,6 +7241,7 @@ mod tests {
                     index: 0,
                     id: "call_head".to_string(),
                     name: "head".to_string(),
+                    signature: None,
                 })
                 .unwrap();
             encoder
@@ -7057,6 +7250,7 @@ mod tests {
                     index: 1,
                     id: "call_wait".to_string(),
                     name: "wait".to_string(),
+                    signature: None,
                 })
                 .unwrap();
             let over = "x".repeat(MAX_RETAINED_BYTES + 1);
@@ -7576,8 +7770,199 @@ mod tests {
                     }
                 }
             }
+            // Gemini has no typed end marker: its genuine terminal is the
+            // clean framed EOF after the finish reason. The decoder's done()
+            // accepts that EOF and the encoder emits the terminal.
+            if from == Protocol::Gemini {
+                push(ParsedFrame::Done).expect("gemini clean EOF translation");
+            }
         }
         (frames, semantic, terminal)
+    }
+
+    fn gemini_stream_parts(parts: Value) -> String {
+        format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts}}]}),
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}]})
+        )
+    }
+
+    #[test]
+    fn gemini_stream_signatures_stay_on_their_visible_or_tool_part() {
+        let wire = gemini_stream_parts(json!([
+            {"text": "visible", "thoughtSignature": "TEXT_SIG"},
+            {
+                "functionCall": {"id": "call_1", "name": "echo", "args": {"text": "hi"}},
+                "thoughtSignature": "CALL_SIG"
+            },
+            {"text": "hidden", "thought": true, "thoughtSignature": "THINK_SIG"},
+        ]));
+        let (frames, semantic, terminal) =
+            translate_partitioned(Protocol::Gemini, Protocol::Gemini, &wire, wire.len());
+        assert!(semantic && terminal);
+        let parts = translated_events(&frames)
+            .into_iter()
+            .flat_map(|(_, value)| {
+                value
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<Value>>();
+        assert!(
+            parts.iter().any(|part| {
+                part["text"] == "visible"
+                    && part.get("thought").is_none()
+                    && part["thoughtSignature"] == "TEXT_SIG"
+            }),
+            "{parts:?}"
+        );
+        assert!(
+            parts.iter().any(|part| {
+                part.pointer("/functionCall/name") == Some(&json!("echo"))
+                    && part["thoughtSignature"] == "CALL_SIG"
+            }),
+            "{parts:?}"
+        );
+        assert!(
+            parts.iter().any(|part| {
+                part["text"] == "hidden"
+                    && part["thought"] == true
+                    && (part["thoughtSignature"] == "THINK_SIG"
+                        || parts.iter().any(|carrier| {
+                            carrier["text"] == "" && carrier["thoughtSignature"] == "THINK_SIG"
+                        }))
+            }),
+            "{parts:?}"
+        );
+
+        let text_only =
+            gemini_stream_parts(json!([{"text": "visible", "thoughtSignature": "TEXT_SIG"}]));
+        let error = run(Protocol::Gemini, Protocol::OpenAiChat, &text_only)
+            .expect_err("a text signature cannot cross protocols");
+        assert!(
+            error.to_string().contains("signature") && error.to_string().contains("text"),
+            "{error}"
+        );
+
+        let tool_only = gemini_stream_parts(json!([{
+            "functionCall": {"id": "call_1", "name": "echo", "args": {}},
+            "thoughtSignature": "CALL_SIG",
+        }]));
+        let error = run(Protocol::Gemini, Protocol::OpenAiChat, &tool_only)
+            .expect_err("a tool signature cannot cross protocols");
+        assert!(
+            error.to_string().contains("signature") && error.to_string().contains("tool"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gemini_waits_for_a_final_usage_only_frame_before_its_terminal() {
+        let mut translator =
+            StreamTranslator::new(Protocol::Gemini, Protocol::OpenAiChat, "build", "resp_test");
+        let mut frames = Vec::new();
+        let mut semantic = false;
+        let mut terminal = false;
+        let mut push =
+            |value: Value, frames: &mut Vec<Vec<u8>>, semantic: &mut bool, terminal: &mut bool| {
+                let step = translator
+                    .push(ParsedFrame::Json {
+                        event: None,
+                        value: &value,
+                    })
+                    .expect("a legal Gemini frame");
+                *semantic |= step.semantic;
+                *terminal |= step.terminal;
+                frames.extend(step.frames);
+                drain_steps(&mut translator, frames, semantic, terminal).expect("drain");
+            };
+        push(
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hi"}]}}]}),
+            &mut frames,
+            &mut semantic,
+            &mut terminal,
+        );
+        push(
+            json!({
+                "candidates":[{"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}
+            }),
+            &mut frames,
+            &mut semantic,
+            &mut terminal,
+        );
+        assert!(
+            !terminal,
+            "finishReason alone is not the framed end of the stream"
+        );
+        push(
+            json!({"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"thoughtsTokenCount":0}}),
+            &mut frames,
+            &mut semantic,
+            &mut terminal,
+        );
+        assert!(
+            !terminal,
+            "a usage-only observation must not fake the terminal"
+        );
+        let step = translator
+            .push(ParsedFrame::Done)
+            .expect("clean EOF terminates");
+        semantic |= step.semantic;
+        terminal |= step.terminal;
+        frames.extend(step.frames);
+        drain_steps(&mut translator, &mut frames, &mut semantic, &mut terminal).expect("drain");
+        assert!(semantic && terminal);
+        let view = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(view.text, "hi");
+        assert_eq!(view.finish, "stop");
+        let usage = view.usage.expect("final usage is reported");
+        assert_eq!(usage["prompt_tokens"], 11);
+        assert_eq!(usage["completion_tokens"], 7);
+    }
+
+    #[test]
+    fn gemini_prompt_block_reaches_a_content_filter_terminal_at_clean_eof() {
+        let mut translator =
+            StreamTranslator::new(Protocol::Gemini, Protocol::OpenAiChat, "build", "resp_test");
+        let blocked = json!({"promptFeedback":{"blockReason":"SAFETY"}});
+        let step = translator
+            .push(ParsedFrame::Json {
+                event: None,
+                value: &blocked,
+            })
+            .expect("a prompt block is a legal frame");
+        assert!(!step.terminal);
+        let step = translator
+            .push(ParsedFrame::Done)
+            .expect("clean EOF terminates");
+        assert!(step.terminal);
+        let mut frames = step.frames;
+        drain_steps(&mut translator, &mut frames, &mut false, &mut false).expect("drain");
+        let view = view(Protocol::OpenAiChat, &frames);
+        assert_eq!(view.finish, "content_filter");
+        assert!(view.text.is_empty());
+    }
+
+    #[test]
+    fn gemini_without_a_finish_reason_or_block_is_not_a_success_terminal() {
+        let mut translator =
+            StreamTranslator::new(Protocol::Gemini, Protocol::OpenAiChat, "build", "resp_test");
+        let text = json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"truncated"}]}}]});
+        translator
+            .push(ParsedFrame::Json {
+                event: None,
+                value: &text,
+            })
+            .expect("the valid prefix is delivered");
+        while translator.drain().expect("drain").is_some() {}
+        let error = translator
+            .push(ParsedFrame::Done)
+            .expect_err("an unframed end is not a successful completion");
+        assert!(error.to_string().contains("finish reason"), "{error}");
     }
 
     #[test]
@@ -7608,6 +7993,51 @@ mod tests {
                 assert_eq!(actual.finish, expected.finish, "{id}: chunk {size}");
                 assert_eq!(actual.tools, expected.tools, "{id}: chunk {size}");
             }
+        }
+    }
+
+    fn combined_tool_wire(payload: usize) -> String {
+        let arguments = serde_json::to_string(&json!({"text": "x".repeat(payload)}))
+            .expect("arguments are JSON");
+        let mut wire = chat_role();
+        let chunks: Vec<&str> = arguments
+            .as_bytes()
+            .chunks(64 * 1024)
+            .map(|chunk| std::str::from_utf8(chunk).expect("ASCII argument chunks"))
+            .collect();
+        wire.push_str(&chat_tool_call(0, "call_1", "echo", chunks[0]));
+        for chunk in &chunks[1..] {
+            wire.push_str(&chat_tool_call(0, "", "", chunk));
+        }
+        wire.push_str(&chat_finish("tool_calls"));
+        wire.push_str("data: [DONE]\n\n");
+        wire
+    }
+
+    #[test]
+    fn gemini_and_ollama_target_frames_fit_their_reader_bounds() {
+        for target in [Protocol::Gemini, Protocol::Ollama] {
+            let (frames, semantic, terminal) = run(
+                Protocol::OpenAiChat,
+                target,
+                // Small enough for one encoded tool frame.
+                &combined_tool_wire(8 * 1024),
+            )
+            .expect("a bounded tool call converts");
+            assert!(semantic && terminal, "{target:?}");
+            assert!(!frames.is_empty(), "{target:?}");
+
+            let error = run(
+                Protocol::OpenAiChat,
+                target,
+                // Many valid argument deltas combine into one oversized target frame.
+                &combined_tool_wire(300 * 1024),
+            )
+            .expect_err("an over-cap target frame must fail before emission");
+            assert!(
+                error.to_string().contains("bound") || error.to_string().contains("frame"),
+                "{target:?}: {error}"
+            );
         }
     }
 

@@ -43,9 +43,24 @@ struct SemanticResponse {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Block {
-    Text(String),
+    Text {
+        text: String,
+        /// A Gemini `thoughtSignature` attached to this visible part. Only
+        /// Gemini can carry it, so a cross target refuses rather than dropping
+        /// or reclassifying the text.
+        signature: Option<String>,
+    },
     Reasoning(Reasoning),
     ToolCall(ToolCall),
+}
+
+impl Block {
+    fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            signature: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -75,6 +90,8 @@ struct ToolCall {
     id: String,
     name: String,
     arguments: ToolArguments,
+    /// A Gemini `thoughtSignature` attached to this function-call part.
+    signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,11 +223,11 @@ fn decode_chat(body: &Value) -> Result<SemanticResponse, AdapterError> {
         }));
     }
     if !content_text.is_empty() {
-        blocks.push(Block::Text(content_text));
+        blocks.push(Block::text(content_text));
     }
     let refusal = optional_string(message, "refusal", "message refusal must be a string")?;
     if let Some(refusal) = refusal.as_deref().filter(|text| !text.is_empty()) {
-        blocks.push(Block::Text(refusal.to_string()));
+        blocks.push(Block::text(refusal.to_string()));
     }
     if let Some(calls) = member(message, "tool_calls") {
         let calls = calls
@@ -249,6 +266,7 @@ fn decode_chat(body: &Value) -> Result<SemanticResponse, AdapterError> {
                 id,
                 name,
                 arguments: ToolArguments::Chat(arguments),
+                signature: None,
             }));
         }
     }
@@ -361,7 +379,15 @@ fn encode_chat(response: &SemanticResponse) -> Result<Value, AdapterError> {
     let mut calls = Vec::new();
     for block in &response.blocks {
         match block {
-            Block::Text(value) => {
+            Block::Text {
+                text: value,
+                signature,
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in openai-chat",
+                    ));
+                }
                 text.push_str(value);
                 has_text = true;
             }
@@ -374,6 +400,11 @@ fn encode_chat(response: &SemanticResponse) -> Result<Value, AdapterError> {
                 }
             }
             Block::ToolCall(call) => {
+                if call.signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in openai-chat",
+                    ));
+                }
                 calls.push(json!({
                     "id": call.id,
                     "type": "function",
@@ -548,7 +579,7 @@ fn decode_responses(body: &Value) -> Result<SemanticResponse, AdapterError> {
                                             ));
                                         }
                                     }
-                                    blocks.push(Block::Text(required_string(
+                                    blocks.push(Block::text(required_string(
                                         part,
                                         "text",
                                         "output_text text is required",
@@ -556,7 +587,7 @@ fn decode_responses(body: &Value) -> Result<SemanticResponse, AdapterError> {
                                 }
                                 "refusal" => {
                                     has_refusal = true;
-                                    blocks.push(Block::Text(required_string(
+                                    blocks.push(Block::text(required_string(
                                         part,
                                         "refusal",
                                         "refusal text is required",
@@ -586,6 +617,7 @@ fn decode_responses(body: &Value) -> Result<SemanticResponse, AdapterError> {
                         id: ids.assign(Some(call_id))?,
                         name,
                         arguments: ToolArguments::ArgText(arguments),
+                        signature: None,
                     }));
                 }
                 "reasoning" => {
@@ -730,7 +762,17 @@ fn encode_responses(response: &SemanticResponse) -> Result<Value, AdapterError> 
     let mut message_index = 0u64;
     for block in &response.blocks {
         match block {
-            Block::Text(value) => text.push(value.clone()),
+            Block::Text {
+                text: value,
+                signature,
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in openai-responses",
+                    ));
+                }
+                text.push(value.clone());
+            }
             Block::Reasoning(reasoning) => {
                 flush_responses_message(
                     &mut output,
@@ -743,6 +785,11 @@ fn encode_responses(response: &SemanticResponse) -> Result<Value, AdapterError> 
                 }
             }
             Block::ToolCall(call) => {
+                if call.signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in openai-responses",
+                    ));
+                }
                 flush_responses_message(
                     &mut output,
                     &mut text,
@@ -1006,9 +1053,18 @@ fn decode_gemini_part(ids: &mut CallIds, raw: &Value) -> Result<Block, AdapterEr
             }));
         }
         let _ = raw_text;
-        return Ok(Block::Text(text));
+        return Ok(Block::Text {
+            text,
+            signature: signature.filter(|signature| !signature.is_empty()),
+        });
     }
     if let Some(raw_call) = member(part, "functionCall") {
+        let signature = optional_string(
+            part,
+            "thoughtSignature",
+            "thoughtSignature must be a string",
+        )?
+        .filter(|signature| !signature.is_empty());
         let call = as_object(raw_call, "functionCall must be an object")?;
         let id = ids.assign(optional_string(
             call,
@@ -1025,6 +1081,7 @@ fn decode_gemini_part(ids: &mut CallIds, raw: &Value) -> Result<Block, AdapterEr
             id,
             name,
             arguments,
+            signature,
         }));
     }
     if member(part, "functionResponse").is_some()
@@ -1063,9 +1120,19 @@ fn encode_gemini(response: &SemanticResponse) -> Result<Value, AdapterError> {
     let mut parts = Vec::new();
     for block in &response.blocks {
         match block {
-            Block::Text(value) => {
-                if !value.is_empty() {
-                    parts.push(json!({"text": value}));
+            Block::Text {
+                text: value,
+                signature,
+            } => {
+                if !value.is_empty() || signature.is_some() {
+                    let mut part = json!({"text": value});
+                    if let Some(signature) = signature
+                        .as_deref()
+                        .filter(|signature| !signature.is_empty())
+                    {
+                        part["thoughtSignature"] = Value::String(signature.into());
+                    }
+                    parts.push(part);
                 }
             }
             Block::Reasoning(reasoning) => {
@@ -1097,7 +1164,15 @@ fn encode_gemini(response: &SemanticResponse) -> Result<Value, AdapterError> {
                 }
                 function.insert("name".into(), Value::String(call.name.clone()));
                 function.insert("args".into(), object_arguments(&call.arguments)?);
-                parts.push(json!({"functionCall": function}));
+                let mut part = json!({"functionCall": function});
+                if let Some(signature) = call
+                    .signature
+                    .as_deref()
+                    .filter(|signature| !signature.is_empty())
+                {
+                    part["thoughtSignature"] = Value::String(signature.into());
+                }
+                parts.push(part);
             }
         }
     }
@@ -1208,7 +1283,7 @@ fn decode_ollama(body: &Value) -> Result<SemanticResponse, AdapterError> {
         }
         let content = optional_string(message, "content", "content must be a string")?;
         if let Some(text) = content.filter(|text| !text.is_empty()) {
-            blocks.push(Block::Text(text));
+            blocks.push(Block::text(text));
         }
         if let Some(raw_calls) = member(message, "tool_calls") {
             let mut ids = CallIds::default();
@@ -1240,6 +1315,7 @@ fn decode_ollama(body: &Value) -> Result<SemanticResponse, AdapterError> {
                     id,
                     name,
                     arguments,
+                    signature: None,
                 }));
             }
         }
@@ -1287,7 +1363,17 @@ fn encode_ollama(response: &SemanticResponse) -> Result<Value, AdapterError> {
     let mut calls = Vec::new();
     for block in &response.blocks {
         match block {
-            Block::Text(value) => text.push_str(value),
+            Block::Text {
+                text: value,
+                signature,
+            } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in ollama",
+                    ));
+                }
+                text.push_str(value);
+            }
             Block::Reasoning(reasoning) => {
                 if has_signature(reasoning) {
                     return Err(AdapterError::new("thinking signatures cannot be converted"));
@@ -1296,13 +1382,20 @@ fn encode_ollama(response: &SemanticResponse) -> Result<Value, AdapterError> {
                     thinking.push(reasoning.text.as_str());
                 }
             }
-            Block::ToolCall(call) => calls.push(json!({
-                "id": call.id,
-                "function": {
-                    "name": call.name,
-                    "arguments": object_arguments(&call.arguments)?,
+            Block::ToolCall(call) => {
+                if call.signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in ollama",
+                    ));
                 }
-            })),
+                calls.push(json!({
+                    "id": call.id,
+                    "function": {
+                        "name": call.name,
+                        "arguments": object_arguments(&call.arguments)?,
+                    }
+                }));
+            }
         }
     }
     let mut message = Map::new();
@@ -1383,7 +1476,7 @@ fn decode_messages(body: &Value) -> Result<SemanticResponse, AdapterError> {
 
 fn decode_messages_content(value: &Value) -> Result<Vec<Block>, AdapterError> {
     if let Some(text) = value.as_str() {
-        return Ok(vec![Block::Text(text.to_string())]);
+        return Ok(vec![Block::text(text.to_string())]);
     }
     let blocks = value
         .as_array()
@@ -1400,7 +1493,7 @@ fn decode_messages_content(value: &Value) -> Result<Vec<Block>, AdapterError> {
                         return Err(AdapterError::new("text citations cannot be converted"));
                     }
                 }
-                out.push(Block::Text(required_string(
+                out.push(Block::text(required_string(
                     block,
                     "text",
                     "text block is required",
@@ -1422,6 +1515,7 @@ fn decode_messages_content(value: &Value) -> Result<Vec<Block>, AdapterError> {
                     id,
                     name,
                     arguments: ToolArguments::Json(input.clone()),
+                    signature: None,
                 }));
             }
             "thinking" => out.push(Block::Reasoning(Reasoning {
@@ -1465,9 +1559,14 @@ fn encode_messages(response: &SemanticResponse) -> Result<Value, AdapterError> {
     let mut content = Vec::new();
     for block in &response.blocks {
         match block {
-            Block::Text(value) => {
-                if !value.is_empty() {
-                    content.push(json!({"type": "text", "text": value}));
+            Block::Text { text, signature } => {
+                if signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini text signatures cannot be represented in anthropic-messages",
+                    ));
+                }
+                if !text.is_empty() {
+                    content.push(json!({"type": "text", "text": text}));
                 }
             }
             Block::Reasoning(reasoning) => {
@@ -1512,6 +1611,11 @@ fn encode_messages(response: &SemanticResponse) -> Result<Value, AdapterError> {
                 }
             }
             Block::ToolCall(call) => {
+                if call.signature.is_some() {
+                    return Err(AdapterError::new(
+                        "Gemini tool signatures cannot be represented in anthropic-messages",
+                    ));
+                }
                 content.push(json!({
                     "type": "tool_use",
                     "id": call.id,
@@ -2820,6 +2924,72 @@ mod tests {
         match value {
             Value::String(text) => text.clone(),
             other => other.to_string(),
+        }
+    }
+
+    fn gemini_body(parts: Value) -> Value {
+        json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": parts},
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "thoughtsTokenCount": 0,
+            },
+        })
+    }
+
+    #[test]
+    fn gemini_signatures_stay_on_their_visible_or_tool_part() {
+        let visible = gemini_body(json!([
+            {"text": "visible", "thoughtSignature": "TEXT_SIG"},
+        ]));
+        let converted = translate_response(Protocol::Gemini, Protocol::Gemini, &visible).unwrap();
+        assert_eq!(
+            converted["candidates"][0]["content"]["parts"][0],
+            json!({"text": "visible", "thoughtSignature": "TEXT_SIG"})
+        );
+
+        let tool = gemini_body(json!([{
+            "functionCall": {"id": "call_1", "name": "echo", "args": {"text": "hi"}},
+            "thoughtSignature": "CALL_SIG",
+        }]));
+        let converted = translate_response(Protocol::Gemini, Protocol::Gemini, &tool).unwrap();
+        let part = &converted["candidates"][0]["content"]["parts"][0];
+        assert_eq!(part["functionCall"]["name"], "echo");
+        assert_eq!(part["thoughtSignature"], "CALL_SIG");
+
+        let thinking = gemini_body(json!([
+            {"text": "hidden", "thought": true, "thoughtSignature": "THINK_SIG"},
+        ]));
+        let converted = translate_response(Protocol::Gemini, Protocol::Gemini, &thinking).unwrap();
+        assert_eq!(
+            converted["candidates"][0]["content"]["parts"][0],
+            json!({"text": "hidden", "thought": true, "thoughtSignature": "THINK_SIG"})
+        );
+
+        for target in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Ollama,
+        ] {
+            let text_error =
+                translate_response(Protocol::Gemini, target, &visible).expect_err("text signature");
+            assert!(
+                text_error.to_string().contains("signature")
+                    && text_error.to_string().contains("text"),
+                "{target:?}: {text_error}"
+            );
+            let tool_error =
+                translate_response(Protocol::Gemini, target, &tool).expect_err("tool signature");
+            assert!(
+                tool_error.to_string().contains("signature")
+                    && tool_error.to_string().contains("tool"),
+                "{target:?}: {tool_error}"
+            );
         }
     }
 }

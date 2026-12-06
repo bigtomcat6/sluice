@@ -40,7 +40,13 @@ pub enum RequestRole {
 /// target that cannot spell that source is rejected rather than stripped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestPart {
-    Text(String),
+    Text {
+        text: String,
+        /// A Gemini `thoughtSignature` attached to this visible part. Only
+        /// Gemini can carry it back on the same part; a cross target refuses
+        /// rather than dropping it or reclassifying the text as reasoning.
+        signature: String,
+    },
     Thinking(ThinkingPart),
     ToolCall(ToolCallPart),
     ToolResult(ToolResultPart),
@@ -48,6 +54,15 @@ pub enum RequestPart {
     Document(DocumentPart),
     Audio(AudioPart),
     Video(VideoPart),
+}
+
+impl RequestPart {
+    fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            signature: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +85,8 @@ pub struct ToolCallPart {
     pub args: Option<Value>,
     /// The exact string a string-argument protocol supplied.
     pub args_text: String,
+    /// A Gemini `thoughtSignature` attached to this function-call part.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -352,6 +369,44 @@ pub fn encode_request(
     Ok(out)
 }
 
+/// Gemini can attach a signature to a visible text or function-call part.
+/// No other target has a place for it, so refuse the whole conversion instead
+/// of dropping the signature or moving it onto a reasoning block.
+fn refuse_foreign_signatures(ir: &RequestIr, target: Protocol) -> Result<(), AdapterError> {
+    for part in ir
+        .system
+        .iter()
+        .chain(ir.messages.iter().flat_map(|message| message.parts.iter()))
+    {
+        refuse_part_signature(part, target)?;
+    }
+    Ok(())
+}
+
+fn refuse_part_signature(part: &RequestPart, target: Protocol) -> Result<(), AdapterError> {
+    match part {
+        RequestPart::Text { signature, .. } if !signature.is_empty() => {
+            Err(AdapterError::new(format!(
+                "Gemini text signatures cannot be represented in {}",
+                target.as_str()
+            )))
+        }
+        RequestPart::ToolCall(call) if !call.signature.is_empty() => {
+            Err(AdapterError::new(format!(
+                "Gemini tool signatures cannot be represented in {}",
+                target.as_str()
+            )))
+        }
+        RequestPart::ToolResult(result) => {
+            for part in &result.content {
+                refuse_part_signature(part, target)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn json_size_hint(value: &Value) -> usize {
     match value {
         Value::Null => 4,
@@ -378,6 +433,9 @@ pub fn encode_request_value(
     model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Value, AdapterError> {
+    if to != Protocol::Gemini {
+        refuse_foreign_signatures(ir, to)?;
+    }
     let value = match to {
         Protocol::OpenAiChat => encode_chat(ir, model)?,
         Protocol::OpenAiResponses => encode_responses(ir, model)?,
@@ -960,7 +1018,7 @@ fn decode_chat_message(
             }
             let refusal = optional_str(message, "refusal", "assistant refusal")?;
             if !refusal.is_empty() {
-                parts.push(RequestPart::Text(refusal));
+                parts.push(RequestPart::text(refusal));
             }
             if let Some(raw_calls) = member(message, "tool_calls") {
                 let calls_list = as_array(raw_calls, "tool_calls")?;
@@ -1017,7 +1075,7 @@ fn decode_chat_message(
 
 fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
-        return Ok(vec![RequestPart::Text(text)]);
+        return Ok(vec![RequestPart::text(text)]);
     }
     let mut items = match raw {
         Value::Array(items) => items,
@@ -1030,7 +1088,7 @@ fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>
         match kind.as_str() {
             "text" => {
                 ensure_only(item, &["type", "text"], "content part")?;
-                parts.push(RequestPart::Text(take_required_string(
+                parts.push(RequestPart::text(take_required_string(
                     item,
                     "text",
                     "text part",
@@ -1038,7 +1096,7 @@ fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>
             }
             "refusal" => {
                 ensure_only(item, &["type", "refusal"], "content part")?;
-                parts.push(RequestPart::Text(take_required_string(
+                parts.push(RequestPart::text(take_required_string(
                     item,
                     "refusal",
                     "refusal part",
@@ -1125,6 +1183,7 @@ fn decode_chat_tool_call(raw: &Value) -> Result<ToolCallPart, AdapterError> {
         name,
         args: None,
         args_text: arguments,
+        signature: String::new(),
     })
 }
 
@@ -1322,14 +1381,14 @@ fn decode_responses(
     if let Some(raw) = json_field(snapshot, "instructions")? {
         let text = as_str(&raw, "instructions")?;
         if !text.is_empty() {
-            ir.system.push(RequestPart::Text(text.to_string()));
+            ir.system.push(RequestPart::text(text.to_string()));
         }
     }
 
     match raw_input {
         Value::String(text) => ir.messages.push(RequestMessage {
             role: RequestRole::User,
-            parts: vec![RequestPart::Text(text)],
+            parts: vec![RequestPart::text(text)],
         }),
         Value::Array(items) => {
             for raw in items {
@@ -1484,7 +1543,7 @@ fn decode_responses_message(
             }
             if parts
                 .iter()
-                .any(|part| !matches!(part, RequestPart::Text(_)))
+                .any(|part| !matches!(part, RequestPart::Text { .. }))
             {
                 return Err(AdapterError::new("system content must be text"));
             }
@@ -1505,7 +1564,7 @@ fn decode_responses_content(
     allow_media: bool,
 ) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
-        return Ok(vec![RequestPart::Text(text)]);
+        return Ok(vec![RequestPart::text(text)]);
     }
     let mut items = match raw {
         Value::Array(items) => items,
@@ -1523,7 +1582,7 @@ fn decode_responses_content(
                         return Err(AdapterError::new("content citations cannot be converted"));
                     }
                 }
-                parts.push(RequestPart::Text(take_required_string(
+                parts.push(RequestPart::text(take_required_string(
                     item,
                     "text",
                     "text part",
@@ -1531,7 +1590,7 @@ fn decode_responses_content(
             }
             "text" => {
                 ensure_only(item, &["type", "text"], "content part")?;
-                parts.push(RequestPart::Text(take_required_string(
+                parts.push(RequestPart::text(take_required_string(
                     item,
                     "text",
                     "text part",
@@ -1539,7 +1598,7 @@ fn decode_responses_content(
             }
             "refusal" => {
                 ensure_only(item, &["type", "refusal"], "content part")?;
-                parts.push(RequestPart::Text(take_required_string(
+                parts.push(RequestPart::text(take_required_string(
                     item,
                     "refusal",
                     "refusal part",
@@ -1808,6 +1867,7 @@ fn decode_responses_call(
             name,
             args: arguments.is_empty().then(|| json!({})),
             args_text: arguments,
+            signature: String::new(),
         }),
     );
     Ok(())
@@ -1914,7 +1974,7 @@ fn decode_responses_reasoning_text(
             return Err(AdapterError::new("reasoning part type is not supported"));
         }
         let value = required_str(entry, "text", "reasoning text")?;
-        text.push(RequestPart::Text(value));
+        text.push(RequestPart::text(value));
     }
     Ok(Some(text_of(&text, "\n\n")))
 }
@@ -2059,7 +2119,7 @@ fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result
 
 fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError> {
     if let Some(text) = raw.as_str() {
-        return Ok(vec![RequestPart::Text(text.to_string())]);
+        return Ok(vec![RequestPart::text(text.to_string())]);
     }
     let blocks = as_array(raw, "system")?;
     let mut parts = Vec::new();
@@ -2071,7 +2131,7 @@ fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError>
             return Err(AdapterError::new("system blocks must be text"));
         }
         let text = required_str(block, "text", "system text")?;
-        parts.push(RequestPart::Text(text));
+        parts.push(RequestPart::text(text));
     }
     Ok(parts)
 }
@@ -2101,7 +2161,7 @@ fn decode_messages_content(
     allow_media: bool,
 ) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
-        return Ok(vec![RequestPart::Text(text)]);
+        return Ok(vec![RequestPart::text(text)]);
     }
     let mut blocks = match raw {
         Value::Array(blocks) => blocks,
@@ -2124,7 +2184,7 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
     match kind.as_str() {
         "text" => {
             ensure_only(&block, &["type", "text"], "text block")?;
-            Ok(RequestPart::Text(take_required_string(
+            Ok(RequestPart::text(take_required_string(
                 &mut block,
                 "text",
                 "text block",
@@ -2145,6 +2205,7 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
                 name,
                 args: Some(input),
                 args_text: String::new(),
+                signature: String::new(),
             }))
         }
         "tool_result" => {
@@ -2280,7 +2341,7 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
 
 fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
-        return Ok(vec![RequestPart::Text(text)]);
+        return Ok(vec![RequestPart::text(text)]);
     }
     let mut blocks = match raw {
         Value::Array(blocks) => blocks,
@@ -2296,7 +2357,7 @@ fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterE
                 "tool result content cannot be represented",
             ));
         }
-        parts.push(RequestPart::Text(take_required_string(
+        parts.push(RequestPart::text(take_required_string(
             block,
             "text",
             "tool result text",
@@ -2452,7 +2513,12 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         )?;
         for part in parts {
             match part {
-                RequestPart::Text(text) => ir.system.push(RequestPart::Text(text)),
+                RequestPart::Text { text, signature } => {
+                    if !signature.is_empty() {
+                        return Err(AdapterError::new("systemInstruction must be text"));
+                    }
+                    ir.system.push(RequestPart::text(text))
+                }
                 _ => return Err(AdapterError::new("systemInstruction must be text")),
             }
         }
@@ -2484,7 +2550,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             let text = as_str(raw_text, "text")?.to_string();
             let thought = optional_bool(part, "thought", "thought")?.unwrap_or(false);
             let signature = optional_str(part, "thoughtSignature", "thoughtSignature")?;
-            if thought || !signature.is_empty() {
+            if thought {
                 parts.push(RequestPart::Thinking(ThinkingPart {
                     text,
                     id: String::new(),
@@ -2493,7 +2559,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
                     origin: Some(Protocol::Gemini),
                 }));
             } else {
-                parts.push(RequestPart::Text(text));
+                parts.push(RequestPart::Text { text, signature });
             }
             continue;
         }
@@ -2501,12 +2567,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             ensure_only(part, &["functionCall", "thoughtSignature"], "part")?;
             let call = as_object(raw_call, "functionCall")?;
             ensure_only(call, &["id", "name", "args"], "functionCall")?;
-            if !optional_str(part, "thoughtSignature", "thoughtSignature")?.is_empty() {
-                // ponytail: the IR has no tool-call signature slot yet. Task U
-                // and R1 extend reasoning provenance; add it there with a
-                // shared field instead of inventing a second one here.
-                return Err(AdapterError::new("signed tool calls cannot be converted"));
-            }
+            let signature = optional_str(part, "thoughtSignature", "thoughtSignature")?;
             let id = optional_str(call, "id", "functionCall id")?;
             let name = required_str(call, "name", "functionCall name")?;
             let args = match member(call, "args") {
@@ -2519,6 +2580,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
                 name,
                 args,
                 args_text: String::new(),
+                signature,
             }));
             continue;
         }
@@ -2538,7 +2600,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             parts.push(RequestPart::ToolResult(ToolResultPart {
                 call_id,
                 name,
-                content: vec![RequestPart::Text(text)],
+                content: vec![RequestPart::text(text)],
                 is_error,
                 content_is_array: false,
             }));
@@ -2552,9 +2614,9 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             continue;
         }
         if member(part, "fileData").is_some() {
-            return Err(AdapterError::new(
-                "multimodal or server tool content cannot be converted",
-            ));
+            return Err(
+                AdapterError::new("Gemini file data cannot be converted").unsupported_media()
+            );
         }
         return Err(AdapterError::new("part type is not supported"));
     }
@@ -2997,9 +3059,13 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         let mut parts = Vec::new();
         for part in &message.parts {
             match part {
-                RequestPart::Text(text) => {
-                    if !text.is_empty() {
-                        parts.push(json!({"text": text}));
+                RequestPart::Text { text, signature } => {
+                    if !text.is_empty() || !signature.is_empty() {
+                        let mut value = json!({"text": text});
+                        if !signature.is_empty() {
+                            value["thoughtSignature"] = Value::String(signature.clone());
+                        }
+                        parts.push(value);
                     }
                 }
                 RequestPart::Thinking(thinking) => {
@@ -3022,7 +3088,11 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                     }
                     function.insert("name".into(), Value::String(call.name.clone()));
                     function.insert("args".into(), object_args(call)?);
-                    parts.push(json!({"functionCall": function}));
+                    let mut value = json!({"functionCall": function});
+                    if !call.signature.is_empty() {
+                        value["thoughtSignature"] = Value::String(call.signature.clone());
+                    }
+                    parts.push(value);
                 }
                 RequestPart::ToolResult(result) => {
                     if result.name.is_empty() {
@@ -3031,7 +3101,14 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                     let mut content = Vec::new();
                     for part in &result.content {
                         match part {
-                            RequestPart::Text(text) => content.push(text.as_str()),
+                            RequestPart::Text { text, signature } => {
+                                if !signature.is_empty() {
+                                    return Err(AdapterError::new(
+                                        "Gemini tool result signatures cannot be represented",
+                                    ));
+                                }
+                                content.push(text.as_str());
+                            }
                             _ => {
                                 return Err(AdapterError::new(
                                     "tool result content cannot be represented",
@@ -3068,7 +3145,10 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         let mut text = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text(value) => text.push(value.as_str()),
+                RequestPart::Text {
+                    text: value,
+                    signature: _,
+                } => text.push(value.as_str()),
                 _ => return Err(AdapterError::new("system content cannot be represented")),
             }
         }
@@ -3296,7 +3376,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                 ));
             }
             let text = required_str(message, "content", "system content")?;
-            ir.system.push(RequestPart::Text(text));
+            ir.system.push(RequestPart::text(text));
         }
         "user" => {
             ensure_only(message, &["role", "content", "images"], "message")?;
@@ -3308,7 +3388,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
             let text = required_str(message, "content", "user content")?;
             ir.messages.push(RequestMessage {
                 role: RequestRole::User,
-                parts: vec![RequestPart::Text(text)],
+                parts: vec![RequestPart::text(text)],
             });
         }
         "assistant" => {
@@ -3333,7 +3413,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
             if let Some(raw) = member(message, "content") {
                 let text = as_str(raw, "assistant content")?;
                 if !text.is_empty() {
-                    parts.push(RequestPart::Text(text.to_string()));
+                    parts.push(RequestPart::text(text.to_string()));
                 }
             }
             if let Some(raw_calls) = member(message, "tool_calls") {
@@ -3370,6 +3450,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                         name,
                         args,
                         args_text,
+                        signature: String::new(),
                     }));
                 }
             }
@@ -3394,7 +3475,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                 RequestPart::ToolResult(ToolResultPart {
                     call_id,
                     name,
-                    content: vec![RequestPart::Text(content)],
+                    content: vec![RequestPart::text(content)],
                     is_error: false,
                     content_is_array: false,
                 }),
@@ -3432,7 +3513,10 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
         let mut text = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text(value) => text.push(value.as_str()),
+                RequestPart::Text {
+                    text: value,
+                    signature: _,
+                } => text.push(value.as_str()),
                 _ => return Err(AdapterError::new("system content cannot be represented")),
             }
         }
@@ -3444,12 +3528,18 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 let mut text = Vec::new();
                 for part in &message.parts {
                     match part {
-                        RequestPart::Text(value) => text.push(value.clone()),
+                        RequestPart::Text {
+                            text: value,
+                            signature: _,
+                        } => text.push(value.clone()),
                         RequestPart::ToolResult(result) => {
                             let mut content = Vec::new();
                             for part in &result.content {
                                 match part {
-                                    RequestPart::Text(value) => content.push(value.as_str()),
+                                    RequestPart::Text {
+                                        text: value,
+                                        signature: _,
+                                    } => content.push(value.as_str()),
                                     _ => {
                                         return Err(AdapterError::new(
                                             "tool result content cannot be represented",
@@ -3465,6 +3555,18 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                                 tool["tool_call_id"] = Value::String(result.call_id.clone());
                             }
                             messages.push(tool);
+                        }
+                        RequestPart::Image(image) => {
+                            image.validate()?;
+                            return Err(AdapterError::new("image cannot be represented in Ollama")
+                                .unsupported_media());
+                        }
+                        RequestPart::Document(document) => {
+                            document.validate()?;
+                            return Err(AdapterError::new(
+                                "document cannot be represented in Ollama",
+                            )
+                            .unsupported_media());
                         }
                         RequestPart::Video(video) => {
                             video.validate()?;
@@ -3484,7 +3586,10 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 let mut calls = Vec::new();
                 for part in &message.parts {
                     match part {
-                        RequestPart::Text(value) => text.push(value.as_str()),
+                        RequestPart::Text {
+                            text: value,
+                            signature: _,
+                        } => text.push(value.as_str()),
                         RequestPart::Thinking(reasoning) => {
                             if !reasoning.signature.is_empty() || !reasoning.opaque.is_empty() {
                                 return Err(AdapterError::new(
@@ -3706,7 +3811,9 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
         let mut system = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text(text) => system.push(RequestPart::Text(text.clone())),
+                RequestPart::Text { text, signature: _ } => {
+                    system.push(RequestPart::text(text.clone()))
+                }
                 _ => return Err(AdapterError::new("system content cannot be represented")),
             }
         }
@@ -3728,7 +3835,10 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                         continue;
                     }
                     match part {
-                        RequestPart::Text(value) => {
+                        RequestPart::Text {
+                            text: value,
+                            signature: _,
+                        } => {
                             text.push_str(value);
                             content.push(json!({"type": "text", "text": value}));
                         }
@@ -3857,7 +3967,10 @@ fn chat_assistant_message(parts: &[RequestPart]) -> Result<Value, AdapterError> 
     let mut calls = Vec::new();
     for part in parts {
         match part {
-            RequestPart::Text(value) => text.push(RequestPart::Text(value.clone())),
+            RequestPart::Text {
+                text: value,
+                signature: _,
+            } => text.push(RequestPart::text(value.clone())),
             RequestPart::Thinking(thinking) => {
                 if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
                     return Err(AdapterError::new("thinking signatures cannot be converted"));
@@ -3961,7 +4074,7 @@ fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
     if result
         .content
         .iter()
-        .any(|part| !matches!(part, RequestPart::Text(_)))
+        .any(|part| !matches!(part, RequestPart::Text { .. }))
     {
         return Err(AdapterError::new(
             "tool result content cannot be represented",
@@ -3976,7 +4089,7 @@ fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
         let mut parts = Vec::new();
         for part in &result.content {
             match part {
-                RequestPart::Text(text) => {
+                RequestPart::Text { text, signature: _ } => {
                     parts.push(json!({"type": "text", "text": text}));
                 }
                 _ => {
@@ -4093,7 +4206,7 @@ fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> 
         if ir
             .system
             .iter()
-            .any(|part| !matches!(part, RequestPart::Text(_)))
+            .any(|part| !matches!(part, RequestPart::Text { .. }))
         {
             return Err(AdapterError::new("system content cannot be represented"));
         }
@@ -4204,7 +4317,7 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
     let mut content = Vec::new();
     for part in parts {
         match part {
-            RequestPart::Text(text) => {
+            RequestPart::Text { text, signature: _ } => {
                 content.push(json!({"type": "input_text", "text": text}));
             }
             RequestPart::Image(image) => content.push(responses_image_item(image)?),
@@ -4227,7 +4340,7 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
                 if result
                     .content
                     .iter()
-                    .any(|part| !matches!(part, RequestPart::Text(_)))
+                    .any(|part| !matches!(part, RequestPart::Text { .. }))
                 {
                     return Err(AdapterError::new(
                         "tool result content cannot be represented",
@@ -4320,7 +4433,7 @@ fn responses_assistant_items(
     let mut content = Vec::new();
     for part in parts {
         match part {
-            RequestPart::Text(text) => {
+            RequestPart::Text { text, signature: _ } => {
                 content.push(json!({"type": "output_text", "text": text}));
             }
             RequestPart::Thinking(thinking) => {
@@ -4479,7 +4592,7 @@ fn encode_messages(
         if ir
             .system
             .iter()
-            .any(|part| !matches!(part, RequestPart::Text(_)))
+            .any(|part| !matches!(part, RequestPart::Text { .. }))
         {
             return Err(AdapterError::new("system content cannot be represented"));
         }
@@ -4628,7 +4741,7 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
     let mut blocks = Vec::new();
     for part in &message.parts {
         match part {
-            RequestPart::Text(text) => {
+            RequestPart::Text { text, signature: _ } => {
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
                 }
@@ -4640,7 +4753,7 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
                 if result
                     .content
                     .iter()
-                    .any(|part| !matches!(part, RequestPart::Text(_)))
+                    .any(|part| !matches!(part, RequestPart::Text { .. }))
                 {
                     return Err(AdapterError::new(
                         "tool result content cannot be represented",
@@ -4959,7 +5072,7 @@ fn text_of(parts: &[RequestPart], separator: &str) -> String {
     let mut out = String::new();
     let mut first = true;
     for part in parts {
-        let RequestPart::Text(text) = part else {
+        let RequestPart::Text { text, signature: _ } = part else {
             continue;
         };
         if !first {
@@ -6314,7 +6427,7 @@ mod tests {
         );
         let ir = decode_value(responses, Protocol::OpenAiResponses, false).unwrap();
         assert!(
-            matches!(ir.messages[0].parts.as_slice(), [RequestPart::Text(text), RequestPart::Image(_)] if text.is_empty())
+            matches!(ir.messages[0].parts.as_slice(), [RequestPart::Text { text, .. }, RequestPart::Image(_)] if text.is_empty())
         );
     }
 
@@ -6382,8 +6495,14 @@ mod tests {
         assert_eq!(ir.messages.len(), 5, "{:?}", ir.messages);
         match ir.messages[2].parts.as_slice() {
             [RequestPart::ToolResult(first), RequestPart::ToolResult(second)] => {
-                assert!(matches!(first.content.as_slice(), [RequestPart::Text(_)]));
-                assert!(matches!(second.content.as_slice(), [RequestPart::Text(_)]));
+                assert!(matches!(
+                    first.content.as_slice(),
+                    [RequestPart::Text { .. }]
+                ));
+                assert!(matches!(
+                    second.content.as_slice(),
+                    [RequestPart::Text { .. }]
+                ));
             }
             other => panic!("both tool results must stay together: {other:?}"),
         }
@@ -6393,7 +6512,7 @@ mod tests {
         ));
         assert!(matches!(
             ir.messages[4].parts.as_slice(),
-            [RequestPart::Text(text)] if text == "describe"
+            [RequestPart::Text { text, .. }] if text == "describe"
         ));
     }
 
@@ -6472,6 +6591,125 @@ mod tests {
             target["messages"][0]["content"][0]["file"]["filename"],
             "report.log"
         );
+    }
+
+    #[test]
+    fn gemini_request_signatures_stay_on_their_visible_or_tool_part() {
+        let text_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [
+                    {"text": "visible", "thoughtSignature": "TEXT_SIG"}
+                ]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
+        let converted = convert(text_body.clone(), Protocol::Gemini, Protocol::Gemini, false);
+        assert_eq!(
+            converted["contents"][1]["parts"][0],
+            json!({"text": "visible", "thoughtSignature": "TEXT_SIG"})
+        );
+        let ir = decode_value(text_body, Protocol::Gemini, false).unwrap();
+        for target in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Ollama,
+        ] {
+            let error = encode_request_value(target, &ir, "wire", &BodyOverrides::new())
+                .expect_err("a text signature cannot cross protocols");
+            assert!(
+                error.to_string().contains("signature") && error.to_string().contains("text"),
+                "{target:?}: {error}"
+            );
+        }
+
+        let tool_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"id": "c1", "name": "echo", "args": {"text": "hi"}},
+                    "thoughtSignature": "CALL_SIG"
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"id": "c1", "name": "echo", "response": {"output": "hi"}}
+                }]}
+            ]
+        });
+        let converted = convert(tool_body.clone(), Protocol::Gemini, Protocol::Gemini, false);
+        let part = &converted["contents"][1]["parts"][0];
+        assert_eq!(part["functionCall"]["name"], "echo");
+        assert_eq!(part["thoughtSignature"], "CALL_SIG");
+        let ir = decode_value(tool_body, Protocol::Gemini, false).unwrap();
+        for target in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Ollama,
+        ] {
+            let error = encode_request_value(target, &ir, "wire", &BodyOverrides::new())
+                .expect_err("a tool signature cannot cross protocols");
+            assert!(
+                error.to_string().contains("signature") && error.to_string().contains("tool"),
+                "{target:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_file_data_and_ollama_media_are_typed_unsupported_media() {
+        for (name, fixture) in [
+            (
+                "image",
+                include_str!(
+                    "../../../testdata/conformance/request/request-same-gemini-image-inline.json"
+                ),
+            ),
+            (
+                "document",
+                include_str!(
+                    "../../../testdata/conformance/request/request-same-gemini-document-pdf.json"
+                ),
+            ),
+        ] {
+            let fixture: Value = serde_json::from_str(fixture).unwrap();
+            let ir = decode_value(fixture["client_body"].clone(), Protocol::Gemini, false).unwrap();
+            let error = encode_request_value(Protocol::Ollama, &ir, "wire", &BodyOverrides::new())
+                .expect_err("Ollama cannot spell this inline media");
+            assert!(error.is_unsupported_media(), "{name}: {error}");
+            assert!(
+                error.to_string().contains("Ollama"),
+                "{name}: the refusal must name the target: {error}"
+            );
+        }
+
+        let file_data = json!({
+            "contents": [{"role": "user", "parts": [{
+                "fileData": {
+                    "mimeType": "image/png",
+                    "fileUri": "https://relay-a.example/image.png"
+                }
+            }]}]
+        });
+        let error = decode_value(file_data, Protocol::Gemini, false)
+            .expect_err("Gemini fileData is not a client conversation part");
+        assert!(error.is_unsupported_media(), "{error}");
+        assert!(error.to_string().contains("file"), "{error}");
+
+        let tool_turn = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"id": "c1", "name": "echo", "args": {"text": "hi"}}
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"id": "c1", "name": "echo", "response": {"output": "hi"}}
+                }]}
+            ]
+        });
+        let ir = decode_value(tool_turn, Protocol::Gemini, false).unwrap();
+        encode_request_value(Protocol::Ollama, &ir, "wire", &BodyOverrides::new())
+            .expect("an unsigned Gemini tool turn still reaches Ollama");
     }
 
     #[test]

@@ -483,19 +483,27 @@ fn stream_response_wire(
     let events = decoder.feed_ordered(raw.as_bytes());
     let tail = decoder.finish_framed_ordered();
     let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
+    let mut clean_eof = true;
+    let mut saw_done = false;
     for item in events.into_iter().chain(tail) {
         let event = match item {
-            SseItem::Truncated => break,
+            SseItem::Truncated => {
+                clean_eof = false;
+                break;
+            }
             SseItem::LeadingBom => {
                 wire.failure = Some(Outcome::UpstreamProtocol);
+                clean_eof = false;
                 break;
             }
             SseItem::Event(event) => event,
         };
         if let Some(outcome) = detect_stream_failure(upstream, &event) {
             wire.failure = Some(outcome);
+            clean_eof = false;
             break;
         }
+        saw_done |= event.data.trim() == "[DONE]";
         match push_event(&mut translator, event) {
             Ok((frames, terminal)) => {
                 for frame in frames {
@@ -505,8 +513,27 @@ fn stream_response_wire(
             }
             Err(_) => {
                 wire.failure = Some(Outcome::UpstreamProtocol);
+                clean_eof = false;
                 break;
             }
+        }
+    }
+    // Gemini has no typed end marker. Its genuine terminal is the clean framed
+    // EOF after the finish reason, so replay that EOF exactly; a truncated or
+    // failed stream never reaches this marker.
+    if clean_eof && !saw_done && upstream == Protocol::Gemini {
+        let done = SseEvent {
+            event: None,
+            data: "[DONE]".to_owned(),
+        };
+        match push_event(&mut translator, done) {
+            Ok((frames, terminal)) => {
+                for frame in frames {
+                    wire.bytes.extend_from_slice(&frame);
+                }
+                wire.terminal |= terminal;
+            }
+            Err(_) => wire.failure = Some(Outcome::UpstreamProtocol),
         }
     }
     wire
