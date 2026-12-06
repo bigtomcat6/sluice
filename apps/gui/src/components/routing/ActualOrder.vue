@@ -6,12 +6,15 @@ import type { RoutingPreviewRequest } from "../../control/routing-client";
 import type { useRouteDraft } from "../../composables/useRouteDraft";
 import { modelName } from "../../routepure";
 import { markOrder, names, nowInstant, orderName, sourceText, whenLabel, type OrderView } from "../../routing/order";
+import { candidateProtocol, protocolBadgeTitle, protocolLabel } from "../../routing/protocol";
+import type { RouteProtocol } from "../../transport/opencode-config";
 import AllocationTree from "./AllocationTree.vue";
+import ProtocolBadge from "./ProtocolBadge.vue";
 import SegmentedControl from "../SegmentedControl.vue";
 
 // Spec §8.4 "实际顺序": a debounced read-only preview of the draft; only the
 // newest request's answer is shown, a late older one is dropped.
-const props = defineProps<{ flow: Pick<ReturnType<typeof useRouteDraft>, "preview">; doc: ConfigDocument; routeId: string; link: ConfigLink | undefined; pin: string | null; debounce?: number; clock?: () => Date }>();
+const props = defineProps<{ flow: Pick<ReturnType<typeof useRouteDraft>, "preview">; doc: ConfigDocument; routeId: string; link: ConfigLink | undefined; pin: string | null; debounce?: number; clock?: () => Date; routeProtocol?: RouteProtocol | null }>();
 const emit = defineEmits<{ result: [preview: RoutePreview | null]; incompatible: [providers: string[]] }>();
 const result = shallowRef<RoutePreview | null>(null), error = ref(""), stale = ref(true), view = ref<OrderView>("now");
 const now = () => props.clock?.() ?? new Date();
@@ -100,6 +103,12 @@ function note(m: (typeof marks.value)[number]) {
   if (m.kind === "bad") return instanceMode.value ? "本次请求不满足这个实例的规格 · 跳过" : `不支持 ${modelName(props.doc, props.link?.model ?? "")} · 跳过`;
   return sourceText(props.doc, m.source, m.pinned);
 }
+function orderProtocol(m: (typeof marks.value)[number]) {
+  if (!props.routeProtocol) return null;
+  const candidate = candidateProtocol(props.doc, { provider: m.provider, ...(m.model === undefined ? {} : { model: m.model }) }, props.link?.model ?? "", props.routeProtocol);
+  if (!candidate || candidate.supported) return null;
+  return { label: protocolLabel(candidate.protocol), title: protocolBadgeTitle(oname(m), candidate.protocol, props.routeProtocol) };
+}
 </script>
 <template>
   <div class="actual-order" :class="{ stale }" data-actual-order>
@@ -110,11 +119,11 @@ function note(m: (typeof marks.value)[number]) {
     <p v-if="staticNote" class="ao-note" data-order-static>{{ staticNote }}</p>
     <p v-if="error" class="ao-err" role="status" data-order-error>{{ error }}</p>
     <p v-else-if="!result && stale" class="ao-when">正在计算实际顺序…</p>
-    <AllocationTree v-if="allocation" :doc="doc" :preview="allocation" />
+    <AllocationTree v-if="allocation" :doc="doc" :preview="allocation" :route-protocol="routeProtocol" :route-model="link?.model" />
     <ol v-else-if="marks.length" class="ao-list">
       <template v-for="m in marks" :key="m.key">
         <li v-if="m.cutBefore" class="ao-cut" data-cut>只试到这里</li>
-        <li class="ao-item" :class="m.kind" :data-order-item="rowKey(m)" :data-kind="m.kind"><span class="ao-n" :class="{ first: m.n === 1 }">{{ m.n || '–' }}</span><div class="ao-txt"><span class="ao-name">{{ oname(m) }}<span v-if="m.kind === 'skip'" class="ao-tag">冷却中 · 跳过</span></span><span class="ao-src">{{ note(m) }}</span></div></li>
+        <li class="ao-item" :class="m.kind" :data-order-item="rowKey(m)" :data-kind="m.kind"><span class="ao-n" :class="{ first: m.n === 1 }">{{ m.n || '–' }}</span><div class="ao-txt"><span class="ao-name">{{ oname(m) }}<ProtocolBadge v-if="orderProtocol(m)" :label="orderProtocol(m)!.label" :title="orderProtocol(m)!.title" /><span v-if="m.kind === 'skip'" class="ao-tag">冷却中 · 跳过</span></span><span class="ao-src">{{ note(m) }}</span></div></li>
       </template>
     </ol>
     <p v-else-if="result && !allocation" class="ao-when">名单为空：请求会报“没有可用提供商”。</p>

@@ -3839,6 +3839,43 @@ pub async fn opencode_config_read(
     Ok(projection)
 }
 
+fn peek_route_protocols(
+    store: &SettingsStore,
+    plans: &Plans,
+) -> Result<Vec<RouteProtocolProjection>, Code> {
+    let target = || {
+        plans
+            .0
+            .lock()
+            .map_err(|_| Code::Io)?
+            .target_for_route_protocols(store)
+    };
+    let (generation, path) = target()?;
+    let format = config_format(&path)?;
+    let (raw, _) = super::read(&path)?.ok_or(Code::OpencodeTargetMissing)?;
+    let value = document::parse(&raw, format)?.value;
+    let protocols = route_protocols(&value)
+        .into_iter()
+        .take(MAX_FIELDS)
+        .collect();
+    // Discard a result if selection changed while reading outside the plans lock.
+    if target()? != (generation, path) {
+        return Err(stale());
+    }
+    Ok(protocols)
+}
+
+#[tauri::command]
+pub async fn opencode_config_peek(
+    app: tauri::AppHandle,
+) -> Result<Vec<RouteProtocolProjection>, Code> {
+    tauri::async_runtime::spawn_blocking(move || {
+        peek_route_protocols(&app.state::<Arc<SettingsStore>>(), &app.state::<Plans>())
+    })
+    .await
+    .map_err(|_| Code::Io)?
+}
+
 #[tauri::command]
 pub async fn opencode_config_preview(
     app: tauri::AppHandle,
@@ -7582,6 +7619,7 @@ mod tests {
         let capability = std::fs::read_to_string(manifest.join("capabilities/main.json")).unwrap();
         for command in [
             "opencode_config_read",
+            "opencode_config_peek",
             "opencode_config_preview",
             "opencode_config_write",
             "opencode_quota_read",
@@ -7602,6 +7640,69 @@ mod tests {
         for forbidden in ["fs:", "shell:", "dialog:"] {
             assert!(!capability.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn route_protocol_peek_can_read_a_remembered_target_during_a_settings_operation() {
+        let raw = serde_json::to_vec(&json!({"providers": {"sluice": provider()}})).unwrap();
+        let fixture = Fixture::new("chosen.json", &raw);
+        fixture
+            .store
+            .set_opencode_target_path(&fixture.path)
+            .unwrap();
+        let plans = Plans::default();
+        let _operation = fixture.store.reserve().unwrap();
+
+        let protocols = peek_route_protocols(&fixture.store, &plans).unwrap();
+        assert_eq!(
+            serde_json::to_value(&protocols).unwrap(),
+            json!([{"route": "build", "protocol": "responses"}]),
+        );
+        let state = plans.0.lock().unwrap();
+        assert!(!state.editor_restored);
+        assert!(state.editor.baseline.is_none());
+    }
+
+    #[test]
+    fn route_protocol_peek_retries_a_target_cached_as_missing() {
+        let fixture = Fixture::new("chosen.jsonc", b"");
+        fixture
+            .store
+            .set_opencode_target_path(&fixture.path)
+            .unwrap();
+        let plans = Plans::default();
+        let target = plans
+            .0
+            .lock()
+            .unwrap()
+            .target_for_editor(&fixture.store)
+            .unwrap();
+        assert!(target.missing);
+        assert_eq!(
+            peek_route_protocols(&fixture.store, &plans).unwrap_err(),
+            Code::OpencodeTargetMissing
+        );
+
+        let raw = json!({"providers": {"sluice": provider()}});
+        std::fs::write(&fixture.path, format!("// restored\n{raw}")).unwrap();
+        let protocols = peek_route_protocols(&fixture.store, &plans).unwrap();
+        assert_eq!(
+            serde_json::to_value(&protocols).unwrap(),
+            json!([{"route": "build", "protocol": "responses"}]),
+        );
+        assert!(plans.0.lock().unwrap().missing);
+    }
+
+    #[test]
+    fn route_protocol_peek_does_not_read_an_unchosen_default() {
+        let fixture = Fixture::new("chosen.json", b"");
+        let default = super::super::default_target_path(&fixture.store).unwrap();
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(default, b"{}").unwrap();
+        assert_eq!(
+            peek_route_protocols(&fixture.store, &Plans::default()).unwrap_err(),
+            Code::OpencodeSelectionRequired,
+        );
     }
 
     #[test]

@@ -311,10 +311,10 @@ func (r *Router) AttemptTargetAllowed(sel *RequestSelection, provider string, mo
 	return r.attemptTargetAllowedLocked(sel, provider, models...)
 }
 
-// attemptSendAllowed takes one read decision for the whole send fence so a
+// AttemptSendAllowed takes one read decision for the whole send fence so a
 // publication cannot land between the cell and target checks. An instance
 // target passes its exact model; legacy callers keep the frozen public model.
-func (r *Router) attemptSendAllowed(sel *RequestSelection, provider string, models ...string) bool {
+func (r *Router) AttemptSendAllowed(sel *RequestSelection, provider string, models ...string) bool {
 	r.runtime.DecisionRW.RLock()
 	defer r.runtime.DecisionRW.RUnlock()
 	return r.attemptAllowedLocked(sel) && r.attemptTargetAllowedLocked(sel, provider, models...)
@@ -664,7 +664,7 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 	// Narrow the unlocked window once more before writing. A target change
 	// here fails without leaving an attempt row; a change during the store
 	// transaction is caught by the post-store fence below.
-	if !r.attemptSendAllowed(sel, provider, target.Model) {
+	if !r.AttemptSendAllowed(sel, provider, target.Model) {
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen attempt changed")
 	}
 	candidate := sel.allocationFacts.ForAttempt(number, scope, attemptPath)
@@ -683,7 +683,7 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 		}
 		return nil, "", err
 	}
-	if !r.attemptSendAllowed(sel, provider, target.Model) {
+	if !r.AttemptSendAllowed(sel, provider, target.Model) {
 		return abandon(sessionErr(CodeConfigConflict, "the frozen attempt changed"))
 	}
 	sel.state.mu.Lock()

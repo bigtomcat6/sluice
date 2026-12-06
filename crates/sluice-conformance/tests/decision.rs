@@ -1,7 +1,4 @@
-use sluice_conformance::runner::{
-    self, EXPECTED_CONVERSATION_CASES, EXPECTED_CONVERSATION_EXECUTED,
-    EXPECTED_CONVERSATION_SKIPPED, EXPECTED_DECISION_CASES,
-};
+use sluice_conformance::runner::{self, EXPECTED_DECISION_CASES};
 
 #[test]
 fn decision_corpus_replays_exactly() {
@@ -48,10 +45,19 @@ fn decision_corpus_replays_exactly() {
 #[test]
 fn rust_manifest_is_the_exact_conversation_deferral() {
     let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let report = runner::replay_conversations(&loaded);
+    assert!(
+        report.failures.is_empty(),
+        "{} conformance failure(s):\n{}",
+        report.failures.len(),
+        report.failures.join("\n")
+    );
+    let skipped: std::collections::BTreeSet<&str> =
+        report.skipped.keys().map(String::as_str).collect();
     assert_eq!(
-        loaded.rust_skip.len(),
-        EXPECTED_CONVERSATION_SKIPPED,
-        "the Rust manifest must defer exactly the unsupported conversation cases"
+        skipped,
+        loaded.rust_skip.keys().map(String::as_str).collect(),
+        "the deferred IDs must be exactly the Rust manifest entries"
     );
     for (id, reason) in &loaded.rust_skip {
         assert!(!reason.trim().is_empty(), "{id}: blank skip reason");
@@ -74,22 +80,26 @@ fn conversation_corpus_replays_exactly() {
         report.skipped.len(),
         report.failures.join("\n")
     );
+    assert!(!report.executed.is_empty(), "no conversation case replayed");
+    let executed: std::collections::BTreeSet<&str> =
+        report.executed.iter().map(String::as_str).collect();
     assert_eq!(
+        executed.len(),
         report.executed.len(),
-        EXPECTED_CONVERSATION_EXECUTED,
-        "replayed conversation cases: {:?}",
+        "duplicate replayed conversation IDs: {:?}",
         report.executed
     );
-    assert_eq!(
-        report.skipped.len(),
-        EXPECTED_CONVERSATION_SKIPPED,
-        "deferred conversation cases: {:?}",
-        report.skipped.keys().collect::<Vec<_>>()
-    );
+    for (id, reason) in &report.skipped {
+        assert!(!reason.trim().is_empty(), "{id}: blank skip reason");
+        assert!(
+            !executed.contains(id.as_str()),
+            "{id}: both replayed and deferred"
+        );
+    }
     assert_eq!(
         report.executed.len() + report.skipped.len(),
-        EXPECTED_CONVERSATION_CASES,
-        "the conversation partition must cover the whole conversation corpus"
+        loaded.entries.len() - EXPECTED_DECISION_CASES,
+        "the partition must cover every non-decision fixture"
     );
 }
 

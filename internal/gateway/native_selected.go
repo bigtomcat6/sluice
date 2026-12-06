@@ -122,10 +122,20 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	options := selectedConversationOptions(req, route, target, intent, checkOutputBound, output)
 	var carry []decisions.CarryRecord
 	if checkOutputBound || output != nil {
-		carry = selectedCarryRecords(req.Carry)
+		// Each admitted record is projected independently: only a record that
+		// this exact target can seal carries its ciphertext and original call
+		// IDs. A foreign record contributes only its summaries and keeps the
+		// client's replacement IDs, so no foreign sealed material crosses FFI.
+		carry = selectedCarryRecords(req.Carry, route)
 	}
 	converted, err := decisions.ConvertRequest(source, target, body, options, carry)
 	if err != nil {
+		if lossy != nil {
+			// A conversion that completed the restore before a later bound or
+			// encode failure still publishes the completed restore losses. A
+			// restore failure itself publishes none.
+			*lossy = mergeLosses(*lossy, decisions.ConversationLosses(err))
+		}
 		return nil, upstream.ThinkingSendUnset, selectedConversationError(err)
 	}
 	// The borrowed Rust wire body is used only by the synchronous validation
@@ -134,12 +144,11 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	defer converted.Release()
 	out := json.RawMessage(converted.Body)
 	if lossy != nil {
-		// Strict conversion only records the fixed hint observation. The
-		// target codec never records client keys or values here.
-		*lossy = nil
-		if converted.DroppedHints {
-			*lossy = []string{protocol.LossHintField}
-		}
+		// Only the protocol package's fixed Loss labels are retained; the
+		// target encoder never records client keys or values here. Restored
+		// history losses and target encoder losses are unioned with the
+		// conversion findings.
+		*lossy = mergeLosses(*lossy, converted.Losses)
 	}
 	if target == protocol.OpenAIChat {
 		// The converted body must consume the same saved Chat target policy as

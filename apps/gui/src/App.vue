@@ -52,6 +52,7 @@ import "./workspace-theme.css";
 import "./motion.css";
 import { useServices, serviceLights } from "./composables/useServices";
 import { useOpenCodeConfig } from "./composables/useOpenCodeConfig";
+import { useRouteProtocols } from "./composables/useRouteProtocols";
 import { useOpenCodeQuota } from "./composables/useOpenCodeQuota";
 import { invoke } from "@tauri-apps/api/core";
 import { useOperationNotice } from "./composables/useOperationNotice";
@@ -160,6 +161,9 @@ const services = useServices(snapshot,computed(()=>state.value.phase==="connecte
 const settingsCall = props.settingsInvoke ?? props.coreIpc?.invoke ?? invoke;
 const inspectSettings = () => settingsCall("settings_inspect");
 const openCodeEditor = useOpenCodeConfig(services, settingsCall);
+// The route page reads the saved OpenCode route protocols without moving the
+// shared editor target, so it cannot wake the quota auto-switch reader.
+const routeProtocols = useRouteProtocols(page, settingsCall);
 const openCodeTargetKey = computed(() => {
   const target = services.editorTarget.value;
   return target ? `${target.path}|${target.generation}` : null;
@@ -563,7 +567,7 @@ watch([page, modal, routeEdit, settingsSaving], () => { coreNavigation++; }, {fl
         </Services>
         <Applications v-else-if="page === '应用连接'" :snapshot="snapshot" :connected="state.phase === 'connected' && !state.stale" :disabled="actionBlocked" :services="services" :fetch="businessFetch" :managed-native="managedNative" @integrate="integrate" @routes="requestPage('路由')" @configure="requestPage('OpenCode 配置')" />
         <Settings ref="settingsPage" :privacy="privacy" :request-limit="requestLimit" :routing-ext="routingExt" :visible="privacyVisible" v-else-if="page === '设置'" :section="settingsSection" :disabled="groupWriteBlocked || privacy.busy.value" :appearance="appearance" :narrow="narrow" :settings-invoke="settingsInvoke" :client-update="clientUpdate" :lightweight-mode="lightweightMode" :paths-locked="pathsLocked" :results="notices" :app-version="CORE_BUILD.version" :core-version="snapshot?.core?.version ?? snapshot?.core_build.version" @saving="settingsSaving = $event" @saved="settingsSaved" @auto-start="core.readSettings" @services="openServices(false)" />
-        <Routes v-else-if="page === '路由'" :document="routeDocument" :flow="routes" :disabled="!currentDocument || settingsSaving || coreBusy || configBusy || routeBusy || groupBusy || !!groupSession || toolsBusy || selection.unpinning.value || modal" :blocked-reason="routeEdit ? '' : routeBlockedReason" :can-start="canStart && !migrationNeeded && !actionBlocked" @start="core.start" @navigate="requestPage($event)" @integrate="integrate" />
+        <Routes v-else-if="page === '路由'" :document="routeDocument" :flow="routes" :disabled="!currentDocument || settingsSaving || coreBusy || configBusy || routeBusy || groupBusy || !!groupSession || toolsBusy || selection.unpinning.value || modal" :blocked-reason="routeEdit ? '' : routeBlockedReason" :can-start="canStart && !migrationNeeded && !actionBlocked" :route-protocols="routeProtocols" @start="core.start" @navigate="requestPage($event)" @integrate="integrate" />
         <Providers :quota-fetch="businessFetch" :quota-open="openQuotaActivation" v-else-if="page === '提供商'" :fetch="businessFetch" :connected="state.phase === 'connected' && !state.stale" :document="configDocument" :snapshot="snapshot" :disabled="!currentDocument || !!editBlocked" :policy="policy" :policy-disabled="groupEditingDisabled" @edit="(id, deleting) => openEditor('provider', id, deleting)" @navigate-route="openRoute" />
         <Models v-else-if="page === '模型'" :document="configDocument" :disabled="!currentDocument || !!editBlocked" @edit="(id, deleting) => openEditor('model', id, deleting)" @import="!actionBlocked && config.open('import')" />
         <Masking v-else-if="page === '脱敏'" :controller="masking" :snapshot="snapshot" :disabled="settingsSaving || coreBusy || configBusy || routeBusy || groupBusy || !!groupSession || toolsBusy || modal" @settings="openSettings('privacy')" />

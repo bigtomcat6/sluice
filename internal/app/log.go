@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"time"
 
@@ -40,12 +41,16 @@ type requestFacts struct {
 	chatToolFrameOrder                                                                *gateway.ChatToolFrameOrderDiagnostic
 	inputTransformations                                                              []string
 	conversionLosses                                                                  []string
-	thinkingVerification                                                              string
-	elapsedDurationFallback                                                           bool
-	upstreamStatus, errorCode, duration, ttft, prompt, cached, output                 any
+	// attemptConversionLosses is aligned with upstreamProtocols: one fixed-label
+	// list per real send. It keeps a raw first send distinct from a later
+	// stripped retry or alternate without retaining any payload.
+	attemptConversionLosses                                           [][]string
+	thinkingVerification                                              string
+	elapsedDurationFallback                                           bool
+	upstreamStatus, errorCode, duration, ttft, prompt, cached, output any
 	// upstreamProtocols records the actual wire protocol of each real send in
-	// this request, in attempt order. It is bounded by the durable attempt
-	// count and carries no body, credential or model value.
+	// this request, in send order. A same-target clean retry appends one extra
+	// element; otherwise it is bounded by the durable attempt count.
 	upstreamProtocols []string
 }
 
@@ -84,6 +89,12 @@ func beginRequestLog(ctx context.Context, logger *slog.Logger, endpoint string) 
 			// Only the protocol package's fixed loss vocabulary is logged; it
 			// never contains a client key or value.
 			args = append(args, "conversion_losses", facts.conversionLosses)
+		}
+		if len(facts.attemptConversionLosses) > 0 {
+			// One fixed-label list per real send, aligned with
+			// upstream_protocols. Empty entries are intentional: a raw first
+			// send is distinct from a later stripped retry or alternate.
+			args = append(args, "upstream_conversion_losses", facts.attemptConversionLosses)
 		}
 		if len(facts.upstreamProtocols) > 0 {
 			args = append(args, "upstream_protocols", facts.upstreamProtocols)
@@ -132,6 +143,17 @@ func (f *requestFacts) recordConversionLosses(labels []string) {
 			f.conversionLosses = append(f.conversionLosses, label)
 		}
 	}
+}
+
+// recordAttemptConversionLosses appends one real send's fixed loss labels and
+// keeps the logical-request union for existing consumers. An empty send still
+// records an entry so the list stays aligned with upstream_protocols.
+func (f *requestFacts) recordAttemptConversionLosses(labels []string) {
+	entry := make([]string, 0, len(labels))
+	entry = append(entry, labels...)
+	sort.Strings(entry)
+	f.attemptConversionLosses = append(f.attemptConversionLosses, entry)
+	f.recordConversionLosses(labels)
 }
 
 func shortSession(hash string) string {

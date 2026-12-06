@@ -624,6 +624,7 @@ func decodeGeminiThinking(raw json.RawMessage) (*Reasoning, error) {
 }
 
 func (geminiCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	dropForeignRequestThinking(req, Gemini, ctx.losses)
 	if err := ensureRequestSignatures(Gemini, req); err != nil {
 		return nil, err
 	}
@@ -765,13 +766,10 @@ func geminiParts(m Message, l *losses, allowMedia bool) ([]any, error) {
 			parts = append(parts, part)
 		case PartThinking:
 			if p.Origin != Gemini {
-				if p.Signature != "" || p.Opaque != "" {
-					return nil, unsupportedf("thinking signatures cannot be converted")
-				}
+				// The foreign signature was removed before the guard. Gemini
+				// keeps thinking text only when Gemini itself issued it.
 				if p.Text != "" {
-					if err := l.add(LossThinking); err != nil {
-						return nil, err
-					}
+					l.note(LossThinking)
 				}
 				continue
 			}

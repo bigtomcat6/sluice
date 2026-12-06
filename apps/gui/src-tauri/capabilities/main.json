@@ -10,6 +10,7 @@
     "allow-opencode-preview",
     "allow-opencode-write",
     "allow-opencode-config-read",
+    "allow-opencode-config-peek",
     "allow-opencode-config-preview",
     "allow-opencode-config-write",
     "allow-opencode-quota-read",
