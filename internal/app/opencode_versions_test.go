@@ -52,16 +52,16 @@ func TestOpenCodeVersionsPrintOffline(t *testing.T) {
 			if json.Unmarshal(p[options], &rawSettings) != nil {
 				t.Fatalf("wrong settings: %s", out)
 			}
+			var name string
+			if json.Unmarshal(p["name"], &name) != nil || name != "Sluice" {
+				t.Fatalf("wrong provider name: %s", out)
+			}
 			if version == "2" {
-				if string(rawSettings["include"]) != "[]" {
-					t.Fatalf("v2 must suppress encrypted-reasoning include: %s", out)
+				if _, exists := rawSettings["include"]; exists {
+					t.Fatalf("v2 must not suppress the standard include field: %s", out)
 				}
-				var compatibility struct {
-					SupportsPromptCacheKey *bool `json:"supportsPromptCacheKey"`
-				}
-				if json.Unmarshal(p["compatibility"], &compatibility) != nil ||
-					compatibility.SupportsPromptCacheKey == nil || *compatibility.SupportsPromptCacheKey {
-					t.Fatalf("v2 must disable the provider prompt cache key: %s", out)
+				if _, exists := p["compatibility"]; exists {
+					t.Fatalf("v2 must not disable the provider prompt cache key: %s", out)
 				}
 			} else if _, exists := p["compatibility"]; exists {
 				t.Fatalf("v1 provider changed: %s", out)

@@ -1,0 +1,20 @@
+{
+  "name": "build",
+  "package": "@opencode/ai/providers/openai-compatible/responses",
+  "limit": {
+    "context": 1000,
+    "output": 200
+  },
+  "capabilities": {
+    "tools": true,
+    "input": [
+      "text"
+    ],
+    "output": [
+      "text"
+    ],
+    "reasoning": {
+      "supported": false
+    }
+  }
+}

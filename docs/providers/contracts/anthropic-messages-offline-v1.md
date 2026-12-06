@@ -8,7 +8,6 @@ not `claude`, Bedrock, Vertex or third-party Messages hosts.
 ## 1. Authority and bounded source evidence
 
 P6 spec and plan (research-only identifiers), obeying P3 F3 worker.
-The [INDEX](../readiness/INDEX.md) remains unchanged historical/global accounting.
 This scoped advance is not “one fully ready ID”. No new ingress, Core permission,
 crypto, proxy or transport capability is authorized.
 

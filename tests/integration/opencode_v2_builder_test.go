@@ -34,17 +34,17 @@ func openCodeV2Fragment(t testing.TB, f *configuredCoreFixture) string {
 	return out.String()
 }
 
-// The generated fragment must make the real builder omit fields the stateless
-// Responses codec rejects. Asserting fragment strings alone would not prove
-// that, so checked-in builder output is decoded here by the real codec.
+// The generated fragment must not neutralize standard Responses request fields:
+// the cache fallbacks are user-owned, so a fresh fragment writes neither
+// `settings.include` nor `compatibility`. Checked-in builder output is decoded
+// here by the real codec.
 func TestOpenCodeV2GeneratedBuilderPayloadIsAccepted(t *testing.T) {
 	f := newConfiguredCoreFixture(t, "")
 	var fragment struct {
 		Providers map[string]struct {
-			Compatibility struct {
-				SupportsPromptCacheKey *bool `json:"supportsPromptCacheKey"`
-			}
-			Settings struct {
+			Name          string         `json:"name"`
+			Compatibility map[string]any `json:"compatibility"`
+			Settings      struct {
 				Include *[]string `json:"include"`
 			}
 		}
@@ -53,11 +53,14 @@ func TestOpenCodeV2GeneratedBuilderPayloadIsAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	generated := fragment.Providers["sluice"]
-	if generated.Compatibility.SupportsPromptCacheKey == nil || *generated.Compatibility.SupportsPromptCacheKey {
-		t.Fatal("v2 fragment must disable the provider prompt cache key")
+	if generated.Name != "Sluice" {
+		t.Fatalf("v2 fragment provider name = %q", generated.Name)
 	}
-	if generated.Settings.Include == nil || len(*generated.Settings.Include) != 0 {
-		t.Fatal("v2 fragment must send an explicit empty include")
+	if _, exists := generated.Compatibility["supportsPromptCacheKey"]; exists {
+		t.Fatal("v2 fragment must not disable the provider prompt cache key")
+	}
+	if generated.Settings.Include != nil {
+		t.Fatal("v2 fragment must not send an explicit empty include")
 	}
 
 	for _, name := range []string{
@@ -72,9 +75,8 @@ func TestOpenCodeV2GeneratedBuilderPayloadIsAccepted(t *testing.T) {
 		}
 		assertOpenCodeV2AssistantReplay(t, name, req)
 	}
-	// Task A now accepts the builder's own include and prompt_cache_key hints,
-	// so the same outputs decode even without the fragment's compatibility
-	// settings. The fragment keeps them until the OpenCode integration change.
+	// The builder's own include and prompt_cache_key hints decode without the
+	// fragment's former compatibility settings; the fragment now omits them.
 	for _, name := range []string{
 		"responses-default-include.json",
 		"responses-include-without-compatibility.json",

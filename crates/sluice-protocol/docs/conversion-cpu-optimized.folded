@@ -1,0 +1,8 @@
+conversion_cost;serde_json scan/escape 1002
+conversion_cost;encode_request (direct writer) 580
+conversion_cost;allocator/memory 511
+conversion_cost;other Rust/std 323
+conversion_cost;hash maps 62
+conversion_cost;decode_request (Chat path) 15
+conversion_cost;serde_json Value/BTreeMap 9
+conversion_cost;encode (Value path) 1
