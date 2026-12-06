@@ -65,7 +65,7 @@ func systemOneDispatchEndpoint(id string, upstreamProviders []string, route []ro
 	return ep
 }
 
-func newSystemOneDispatchHarness(t *testing.T, rt http.RoundTripper, providers []configured.ProviderSpec, endpoints []configured.EndpointSpec, policy routepolicy.Policy) (*Dispatcher, *store.Store, *sql.DB) {
+func newSystemOneDispatchHarness(t *testing.T, rt http.RoundTripper, providers []configured.ProviderSpec, endpoints []configured.EndpointSpec, policy routepolicy.Policy, options ...func(*seams)) (*Dispatcher, *store.Store, *sql.DB) {
 	t.Helper()
 	g, err := configured.CompileGraph(configured.GraphInput{
 		DataAddr:     "127.0.0.1:8787",
@@ -97,13 +97,17 @@ func newSystemOneDispatchHarness(t *testing.T, rt http.RoundTripper, providers [
 	t.Cleanup(func() { db.Close() })
 	cfg := config.Loaded{SchemaVersion: 4, Server: config.Server{DataAddr: "127.0.0.1:8787", ControlAddr: "127.0.0.1:8788"}, Graph: g}
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
-	d, err := newRoutingDispatcher(cfg, st, q, []byte(systemOneDispatchSecret), runtime, seams{
+	hooks := seams{
 		roundTrip: rt,
 		now:       func() time.Time { return now },
 		resolveCredential: func(_ context.Context, ref credentials.Ref) (string, error) {
 			return "key-" + ref.Env, nil
 		},
-	})
+	}
+	for _, option := range options {
+		option(&hooks)
+	}
+	d, err := newRoutingDispatcher(cfg, st, q, []byte(systemOneDispatchSecret), runtime, hooks)
 	if err != nil {
 		t.Fatal(err)
 	}

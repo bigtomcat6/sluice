@@ -90,6 +90,31 @@ func TestExactConformanceJSONRejectsDuplicateAndTrailing(t *testing.T) {
 	}
 }
 
+func TestExactConformanceJSONUnicode(t *testing.T) {
+	for _, tc := range []struct{ name, raw, equivalent string }{
+		{"high_key", `{"\uD800":1}`, `{"�":1}`},
+		{"low_value", `{"a":["\udfff"]}`, `{"a":["�"]}`},
+		{"high_before_non_low", `{"a":"\uD800\u0041"}`, `{"a":"�A"}`},
+		{"reversed_pair", `{"a":"\uDC00\uD800"}`, `{"a":"��"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pair := range [][2]string{{tc.raw, tc.equivalent}, {tc.equivalent, tc.raw}} {
+				if _, err := exactConformanceJSONEqual([]byte(pair[0]), []byte(pair[1])); err == nil || !strings.Contains(err.Error(), "surrogate") {
+					t.Errorf("comparing %s with %s: want surrogate error, got %v", pair[0], pair[1], err)
+				}
+			}
+		})
+	}
+	for _, pair := range [][2]string{
+		{`{"\ud83d\udca7":"\uD834\uDD1E"}`, `{"💧":"𝄞"}`},
+		{`{"\\uD800":"\ufffd"}`, `{"\\uD800":"�"}`},
+	} {
+		if ok, err := exactConformanceJSONEqual([]byte(pair[0]), []byte(pair[1])); err != nil || !ok {
+			t.Errorf("comparing %s with %s: want equal, got %v, %v", pair[0], pair[1], ok, err)
+		}
+	}
+}
+
 func TestExactConformanceJSONPreservesTypesAndOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -201,6 +226,40 @@ func TestFormatTwoLoaderRejectsDuplicateMembersOutsideExpectBody(t *testing.T) {
 	requireStrictConformanceFailure(t, "response", "response-exact-duplicate-client", raw, "duplicate object key")
 }
 
+func TestFormatTwoLoaderRejectsFieldsOutsidePhaseSchema(t *testing.T) {
+	for _, tc := range []struct{ name, kind, old, new, field string }{
+		{"legacy_response_null", "response", `"body":`, `"response":null,"body":`, "expect.response"},
+		{"response_sends", "response", `"body":`, `"upstream_sends":0,"body":`, "expect.upstream_sends"},
+		{"preflight_retry", "error", `"error_code":`, `"retry_after":"30","error_code":`, "expect.retry_after"},
+		{"preflight_message", "error", `"error_code":`, `"message_nonempty":true,"error_code":`, "expect.message_nonempty"},
+		{"preflight_forbidden", "error", `"error_code":`, `"forbidden_substrings":[],"error_code":`, "expect.forbidden_substrings"},
+		{"expect_wrong_case", "error", `"error_code":`, `"ERROR_CODE":`, "expect.ERROR_CODE"},
+		{"upstream_wrong_case", "response", `"upstream_body":`, `"UPSTREAM_BODY":`, "UPSTREAM_BODY"},
+		{"stream_missing", "response", `"stream": false,`, ``, "stream"},
+		{"stream_null", "error", `"stream": false`, `"stream": null`, "stream"},
+		{"stream_true", "error", `"stream": false`, `"stream": true`, "non-stream"},
+		{"status_null", "response", `"status": 200`, `"status": null`, "expect.status"},
+		{"sends_string", "error", `"upstream_sends": 0`, `"upstream_sends": "0"`, "expect.upstream_sends"},
+		{"sends_nonzero", "error", `"upstream_sends": 0`, `"upstream_sends": 1`, "upstream_sends: 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "phase-schema-" + tc.name
+			raw := formatTwoPreflightFixture(id, "")
+			if tc.kind == "response" {
+				raw = formatTwoResponseFixture(id, `{}`, `{}`)
+			}
+			requireStrictConformanceFailure(t, tc.kind, id, strings.Replace(raw, tc.old, tc.new, 1), tc.field)
+		})
+	}
+}
+
+func TestFormatTwoLoaderRejectsUnpairedSurrogates(t *testing.T) {
+	for _, body := range []string{`{"\uD800":1}`, `{"answers":["\uDC00"]}`} {
+		const id = "response-exact-surrogate"
+		requireStrictConformanceFailure(t, "response", id, formatTwoResponseFixture(id, `{}`, body), "surrogate")
+	}
+}
+
 func TestFormatTwoLoaderRequiresObjectExpectBody(t *testing.T) {
 	requireStrictConformanceFailure(t, "response", "response-exact-string-body",
 		formatTwoResponseFixture("response-exact-string-body", `{"model":"fixture-model","answers":[]}`, `"not an object"`),
@@ -214,14 +273,15 @@ func TestFormatTwoPreflightForbidsUpstreamFieldsEvenWhenZero(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		extra string
+		field string
 	}{
-		{"explicit zero status", `,"upstream_status":0`},
-		{"explicit empty body", `,"upstream_body":""`},
+		{"explicit zero status", `,"upstream_status":0`, "upstream_status is not allowed"},
+		{"explicit empty body", `,"upstream_body":""`, "upstream_body is not allowed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := "error-exact-" + strings.ReplaceAll(tc.name, " ", "-")
 			requireStrictConformanceFailure(t, "error", id,
-				formatTwoPreflightFixture(id, tc.extra), "omits upstream_status and upstream_body")
+				formatTwoPreflightFixture(id, tc.extra), tc.field)
 		})
 	}
 }

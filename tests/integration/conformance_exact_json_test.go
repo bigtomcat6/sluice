@@ -14,7 +14,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"sluice/internal/jsonstrict"
 )
 
 const (
@@ -68,13 +69,11 @@ func (n exactNumber) text() string {
 	return form
 }
 
-// parseExactConformanceJSON strictly parses one JSON document. Invalid UTF-8,
-// duplicate object keys at any depth, a number outside the signed 64-bit
-// exponent range, and trailing tokens are rejected. A zero value is only
-// returned for the JSON literal null; callers must check ok.
+// parseExactConformanceJSON rejects invalid Unicode, duplicate object keys at
+// any depth, out-of-range decimal exponents, and trailing tokens.
 func parseExactConformanceJSON(raw []byte) (exactJSONValue, error) {
-	if !utf8.Valid(raw) {
-		return exactJSONValue{}, errors.New("invalid UTF-8")
+	if !jsonstrict.ValidUnicode(raw) {
+		return exactJSONValue{}, errors.New("invalid UTF-8 or Unicode escape (including unpaired surrogate)")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()

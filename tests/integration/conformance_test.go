@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -367,11 +368,8 @@ func validateConformanceExecutable(t conformanceTestFatal, c *conformanceCase) {
 	}
 }
 
-// validateExactFormatTwoFixture strictly parses a format-2 fixture and enforces
-// the shape rules that typed decoding cannot express: duplicate members at any
-// depth and trailing tokens are errors, expect.body is an object, and a
-// preflight case omits the upstream fields even when a typed zero or empty value
-// would look harmless.
+// validateExactFormatTwoFixture checks exact field names, presence and JSON
+// types before decoding into the structs shared with format 1.
 func validateExactFormatTwoFixture(t conformanceTestFatal, c *conformanceCase) {
 	t.Helper()
 	root, err := parseExactConformanceJSON(c.raw)
@@ -385,23 +383,44 @@ func validateExactFormatTwoFixture(t conformanceTestFatal, c *conformanceCase) {
 	if !ok || expect.kind != exactJSONObject {
 		t.Fatalf("conformance fixture %s: expect must be a JSON object", c.path)
 	}
-	switch c.kind {
-	case "response":
-		body, ok := expect.object["body"]
+	fields := map[string][]exactJSONKind{
+		"format": {exactJSONNumber}, "id": {exactJSONString}, "kind": {exactJSONString},
+		"description": {exactJSONString}, "upstream": {exactJSONString}, "client": {exactJSONString},
+		"upstream_model": {exactJSONString}, "stream": {exactJSONBool}, "expect": {exactJSONObject},
+	}
+	expectFields := map[string][]exactJSONKind{"status": {exactJSONNumber}}
+	if c.kind == "response" {
+		fields["client_body"] = []exactJSONKind{exactJSONObject, exactJSONArray}
+		fields["upstream_body"] = []exactJSONKind{exactJSONString}
+		expectFields["content_type"] = []exactJSONKind{exactJSONString}
+		expectFields["body"] = []exactJSONKind{exactJSONObject}
+	} else {
+		fields["client_body"] = []exactJSONKind{exactJSONObject, exactJSONString}
+		expectFields["error_code"] = []exactJSONKind{exactJSONString}
+		expectFields["upstream_sends"] = []exactJSONKind{exactJSONNumber}
+	}
+	validateFormatTwoFields(t, c.path, "", root.object, fields)
+	validateFormatTwoFields(t, c.path, "expect.", expect.object, expectFields)
+}
+
+func validateFormatTwoFields(t conformanceTestFatal, path, prefix string, object map[string]exactJSONValue, fields map[string][]exactJSONKind) {
+	t.Helper()
+	for name := range object {
+		if _, ok := fields[name]; !ok {
+			t.Fatalf("conformance fixture %s: format 2 field %s%s is not allowed", path, prefix, name)
+		}
+	}
+	for name, kinds := range fields {
+		value, ok := object[name]
 		if !ok {
-			t.Fatalf("conformance fixture %s: format 2 responses require expect.body", c.path)
+			t.Fatalf("conformance fixture %s: format 2 requires %s%s", path, prefix, name)
 		}
-		if body.kind != exactJSONObject {
-			t.Fatalf("conformance fixture %s: format 2 expect.body must be a JSON object", c.path)
-		}
-	case "error":
-		for _, field := range []string{"upstream_status", "upstream_body"} {
-			if _, present := root.object[field]; present {
-				t.Fatalf("conformance fixture %s: a format 2 preflight case omits upstream_status and upstream_body", c.path)
+		if !slices.Contains(kinds, value.kind) {
+			want := kinds[0].String()
+			if len(kinds) > 1 {
+				want += " or " + kinds[1].String()
 			}
-			if _, present := expect.object[field]; present {
-				t.Fatalf("conformance fixture %s: a format 2 preflight case omits upstream_status and upstream_body", c.path)
-			}
+			t.Fatalf("conformance fixture %s: format 2 %s%s must be a JSON %s", path, prefix, name, want)
 		}
 	}
 }
@@ -793,10 +812,9 @@ func validateConformanceResponse(t conformanceTestFatal, path string, c conforma
 		t.Fatalf("conformance fixture %s: upstream/client cross families", path)
 	}
 	if c.Format == 2 {
-		if upFamily != protocol.FamilyDecision || c.Stream || len(c.Expect.Body) == 0 || c.Expect.Response != nil {
+		if upFamily != protocol.FamilyDecision || c.Stream {
 			t.Fatalf("conformance fixture %s: format 2 response requires one non-stream decision body", path)
 		}
-		validateExactConformanceObject(t, path, "expect.body", c.Expect.Body)
 	} else if upFamily == protocol.FamilyDecision {
 		t.Fatalf("conformance fixture %s: decision response uses format 2", path)
 	}
@@ -879,7 +897,7 @@ func validateConformanceError(t conformanceTestFatal, path string, c conformance
 	}
 	if c.Format == 2 {
 		if upFamily != protocol.FamilyDecision || c.Stream || c.Expect.UpstreamSends == nil || *c.Expect.UpstreamSends != 0 ||
-			c.UpstreamStatus != 0 || c.UpstreamBody != "" || c.Expect.ErrorCode == "" {
+			strings.TrimSpace(c.Expect.ErrorCode) == "" {
 			t.Fatalf("conformance fixture %s: format 2 preflight requires one non-stream decision refusal and upstream_sends: 0", path)
 		}
 	} else {

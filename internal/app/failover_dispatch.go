@@ -55,17 +55,6 @@ const maxDecisionFailureBytes = 64 << 10
 // evidence and no quota evidence.
 var errDecisionFailureBodyTooLarge = errors.New("decision failure body exceeds the 64 KiB bound")
 
-// errDecisionCloudflareUnsupported is the typed pre-send refusal for a decision
-// request translated from another wire into a provider reached through the
-// Cloudflare /ai/run platform wrapper. That wrapper is defined only for a
-// natively sent System One body, so the plain translated payload must never be
-// posted there.
-var errDecisionCloudflareUnsupported = errors.New("translated decision cannot use the Cloudflare System One wrapper")
-
-// decisionCloudflareRefusalMessage is the fixed client text for the refusal
-// above. It names no provider, model, body or vendor value.
-const decisionCloudflareRefusalMessage = "a translated decision request cannot use this target's Cloudflare System One wrapper"
-
 // maxProvisionalSwitches bounds moves caused by a failure between the
 // provisional 200 header and the first data frame. The first-token timeout has
 // its own count and does not consume this budget.
@@ -2196,13 +2185,6 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			validationErr = upstream.ValidateNativeBodyWithin(upstreamProtocol, prepared.Body, lease.Stream, limit)
 		}
 		sentBody := prepared.Body
-		if validationErr == nil && translatedDecision && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
-			// Cloudflare's /ai/run platform wrapper is defined only for a
-			// natively sent System One body. A body translated from another
-			// decision wire has no verified wrapper form, so refuse before any
-			// send instead of posting the plain decision body to /ai/run.
-			validationErr = errDecisionCloudflareUnsupported
-		}
 		if validationErr == nil && !translatedDecision && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
 			// Privacy, capability and carry policy all see the native profile,
 			// not the final platform wrapper sent only to this frozen target.
@@ -2211,12 +2193,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		if validationErr != nil || prepared.ExpectedStream != lease.Stream {
 			status, code, message, refused := budgetRefusal(validationErr)
 			if !refused {
-				switch {
-				case errors.Is(validationErr, errDecisionCloudflareUnsupported):
-					status, code, message = http.StatusBadRequest, gateway.CodeUnsupportedFeature, decisionCloudflareRefusalMessage
-				default:
-					status, code, message = 500, "internal_error", ""
-				}
+				status, code, message = 500, "internal_error", ""
 			}
 			result := gateway.RelayResult{CommitState: gateway.CommitNo, TerminalState: gateway.TerminalFailed, DownstreamStatus: status, ErrorCode: code, ClientMessage: message}
 			out := attemptOutcome(sel, lease, result, d.now())

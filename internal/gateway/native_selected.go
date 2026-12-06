@@ -259,6 +259,11 @@ func validateSelectedSystemOne(req ValidatedRequest, route configured.Route) (js
 // from the production default (none) plus only an exact test grant; a model
 // alias, host, header or body never authorizes media or box support.
 func validateSelectedDecision(req ValidatedRequest, route configured.Route, source, target protocol.ID) (json.RawMessage, error) {
+	if target == protocol.SystemOne && route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
+		// The native System One path owns the /ai/run wrapper. A translated
+		// body has no verified wrapper form, so reject the frozen target here.
+		return nil, errf(CodeUnsupportedFeature, "a translated decision request cannot use this target's Cloudflare System One wrapper")
+	}
 	if req.Stream {
 		return nil, errf(CodeUnsupportedFeature, "decision protocols do not support streaming")
 	}

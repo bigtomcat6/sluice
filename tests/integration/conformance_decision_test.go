@@ -166,6 +166,7 @@ func runDecisionError(t *testing.T, c *conformanceErrorCase) {
 		if status != c.Expect.Status {
 			t.Fatalf("client status=%d want %d body=%s", status, c.Expect.Status, raw)
 		}
+		validateExactConformanceObject(t, c.ID, "client response", raw)
 		envelope := conformanceErrorEnvelopeOf(t, c.Client, raw)
 		if envelope.code != c.Expect.ErrorCode {
 			t.Fatalf("client error code=%q want %q body=%s", envelope.code, c.Expect.ErrorCode, raw)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"sluice/internal/configured"
+	"sluice/internal/credentials"
 	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 )
@@ -224,7 +226,7 @@ func TestTranslatedDecisionRefusesCloudflareWrappedTarget(t *testing.T) {
 	})
 	provider := systemOneDispatchProvider("a", "system-one", "m1")
 	provider.SystemOneUpstreamFormat = protocol.SystemOneUpstreamCloudflare
-	d, _, _ := newSystemOneDispatchHarness(t, rt, []configured.ProviderSpec{provider},
+	d, _, db := newSystemOneDispatchHarness(t, rt, []configured.ProviderSpec{provider},
 		[]configured.EndpointSpec{systemOneDispatchEndpoint("build", []string{"a"}, []routepolicy.Card{{Provider: "a"}}, 1)}, routepolicy.Policy{})
 	w, err := decisionClientDispatch(d, protocol.OpenRouterDecisions, decisionOpenRouterBody())
 	if err == nil {
@@ -235,6 +237,69 @@ func TestTranslatedDecisionRefusesCloudflareWrappedTarget(t *testing.T) {
 	}
 	if w.Code != http.StatusBadRequest || decisionClientErrorCode(w.Body.Bytes()) != "unsupported_feature" {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := countDispatchRows(t, db, `SELECT COUNT(*) FROM request_attempts`); got != 0 {
+		t.Fatalf("opened %d attempts, want 0", got)
+	}
+}
+
+func TestTranslatedDecisionCloudflareRefusalPrecedesCredentials(t *testing.T) {
+	for _, switching := range []bool{false, true} {
+		name := "initial_target"
+		if switching {
+			name = "failover_target"
+		}
+		t.Run(name, func(t *testing.T) {
+			var sends, cloudflareReads atomic.Int64
+			var unavailable atomic.Bool
+			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "a.example.invalid" {
+					t.Error("translated request reached the Cloudflare target")
+				}
+				sends.Add(1)
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+			})
+			provider := systemOneDispatchProvider("a", "system-one", "m1")
+			provider.SystemOneUpstreamFormat = protocol.SystemOneUpstreamCloudflare
+			providers, ids, plan := []configured.ProviderSpec{provider}, []string{"a"}, []routepolicy.Card{{Provider: "a"}}
+			wantSends := 0
+			if switching {
+				providers = append(providers, systemOneDispatchProvider("b", "openrouter-decisions", "m1"))
+				ids, plan = []string{"b", "a"}, []routepolicy.Card{{Provider: "b"}, {Provider: "a"}}
+				wantSends = 1
+			}
+			d, _, db := newSystemOneDispatchHarness(t, rt, providers,
+				[]configured.EndpointSpec{systemOneDispatchEndpoint("build", ids, plan, len(plan))}, routepolicy.Policy{},
+				func(hooks *seams) {
+					hooks.resolveCredential = func(_ context.Context, ref credentials.Ref) (string, error) {
+						if ref == provider.Credential && unavailable.Load() {
+							cloudflareReads.Add(1)
+							return "", errors.New("missing synthetic credential")
+						}
+						return "synthetic-key", nil
+					}
+				})
+			// Establish the administrative primary before making the target
+			// credential unavailable. This isolates the selected request's
+			// credential lookup from the independent primary reconciliation.
+			if err := d.router.EnsurePrimary(context.Background(), "build"); err != nil {
+				t.Fatal(err)
+			}
+			unavailable.Store(true)
+			w, err := decisionClientDispatch(d, protocol.OpenRouterDecisions, decisionOpenRouterBody())
+			if err == nil || w.Code != http.StatusBadRequest || decisionClientErrorCode(w.Body.Bytes()) != "unsupported_feature" {
+				t.Errorf("status=%d body=%s err=%v, want 400 unsupported_feature", w.Code, w.Body.String(), err)
+			}
+			if got := cloudflareReads.Load(); got != 0 {
+				t.Errorf("resolved the Cloudflare credential %d times, want 0", got)
+			}
+			if got := sends.Load(); got != int64(wantSends) {
+				t.Errorf("sends=%d, want %d", got, wantSends)
+			}
+			if got := countDispatchRows(t, db, `SELECT COUNT(*) FROM request_attempts`); got != wantSends {
+				t.Errorf("opened %d attempts, want %d", got, wantSends)
+			}
+		})
 	}
 }
 
