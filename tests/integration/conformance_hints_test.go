@@ -2,10 +2,13 @@ package integration
 
 import "testing"
 
-// Task A's new OpenAI hint fixtures are Go-executable and deferred only in the
-// Rust manifest. The shared inventory still validates every header; a stale or
-// misspelled Rust ID is a setup failure, not a silent skip.
-func TestTaskAConformanceManifest(t *testing.T) {
+// The Task A OpenAI hint fixtures have graduated in both languages: Go replays
+// them without a skip, and the Rust conformance replay now passes them too. The
+// Rust manifest must therefore stop deferring these exact IDs, and they must not
+// regress back into it. The shared inventory still validates every manifest
+// header, so a stale or misspelled entry stays a setup failure, not a silent
+// skip.
+func TestTaskAConformanceHintsGraduatedInRust(t *testing.T) {
 	ids := []string{
 		"request-cross-openai-chat-to-openai-responses-hints",
 		"request-cross-openai-responses-to-openai-chat-hints",
@@ -25,16 +28,25 @@ func TestTaskAConformanceManifest(t *testing.T) {
 		if !known[id] {
 			t.Fatalf("fixture %q is missing from the corpus", id)
 		}
-		if rust[id] == "" {
-			t.Fatalf("fixture %q is not deferred in the Rust manifest", id)
+		if reason, deferred := rust[id]; deferred {
+			t.Fatalf("fixture %q regressed into the Rust skip manifest (%q); Rust must replay it", id, reason)
 		}
 	}
 	cases := loadConformanceReplayCases(t)
+	executed := make(map[string]conformanceCase, len(cases))
 	for _, c := range cases {
-		for _, id := range ids {
-			if c.id == id && c.skipReason != "" {
-				t.Fatalf("fixture %q is skipped by the Go manifest", id)
-			}
+		executed[c.id] = c
+	}
+	for _, id := range ids {
+		c, present := executed[id]
+		if !present {
+			t.Fatalf("fixture %q is missing from the Go replay cases", id)
+		}
+		if c.skipReason != "" {
+			t.Fatalf("fixture %q is skipped by the Go manifest: %s", id, c.skipReason)
+		}
+		if c.request == nil {
+			t.Fatalf("fixture %q was not strict-decoded as a request case", id)
 		}
 	}
 }
