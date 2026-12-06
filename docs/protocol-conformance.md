@@ -120,6 +120,12 @@ Required: `inbound`, `target`, `upstream_model`, `stream`, `client_body`,
   whitespace ignored, but its native outer type stays a string; a string never
   equals an actual object or array.
 
+A request fixture whose synthetic body carries media replays with the trial
+opaque-media permission; the plain-text corpus keeps masking and that permission
+at their default off state. The Go admission normalizes a Chat tool-result image
+into a user message before the media check, so the replay grants the permission
+for that normalized body too.
+
 ## Response fixtures
 
 Required: `upstream`, `client`, `upstream_model`, `stream`, `client_body`,

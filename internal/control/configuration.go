@@ -105,6 +105,10 @@ type configProviderUpdate struct {
 	UpstreamStream          string                     `json:"upstream_stream,omitempty"`
 	Billing                 *credentials.RouterBilling `json:"billing,omitempty"`
 	SystemOneUpstreamFormat string                     `json:"system_one_upstream_format,omitempty"`
+	// AdditionalProtocols is the optional multi-protocol declaration. A nil
+	// pointer keeps the saved list; an explicit empty array clears it; a
+	// non-empty array replaces it.
+	AdditionalProtocols *[]protocol.ID `json:"additional_protocols,omitempty"`
 }
 
 func (w configUpdateWire) update() ConfigUpdate {
@@ -119,10 +123,18 @@ func (w configUpdateWire) update() ConfigUpdate {
 	}
 	providers := make([]credentials.RouterProvider, len(w.Providers))
 	for i, p := range w.Providers {
+		var additional []protocol.ID
+		if p.AdditionalProtocols != nil {
+			// Keep an explicit empty array non-nil so the candidate builder can
+			// distinguish "clear" from an omitted field.
+			additional = make([]protocol.ID, len(*p.AdditionalProtocols))
+			copy(additional, *p.AdditionalProtocols)
+		}
 		providers[i] = credentials.RouterProvider{ID: p.ID, Name: p.Name, Preset: p.Preset, BaseURL: p.BaseURL,
 			CacheTTLSeconds: p.CacheTTLSeconds, Auth: p.Auth, Models: p.Models, Protocol: p.Protocol, Limits: p.Limits,
 			OpenRouterQuantizations: p.OpenRouterQuantizations, AmdDailyPtsLimit: p.AmdDailyPtsLimit, ThinkingStyle: p.ThinkingStyle,
-			FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat}
+			FirstTokenTimeoutExempt: p.FirstTokenTimeoutExempt, UpstreamStream: p.UpstreamStream, Billing: p.Billing, SystemOneUpstreamFormat: p.SystemOneUpstreamFormat,
+			AdditionalProtocols: additional}
 	}
 	return ConfigUpdate{RouterVersion: w.RouterVersion, BaseRevision: w.BaseRevision, Models: models, ClearModelPrices: clearModelPrices, Providers: providers, Links: w.Links, Schedules: w.Schedules, Groups: w.Groups, MaxConcurrentRequests: w.MaxConcurrentRequests, UpstreamAccountExclusive: w.UpstreamAccountExclusive,
 		FirstTokenTimeout: w.FirstTokenTimeout, FailoverPatienceSeconds: w.FailoverPatienceSeconds, ImageFallback: w.ImageFallback, Pricing: w.Pricing}
@@ -193,6 +205,9 @@ type ConfigProviderModel struct {
 	Limits         *credentials.RouterLimits       `json:"limits,omitempty"`
 	Spec           *credentials.RouterInstanceSpec `json:"spec,omitempty"`
 	ThinkingLevels []string                        `json:"thinking_levels,omitempty"`
+	// ResponsesOnly is the saved model-scope requirement. It is omitted when
+	// false so a single-protocol document keeps its previous shape.
+	ResponsesOnly bool `json:"responses_only,omitempty"`
 	// DeclaredCapabilities is the imported catalog snapshot for this instance.
 	// Omitted on PUT keeps the saved snapshot; a provided object replaces it.
 	DeclaredCapabilities *credentials.CapabilityValues `json:"declared_capabilities,omitempty"`
@@ -217,6 +232,9 @@ type ConfigProvider struct {
 	UpstreamStream          string                     `json:"upstream_stream,omitempty"`
 	Billing                 *credentials.RouterBilling `json:"billing,omitempty"`
 	SystemOneUpstreamFormat string                     `json:"system_one_upstream_format,omitempty"`
+	// AdditionalProtocols is the optional multi-protocol declaration. Empty is
+	// omitted so a single-protocol document stays byte-identical to older GETs.
+	AdditionalProtocols []protocol.ID `json:"additional_protocols,omitempty"`
 }
 type ConfigPreset struct {
 	ID       string        `json:"id"`
@@ -566,6 +584,52 @@ func validateRawV6Shape(top map[string]json.RawMessage) *ConfigError {
 		if _, err := protocol.Parse(name); err != nil {
 			return invalidConfig(path, "must be one of the six protocols")
 		}
+		if err := validateRawAdditionalProtocols(i, name, obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRawAdditionalProtocols validates the optional multi-protocol list on
+// its raw provider object, before any typed decode or candidate build. The
+// paths are request-owned; reasons never echo a client value.
+func validateRawAdditionalProtocols(index int, primary string, obj map[string]json.RawMessage) *ConfigError {
+	raw, ok := obj["additional_protocols"]
+	if !ok {
+		return nil
+	}
+	path := fmt.Sprintf("request.providers[%d].additional_protocols", index)
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return invalidConfig(path, "null is not permitted")
+	}
+	var names []string
+	if json.Unmarshal(raw, &names) != nil {
+		return invalidConfig(path, "must be an array of protocols")
+	}
+	if len(names) > 4 {
+		return invalidConfig(path, "must have at most four entries")
+	}
+	if bytes.Equal(bytes.TrimSpace(obj["preset"]), []byte("null")) {
+		// preset:null is the custom-provider spelling; non-null stays Chat-only.
+	} else if _, present := obj["preset"]; present {
+		return invalidConfig(path, "preset providers may not declare additional protocols")
+	}
+	seen := map[string]bool{primary: true}
+	for _, name := range names {
+		id, err := protocol.Parse(name)
+		if err != nil {
+			return invalidConfig(path, "must be one of the six protocols")
+		}
+		switch id {
+		case protocol.OpenAIChat, protocol.OpenAIResponses, protocol.AnthropicMessages, protocol.Gemini, protocol.Ollama:
+		default:
+			return invalidConfig(path, "must be conversation protocols")
+		}
+		if seen[name] {
+			return invalidConfig(path, "must not repeat a protocol")
+		}
+		seen[name] = true
 	}
 	return nil
 }

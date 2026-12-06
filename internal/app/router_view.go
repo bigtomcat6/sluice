@@ -13,6 +13,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/imagecapability"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 )
 
@@ -115,6 +116,7 @@ func compileRouterDocumentWithStore(cfg config.Loaded, path string, templates []
 			spec.CredentialDigest = credentials.CredentialDigest(p.Auth.Key)
 		}
 		spec.OpenRouterQuantizations = p.OpenRouterQuantizations
+		spec.AdditionalProtocols = append([]protocol.ID(nil), p.AdditionalProtocols...)
 		if p.AmdDailyPtsLimit != nil {
 			spec.AmdDailyPtsLimit = *p.AmdDailyPtsLimit
 		}
@@ -131,7 +133,7 @@ func compileRouterDocumentWithStore(cfg config.Loaded, path string, templates []
 			if !ok {
 				return nil, &credentials.RouterValidationError{Path: fmt.Sprintf("providers[%d].models", i), Reason: "unknown instance model"}
 			}
-			resolved := configured.ModelSpec{WireModel: wire, Thinking: definition.Thinking, Limit: configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}, Capacity: capacityLimits(m.Limits)}
+			resolved := configured.ModelSpec{WireModel: wire, Thinking: definition.Thinking, Limit: configured.Limit{Context: effective.ContextLimit, Output: effective.OutputLimit}, Capacity: capacityLimits(m.Limits), ResponsesOnly: m.EffectiveResponsesOnly()}
 			imageSetting := credentials.ImageSetting(definition.Capabilities, m.Spec)
 			resolved.ImageSetting = imageSetting
 			// This is a read-only resolved view; it never materializes a raw spec.

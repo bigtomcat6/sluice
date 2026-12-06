@@ -27,6 +27,55 @@ fn replay(case: &ResponseCase) -> Vec<String> {
 }
 
 #[test]
+fn the_imported_conversation_error_and_hint_cases_are_replayed() {
+    // These are the exact cases that were deferred only for the imported
+    // conversation surface. Gemini/Ollama cases stay deferred for another
+    // task and are deliberately not listed.
+    let cleared = [
+        "request-cross-openai-chat-to-openai-responses-hints",
+        "request-cross-openai-responses-to-anthropic-messages-hints",
+        "request-cross-openai-responses-to-openai-chat-hints",
+        "request-same-openai-chat-hints",
+        "request-same-openai-responses-encrypted-replay",
+        "response-same-openai-responses-encrypted-usage",
+        "error-same-openai-responses-sse-bom",
+        "error-cross-chat-to-messages-401",
+        "error-cross-messages-to-chat-401",
+        "error-http200-error-envelope-chat",
+        "error-same-anthropic-messages-400",
+        "error-same-anthropic-messages-401",
+        "error-same-anthropic-messages-500",
+        "error-same-openai-chat-400",
+        "error-same-openai-chat-401",
+        "error-same-openai-chat-422",
+        "error-same-openai-chat-429",
+        "error-same-openai-chat-429-retry-after",
+        "error-same-openai-chat-500",
+        "error-same-openai-responses-401",
+        "error-same-openai-responses-429",
+        "error-same-openai-responses-500",
+        "error-stream-error-chat-to-messages",
+    ];
+    let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
+    let report = runner::replay_conversations(&loaded);
+    assert!(
+        report.failures.is_empty(),
+        "the cleared cases must replay: {}",
+        report.failures.join("\n")
+    );
+    for id in cleared {
+        assert!(
+            !loaded.rust_skip.contains_key(id),
+            "{id} must no longer be deferred"
+        );
+        assert!(
+            report.executed.iter().any(|executed| executed == id),
+            "{id} must be replayed"
+        );
+    }
+}
+
+#[test]
 fn success_status_comes_from_the_codec_not_the_expectation() {
     let id = "response-cross-up-openai-chat-to-openai-responses-text";
     let case = response_case(id);
@@ -66,16 +115,29 @@ fn success_status_comes_from_the_codec_not_the_expectation() {
 }
 
 #[test]
-fn unrepresentable_client_request_never_reaches_the_response() {
-    // The imported crate rejects Responses `include` during request preflight,
-    // so this response cannot be replayed even though its body decodes.
-    let case = response_case("response-same-openai-responses-encrypted-usage");
-    let failures = replay(&case);
+fn stateless_responses_include_and_reasoning_replay_through_passthrough() {
+    // The stateless Responses client body keeps `include` and sealed
+    // reasoning; the passthrough accepts it and the response replays.
+    let id = "response-same-openai-responses-encrypted-usage";
+    let case = response_case(id);
+    assert!(
+        replay(&case).is_empty(),
+        "the untouched fixture must replay: {:?}",
+        replay(&case)
+    );
+
+    // A genuine state reference is still refused before any response work.
+    let mut stateful = case.clone();
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&stateful.client_body.bytes).expect("client body is JSON");
+    body["previous_response_id"] = serde_json::json!("resp_previous");
+    stateful.client_body.bytes = serde_json::to_vec(&body).expect("client body serializes");
+    let failures = replay(&stateful);
     assert!(
         failures
             .iter()
             .any(|failure| failure.contains("client request preflight rejected")),
-        "the preflight must report the unrepresentable client request: {failures:?}"
+        "the preflight must report the state reference: {failures:?}"
     );
 }
 

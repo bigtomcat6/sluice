@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "kind": "request",
+  "id": "request-same-openai-chat-tool-image",
+  "description": "openai-chat request moves one tool-result image into a user message after the tool batch (stream=false).",
+  "inbound": "openai-chat",
+  "target": "openai-chat",
+  "upstream_model": "wire-large",
+  "stream": false,
+  "client_body": {
+    "max_tokens": 128,
+    "messages": [
+      {"role": "user", "content": "use the tool"},
+      {"role": "assistant", "content": null, "tool_calls": [
+        {"id": "call_img", "type": "function", "function": {"name": "read_image", "arguments": "{}"}}
+      ]},
+      {"role": "tool", "tool_call_id": "call_img", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+      ]}
+    ],
+    "model": "build",
+    "stream": false
+  },
+  "expect": {
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{provider_key}}",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "max_tokens": 128,
+      "messages": [
+        {"role": "user", "content": "use the tool"},
+        {"role": "assistant", "content": null, "tool_calls": [
+          {"id": "call_img", "type": "function", "function": {"name": "read_image", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_img", "content": [{"type": "text", "text": "Images from this tool result follow."}]},
+        {"role": "user", "content": [
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}
+        ]}
+      ],
+      "model": "wire-large",
+      "stream": false
+    },
+    "absent_headers": ["x-api-key", "x-goog-api-key"]
+  }
+}

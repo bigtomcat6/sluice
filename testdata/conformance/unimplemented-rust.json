@@ -1,138 +1,202 @@
 [
   {
-    "id": "request-cross-openai-chat-to-openai-responses-hints",
-    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+    "id": "request-cross-anthropic-messages-to-gemini-image",
+    "reason": "the imported conversation crate rejects Anthropic image blocks during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "request-cross-openai-responses-to-anthropic-messages-hints",
-    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+    "id": "request-cross-anthropic-messages-to-openai-chat-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "request-cross-openai-responses-to-openai-chat-hints",
-    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+    "id": "request-cross-anthropic-messages-to-openai-responses-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "request-same-openai-chat-hints",
-    "reason": "Rust conformance replay has not implemented the Task A OpenAI hint-field mapping yet"
+    "id": "request-cross-anthropic-messages-to-openai-responses-image-url",
+    "reason": "the imported conversation crate rejects cross-protocol remote image URL conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "request-same-openai-responses-encrypted-replay",
-    "reason": "the imported pure conversation crate rejects the Responses prompt_cache_key and include fields that the same-protocol relay must preserve"
+    "id": "request-cross-gemini-to-anthropic-messages-image",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "response-same-openai-responses-encrypted-usage",
-    "reason": "the imported crate rejects the Responses \"include\" field during request preflight, so the client request cannot be replayed through the pure codec"
+    "id": "request-cross-gemini-to-openai-chat-image",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-gemini-401",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-gemini-to-openai-responses-image",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-gemini-429-retry-after",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-chat-to-anthropic-messages-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-gemini-429",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-chat-to-anthropic-messages-image-url",
+    "reason": "the imported conversation crate rejects cross-protocol remote image URL conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-gemini-500",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-chat-to-gemini-image",
+    "reason": "the imported conversation crate rejects Chat image content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-ollama-401",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-chat-to-openai-responses-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-ollama-429",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-responses-to-anthropic-messages-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-ollama-500",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-cross-openai-responses-to-gemini-image",
+    "reason": "the imported conversation crate rejects Responses input_image during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-openai-responses-sse-bom",
-    "reason": "the imported pure conversation crate accepts a leading byte-order mark and completes the Responses stream instead of rejecting it before commit"
+    "id": "request-cross-openai-responses-to-openai-chat-image",
+    "reason": "the imported conversation crate rejects cross-protocol image conversion (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-stream-text-chat-to-gemini",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-same-gemini-image-inline",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-stream-text-chat-to-ollama",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-same-openai-chat-image-inline",
+    "reason": "the imported pure conversation crate rejects Chat image content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-stream-text-gemini-to-chat",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-same-openai-chat-image-url",
+    "reason": "the imported pure conversation crate rejects Chat remote image content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-stream-text-ollama-to-chat",
-    "reason": "conversation protocol replay is not implemented in the Rust conformance runner yet"
+    "id": "request-same-openai-chat-reasoning-history",
+    "reason": "the imported pure conversation crate rejects assistant reasoning_content history when re-encoding Chat (\"thinking history cannot be represented\")"
   },
   {
-    "id": "error-cross-chat-to-messages-401",
-    "reason": "the imported crate classifies a 401 as Outcome::AuthExpired (client status 502, code \"upstream_auth_error\"); the fixture asserts the Go gateway envelope's 401 \"upstream_auth_failed\""
+    "id": "request-same-openai-chat-tool-image",
+    "reason": "the imported pure conversation crate rejects Chat tool-result image content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-cross-messages-to-chat-401",
-    "reason": "the imported crate classifies a 401 as Outcome::AuthExpired (client status 502, code \"upstream_auth_error\"); the fixture asserts the Messages kind \"authentication_error\""
+    "id": "request-same-openai-responses-image-inline",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-http200-error-envelope-chat",
-    "reason": "a 200 body carrying an error envelope is Outcome::UpstreamInternal (code \"upstream_error\"); the fixture asserts the Go gateway envelope's \"upstream_protocol_mismatch\""
+    "id": "request-same-openai-responses-image-url",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-anthropic-messages-400",
-    "reason": "the imported crate classifies a 400 as Outcome::ClientError (code \"invalid_request\"); the fixture asserts the Messages kind \"invalid_request_error\""
+    "id": "request-same-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-anthropic-messages-401",
-    "reason": "the imported crate classifies a 401 as Outcome::AuthExpired (client status 502, code \"upstream_auth_error\"); the fixture asserts the Messages kind \"authentication_error\""
+    "id": "request-same-openai-chat-audio-wav",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-anthropic-messages-500",
-    "reason": "the imported crate classifies a 500 as Outcome::UpstreamInternal (code \"upstream_error\"); the fixture asserts the Messages kind \"api_error\""
+    "id": "request-same-openai-chat-audio-mp3",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-openai-chat-400",
-    "reason": "the imported crate classifies a 400 as Outcome::ClientError (code \"invalid_request\"); the fixture asserts the Go gateway envelope's \"upstream_rejected\""
+    "id": "request-same-openai-chat-document-audio",
+    "reason": "the imported conversation crate rejects Chat input_audio content during request preflight (\"multimodal content cannot be converted\")"
   },
   {
-    "id": "error-same-openai-chat-401",
-    "reason": "the imported crate classifies a 401 as Outcome::AuthExpired (client status 502, code \"upstream_auth_error\"); the fixture asserts the Go gateway envelope's 401 \"upstream_auth_failed\""
+    "id": "request-same-openai-responses-document-pdf",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-chat-422",
-    "reason": "the imported crate maps a 422 request rejection to Outcome::ClientError (status 400, code \"invalid_request\"); the fixture asserts the Go gateway envelope's 422 \"upstream_rejected\""
+    "id": "request-same-openai-responses-document-text",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-chat-429",
-    "reason": "the imported crate classifies a 429 as Outcome::RateLimited (code \"rate_limit_error\"); the fixture asserts the Go gateway envelope's \"upstream_rate_limited\""
+    "id": "request-same-openai-responses-document-docx",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-chat-429-retry-after",
-    "reason": "the imported crate classifies a 429 as Outcome::RateLimited (code \"rate_limit_error\"); the fixture asserts the Go gateway envelope's \"upstream_rate_limited\""
+    "id": "request-same-openai-responses-document-url",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-chat-500",
-    "reason": "the imported crate classifies a 500 as Outcome::UpstreamInternal (code \"upstream_error\"); the fixture asserts the Go gateway envelope's \"upstream_unavailable\""
+    "id": "request-same-gemini-document-pdf",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-responses-401",
-    "reason": "the imported crate classifies a 401 as Outcome::AuthExpired (client status 502, code \"upstream_auth_error\"); the fixture asserts the Go gateway envelope's 401 \"upstream_auth_failed\""
+    "id": "request-same-gemini-audio-wav",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-responses-429",
-    "reason": "the imported crate classifies a 429 as Outcome::RateLimited (code \"rate_limit_error\"); the fixture asserts the Go gateway envelope's \"upstream_rate_limited\""
+    "id": "request-same-gemini-audio-mp3",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-same-openai-responses-500",
-    "reason": "the imported crate classifies a 500 as Outcome::UpstreamInternal (code \"upstream_error\"); the fixture asserts the Go gateway envelope's \"upstream_unavailable\""
+    "id": "request-same-gemini-audio-mpeg",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
   },
   {
-    "id": "error-stream-error-chat-to-messages",
-    "reason": "the imported crate classifies the pre-commit error frame as Outcome::UpstreamInternal (code \"upstream_error\"); the fixture asserts the gateway's \"stream_failed\" envelope"
+    "id": "request-same-gemini-video-mp4",
+    "reason": "multimodal case deferred until Z2 defines the shared content representation; not counted as a pass"
+  },
+  {
+    "id": "request-cross-openai-chat-to-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-chat-to-anthropic-messages-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file or audio content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-chat-to-gemini-document-pdf",
+    "reason": "the imported conversation crate rejects Chat file content during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-chat-document-pdf",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-gemini-document-pdf",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-gemini-to-openai-responses-document-pdf",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-gemini-document-pdf",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-gemini-to-anthropic-messages-document-pdf",
+    "reason": "the imported conversation crate rejects Gemini inlineData media during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-text",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-text",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-openai-responses-to-anthropic-messages-document-url",
+    "reason": "the imported conversation crate rejects Responses input_file during request preflight (\"multimodal content cannot be converted\")"
+  },
+  {
+    "id": "request-cross-anthropic-messages-to-openai-responses-document-url",
+    "reason": "the imported conversation crate rejects Anthropic document blocks during request preflight (\"multimodal content cannot be converted\")"
   }
 ]

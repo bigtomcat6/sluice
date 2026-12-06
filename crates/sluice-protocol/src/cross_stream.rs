@@ -618,10 +618,7 @@ impl Decoder {
     fn new(protocol: Protocol) -> Self {
         match protocol {
             Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
-            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder {
-                retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
-                ..ResponsesDecoder::default()
-            }),
+            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder::new()),
             Protocol::AnthropicMessages => Self::Messages(MessagesDecoder::default()),
             Protocol::Gemini => Self::Gemini(GeminiDecoder::default()),
             Protocol::Ollama => Self::Ollama(OllamaDecoder::default()),
@@ -1302,7 +1299,7 @@ fn require_kind(open: &OpenBlock, expected: MessagesBlockKind) -> Result<(), Ada
 }
 
 #[derive(Default)]
-struct ResponsesDecoder {
+pub(crate) struct ResponsesDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
@@ -1313,6 +1310,24 @@ struct ResponsesDecoder {
     tools: BTreeMap<String, usize>,
     items: BTreeMap<String, ResponsesItem>,
     retained: Retained,
+}
+
+impl ResponsesDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn validate_native(
+        &mut self,
+        event: &str,
+        value: &Value,
+    ) -> Result<bool, AdapterError> {
+        self.decode(Some(event), value)
+            .map(|(_, terminal)| terminal)
+    }
 }
 
 #[derive(Default)]
@@ -7545,6 +7560,7 @@ mod tests {
             for item in items {
                 match item {
                     crate::sse::SseItem::Truncated => panic!("fixture frame exceeded the bound"),
+                    crate::sse::SseItem::LeadingBom => panic!("fixture starts with a BOM"),
                     crate::sse::SseItem::Event(event) => {
                         let data = event.data.trim();
                         if data == "[DONE]" {

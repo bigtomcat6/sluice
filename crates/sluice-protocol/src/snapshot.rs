@@ -119,7 +119,7 @@ impl BodyOverrides {
         self.overrides.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
-    fn defaults_iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn defaults_iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.defaults.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }

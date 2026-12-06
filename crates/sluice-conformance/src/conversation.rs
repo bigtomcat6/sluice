@@ -5,12 +5,11 @@
 //! only connects a fixture to those entry points and projects the resulting
 //! client or upstream wire back into the fixture's asserted view.
 //!
-//! Every assertion is read from the imported codec: the client status of an
-//! error is `Outcome::client_status`, its code and message are the crate's own,
-//! a success status is derived from the request preflight and the translation
-//! result, and streams are decoded in order so an unterminated tail is never
-//! mistaken for a terminal. A fixture expectation is never passed into a
-//! converter.
+//! Every assertion is read from the imported codec: an error surface is the
+//! crate's default client error mapping over its own classification, a success
+//! status is derived from the request preflight and the translation result,
+//! and streams are decoded in order so an unterminated tail is never mistaken
+//! for a terminal. A fixture expectation is never passed into a converter.
 //!
 //! Cases whose inbound or upstream protocol is outside the imported crate, or
 //! whose expectation describes a client envelope the crate does not define,
@@ -20,13 +19,18 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use sluice_protocol::adapter::{
-    classify, classify_body, classify_event, Adapter, AdapterRequest, AuthKind, Capabilities,
-    DeclarativeAdapter, Outcome, UpstreamResponse,
+    classify, classify_body, classify_event, Adapter, AdapterError, AdapterRequest, AuthKind,
+    Capabilities, DeclarativeAdapter, Outcome, UpstreamResponse,
 };
-use sluice_protocol::cross_request::{decode_request, encode_request};
+use sluice_protocol::cross_request::{decode_request, encode_request, passthrough_responses};
 use sluice_protocol::cross_response::translate_response;
-use sluice_protocol::cross_stream::{stream_error_frame, ParsedFrame, StreamTranslator};
+use sluice_protocol::cross_stream::{ParsedFrame, StreamTranslator};
+use sluice_protocol::error_map::{
+    render_http_error, DefaultErrorMapping, ErrorContext, ErrorMapping, FailureOrigin,
+    HttpErrorResponse,
+};
 use sluice_protocol::ndjson::{NdjsonDecoder, NdjsonItem};
+use sluice_protocol::responses_relay::{relay_responses_json, ResponsesStreamRelay};
 use sluice_protocol::snapshot::{BodyOverrides, RequestSnapshot};
 use sluice_protocol::sse::{SseDecoder, SseEvent, SseItem};
 use sluice_protocol::Protocol;
@@ -99,9 +103,18 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
 
     // Same-protocol relay keeps the client's own wire shape; the runtime
     // rewrites only what the protocol carries outside the conversation body
-    // (the model). Gemini has no body model, so its body is unchanged.
+    // (the model). Gemini has no body model, so its body is unchanged. A
+    // stateless Responses relay also applies its omitted-store default.
     let encoded = if inbound == target && target == Protocol::AnthropicMessages {
         snapshot.rewrite(&case.upstream_model)
+    } else if inbound == target && target == Protocol::OpenAiResponses {
+        match passthrough_responses(&snapshot, &case.upstream_model, &BodyOverrides::default()) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                failures.push(format!("stateless Responses passthrough failed: {error}"));
+                return failures;
+            }
+        }
     } else if inbound == target && target == Protocol::Gemini {
         snapshot.unchanged_body()
     } else if inbound == target && target == Protocol::Ollama {
@@ -273,8 +286,12 @@ fn preflight_client_request(
 ) -> Result<(), String> {
     let (snapshot, _, _) = RequestSnapshot::parse(&case.client_body.bytes, client)
         .map_err(|error| format!("client body did not parse: {error}"))?;
-    let ir = decode_request(client, &snapshot, case.stream)
-        .map_err(|error| format!("client request is not representable: {error}"))?;
+    if client == upstream && upstream == Protocol::OpenAiResponses {
+        passthrough_responses(&snapshot, &case.upstream_model, &BodyOverrides::default())
+            .map_err(describe_request_failure)?;
+        return Ok(());
+    }
+    let ir = decode_request(client, &snapshot, case.stream).map_err(describe_request_failure)?;
     encode_request(
         upstream,
         &ir,
@@ -283,6 +300,14 @@ fn preflight_client_request(
     )
     .map_err(|error| format!("upstream request could not be encoded: {error}"))?;
     Ok(())
+}
+
+fn describe_request_failure(error: AdapterError) -> String {
+    if error.is_invalid_admission() {
+        format!("invalid Responses admission: {error}")
+    } else {
+        format!("client request is not representable: {error}")
+    }
 }
 
 /// The client status a replay actually produces. A rejected client request is
@@ -317,15 +342,8 @@ fn replay_json_response(
     client: Protocol,
     failures: &mut Vec<String>,
 ) {
-    let body = match serde_json::from_str::<Value>(&case.upstream_body) {
-        Ok(body) => body,
-        Err(error) => {
-            failures.push(format!("upstream body is not JSON: {error}"));
-            return;
-        }
-    };
     let preflight = preflight_client_request(case, client, upstream);
-    let translated = translate_response(upstream, client, &body);
+    let translated = json_response_wire(upstream, client, case.upstream_body.as_bytes());
     let actual_status = response_status(preflight.clone(), translated.is_err());
     compare_response_status(expect_status(&case.expect), actual_status, failures);
     if let Err(error) = preflight {
@@ -338,7 +356,10 @@ fn replay_json_response(
             return;
         }
     };
-    let view = json_view(client, &translated);
+    let view = json_view(
+        client,
+        &serde_json::from_slice(&translated).expect("relay produced JSON"),
+    );
     match &case.expect {
         ResponseExpect::Conversation { view: expected, .. } => {
             compare_view(expected, &view, failures);
@@ -349,136 +370,178 @@ fn replay_json_response(
     }
 }
 
+fn json_response_wire(
+    upstream: Protocol,
+    client: Protocol,
+    raw: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if upstream == Protocol::OpenAiResponses && client == upstream {
+        return relay_responses_json(raw).map_err(|error| error.to_string());
+    }
+    let body = serde_json::from_slice(raw)
+        .map_err(|error| format!("upstream body is not JSON: {error}"))?;
+    let translated =
+        translate_response(upstream, client, &body).map_err(|error| error.to_string())?;
+    Ok(std::borrow::Cow::Owned(translated.to_string().into_bytes()))
+}
+
+#[derive(Default)]
+struct StreamWire {
+    bytes: Vec<u8>,
+    terminal: bool,
+    failure: Option<Outcome>,
+}
+
+fn stream_response_wire(
+    upstream: Protocol,
+    client: Protocol,
+    model: &str,
+    raw: &str,
+) -> StreamWire {
+    let mut wire = StreamWire::default();
+    if upstream == Protocol::OpenAiResponses && client == upstream {
+        let mut relay = ResponsesStreamRelay::new();
+        let mut consumed = 0;
+        let mut record_start = 0;
+        for line in raw.split_inclusive('\n') {
+            consumed += line.len();
+            if line == "\n" || line == "\r\n" {
+                match relay.push(&raw.as_bytes()[record_start..consumed]) {
+                    Ok(bytes) => wire.bytes.extend_from_slice(&bytes),
+                    Err(outcome) => {
+                        wire.failure = Some(outcome);
+                        return wire;
+                    }
+                }
+                record_start = consumed;
+            }
+        }
+        if record_start == raw.len() {
+            if let Some(terminal) = relay.finish() {
+                wire.bytes.extend_from_slice(&terminal);
+                wire.terminal = true;
+            }
+        } else if record_start == 0 && raw.starts_with('\u{feff}') {
+            wire.failure = Some(Outcome::UpstreamProtocol);
+        }
+        return wire;
+    }
+
+    if upstream == Protocol::Ollama {
+        // Ollama streams one JSON object per NDJSON line. The decoder is
+        // bounded and keeps a partial line, so a split anywhere is identical
+        // to the whole body; an over-long line is a protocol failure.
+        let mut decoder = NdjsonDecoder::new();
+        let mut items = decoder.feed(raw.as_bytes());
+        items.extend(decoder.finish());
+        let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
+        for item in items {
+            let line = match item {
+                NdjsonItem::Line(line) => line,
+                NdjsonItem::Truncated => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            };
+            let value: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            };
+            if let Some(outcome) = classify_event(upstream, &value, None) {
+                wire.failure = Some(outcome);
+                break;
+            }
+            match translator.push(ParsedFrame::Json {
+                event: None,
+                value: &value,
+            }) {
+                Ok(step) => {
+                    wire.terminal |= step.terminal;
+                    for frame in step.into_frames() {
+                        wire.bytes.extend_from_slice(&frame);
+                    }
+                    while let Some(step) = translator.drain().ok().flatten() {
+                        wire.terminal |= step.terminal;
+                        for frame in step.into_frames() {
+                            wire.bytes.extend_from_slice(&frame);
+                        }
+                    }
+                }
+                Err(_) => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            }
+        }
+        return wire;
+    }
+
+    let mut decoder = SseDecoder::new_relay();
+    let events = decoder.feed_ordered(raw.as_bytes());
+    let tail = decoder.finish_framed_ordered();
+    let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
+    for item in events.into_iter().chain(tail) {
+        let event = match item {
+            SseItem::Truncated => break,
+            SseItem::LeadingBom => {
+                wire.failure = Some(Outcome::UpstreamProtocol);
+                break;
+            }
+            SseItem::Event(event) => event,
+        };
+        if let Some(outcome) = detect_stream_failure(upstream, &event) {
+            wire.failure = Some(outcome);
+            break;
+        }
+        match push_event(&mut translator, event) {
+            Ok((frames, terminal)) => {
+                for frame in frames {
+                    wire.bytes.extend_from_slice(&frame);
+                }
+                wire.terminal |= terminal;
+            }
+            Err(_) => {
+                wire.failure = Some(Outcome::UpstreamProtocol);
+                break;
+            }
+        }
+    }
+    wire
+}
+
 fn replay_stream_response(
     case: &ResponseCase,
     upstream: Protocol,
     client: Protocol,
     failures: &mut Vec<String>,
 ) {
-    enum Frame {
-        Json(Option<String>, Value),
-        Done,
-        Truncated,
-    }
-
     let preflight = preflight_client_request(case, client, upstream);
-    let mut upstream_events = Vec::new();
-    match upstream {
-        Protocol::Ollama => {
-            let mut decoder = NdjsonDecoder::new();
-            for item in decoder.feed(case.upstream_body.as_bytes()) {
-                match item {
-                    NdjsonItem::Line(line) => match serde_json::from_str::<Value>(&line) {
-                        Ok(value) => upstream_events.push(Frame::Json(None, value)),
-                        Err(error) => failures.push(format!("stream line is not JSON: {error}")),
-                    },
-                    NdjsonItem::Truncated => upstream_events.push(Frame::Truncated),
-                }
-            }
-            for item in decoder.finish() {
-                match item {
-                    NdjsonItem::Line(line) => match serde_json::from_str::<Value>(&line) {
-                        Ok(value) => upstream_events.push(Frame::Json(None, value)),
-                        Err(error) => failures.push(format!("stream line is not JSON: {error}")),
-                    },
-                    NdjsonItem::Truncated => upstream_events.push(Frame::Truncated),
-                }
-            }
-        }
-        _ => {
-            let mut decoder = SseDecoder::new();
-            for item in decoder
-                .feed_ordered(case.upstream_body.as_bytes())
-                .into_iter()
-                .chain(decoder.finish_framed_ordered())
-            {
-                match item {
-                    SseItem::Truncated => upstream_events.push(Frame::Truncated),
-                    SseItem::Event(event) => {
-                        let data = event.data.trim();
-                        if data == "[DONE]" {
-                            upstream_events.push(Frame::Done);
-                        } else {
-                            match serde_json::from_str::<Value>(data) {
-                                Ok(value) => upstream_events.push(Frame::Json(event.event, value)),
-                                Err(error) => {
-                                    failures.push(format!("stream frame is not JSON: {error}"))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut translator =
-        StreamTranslator::new(upstream, client, &case.upstream_model, "conformance");
-    let mut frames = Vec::new();
-    let mut terminal = false;
-    let mut adaptation_error = None;
-    for event in upstream_events {
-        let step = match event {
-            Frame::Truncated => {
-                failures.push("upstream stream was truncated; cannot verify terminal".to_owned());
-                return;
-            }
-            Frame::Done => translator.push(ParsedFrame::Done),
-            Frame::Json(name, value) => translator.push(ParsedFrame::Json {
-                event: name.as_deref(),
-                value: &value,
-            }),
-        };
-        let step = match step {
-            Ok(step) => step,
-            Err(error) => {
-                adaptation_error = Some(error);
-                break;
-            }
-        };
-        terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
-        loop {
-            match translator.drain() {
-                Ok(Some(step)) => {
-                    terminal |= step.terminal;
-                    frames.extend(step.into_frames().map(|frame| frame.to_vec()));
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    adaptation_error = Some(error);
-                    break;
-                }
-            }
-        }
-        if adaptation_error.is_some() {
-            break;
-        }
-    }
-
+    let wire = stream_response_wire(upstream, client, &case.upstream_model, &case.upstream_body);
     compare_response_status(
         expect_status(&case.expect),
-        response_status(preflight.clone(), adaptation_error.is_some()),
+        response_status(preflight.clone(), wire.failure.is_some()),
         failures,
     );
     if let Err(error) = preflight {
         failures.push(format!("client request preflight rejected: {error}"));
     }
-    if let Some(error) = adaptation_error {
-        failures.push(format!("stream adaptation failed unexpectedly: {error}"));
+    if let Some(error) = wire.failure {
+        failures.push(format!("stream adaptation failed unexpectedly: {error:?}"));
         return;
     }
-    if !terminal {
+    if !wire.terminal {
         failures.push("stream fixture did not reach its genuine terminal".to_owned());
     }
-    let wire = concatenate(&frames);
     if client.uses_sse() {
-        if let Some(error) = strict_sse_error(&wire, client) {
+        if let Some(error) = strict_sse_error(&wire.bytes, client) {
             failures.push(format!("client stream is not strict SSE: {error}"));
             return;
         }
     }
-    let view = stream_view(client, &wire);
+    let view = stream_view(client, &wire.bytes);
     match &case.expect {
         ResponseExpect::Conversation { view: expected, .. } => {
             compare_view(expected, &view, failures);
@@ -490,6 +553,10 @@ fn replay_stream_response(
 }
 
 fn replay_error(case: &ErrorCase) -> Vec<String> {
+    replay_error_with_policy(case, &DefaultErrorMapping)
+}
+
+fn replay_error_with_policy(case: &ErrorCase, mapping: &dyn ErrorMapping) -> Vec<String> {
     let mut failures = Vec::new();
     if case.format != 1 {
         failures.push("conversation error replay requires format 1".to_owned());
@@ -510,7 +577,7 @@ fn replay_error(case: &ErrorCase) -> Vec<String> {
         }
     };
     if case.stream {
-        return replay_stream_error(case, upstream, client);
+        return replay_stream_error(case, upstream, client, mapping);
     }
 
     let Some(body) = case.upstream_body.as_deref() else {
@@ -522,12 +589,19 @@ fn replay_error(case: &ErrorCase) -> Vec<String> {
         return failures;
     };
     let mut headers = http::HeaderMap::new();
-    if status == 429 {
-        if let Some(retry_after) = &case.expect.retry_after {
-            if let Ok(value) = http::HeaderValue::from_str(retry_after) {
-                headers.insert(http::header::RETRY_AFTER, value);
-            }
-        }
+    // Format 1 has no upstream headers field. Supply the fixed fake upstream
+    // input for this scenario independently of its downstream assertion.
+    if case.id == "error-same-openai-chat-429-retry-after" && status == 429 {
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("7"),
+        );
+    }
+    if case.id == "error-same-gemini-429-retry-after" && status == 429 {
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("7"),
+        );
     }
     let response = UpstreamResponse {
         status,
@@ -552,82 +626,68 @@ fn replay_error(case: &ErrorCase) -> Vec<String> {
         return failures;
     }
 
-    compare_surface(&case.expect, &outcome_surface(&outcome), &mut failures);
+    let wire = render_http_error(
+        mapping,
+        &outcome,
+        &ErrorContext {
+            client,
+            upstream_status: status,
+            origin: if (200..300).contains(&status) {
+                FailureOrigin::SuccessBody
+            } else {
+                FailureOrigin::HttpResponse
+            },
+        },
+        &headers,
+    );
+    compare_http_error(&case.expect, &wire, &mut failures);
     failures
 }
 
-fn replay_stream_error(case: &ErrorCase, upstream: Protocol, client: Protocol) -> Vec<String> {
+fn replay_stream_error(
+    case: &ErrorCase,
+    upstream: Protocol,
+    client: Protocol,
+    mapping: &dyn ErrorMapping,
+) -> Vec<String> {
     let mut failures = Vec::new();
     let Some(body) = case.upstream_body.as_deref() else {
         failures.push("format 1 stream error has no upstream body".to_owned());
         return failures;
     };
-    let mut decoder = SseDecoder::new();
-    let events = decoder.feed_ordered(body.as_bytes());
-    // Only framed events are evidence. A salvaged unterminated tail must not
-    // become a real failing frame, exactly as it cannot become a terminal in a
-    // success stream.
-    let tail = decoder.finish_framed_ordered();
-    let mut translator =
-        StreamTranslator::new(upstream, client, &case.upstream_model, "conformance");
-    let mut frames = Vec::new();
-    let mut semantic = false;
-    let mut terminal = false;
-    let mut failure: Option<Outcome> = None;
-    for item in events.into_iter().chain(tail) {
-        let event = match item {
-            // A truncated tail is not a terminal event: stop before it so the
-            // precommit/truncated branch below is chosen from real output.
-            SseItem::Truncated => break,
-            SseItem::Event(event) => event,
-        };
-        if let Some(outcome) = detect_stream_failure(upstream, &event) {
-            failure = Some(outcome);
-            break;
-        }
-        match push_event(&mut translator, event) {
-            Ok((mut step_frames, step_terminal)) => {
-                if !step_frames.is_empty() {
-                    semantic = true;
-                }
-                frames.append(&mut step_frames);
-                terminal |= step_terminal;
-            }
-            Err(_) => break,
-        }
-    }
+    // Only framed records are evidence; an unterminated tail cannot become a
+    // provider failure or a genuine terminal.
+    let StreamWire {
+        bytes: mut wire,
+        terminal,
+        failure,
+    } = stream_response_wire(upstream, client, &case.upstream_model, body);
 
-    if semantic {
+    let context = ErrorContext {
+        client,
+        upstream_status: case.upstream_status.unwrap_or(200),
+        origin: FailureOrigin::StreamFrame,
+    };
+    if !wire.is_empty() {
         // The client already accepted a 200 stream header, so the only real
         // outcome is a committed stream error shaped by the crate's own
-        // `stream_error_frame`; classify the cause from the observed state.
+        // selected policy; classify the cause from the observed state.
         if case.expect.status != 200 {
             failures.push(format!(
                 "client status 200 != expected {}",
                 case.expect.status
             ));
         }
-        let code = if failure.is_some() {
-            "stream_failed"
-        } else if !terminal {
-            "stream_truncated"
-        } else {
+        if failure.is_none() && terminal {
             failures.push("stream completed successfully; expected an error".to_owned());
             return failures;
-        };
-        frames.push(stream_error_frame(
-            client,
-            code,
-            if code == "stream_truncated" {
-                "stream truncated"
-            } else {
-                "stream failed"
-            },
-        ));
-        let wire = concatenate(&frames);
-        if let Some(error) = strict_sse_error(&wire, client) {
-            failures.push(format!("client stream is not strict SSE: {error}"));
-            return failures;
+        }
+        wire.extend(mapping.render_stream(failure.as_ref(), &context));
+        if client.uses_sse() {
+            if let Some(error) = strict_sse_error(&wire, client) {
+                failures.push(format!("client stream is not strict SSE: {error}"));
+                return failures;
+            }
         }
         let view = stream_view(client, &wire);
         let expected_text = case.expect.text.as_deref().unwrap_or_default();
@@ -638,22 +698,19 @@ fn replay_stream_error(case: &ErrorCase, upstream: Protocol, client: Protocol) -
             ));
         }
         let surface = stream_error_surface(client, &wire);
-        compare_committed_stream_error(&case.expect, &surface, &mut failures);
+        compare_committed_stream_error(&case.expect, &surface, &wire, &mut failures);
         if case.expect.terminal_absent && view.terminal {
             failures.push("failed stream synthesized a success terminal".to_owned());
         }
     } else {
-        // Nothing reached the client, so the outcome is the crate's
-        // classification of the failing frame. A read, truncation or
-        // adaptation failure has no imported outcome and therefore no status.
-        let surface = match &failure {
-            Some(outcome) => outcome_surface(outcome),
-            None => Surface::unclassified(),
-        };
-        compare_surface(&case.expect, &surface, &mut failures);
-        if case.expect.terminal_absent && !frames.is_empty() {
-            failures.push("precommit failure emitted client data".to_owned());
-        }
+        // No data reached the client, so an HTTP JSON error is still writable.
+        let wire = render_http_error(
+            mapping,
+            failure.as_ref().unwrap_or(&Outcome::UpstreamProtocol),
+            &context,
+            &http::HeaderMap::new(),
+        );
+        compare_http_error(&case.expect, &wire, &mut failures);
     }
     failures
 }
@@ -699,44 +756,6 @@ fn push_event(
     Ok((frames, terminal))
 }
 
-/// The client-visible error the imported crate actually defines for a
-/// classified upstream outcome. Every field comes from the crate's own
-/// `Outcome` accessors; nothing here re-states the Go gateway envelope.
-struct Surface {
-    status: Option<u16>,
-    code: Option<&'static str>,
-    message: Option<&'static str>,
-    retry_after: Option<String>,
-}
-
-impl Surface {
-    fn from_outcome(outcome: &Outcome) -> Self {
-        Self {
-            status: Some(outcome.client_status()),
-            code: Some(outcome.code()),
-            message: Some(outcome.message()),
-            retry_after: outcome
-                .retry_after_ms()
-                .map(|milliseconds| (milliseconds / 1_000).to_string()),
-        }
-    }
-
-    /// A failure with no imported classification (an unreadable stream, an
-    /// adaptation error) has no client status, code or message of its own.
-    fn unclassified() -> Self {
-        Self {
-            status: None,
-            code: None,
-            message: None,
-            retry_after: None,
-        }
-    }
-}
-
-fn outcome_surface(outcome: &Outcome) -> Surface {
-    Surface::from_outcome(outcome)
-}
-
 struct StreamErrorSurface {
     code: Option<String>,
     kind: Option<String>,
@@ -744,11 +763,30 @@ struct StreamErrorSurface {
 }
 
 fn stream_error_surface(client: Protocol, wire: &[u8]) -> StreamErrorSurface {
-    let mut decoder = SseDecoder::new();
-    let events = decoder.feed(wire);
-    let tail = decoder.finish();
-    for event in events.into_iter().chain(tail) {
-        let data = event.data.trim();
+    let frames = if client == Protocol::Ollama {
+        // Ollama streams NDJSON, not SSE: each line is one frame.
+        let mut decoder = NdjsonDecoder::new();
+        let mut items = decoder.feed(wire);
+        items.extend(decoder.finish());
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                NdjsonItem::Line(line) => Some(line),
+                NdjsonItem::Truncated => None,
+            })
+            .collect::<Vec<String>>()
+    } else {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(wire);
+        let tail = decoder.finish();
+        events
+            .into_iter()
+            .chain(tail)
+            .map(|event| event.data)
+            .collect::<Vec<String>>()
+    };
+    for data in frames {
+        let data = data.trim();
         if data == "[DONE]" {
             continue;
         }
@@ -848,63 +886,88 @@ fn stream_error_surface(client: Protocol, wire: &[u8]) -> StreamErrorSurface {
     }
 }
 
-fn compare_surface(expect: &ErrorExpect, surface: &Surface, failures: &mut Vec<String>) {
-    match surface.status {
-        Some(actual) if actual == expect.status => {}
-        Some(actual) => failures.push(format!("error status {actual} != expected {}", expect.status)),
-        None => failures.push(format!(
-            "error status is not defined by the imported conversation crate for this failure; the fixture expects {}",
-            expect.status
-        )),
+fn compare_http_error(expect: &ErrorExpect, wire: &HttpErrorResponse, failures: &mut Vec<String>) {
+    if wire.status != expect.status {
+        failures.push(format!(
+            "error status {} != expected {}",
+            wire.status, expect.status
+        ));
     }
-    // The imported crate exposes exactly one stable code per cause. A fixture's
-    // `error_code` (Chat/Responses) and `error_type` (Messages/Responses) both
-    // assert that code, because the crate defines no separate client kind.
-    for (label, wanted) in [
-        ("code", expect.error_code.as_deref()),
-        ("type", expect.error_type.as_deref()),
+    if wire
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/json")
+    {
+        failures.push("error is missing the JSON content type".to_owned());
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&wire.body) else {
+        failures.push("rendered error is not JSON".to_owned());
+        return;
+    };
+    for (label, wanted, actual) in [
+        (
+            "code",
+            expect.error_code.as_deref(),
+            body.pointer("/error/code").and_then(Value::as_str),
+        ),
+        (
+            "type",
+            expect.error_type.as_deref(),
+            body.pointer("/error/type").and_then(Value::as_str),
+        ),
     ] {
         let Some(wanted) = wanted else { continue };
-        match surface.code {
+        match actual {
             Some(actual) if actual == wanted => {}
             Some(actual) => failures.push(format!("error {label} {actual:?} != {wanted:?}")),
             None => failures.push(format!(
-                "error {label} is not defined by the imported conversation crate for this failure; the fixture expects {wanted:?}"
+                "error {label} is not defined by the shared conversation mapping for this failure; the fixture expects {wanted:?}"
             )),
         }
     }
     if let Some(wanted) = expect.wire_status.as_deref() {
-        failures.push(format!(
-            "error wire status {wanted:?} is not conversation-owned"
-        ));
+        // Gemini's native envelope carries the provider status string beside
+        // the numeric code. Ollama has no such member.
+        match body.pointer("/error/status").and_then(Value::as_str) {
+            Some(actual) if actual == wanted => {}
+            actual => failures.push(format!("error wire status {actual:?} != {wanted:?}")),
+        }
     }
     if expect.message_nonempty {
-        match surface.message {
+        // Ollama's native envelope is {"error": "<message>"} with no nested
+        // object; every other conversation protocol nests it under message.
+        let message = body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("error").and_then(Value::as_str));
+        match message {
             Some(message) if !message.trim().is_empty() => {}
             Some(_) => failures.push("client error message is empty".to_owned()),
             None => failures.push(
-                "client error message is not defined by the imported conversation crate for this failure"
+                "client error message is not defined by the shared conversation mapping for this failure"
                     .to_owned(),
             ),
         }
     }
     if let Some(wanted) = expect.retry_after.as_deref() {
-        if surface.retry_after.as_deref() != Some(wanted) {
-            failures.push(format!(
-                "Retry-After {:?} != {wanted:?}",
-                surface.retry_after
-            ));
+        let actual = wire
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        if actual != Some(wanted) {
+            failures.push(format!("Retry-After {actual:?} != {wanted:?}"));
         }
     }
-    let text = format!(
-        "{} {} {}",
-        surface
-            .status
-            .map(|status| status.to_string())
-            .unwrap_or_default(),
-        surface.code.unwrap_or_default(),
-        surface.message.unwrap_or_default()
-    );
+    check_error_leaks(expect, &wire.body, failures);
+    for (name, value) in &wire.headers {
+        check_error_leaks(expect, name.as_str().as_bytes(), failures);
+        check_error_leaks(expect, value.as_bytes(), failures);
+    }
+}
+
+fn check_error_leaks(expect: &ErrorExpect, bytes: &[u8], failures: &mut Vec<String>) {
+    let text = String::from_utf8_lossy(bytes);
     for forbidden in &expect.forbidden_substrings {
         if text.contains(forbidden) {
             failures.push(format!(
@@ -917,6 +980,7 @@ fn compare_surface(expect: &ErrorExpect, surface: &Surface, failures: &mut Vec<S
 fn compare_committed_stream_error(
     expect: &ErrorExpect,
     surface: &StreamErrorSurface,
+    wire: &[u8],
     failures: &mut Vec<String>,
 ) {
     if let Some(wanted) = expect.stream_error_code.as_deref() {
@@ -931,22 +995,18 @@ fn compare_committed_stream_error(
             actual => failures.push(format!("stream error type {actual:?} != {wanted:?}")),
         }
     }
+    if let Some(wanted) = expect.wire_status.as_deref() {
+        // Only Gemini asserts a native status string on a committed stream;
+        // it lives beside the numeric code in the same error envelope.
+        match surface.kind.as_deref() {
+            Some(actual) if actual == wanted => {}
+            actual => failures.push(format!("stream error wire status {actual:?} != {wanted:?}")),
+        }
+    }
     if expect.message_nonempty && surface.message.trim().is_empty() {
         failures.push("stream error message is empty".to_owned());
     }
-    let text = format!(
-        "{} {} {}",
-        surface.code.as_deref().unwrap_or_default(),
-        surface.kind.as_deref().unwrap_or_default(),
-        surface.message
-    );
-    for forbidden in &expect.forbidden_substrings {
-        if text.contains(forbidden) {
-            failures.push(format!(
-                "stream error leaked forbidden substring {forbidden:?}"
-            ));
-        }
-    }
+    check_error_leaks(expect, wire, failures);
 }
 
 #[derive(Debug, Default)]
@@ -1698,14 +1758,6 @@ fn compare_json(expected: &Json, actual: &[u8], label: &str, failures: &mut Vec<
     }
 }
 
-fn concatenate(frames: &[Vec<u8>]) -> Vec<u8> {
-    let mut wire = Vec::new();
-    for frame in frames {
-        wire.extend_from_slice(frame);
-    }
-    wire
-}
-
 fn strict_sse_error(raw: &[u8], protocol: Protocol) -> Option<String> {
     if raw.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Some("empty stream".to_owned());
@@ -1785,4 +1837,148 @@ fn flush_frame(
     event.clear();
     data_lines.clear();
     error
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::runner;
+
+    fn error_case(id: &str) -> ErrorCase {
+        let loaded = runner::load(&runner::corpus_root()).unwrap();
+        let entry = loaded
+            .entries
+            .iter()
+            .find(|entry| entry.header.id == id)
+            .unwrap();
+        let Case::Error(case) = runner::decode_entry(entry).unwrap() else {
+            panic!("error case")
+        };
+        case
+    }
+
+    #[test]
+    fn replay_renders_the_selected_policy_on_both_sides_of_commit() {
+        struct CallerPolicy;
+        impl ErrorMapping for CallerPolicy {
+            fn map(&self, _: &Outcome, _: &ErrorContext) -> sluice_protocol::ClientError {
+                sluice_protocol::ClientError {
+                    status: 418,
+                    code: "caller_selected".into(),
+                    error_type: Some("caller_error".into()),
+                    message: "safe caller message".into(),
+                    retry_after_ms: None,
+                }
+            }
+        }
+        let mut http = error_case("error-cross-chat-to-messages-401");
+        http.expect.status = 418;
+        http.expect.error_code = Some("caller_selected".into());
+        http.expect.error_type = Some("caller_error".into());
+        let failures = replay_error_with_policy(&http, &CallerPolicy);
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let mut sse = error_case("error-stream-text-chat-to-responses");
+        sse.expect.stream_error_code = Some("caller_selected".into());
+        let failures = replay_error_with_policy(&sse, &CallerPolicy);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!replay_error(&sse).is_empty());
+    }
+
+    #[test]
+    fn native_json_preserves_ids_opaque_reasoning_and_wire_bytes() {
+        let raw = br#" { "id": "resp_exact", "status": "completed", "output": [{ "type":"reasoning", "id":"rs_exact", "encrypted_content":"SYNTHETIC\u005fSEALED", "summary":[] }, {"type":"message","id":"msg_exact","content":[{"type":"output_text","text":"answer"}]}] } "#;
+        let native = Protocol::OpenAiResponses;
+        assert_eq!(
+            json_response_wire(native, native, raw).unwrap().as_ref(),
+            raw
+        );
+
+        let dirty = format!(
+            r#"{{"input_transformations":[{{"id":"private marker"}}], {}"#,
+            std::str::from_utf8(raw)
+                .unwrap()
+                .trim_start()
+                .strip_prefix('{')
+                .unwrap()
+        );
+        let clean = json_response_wire(native, native, dirty.as_bytes()).unwrap();
+        assert!(!std::str::from_utf8(&clean)
+            .unwrap()
+            .contains("private marker"));
+        assert!(std::str::from_utf8(&clean)
+            .unwrap()
+            .contains(r#""encrypted_content":"SYNTHETIC\u005fSEALED""#));
+        let original: Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&clean).unwrap(), original);
+        assert!(json_response_wire(
+            native,
+            native,
+            br#"{"status":"failed","error":{"message":"private marker"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn native_stream_preserves_comments_ids_opaque_snapshot_and_wire_bytes() {
+        let native = Protocol::OpenAiResponses;
+        let prefix = concat!(
+            ": exact prelude\r\n\r\n",
+            "event: response.created\r\nid: upstream-1\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_exact\",\"model\":\"native\"}}\r\n\r\n",
+            "event: response.output_item.added\r\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_exact\",\"summary\":[]}}\r\n\r\n",
+        );
+        let terminal = concat!(
+            "event: response.completed\r\n: exact interleaved comment\r\n",
+            "data: {\"type\":\"response.completed\", \"response\":{\"id\":\"resp_exact\",\"status\":\"completed\",\r\n",
+            "data: \"output\":[{\"type\":\"reasoning\",\"id\":\"rs_exact\",\r\n",
+            "data: \"encrypted_content\":\"SYNTHETIC\\u005fSEALED\",\"summary\":[]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}}\r\n\r\n",
+            ": exact trailer\r\n\r\n",
+        );
+        let raw = format!("{prefix}{terminal}");
+        let wire = stream_response_wire(native, native, "not-the-native-model", &raw);
+        assert!(wire.terminal && wire.failure.is_none());
+        assert_eq!(wire.bytes, raw.as_bytes());
+        assert_eq!(
+            stream_view(native, &wire.bytes).usage.get("input"),
+            Some(&11)
+        );
+
+        let dirty = raw
+            .replace(
+                r#""type":"response.completed","#,
+                r#""input_transformations":"private outer","type":"response.completed","#,
+            )
+            .replace(
+                r#""status":"completed","#,
+                r#""input_transformations":"private nested","status":"completed","#,
+            );
+        let wire = stream_response_wire(native, native, "ignored", &dirty);
+        assert!(wire.terminal && wire.failure.is_none());
+        assert_eq!(strict_sse_error(&wire.bytes, native), None);
+        let wire = std::str::from_utf8(&wire.bytes).unwrap();
+        assert!(wire.starts_with(prefix));
+        assert!(wire.ends_with(": exact trailer\r\n\r\n"));
+        assert!(wire.contains(": exact interleaved comment\r\n"));
+        assert!(wire.contains(r#""encrypted_content":"SYNTHETIC\u005fSEALED""#));
+        assert!(!wire.contains("private outer") && !wire.contains("private nested"));
+
+        let raw_with_failure = format!("{raw}event: error\r\ndata: {{\"type\":\"error\",\"message\":\"private upstream error\"}}\r\n\r\n");
+        let rejected = stream_response_wire(native, native, "ignored", &raw_with_failure);
+        assert!(!rejected.terminal && rejected.failure.is_some());
+        assert_eq!(rejected.bytes, prefix.as_bytes());
+        let with_bom = format!("\u{feff}{raw}");
+        let rejected = stream_response_wire(native, native, "ignored", &with_bom);
+        assert!(!rejected.terminal && rejected.failure.is_some());
+        assert!(rejected.bytes.is_empty());
+    }
+
+    #[test]
+    fn retry_after_expectation_cannot_supply_an_observed_header() {
+        let mut case = error_case("error-same-openai-chat-429-retry-after");
+        assert!(replay_error(&case).is_empty());
+        case.expect.retry_after = Some("42".into());
+        assert!(replay_error(&case)
+            .iter()
+            .any(|failure| failure.contains("Retry-After")));
+    }
 }

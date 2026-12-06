@@ -114,6 +114,132 @@ documented fields and is not presented as a verbatim vendor response.
 | `error-decision-system-one-to-gemini-decisions-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output example |
 | `error-decision-system-one-to-openai-decisions-usage` | [TypeSafe OpenAPI][system] usage; [OpenAI create][openai-api] |
 
+## Conversation media and reasoning source index
+
+These format-1 request fixtures document the conversation wire for inline and
+remote images and for assistant reasoning history. Cross-wire expectations are
+independent conversions of both named protocol shapes. A media fixture grants
+the trial opaque-media permission during replay; masking stays at its default
+off state. `request-same-openai-chat-tool-image` covers the Chat compatibility
+normalization that moves a tool-result image into a user message after the tool
+batch; the inbound tool envelope is not a vendor-native Chat shape.
+
+| Fixture ID | Source |
+| --- | --- |
+| `request-cross-anthropic-messages-to-gemini-image` | [Anthropic vision][anthropic-vision]; [Gemini image input][gemini-image] |
+| `request-cross-anthropic-messages-to-openai-chat-image` | [Anthropic vision][anthropic-vision]; [OpenAI vision][openai-vision] |
+| `request-cross-anthropic-messages-to-openai-responses-image` | [Anthropic vision][anthropic-vision]; [OpenAI vision][openai-vision] |
+| `request-cross-anthropic-messages-to-openai-responses-image-url` | [Anthropic vision][anthropic-vision] URL source; [OpenAI vision][openai-vision] |
+| `request-cross-gemini-to-anthropic-messages-image` | [Gemini image input][gemini-image]; [Anthropic vision][anthropic-vision] |
+| `request-cross-gemini-to-openai-chat-image` | [Gemini image input][gemini-image]; [OpenAI vision][openai-vision] |
+| `request-cross-gemini-to-openai-responses-image` | [Gemini image input][gemini-image]; [OpenAI vision][openai-vision] |
+| `request-cross-openai-chat-to-anthropic-messages-image` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] |
+| `request-cross-openai-chat-to-anthropic-messages-image-url` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] URL source |
+| `request-cross-openai-chat-to-gemini-image` | [OpenAI vision][openai-vision]; [Gemini image input][gemini-image] |
+| `request-cross-openai-chat-to-openai-responses-image` | [OpenAI vision][openai-vision] Chat and Responses forms |
+| `request-cross-openai-responses-to-anthropic-messages-image` | [OpenAI vision][openai-vision]; [Anthropic vision][anthropic-vision] |
+| `request-cross-openai-responses-to-gemini-image` | [OpenAI vision][openai-vision]; [Gemini image input][gemini-image] |
+| `request-cross-openai-responses-to-openai-chat-image` | [OpenAI vision][openai-vision] Responses and Chat forms |
+| `request-same-anthropic-messages-image-inline` | [Anthropic vision][anthropic-vision] base64 source |
+| `request-same-anthropic-messages-image-url` | [Anthropic vision][anthropic-vision] URL source |
+| `request-same-gemini-image-inline` | [Gemini image input][gemini-image]; [Gemini generateContent][gemini-generate] `inlineData` |
+| `request-same-openai-chat-image-inline` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] |
+| `request-same-openai-chat-image-url` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] |
+| `request-same-openai-chat-tool-image` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] tool message; Sluice Chat compatibility normalization |
+| `request-same-openai-responses-image-inline` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
+| `request-same-openai-responses-image-url` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
+| `request-cross-gemini-to-ollama-thinking-history` | [Gemini thinking][gemini-thinking]; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-chat-to-ollama-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-responses-to-ollama-reasoning-history` | [OpenAI reasoning][openai-reasoning] summary items; [Ollama thinking][ollama-thinking] |
+| `request-same-anthropic-messages-redacted-thinking-history` | [Anthropic thinking][anthropic-thinking] `redacted_thinking` |
+| `request-same-anthropic-messages-signed-thinking-history` | [Anthropic thinking][anthropic-thinking] signed `thinking` block |
+| `request-same-gemini-signed-thinking-history` | [Gemini thinking][gemini-thinking]; [Gemini thought signatures][gemini-signatures] |
+| `request-same-ollama-thinking-history` | [Ollama thinking][ollama-thinking] assistant history |
+| `request-same-openai-chat-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Chat create][openai-chat] |
+| `request-same-openai-responses-reasoning-history` | [OpenAI reasoning][openai-reasoning] `encrypted_content`; [Responses create][openai-responses] |
+
+The fixture set does not include
+`request-cross-anthropic-messages-to-ollama-thinking-history`: Anthropic
+requires the original thinking `signature` to be passed back unchanged, while
+the Go encoder refuses any signed thinking block that leaves Messages
+(`thinking signatures cannot be converted`). An unsigned fixture would satisfy
+Go but not the vendor, so that discrepancy stays unwritten until Go and the
+vendor agree.
+
+Within this protocol-only corpus, cross-protocol reasoning history is
+representable only on an Ollama target; strict conversion refuses to drop it on
+the other four targets, and those refusals happen locally before an upstream
+send. Default routing has one route-specific exception outside the corpus: an
+exact Mistral Chat route carries assistant history thinking as
+`reasoning_content`, which its Chat preparation turns into a thinking block.
+Format 1 cannot assert a local zero-send refusal: a request fixture requires a
+successful upstream wire and an error fixture requires a post-send upstream
+status. `response-same-openai-responses-encrypted-usage` asserts the answer
+text, completion state and usage from a response that also carries an encrypted
+reasoning item, but format 1 has no field for asserting that response reasoning
+item, its text or encrypted content, or streamed reasoning deltas.
+
+## Conversation documents, audio and video source index
+
+Format-1 request fixtures below document the conversation wire for PDF and
+plain-text documents, WAV/MP3/MPEG audio and MP4 video. Cross-wire expectations
+are independent conversions of both named protocol shapes. Every media fixture
+grants the trial opaque-media permission during replay; masking stays at its
+default off state. Payloads are synthetic, independently decodable minimal
+files: one valid PDF page, a minimal OOXML Word package, nonzero-sample PCM WAV,
+and short MP3 and H.264 MP4 streams. They only assert the Router's upstream wire;
+they are not evidence of model document, audio or video understanding, and no
+vendor API was called.
+
+Positive cross-protocol coverage is limited to shapes both wires can carry:
+inline PDF bytes between every pair of PDF-capable protocols, and the explicit
+`text/plain` and ordinary-URL document forms between Responses and Messages.
+The corpus does not contain audio or video cross-protocol cases, or a document
+to a protocol whose wire has no document shape, because those are refused
+locally before any send.
+Format 1 cannot assert a zero-send refusal: a request fixture requires a
+successful upstream wire and an error fixture requires a post-send upstream
+status. The same reason omits the remaining cross-protocol metadata refusals,
+such as a Chat filename to Gemini, Responses `detail` to Chat, and Anthropic
+`title`/`context` to Responses. Chat audio fixtures assert the documented
+`input_audio` content part only; the audio-output fields (`modalities` and
+`audio`) are outside this router corpus.
+
+| Fixture ID | Source |
+| --- | --- |
+| `request-cross-anthropic-messages-to-gemini-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [Gemini document input][gemini-document] |
+| `request-cross-anthropic-messages-to-openai-chat-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [OpenAI file inputs][openai-file-inputs] Chat PDF |
+| `request-cross-anthropic-messages-to-openai-responses-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source; [OpenAI file inputs][openai-file-inputs] `input_file` |
+| `request-cross-anthropic-messages-to-openai-responses-document-text` | [Anthropic PDF][anthropic-pdf] explicit text source; [OpenAI file inputs][openai-file-inputs] text `input_file` |
+| `request-cross-anthropic-messages-to-openai-responses-document-url` | [Anthropic PDF][anthropic-pdf] URL source; [OpenAI file inputs][openai-file-inputs] external `file_url` |
+| `request-cross-gemini-to-anthropic-messages-document-pdf` | [Gemini document input][gemini-document]; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-gemini-to-openai-chat-document-pdf` | [Gemini document input][gemini-document]; [OpenAI file inputs][openai-file-inputs] Chat PDF |
+| `request-cross-gemini-to-openai-responses-document-pdf` | [Gemini document input][gemini-document]; [OpenAI file inputs][openai-file-inputs] `input_file` |
+| `request-cross-openai-chat-to-anthropic-messages-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-openai-chat-to-gemini-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [Gemini document input][gemini-document] |
+| `request-cross-openai-chat-to-openai-responses-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF and Responses `input_file` |
+| `request-cross-openai-responses-to-anthropic-messages-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`; [Anthropic PDF][anthropic-pdf] |
+| `request-cross-openai-responses-to-anthropic-messages-document-text` | [OpenAI file inputs][openai-file-inputs] text file; [Anthropic PDF][anthropic-pdf] explicit text source |
+| `request-cross-openai-responses-to-anthropic-messages-document-url` | [OpenAI file inputs][openai-file-inputs] external `file_url`; [Anthropic PDF][anthropic-pdf] URL source |
+| `request-cross-openai-responses-to-openai-chat-document-pdf` | [OpenAI file inputs][openai-file-inputs] Responses `input_file` and Chat PDF |
+| `request-cross-openai-responses-to-gemini-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`; [Gemini document input][gemini-document] |
+| `request-same-anthropic-messages-document-pdf` | [Anthropic PDF][anthropic-pdf] base64 source, `title` and `context` |
+| `request-same-anthropic-messages-document-text` | [Anthropic PDF][anthropic-pdf] explicit text source; [Anthropic citations][anthropic-citations] disabled form |
+| `request-same-anthropic-messages-document-url` | [Anthropic PDF][anthropic-pdf] URL source |
+| `request-same-gemini-document-pdf` | [Gemini document input][gemini-document]; [Gemini generateContent][gemini-generate] `inlineData` |
+| `request-same-gemini-audio-wav` | [Gemini audio input][gemini-audio] `audio/wav` |
+| `request-same-gemini-audio-mp3` | [Gemini audio input][gemini-audio] `audio/mp3` |
+| `request-same-gemini-audio-mpeg` | [Gemini audio input][gemini-audio] `audio/mpeg` |
+| `request-same-gemini-video-mp4` | [Gemini video input][gemini-video]; [Gemini generateContent][gemini-generate] `inlineData` and `videoMetadata` |
+| `request-same-openai-chat-audio-wav` | [OpenAI audio in Chat Completions][openai-audio-chat] `input_audio` `wav` |
+| `request-same-openai-chat-audio-mp3` | [OpenAI audio in Chat Completions][openai-audio-chat] `input_audio` `mp3` |
+| `request-same-openai-chat-document-audio` | [OpenAI file inputs][openai-file-inputs] Chat PDF; [OpenAI audio in Chat Completions][openai-audio-chat]; content-part order |
+| `request-same-openai-chat-document-pdf` | [OpenAI file inputs][openai-file-inputs] Chat PDF `file_data` and `filename` |
+| `request-same-openai-responses-document-docx` | [OpenAI file inputs][openai-file-inputs] Word MIME and `docx` extension |
+| `request-same-openai-responses-document-pdf` | [OpenAI file inputs][openai-file-inputs] `input_file`, PDF `detail` |
+| `request-same-openai-responses-document-text` | [OpenAI file inputs][openai-file-inputs] text file MIME and extension |
+| `request-same-openai-responses-document-url` | [OpenAI file inputs][openai-file-inputs] external `file_url` |
+
 The fixture variants use these published shapes and examples:
 
 - `same-system-one-choice`, `system-one-to-openrouter-decisions-box`, and
@@ -156,3 +282,22 @@ endpoint is used for replay. Unrelated conversation fixtures are unchanged.
 [or-guide]: https://openrouter.ai/docs/guides/features/decisions.md
 [or-schema]: https://openrouter.ai/docs/guides/features/decisions-schema.md
 [or-api]: https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-request.md
+[openai-vision]: https://developers.openai.com/api/docs/guides/images-vision
+[openai-chat]: https://developers.openai.com/api/reference/resources/chat
+[openai-responses]: https://developers.openai.com/api/reference/resources/responses
+[openai-reasoning]: https://developers.openai.com/api/docs/guides/reasoning
+[anthropic-vision]: https://platform.claude.com/docs/en/build-with-claude/vision
+[anthropic-thinking]: https://platform.claude.com/docs/en/build-with-claude/thinking
+[gemini-image]: https://ai.google.dev/gemini-api/docs/image-understanding
+[gemini-generate]: https://ai.google.dev/api/generate-content
+[gemini-thinking]: https://ai.google.dev/gemini-api/docs/generate-content/thinking
+[gemini-signatures]: https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures
+[ollama-thinking]: https://docs.ollama.com/capabilities/thinking
+[deepseek-thinking]: https://api-docs.deepseek.com/guides/thinking_mode/
+[openai-file-inputs]: https://developers.openai.com/api/docs/guides/file-inputs
+[openai-audio-chat]: https://developers.openai.com/api/docs/guides/audio-chat-completions
+[anthropic-pdf]: https://platform.claude.com/docs/en/build-with-claude/pdf-support
+[anthropic-citations]: https://platform.claude.com/docs/en/build-with-claude/citations
+[gemini-document]: https://ai.google.dev/gemini-api/docs/document-processing
+[gemini-audio]: https://ai.google.dev/gemini-api/docs/audio
+[gemini-video]: https://ai.google.dev/gemini-api/docs/video-understanding
