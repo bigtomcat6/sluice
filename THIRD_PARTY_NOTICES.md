@@ -31,13 +31,14 @@ and `internal/protocol/system_one_test.go` were checked against the tracked
 reference files `internal/protocol/systemone.go`,
 `internal/protocol/systemone_test.go`, `internal/protocol/wirejson.go`,
 `internal/protocol/usage.go`, `internal/protocol/protocol.go`,
-`docs/protocol-conversion.md` and `docs/providers/readiness/typesafe.md` at
-that commit. No reference file is reproduced here: this checkout implements a
-new strict native request and answer validator on its existing `checkDocument`
-and raw JSON primitives. The reference's gateway-variant/envelope conversions,
-confidence/likeliest helpers, variant DTOs and streaming framework are not
-present. The synthetic fixtures use neutral names and are not evidence of a
-live vendor, model or paid compatibility check.
+`docs/protocol-conversion.md` and that repository's provider readiness note for
+the decision protocol at that commit. No reference file is reproduced here:
+this checkout implements a new strict native request and answer validator on
+its existing `checkDocument` and raw JSON primitives. The reference's
+gateway-variant/envelope conversions, confidence/likeliest helpers, variant
+DTOs and streaming framework are not present. The synthetic fixtures use
+neutral names and are not evidence of a live vendor, model or paid
+compatibility check.
 
 The reference commit's notices describe its System One wire facts as
 cross-checked against Magpie (MIT) at commit

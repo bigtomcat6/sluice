@@ -1,0 +1,10 @@
+{
+  "package": "@opencode/ai/providers/openai-compatible/responses",
+  "name": "Sluice",
+  "settings": {
+    "baseURL": "http://127.0.0.1:19002/v1",
+    "apiKey": "{file:/fixture/state/data-token}"
+  },
+  "headers": {"X-ModelRouter-Client": "opencode"},
+  "models": {}
+}

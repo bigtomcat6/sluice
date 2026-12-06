@@ -9,6 +9,8 @@ import {
   type EditIntent,
   type ModelEdit,
   type ModelField,
+  type RouteProtocol,
+  type RouteProtocolEdit,
 } from "../transport/opencode-config";
 import { safeCode } from "../transport/safe-code";
 import type { SettingsInvoke } from "../transport/settings";
@@ -19,6 +21,7 @@ type Services = ReturnType<typeof useServices>;
 export interface OpenCodeConfigController {
   projection: ShallowRef<ConfigProjection | null>;
   edits: Ref<ModelEdit[]>;
+  protocolEdits: Ref<RouteProtocolEdit[]>;
   autoDrafts: Ref<AutoEdit[]>;
   preview: ShallowRef<ConfigPreview | null>;
   busy: Ref<boolean>;
@@ -32,6 +35,8 @@ export interface OpenCodeConfigController {
   discard(): void;
   hasDraft(): boolean;
   stage(field: ModelField, value: string | null): void;
+  stageProtocol(route: string, protocol: RouteProtocol): void;
+  clearProtocol(route: string): void;
   stageAuto(field: ModelField, router: string, fallback: string): void;
   clearAuto(field: ModelField): void;
   clearField(field: ModelField): void;
@@ -68,6 +73,7 @@ function routerProvider(value: string): string | null {
 export function useOpenCodeConfig(services: Services, call: SettingsInvoke): OpenCodeConfigController {
   const projection = shallowRef<ConfigProjection | null>(null);
   const edits = ref<ModelEdit[]>([]);
+  const protocolEdits = ref<RouteProtocolEdit[]>([]);
   const autoDrafts = ref<AutoEdit[]>([]);
   const preview = shallowRef<ConfigPreview | null>(null);
   const busy = ref(false);
@@ -108,7 +114,17 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
   }
 
   function hasDraft(): boolean {
-    return autoDrafts.value.length > 0 || changedEdits().length > 0;
+    return autoDrafts.value.length > 0 || changedProtocols().length > 0 || changedEdits().length > 0;
+  }
+
+  function changedProtocols(): RouteProtocolEdit[] {
+    const current = projection.value;
+    if (!current) return [];
+    const byRoute = new Map(current.route_protocols.map(row => [row.route, row.protocol]));
+    return protocolEdits.value.filter(edit => {
+      if (!byRoute.has(edit.route)) return false;
+      return byRoute.get(edit.route) !== edit.protocol;
+    });
   }
 
   function pendingChanges(): ModelEdit[] {
@@ -177,6 +193,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
     applying = true;
     projection.value = next;
     edits.value = [];
+    protocolEdits.value = [];
     autoDrafts.value = [];
     applying = false;
     preview.value = null;
@@ -191,6 +208,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
     applying = true;
     projection.value = null;
     edits.value = [];
+    protocolEdits.value = [];
     autoDrafts.value = [];
     applying = false;
     preview.value = null;
@@ -202,6 +220,9 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
   }
 
   watch(edits, () => {
+    if (!applying) bump();
+  }, { deep: true, flush: "sync" });
+  watch(protocolEdits, () => {
     if (!applying) bump();
   }, { deep: true, flush: "sync" });
   watch(autoDrafts, () => {
@@ -275,11 +296,12 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
       return;
     }
     const changes = changedEdits();
-    if (changes.length === 0 && autoDrafts.value.length === 0) {
-      message.value = "没有需要保存的模型修改";
+    const protocols = changedProtocols();
+    if (changes.length === 0 && autoDrafts.value.length === 0 && protocols.length === 0) {
+      message.value = "没有需要保存的修改";
       return;
     }
-    if (changes.length === 0 && autoDrafts.value.every(auto => auto.field.kind !== "agent")) {
+    if (changes.length === 0 && protocols.length === 0 && autoDrafts.value.every(auto => auto.field.kind !== "agent")) {
       message.value = "自动只适用于 Agent";
       return;
     }
@@ -312,6 +334,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
         edits: changes,
         sync_router: false,
         ...(auto.length ? { auto } : {}),
+        ...(protocols.length ? { protocols } : {}),
       };
       const raw = await call("opencode_config_preview", {
         request: { generation, baseline_id: baseline, draft_revision: rev, intent },
@@ -337,7 +360,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
           message.value = code === "opencode_conflict"
             ? "预览冲突：文件里的 provider 或模型声明与预期不一致；未写入、未覆盖，请重新读取后再试"
             : code === "opencode_unsupported"
-              ? "预览被拒绝：该字段或自动设置无法只改一个 model 字段（纯 V1 需要同时增删 variant 时会明确拒绝）；未写入"
+              ? "预览被拒绝：该字段、自动设置或路由协议无法安全写入（纯 V1 需要同时增删 variant 时会明确拒绝）；未写入"
               : `预览失败：${code}；草稿已保留，不会自动重试`;
         }
       }
@@ -469,6 +492,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
     if (busy.value) return;
     applying = true;
     edits.value = [];
+    protocolEdits.value = [];
     autoDrafts.value = [];
     applying = false;
     preview.value = null;
@@ -490,6 +514,20 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
   function clearField(field: ModelField): void {
     const key = fieldKey(field);
     edits.value = edits.value.filter(edit => fieldKey(edit.field) !== key);
+  }
+
+  function stageProtocol(route: string, protocol: RouteProtocol): void {
+    const current = projection.value;
+    if (!current) return;
+    const projected = current.route_protocols.find(row => row.route === route);
+    if (!projected) return;
+    const next = protocolEdits.value.filter(edit => edit.route !== route);
+    if (protocol !== projected.protocol) next.push({ route, protocol });
+    protocolEdits.value = next;
+  }
+
+  function clearProtocol(route: string): void {
+    protocolEdits.value = protocolEdits.value.filter(edit => edit.route !== route);
   }
 
   function stageAuto(field: ModelField, router: string, fallback: string): void {
@@ -553,6 +591,7 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
   return {
     projection,
     edits,
+    protocolEdits,
     autoDrafts,
     preview,
     busy,
@@ -566,6 +605,8 @@ export function useOpenCodeConfig(services: Services, call: SettingsInvoke): Ope
     discard,
     hasDraft,
     stage,
+    stageProtocol,
+    clearProtocol,
     stageAuto,
     clearAuto,
     clearField,

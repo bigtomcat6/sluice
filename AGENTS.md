@@ -13,6 +13,23 @@ override any task, spec, report, transcript, log or habit that says otherwise.
 - A preset is an entry in `internal/catalog/catalog.go` or in
   `KNOWN_SERVICES` in `apps/gui/src/models/provider-catalog.ts`. OpenAI,
   Anthropic, Gemini and Ollama may still be named as protocols.
+- These do not count as non-preset provider names and may stay or be added
+  when a task needs them:
+  - products, official domains, upstream source references, license notices
+    and attribution of OpenAI, Anthropic, Google (Gemini) and Ollama, such as
+    Codex, ChatGPT, Claude and Vertex;
+  - names inside vendored third-party code, and compatibility or recognition
+    tables that mirror another product's own list, such as the bundled OpenCode
+    companion in `apps/gui/src-tauri/resources/opencode-managed-switch/` and
+    the lists in `internal/privacy`;
+  - model developer brands used to label models, such as those in
+    `apps/gui/src/models/display.ts` and `apps/gui/src/assets/brands/`.
+
+  These exceptions cover only those uses. Do not use them to show which
+  services the user routes traffic through, for example in examples,
+  fixtures, docs or PR text. When a task removes non-preset content, do not
+  rewrite provenance, license notices or attribution to drop a name that one
+  of these exceptions allows.
 - The ban also covers anything else that identifies a non-preset service or
   the user's own provider setup:
   - user-defined provider IDs and display names;

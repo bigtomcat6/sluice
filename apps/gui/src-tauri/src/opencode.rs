@@ -1639,7 +1639,7 @@ mod tests {
         match version {
             Version::V1 => serde_json::json!({
                 "npm": "@ai-sdk/openai-compatible",
-                "name": "ModelRouter",
+                "name": "Sluice",
                 "options": {
                     "baseURL": "http://127.0.0.1:19002/v1",
                     "apiKey": "{file:/fixture/state/data-token}",
@@ -1657,17 +1657,16 @@ mod tests {
             }),
             Version::V2 => serde_json::json!({
                 "package": "@opencode/ai/providers/openai-compatible/responses",
-                "name": "ModelRouter",
-                "compatibility": {"supportsPromptCacheKey": false},
+                "name": "Sluice",
                 "settings": {
                     "baseURL": "http://127.0.0.1:19002/v1",
-                    "apiKey": "{file:/fixture/state/data-token}",
-                    "include": []
+                    "apiKey": "{file:/fixture/state/data-token}"
                 },
                 "headers": {"X-ModelRouter-Client": "opencode"},
                 "models": {
                     "build": {
                         "name": "build",
+                        "package": "@opencode/ai/providers/openai-compatible/responses",
                         "limit": {"context": 200000, "output": 100000},
                         "capabilities": {
                             "tools": true,
@@ -1979,10 +1978,10 @@ mod tests {
             parsed["providers"]["sluice"]["settings"]["baseURL"],
             "http://127.0.0.1:19002/v1"
         );
-        assert_eq!(
-            parsed["providers"]["sluice"]["settings"]["include"],
-            serde_json::json!([])
-        );
+        assert!(parsed["providers"]["sluice"]["settings"]
+            .get("include")
+            .is_none());
+        assert!(parsed["providers"]["sluice"].get("compatibility").is_none());
         assert!(parsed["providers"]["sluice"]["models"]["build"].is_object());
     }
     // The preview lines must describe exactly the leaves the writer will change,
@@ -2041,34 +2040,27 @@ mod tests {
             "preserved Chat package shown as changed: {text}"
         );
         assert!(
-            !text.contains("local-router 响应 include"),
+            !text.contains("响应 include"),
             "preserved include shown as changed: {text}"
         );
         assert!(
-            text.contains("sluice 响应 include"),
-            "new include not shown: {text}"
-        );
-        assert!(
-            !text.contains("requireFinishReason"),
+            !text.contains("requireFinishReason") && !text.contains("supportsPromptCacheKey"),
             "preserved compatibility shown as changed: {text}"
         );
         // Actual changes remain visible without printing values.
         assert!(text.contains("sluice 接入地址"));
         assert!(text.contains("sluice 令牌引用（值不显示）"));
-        assert!(text.contains("sluice 兼容项 supportsPromptCacheKey"));
         let parsed: Value = serde_json::from_slice(&next).unwrap();
         assert_eq!(
             parsed["providers"]["sluice"]["package"],
             "@opencode/ai/providers/openai-compatible/responses"
         );
-        assert_eq!(
-            parsed["providers"]["sluice"]["settings"]["include"],
-            serde_json::json!([])
-        );
-        assert_eq!(
-            parsed["providers"]["sluice"]["compatibility"]["supportsPromptCacheKey"],
-            serde_json::json!(false)
-        );
+        // No cache workaround is written; the pre-rename entry keeps its own
+        // explicit include and compatibility bytes.
+        assert!(parsed["providers"]["sluice"]["settings"]
+            .get("include")
+            .is_none());
+        assert!(parsed["providers"]["sluice"].get("compatibility").is_none());
         // The pre-rename entry is kept byte-intact, including its explicit
         // include and compatibility member.
         assert_eq!(

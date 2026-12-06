@@ -3,15 +3,15 @@
 **DRAFT / READY_FOR_OFFLINE for the bounded upstream codec below, pending
 independent review.** Implementation, product conformance and live availability:
 **NOT_RUN**. No capability cell is supported by this document. All 17 cells for
-the full `google` entry remain unsatisfied; neither 78 entries nor 1326 cells are
-complete. This is native REST `generateContent`/`streamGenerateContent`, not the
-reference Google OpenAI-compatible preset, a new native ingress, Vertex, OAuth,
-the `gemini` native-login entry, or a Chat↔Google conversion contract.
+the full `google` entry remain unsatisfied. This is native REST
+`generateContent`/`streamGenerateContent`, not the reference Google
+OpenAI-compatible preset, a new native ingress, Vertex, OAuth, the `gemini`
+native-login entry, or a Chat↔Google conversion contract.
 
 ## Authority, provenance and research limits
 
 Child of P6 spec and P6 plan (research-only identifiers), subject to P3 worker.
-[google readiness](../readiness/google.md) describes a **different** C1 preset:
+The existing `google` preset is a **different** C1 preset:
 `/v1beta/openai/chat/completions` with Bearer authentication. It is not replaced
 or promoted here. [Chat](openai-chat-offline-v1.md) and
 [Messages](anthropic-messages-offline-v1.md) supply handoff conventions, not
