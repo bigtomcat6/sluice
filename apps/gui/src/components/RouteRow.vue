@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { ConfigDocument, ConfigLink } from "../control/config-client";
 import { declaredLimits } from "../control/config-client";
 import type { useRouteDraft } from "../composables/useRouteDraft";
+import type { RouteProtocolProjection } from "../transport/opencode-config";
 import { ago, brandName, cardName, effThink, fmtK, instanceName, levelNames, modelName, nameError, peakNow, placePanel, providerName, upstream, type Kind } from "../routepure";
 import { contentRect } from "../routing/flip";
 import RoutePill, { type PillBadges } from "./RoutePill.vue";
@@ -10,7 +11,7 @@ import StatusTag from "./StatusTag.vue";
 import RouteDialog, { type CloseKind } from "./routing/RouteDialog.vue";
 import type { SpotlightRect, SpotlightTarget } from "./RouteSpotlight.vue";
 
-const props = defineProps<{ route?: ConfigLink; document: ConfigDocument; flow: ReturnType<typeof useRouteDraft>; disabled: boolean; now: number }>();
+const props = defineProps<{ route?: ConfigLink; document: ConfigDocument; flow: ReturnType<typeof useRouteDraft>; disabled: boolean; now: number; routeProtocols?: readonly RouteProtocolProjection[] | null }>();
 const emit = defineEmits<{ 'peak-visible': [visible: boolean]; spotlight: [target: SpotlightTarget] }>();
 const { edit, busy, message, local, changes, projected } = props.flow;
 const root = ref<HTMLElement>(), panel = ref<"route" | null>(null), confirmDelete = ref(false);
@@ -190,6 +191,6 @@ onUnmounted(() => { removeEventListener("resize", layout); removeEventListener("
         <template v-if="props.route"><div class="f"><span class="fl">OpenCode 里的模型</span><span class="copyrow"><code>sluice/{{ id }}</code><button data-size="sm" @click="copyModel">复制</button></span></div><div class="f"><span class="fl">宣告的上限 {{ declarationChanged ? '（生效后）' : '' }}</span>{{ limitText(declared) }}</div><div class="f"><span class="fl">模型列表</span><ul class="mini"><li v-for="value in props.route.models" :key="value" :class="{ gone: edit?.intent.removeModels?.includes(value) }"><span class="nm">{{ brandName(document.models.find(m => m.id === value) ?? { id: value, name: value }).short }}</span><StatusTag v-if="value === props.route.model">当前</StatusTag><button v-else class="icon-button rm" data-tone="danger" :disabled="busy" :aria-label="`把 ${mn(value)} 移出列表`" @click="remove(value)">{{ edit?.intent.removeModels?.includes(value) ? '撤销' : '×' }}</button></li></ul></div><p class="small">要添加模型，点流水线上的模型卡，在浮窗里选。</p><div class="f"><template v-if="confirmDelete"><p>删除后，绑在 {{ id }} 上的 OpenCode 会话再发消息会报错；新建同名路由即可恢复。</p><div class="btnrow"><button data-size="sm" :disabled="busy" @click="confirmDelete = false">取消</button><button class="primary-action" data-tone="danger" data-size="sm" :disabled="busy || disabled" data-delete-confirm @click="flow.apply(true)">删除 {{ id }}</button></div></template><template v-else><button class="danger-outline" data-size="sm" data-delete-route :disabled="busy" @click="confirmDelete = true">删除路由…</button><p class="small">删除马上生效，不经过框上的生效按钮。</p></template></div></template>
       </div>
     </div>
-    <RouteDialog v-if="dialog" :route-id="id" :area="dialog.area" :origin="dialog.origin" :leaving="dialog.leaving" :flow="flow" :document="props.document" :disabled="disabled" @close="dialogClose" @closed="dialogClosed" />
+    <RouteDialog v-if="dialog" :route-id="id" :area="dialog.area" :origin="dialog.origin" :leaving="dialog.leaving" :flow="flow" :document="props.document" :disabled="disabled" :route-protocols="routeProtocols" @close="dialogClose" @closed="dialogClosed" />
   </div>
 </template>

@@ -179,6 +179,14 @@ function decodeRouteProtocolProjection(value: unknown): RouteProtocolProjection 
   return { route: item.route, protocol: item.protocol };
 }
 
+export function decodeRouteProtocols(value: unknown): RouteProtocolProjection[] | null {
+  if (!Array.isArray(value) || value.length > MAX_ARRAY) return null;
+  const rows = Array.from(value, decodeRouteProtocolProjection);
+  const protocols = rows.filter(row => row !== null);
+  if (rows.length !== protocols.length || new Set(protocols.map(row => row.route)).size !== protocols.length) return null;
+  return protocols;
+}
+
 function decodeModelProjection(value: unknown): ModelProjection | null {
   const item = record(value);
   if (!item || !exactKeys(item, [
@@ -276,15 +284,10 @@ export function decodeConfigProjection(value: unknown): ConfigProjection | null 
   const router = decodeStringList(item.router_models, safeRouterModelRef);
   const declared = decodeStringList(item.router_declared, safeRouterModelRef);
   const disabled = decodeStringList(item.router_disabled, safeToken);
-  const routeProtocols = Array.isArray(item.route_protocols)
-    && item.route_protocols.length <= MAX_ARRAY
-    ? Array.from(item.route_protocols, decodeRouteProtocolProjection)
-    : null;
+  const routeProtocols = decodeRouteProtocols(item.route_protocols);
   const warnings = decodeStringList(item.warnings, safeText);
   if (!target || !fields || !opencode || !router || !declared || !disabled
-    || !routeProtocols || routeProtocols.some(protocol => protocol === null)
-    || new Set(routeProtocols.map(protocol => protocol!.route)).size !== routeProtocols.length
-    || !warnings) return null;
+    || !routeProtocols || !warnings) return null;
   if (!numericId(item.baseline_id) || typeof item.exists !== "boolean"
     || typeof item.router_ready !== "boolean") return null;
   if (item.undo_id !== null && !numericId(item.undo_id)) return null;
@@ -297,7 +300,7 @@ export function decodeConfigProjection(value: unknown): ConfigProjection | null 
     router_models: router,
     router_declared: declared,
     router_disabled: disabled,
-    route_protocols: routeProtocols as RouteProtocolProjection[],
+    route_protocols: routeProtocols,
     router_ready: item.router_ready,
     warnings,
     undo_id: item.undo_id as string | null,

@@ -34,7 +34,7 @@ export interface CapabilityValues { tools?: boolean | null; images?: boolean | n
 // different quantity from `context_limit`, so absence stays absence (never
 // inferred from the context) and it may equal but never exceed the context.
 export interface RouterInstanceSpec { context_limit: number; output_limit: number; input_limit?: number; tools?: boolean; images?: boolean | null; reasoning?: boolean | null }
-export interface ConfigProviderModel { model: string; upstream?: string; limits?: RouterLimits; spec?: RouterInstanceSpec; declared_capabilities?: CapabilityValues; thinking_levels?: Thinking[] }
+export interface ConfigProviderModel { model: string; upstream?: string; limits?: RouterLimits; spec?: RouterInstanceSpec; declared_capabilities?: CapabilityValues; responses_only?: boolean; thinking_levels?: Thinking[] }
 export const MAX_LIMIT_RATES = 4, MAX_LIMIT_CONCURRENCY = 1024, MAX_REQUEST_RATE = 1_000_000, MAX_TOKEN_RATE = 1_000_000_000;
 export const MAX_INSTANCE_LIMIT = Number.MAX_SAFE_INTEGER;
 // AMD's local daily pts cap is only a display preference for the quota window.
@@ -340,7 +340,11 @@ export function decodeConfig(raw: unknown): ConfigDocument {
         // the draft/PUT clear spelling and must never come back from GET.
         ...(p.amd_daily_pts_limit === undefined ? {} : { amd_daily_pts_limit: num(p.amd_daily_pts_limit, 1, MAX_AMD_DAILY_PTS) }),
         ...(p.limits === undefined ? {} : { limits: limitsValue(p.limits, false) }),
-        models: arr(p.models, v => { const m = obj(v, ["model"], ["upstream", "limits", "spec", "declared_capabilities", "thinking_levels"]); return { model: str(m.model, 64), ...(m.upstream === undefined ? {} : { upstream: str(m.upstream) }), ...(m.limits === undefined ? {} : { limits: limitsValue(m.limits, false) }), ...(m.spec === undefined ? {} : { spec: specValue(m.spec) }), ...(m.declared_capabilities === undefined ? {} : { declared_capabilities: capabilityValue(m.declared_capabilities) }), ...(m.thinking_levels === undefined ? {} : { thinking_levels: thinkingLevels(m.thinking_levels) }) }; }),
+        models: arr(p.models, v => {
+          const m = obj(v, ["model"], ["upstream", "limits", "spec", "declared_capabilities", "responses_only", "thinking_levels"]);
+          if (m.responses_only !== undefined && typeof m.responses_only !== "boolean") return fail();
+          return { model: str(m.model, 64), ...(m.upstream === undefined ? {} : { upstream: str(m.upstream) }), ...(m.limits === undefined ? {} : { limits: limitsValue(m.limits, false) }), ...(m.spec === undefined ? {} : { spec: specValue(m.spec) }), ...(m.declared_capabilities === undefined ? {} : { declared_capabilities: capabilityValue(m.declared_capabilities) }), ...(m.responses_only === true ? { responses_only: true } : {}), ...(m.thinking_levels === undefined ? {} : { thinking_levels: thinkingLevels(m.thinking_levels) }) };
+        }),
         ...(p.openrouter_quantizations === undefined ? {} : { openrouter_quantizations: arr(p.openrouter_quantizations, v => str(v, 64)) }),
         ...(p.thinking_style === undefined ? {} : { thinking_style: p.thinking_style as ThinkingStyle }),
         ...(p.first_token_timeout_exempt === undefined ? {} : typeof p.first_token_timeout_exempt === "boolean" ? { first_token_timeout_exempt: p.first_token_timeout_exempt } : fail()),
