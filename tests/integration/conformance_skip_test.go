@@ -320,7 +320,7 @@ func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 		{
 			"malformed json",
 			[]conformanceFixtureSource{conformanceSource("request", "request-bad.json", `{"format":1,`)},
-			"EOF",
+			"malformed JSON",
 		},
 		{
 			"deferred missing description",
@@ -389,6 +389,14 @@ func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
+			}
+			if tc.name == "malformed json" {
+				// The loader owns this exact diagnostic, including the file.
+				// The standard library's EOF wording is not part of it.
+				want := "conformance fixture request-bad.json: malformed JSON"
+				if err.Error() != want {
+					t.Fatalf("malformed JSON error = %q, want %q", err, want)
+				}
 			}
 		})
 	}

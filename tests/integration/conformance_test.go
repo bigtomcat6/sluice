@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,6 +36,20 @@ const (
 	conformanceRustSkipPath = conformanceRoot + "/unimplemented-rust.json"
 	providerKeyPlaceholder  = "{{provider_key}}"
 )
+
+// errConformanceMalformedJSON is the loader-owned diagnostic for every JSON
+// syntax or truncation error. The standard library's wording changed between
+// Go releases ("unexpected EOF" vs "unexpected end of JSON input"), and the
+// fixture filename is added by the caller, so neither a test nor a release
+// gate may depend on the decoder's own message.
+var errConformanceMalformedJSON = errors.New("malformed JSON")
+
+func conformanceDecodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errConformanceMalformedJSON
+}
 
 var (
 	conformanceIDRE        = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
@@ -527,7 +542,7 @@ func decodeConformanceObject(raw []byte) (map[string]json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	token, err := decoder.Token()
 	if err != nil {
-		return nil, err
+		return nil, conformanceDecodeError(err)
 	}
 	if delim, ok := token.(json.Delim); !ok || delim != '{' {
 		return nil, fmt.Errorf("must be a JSON object")
@@ -536,7 +551,7 @@ func decodeConformanceObject(raw []byte) (map[string]json.RawMessage, error) {
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil, err
+			return nil, conformanceDecodeError(err)
 		}
 		key, ok := token.(string)
 		if !ok {
@@ -547,12 +562,12 @@ func decodeConformanceObject(raw []byte) (map[string]json.RawMessage, error) {
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			return nil, err
+			return nil, conformanceDecodeError(err)
 		}
 		values[key] = value
 	}
 	if _, err := decoder.Token(); err != nil {
-		return nil, err
+		return nil, conformanceDecodeError(err)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
@@ -570,7 +585,7 @@ func decodeConformanceArray(raw []byte) ([]json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	token, err := decoder.Token()
 	if err != nil {
-		return nil, err
+		return nil, conformanceDecodeError(err)
 	}
 	if delim, ok := token.(json.Delim); !ok || delim != '[' {
 		return nil, fmt.Errorf("must be a JSON array")
@@ -579,12 +594,12 @@ func decodeConformanceArray(raw []byte) ([]json.RawMessage, error) {
 	for decoder.More() {
 		var entry json.RawMessage
 		if err := decoder.Decode(&entry); err != nil {
-			return nil, err
+			return nil, conformanceDecodeError(err)
 		}
 		entries = append(entries, entry)
 	}
 	if _, err := decoder.Token(); err != nil {
-		return nil, err
+		return nil, conformanceDecodeError(err)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {

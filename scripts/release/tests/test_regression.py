@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import json
@@ -77,9 +78,34 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(runner.calls),1)
         complete=verify(evidence,self.tools,None,runner)
         self.assertEqual(complete['status'],'passed')
-        self.assertEqual(len(runner.calls),9)  # Eight gates, Rust's Go modules are the only extra command.
+        self.assertEqual(len(complete['gates']),9)
+        self.assertEqual(gate(complete,'rust-ffi')['exit'],0)
+        # Eight gates, rust-ffi, and Rust's Go module download.
+        self.assertEqual(len(runner.calls),10)
         verify(evidence,self.tools,None,runner)
-        self.assertEqual(len(runner.calls),9)
+        self.assertEqual(len(runner.calls),10)
+
+    def test_rust_ffi_failure_is_first_class_and_cannot_pass(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        runner=Runner(lambda args:any('build-ffi' in str(arg) for arg in args))
+        stdout=io.StringIO()
+        with contextlib.redirect_stdout(stdout),self.assertRaisesRegex(ReleaseError,'release_regression_failed'):
+            verify(evidence,self.tools,None,runner)
+        summary=next(line for line in stdout.getvalue().splitlines()
+                     if line.startswith('release_regression_summary '))
+        record=json.loads(summary.split(' ',1)[1])
+        self.assertEqual(record['status'],'failed')
+        self.assertEqual(gate(record,'rust-ffi')['exit'],7)
+        self.assertIn('rust-ffi',[item['name'] for item in record['gates']])
+        self.assertFalse((self.work/'rust-ffi.json').exists())
+        self.assertFalse((self.work/'verification.json').exists())
+        self.assertIn('fixture gate failure',(self.work/'rust-ffi.log').read_text())
+
+    def test_non_go_selection_reports_partial_without_claiming_rust_ffi(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        result=verify(evidence,self.tools,['gui-types'],Runner())
+        self.assertEqual(result['status'],'partial')
+        self.assertEqual([item['name'] for item in result['gates']],['gui-types'])
 
     def test_legacy_archive_gate_list_stays_separate_from_execution(self):
         env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull}
