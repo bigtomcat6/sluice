@@ -210,56 +210,55 @@ fn large_inline_media_has_one_parse_bounded_peak_and_url_passthrough() {
         tool_body.len()
     );
 
-    // Native Responses admission validates the effective input_image from the
-    // same single parse, without cloning the payload or re-encoding the body.
-    let mut responses_body = String::with_capacity(payload.len() + 384);
-    responses_body.push_str(
-        r#"{"model":"build","stream":false,"max_output_tokens":128,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"data:image/png;base64,"#,
-    );
-    responses_body.push_str(&payload);
-    responses_body.push_str(r#""}]}]}"#);
-    reset_parse_count();
-    let baseline = start_peak();
-    let (snapshot, _, _) =
-        RequestSnapshot::parse(responses_body.as_bytes(), Protocol::OpenAiResponses)
-            .expect("large Responses body parses");
-    let encoded = passthrough_responses(&snapshot, "wire-large", &BodyOverrides::default())
-        .expect("native Responses media passes through");
-    let peak = PEAK.load(Ordering::Relaxed);
-    let large = large_allocated();
-    assert_eq!(
-        parse_count(),
-        1,
-        "the native Responses body is parsed exactly once"
-    );
-    let output = String::from_utf8(encoded).expect("encoded JSON is UTF-8");
-    assert!(
-        output.contains(&payload),
-        "native Responses passthrough keeps the payload"
-    );
-    let responses_peak = peak.saturating_sub(baseline);
-    eprintln!(
-        "large native Responses image: body={} bytes peak_delta={} bytes large={} bytes",
-        responses_body.len(),
-        responses_peak,
-        large
-    );
-    assert!(
-        responses_peak <= responses_body.len() * 3,
-        "native Responses peak allocation {} exceeds three copies of {}",
-        responses_peak,
-        responses_body.len()
-    );
-    assert!(
-        large <= responses_body.len() * 3 + 4096,
-        "native Responses cumulative large allocations {} exceed three copies of {}",
-        large,
-        responses_body.len()
-    );
+    // Native Responses must not clone inline media during admission or
+    // reparse the unchanged input when an overlay changes another field.
+    raw[..8].copy_from_slice(b"%PDF-1.4");
+    let pdf = base64_encode(&raw);
+    for (kind, field, mime, payload) in [
+        ("input_image", "image_url", "image/png", &payload),
+        ("input_file", "file_data", "application/pdf", &pdf),
+    ] {
+        let mut responses_body = format!(
+            r#"{{"model":"build","stream":false,"max_output_tokens":128,"input":[{{"type":"message","role":"user","content":[{{"type":"{kind}","{field}":"data:{mime};base64,"#,
+        );
+        responses_body.push_str(payload);
+        responses_body.push_str(r#""}]}]}"#);
+        let mut overrides = BodyOverrides::default();
+        overrides.insert("store", "true".into());
+        for (overlay, store) in [(&BodyOverrides::default(), false), (&overrides, true)] {
+            reset_parse_count();
+            let baseline = start_peak();
+            let (snapshot, _, _) =
+                RequestSnapshot::parse(responses_body.as_bytes(), Protocol::OpenAiResponses)
+                    .expect("large Responses body parses");
+            let encoded = passthrough_responses(&snapshot, "wire-large", overlay)
+                .expect("native Responses media passes through");
+            let responses_peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+            let large = large_allocated();
+            assert_eq!(parse_count(), 1, "native Responses has one body parse");
+            let output = String::from_utf8(encoded).expect("encoded JSON is UTF-8");
+            assert!(output.contains(snapshot.raw_field("input").unwrap()));
+            assert!(output.contains(if store {
+                r#""store":true"#
+            } else {
+                r#""store":false"#
+            }));
+            eprintln!(
+                "large native Responses {kind} (store={store}): body={} bytes peak_delta={responses_peak} bytes large={large} bytes",
+                responses_body.len(),
+            );
+            assert!(responses_peak <= responses_body.len() * 2 + 4096);
+            assert!(
+                large <= responses_body.len() * 2 + 4096,
+                "{kind} cumulative large allocations {large} exceed two copies of {}",
+                responses_body.len()
+            );
+        }
+    }
 
     // A remote source stays a URL on every native target. The sentinel host is
     // loopback and is never contacted: these codecs have no network path.
-    let sentinel = "https://127.0.0.1:9/synthetic.png?sig=user@local.test";
+    let sentinel = "HTTPS://127.0.0.1:9/synthetic%2Epng?sig=user@local.test%zz";
     let url_body = serde_json::json!({
         "model": "build",
         "stream": false,

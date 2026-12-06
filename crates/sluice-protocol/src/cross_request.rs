@@ -287,7 +287,7 @@ pub fn decode_request(
     let mut ir = RequestIr::from_source(stream, model);
     let responses_input = if from == Protocol::OpenAiResponses {
         Some(
-            validate_responses_profile(&|key| snapshot.raw_field(key), responses_stream(snapshot))
+            validate_responses_profile(snapshot, responses_stream(snapshot))
                 .map_err(AdapterError::invalid_admission)?,
         )
     } else {
@@ -377,44 +377,34 @@ pub fn passthrough_responses(
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
     let stream = responses_stream(snapshot);
-    if overrides.is_empty() {
-        validate_responses_profile(&|key| snapshot.raw_field(key), stream)
-            .map_err(AdapterError::invalid_admission)?;
-    }
+    validate_responses_profile(snapshot, stream).map_err(AdapterError::invalid_admission)?;
     if upstream_model.is_empty() {
         return Err(AdapterError::new("upstream model is required").invalid_admission());
     }
-    if !overrides.is_empty() {
-        // Validate only entries that will be written, including native fields
-        // without a cross-wire equivalent. They are raw JSON, not fragments.
-        for (key, raw) in
-            overrides
-                .iter()
-                .chain(overrides.defaults_iter().filter(|(key, _)| {
-                    overrides.get(key).is_none() && snapshot.raw_field(key).is_none()
-                }))
+    // The original profile is admitted. Strictly parse only the entries the
+    // overlay will write, reusing admission for identical profile values.
+    for (key, raw) in overrides.iter().chain(
+        overrides
+            .defaults_iter()
+            .filter(|(key, _)| overrides.get(key).is_none() && snapshot.raw_field(key).is_none()),
+    ) {
+        if key == "model"
+            || ((key == "input" || RESPONSES_CONTROL_FIELDS.contains(&key))
+                && snapshot.raw_field(key) == Some(raw))
         {
-            if key != "model" && strict_json_value(raw).is_err() {
-                return Err(AdapterError::new("invalid Responses body overlay").invalid_admission());
-            }
+            continue;
         }
-        validate_responses_profile(
-            &|key| {
-                overrides
-                    .get(key)
-                    .or_else(|| snapshot.raw_field(key))
-                    .or_else(|| overrides.default_value(key))
-            },
-            stream,
-        )
-        .map_err(AdapterError::invalid_admission)?;
+        reject_responses_stateful_field(key).map_err(AdapterError::invalid_admission)?;
+        let value = strict_json_value(raw)
+            .map_err(|_| AdapterError::new("invalid Responses body overlay").invalid_admission())?;
+        validate_responses_field(key, &value, stream).map_err(AdapterError::invalid_admission)?;
     }
 
-    let mut effective = overrides.clone();
-    if effective.default_value("store").is_none() {
-        effective.insert_default("store", "false".to_owned());
+    let mut defaults = BodyOverrides::new();
+    if overrides.default_value("store").is_none() {
+        defaults.insert_default("store", "false".to_owned());
     }
-    Ok(snapshot.rewrite_with(upstream_model, &effective))
+    Ok(snapshot.rewrite_with_layers(upstream_model, overrides, &defaults, &[]))
 }
 
 fn responses_stream(snapshot: &RequestSnapshot<'_>) -> bool {
@@ -422,65 +412,88 @@ fn responses_stream(snapshot: &RequestSnapshot<'_>) -> bool {
     snapshot.raw_field("stream") == Some("true")
 }
 
-fn validate_responses_profile<'a>(
-    field: &impl Fn(&str) -> Option<&'a str>,
+const RESPONSES_STATEFUL_FIELDS: &[&str] = &[
+    "previous_response_id",
+    "conversation",
+    "prompt",
+    "item_reference",
+];
+const RESPONSES_CONTROL_FIELDS: &[&str] =
+    &["store", "background", "include", "stream", "stream_options"];
+
+fn reject_responses_stateful_field(key: &str) -> Result<(), AdapterError> {
+    if RESPONSES_STATEFUL_FIELDS.contains(&key) {
+        return Err(AdapterError::new(
+            "stateful Responses requests cannot be passed through",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_responses_profile(
+    snapshot: &RequestSnapshot<'_>,
     stream: bool,
 ) -> Result<Value, AdapterError> {
-    let read = |key| field(key).map(|raw| parse_json_value(raw, key)).transpose();
-    for key in [
-        "previous_response_id",
-        "conversation",
-        "prompt",
-        "item_reference",
-    ] {
-        if field(key).is_some() {
-            return Err(AdapterError::new(
-                "stateful Responses requests cannot be passed through",
-            ));
+    for key in RESPONSES_STATEFUL_FIELDS {
+        if snapshot.raw_field(key).is_some() {
+            reject_responses_stateful_field(key)?;
         }
     }
-    if let Some(store) = read("store")? {
-        as_bool(&store, "store")?;
-    }
-    if let Some(background) = read("background")? {
-        if as_bool(&background, "background")? {
-            return Err(AdapterError::new(
-                "background Responses requests cannot be passed through",
-            ));
+    for key in RESPONSES_CONTROL_FIELDS {
+        if let Some(raw) = snapshot.raw_field(key) {
+            validate_responses_field(key, &parse_json_value(raw, key)?, stream)?;
         }
     }
-    if let Some(include) = read("include")? {
-        for entry in as_array(&include, "include")? {
-            if as_str(entry, "include entry")? != "reasoning.encrypted_content" {
+    let raw = snapshot
+        .raw_field("input")
+        .ok_or_else(|| AdapterError::new("input is required"))?;
+    let input = parse_json_value(raw, "input")?;
+    validate_responses_turn(&input)?;
+    Ok(input)
+}
+
+fn validate_responses_field(key: &str, value: &Value, stream: bool) -> Result<(), AdapterError> {
+    match key {
+        "input" => validate_responses_turn(value)?,
+        "store" => {
+            as_bool(value, "store")?;
+        }
+        "background" => {
+            if as_bool(value, "background")? {
                 return Err(AdapterError::new(
-                    "include only supports reasoning.encrypted_content",
+                    "background Responses requests cannot be passed through",
                 ));
             }
         }
-    }
-    let actual_stream = read("stream")?
-        .as_ref()
-        .map(|value| as_bool(value, "stream"))
-        .transpose()?
-        .unwrap_or(false);
-    if actual_stream != stream {
-        return Err(AdapterError::new(
-            "Responses stream mode does not match the frozen mode",
-        ));
-    }
-    if let Some(options) = read("stream_options")? {
-        let options = as_object(&options, "stream_options")?;
-        ensure_only(options, &["include_obfuscation"], "stream_options")?;
-        if let Some(value) = options.get("include_obfuscation") {
-            as_bool(value, "stream_options include_obfuscation")?;
-            if !stream {
-                return Err(AdapterError::new("stream_options requires streaming"));
+        "include" => {
+            for entry in as_array(value, "include")? {
+                if as_str(entry, "include entry")? != "reasoning.encrypted_content" {
+                    return Err(AdapterError::new(
+                        "include only supports reasoning.encrypted_content",
+                    ));
+                }
             }
         }
+        "stream" => {
+            if as_bool(value, "stream")? != stream {
+                return Err(AdapterError::new(
+                    "Responses stream mode does not match the frozen mode",
+                ));
+            }
+        }
+        "stream_options" => {
+            let options = as_object(value, "stream_options")?;
+            ensure_only(options, &["include_obfuscation"], "stream_options")?;
+            if let Some(value) = options.get("include_obfuscation") {
+                as_bool(value, "stream_options include_obfuscation")?;
+                if !stream {
+                    return Err(AdapterError::new("stream_options requires streaming"));
+                }
+            }
+        }
+        _ => {}
     }
-    let input = read("input")?.ok_or_else(|| AdapterError::new("input is required"))?;
-    validate_responses_turn(&input)?;
-    Ok(input)
+    Ok(())
 }
 
 fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
@@ -670,8 +683,8 @@ fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), A
     let detail = native_document_detail(part)?;
     if has_data {
         let reference = native_required_wire_string(part, "file_data", "file data")?;
-        media::validate_document_wire_data(&reference, &filename, &detail, false)?;
-        let media_type = media::document_wire_media_type(&reference)?.unwrap_or_default();
+        media::validate_document_wire_data(reference, filename, &detail, false)?;
+        let media_type = media::document_wire_media_type(reference)?.unwrap_or_default();
         if !responses_document_media_type(media_type) {
             return Err(
                 AdapterError::new("document media type is not supported").unsupported_media()
@@ -684,14 +697,14 @@ fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), A
         }
     } else {
         let reference = native_required_wire_string(part, "file_url", "file URL")?;
-        media::validate_document_values("", "", &reference, &filename, "", "", &detail, None)?;
-        if !detail.is_empty() && document_file_extension(&filename).as_deref() != Some("pdf") {
+        media::validate_document_values("", "", reference, filename, "", "", &detail, None)?;
+        if !detail.is_empty() && document_file_extension(filename).as_deref() != Some("pdf") {
             return Err(
                 AdapterError::new("document detail applies only to PDF").unsupported_media()
             );
         }
     }
-    if let Some(extension) = document_file_extension(&filename) {
+    if let Some(extension) = document_file_extension(filename) {
         if !responses_document_extension(&extension) {
             return Err(
                 AdapterError::new("document filename extension is not supported")
@@ -736,11 +749,11 @@ fn native_document_detail(part: &Map<String, Value>) -> Result<String, AdapterEr
     }
 }
 
-fn native_required_wire_string(
-    part: &Map<String, Value>,
+fn native_required_wire_string<'a>(
+    part: &'a Map<String, Value>,
     key: &str,
     what: &str,
-) -> Result<String, AdapterError> {
+) -> Result<&'a str, AdapterError> {
     let Some(raw) = part.get(key) else {
         return Err(AdapterError::new(format!("{what} is required")));
     };
@@ -751,26 +764,18 @@ fn native_required_wire_string(
     if value.is_empty() {
         return Err(AdapterError::new(format!("{what} must not be empty")));
     }
-    Ok(value.to_owned())
+    Ok(value)
 }
 
-fn native_optional_wire_string(
-    part: &Map<String, Value>,
+fn native_optional_wire_string<'a>(
+    part: &'a Map<String, Value>,
     key: &str,
     what: &str,
-) -> Result<String, AdapterError> {
-    match part.get(key) {
-        None => Ok(String::new()),
-        Some(raw) => {
-            if raw.is_null() {
-                return Err(AdapterError::new(format!("{what} cannot be null")));
-            }
-            let value = as_str(raw, what)?;
-            if value.is_empty() {
-                return Err(AdapterError::new(format!("{what} must not be empty")));
-            }
-            Ok(value.to_owned())
-        }
+) -> Result<&'a str, AdapterError> {
+    if part.contains_key(key) {
+        native_required_wire_string(part, key, what)
+    } else {
+        Ok("")
     }
 }
 
@@ -1041,7 +1046,7 @@ fn decode_chat_image(item: &mut Map<String, Value>) -> Result<ImagePart, Adapter
         return Err(AdapterError::new("image_url part requires image_url"));
     };
     ensure_only(&image, &["url", "detail"], "image_url")?;
-    let url = take_required_string(&mut image, "url", "image_url url")?;
+    let url = take_required_nonempty_string(&mut image, "url", "image_url url")?;
     let detail = take_optional_detail(&mut image, "image detail")?;
     media::image_from_wire_source_owned(url, detail)
 }
@@ -1055,7 +1060,7 @@ fn decode_chat_document(item: &mut Map<String, Value>) -> Result<DocumentPart, A
     };
     ensure_only(&file, &["file_data", "filename"], "file")?;
     let filename = take_optional_string(&mut file, "filename", "file filename")?;
-    let reference = take_required_string(&mut file, "file_data", "file data")?;
+    let reference = take_required_nonempty_string(&mut file, "file_data", "file data")?;
     let document = media::document_from_wire_data_owned(reference, filename, String::new(), true)?;
     if document.media_type != DOCUMENT_PDF {
         return Err(AdapterError::new("Chat file only supports PDF"));
@@ -1069,8 +1074,8 @@ fn decode_chat_audio(item: &mut Map<String, Value>) -> Result<AudioPart, Adapter
         return Err(AdapterError::new("input_audio part requires input_audio"));
     };
     ensure_only(&audio, &["data", "format"], "input_audio")?;
-    let data = take_required_string(&mut audio, "data", "audio data")?;
-    let format = take_required_string(&mut audio, "format", "audio format")?;
+    let data = take_required_nonempty_string(&mut audio, "data", "audio data")?;
+    let format = take_required_nonempty_string(&mut audio, "format", "audio format")?;
     media::audio_from_chat_owned(data, format)
 }
 
@@ -1535,7 +1540,7 @@ fn decode_responses_content(
 
 fn decode_responses_image(item: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(item, &["type", "image_url", "detail"], "image part")?;
-    let reference = take_required_string(item, "image_url", "input_image image_url")?;
+    let reference = take_required_nonempty_string(item, "image_url", "input_image image_url")?;
     let detail = take_optional_detail(item, "input_image detail")?;
     media::image_from_wire_source_owned(reference, detail)
 }
@@ -1561,14 +1566,14 @@ fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPa
     let filename = take_optional_string(item, "filename", "file filename")?;
     let detail = take_document_detail(item)?;
     let document = if has_data {
-        let reference = take_required_string(item, "file_data", "file data")?;
+        let reference = take_required_nonempty_string(item, "file_data", "file data")?;
         let document = media::document_from_wire_data_owned(reference, filename, detail, false)?;
         if document.media_type != DOCUMENT_PDF && !document.detail.is_empty() {
             return Err(AdapterError::new("document detail applies only to PDF"));
         }
         document
     } else {
-        let reference = take_required_string(item, "file_url", "file URL")?;
+        let reference = take_required_nonempty_string(item, "file_url", "file URL")?;
         DocumentPart {
             url: reference,
             filename,
@@ -1586,17 +1591,18 @@ fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPa
 /// vocabulary a Responses upstream actually speaks.
 fn validate_responses_document(document: &DocumentPart) -> Result<(), AdapterError> {
     if document.url.is_empty() && !responses_document_media_type(&document.media_type) {
-        return Err(AdapterError::new("document media type is not supported"));
+        return Err(AdapterError::new("document media type is not supported").unsupported_media());
     }
     if let Some(extension) = document_file_extension(&document.filename) {
         if !responses_document_extension(&extension) {
-            return Err(AdapterError::new(
-                "document filename extension is not supported",
-            ));
+            return Err(
+                AdapterError::new("document filename extension is not supported")
+                    .unsupported_media(),
+            );
         }
     }
     if !document.detail.is_empty() && !document_is_pdf(document) {
-        return Err(AdapterError::new("document detail applies only to PDF"));
+        return Err(AdapterError::new("document detail applies only to PDF").unsupported_media());
     }
     Ok(())
 }
@@ -2184,12 +2190,13 @@ fn decode_messages_image(block: &mut Map<String, Value>) -> Result<ImagePart, Ad
     match kind.as_str() {
         "base64" => {
             ensure_only(&source, &["type", "media_type", "data"], "image source")?;
-            part.media_type = take_required_string(&mut source, "media_type", "image media type")?;
-            part.data = take_required_string(&mut source, "data", "image data")?;
+            part.media_type =
+                take_required_nonempty_string(&mut source, "media_type", "image media type")?;
+            part.data = take_required_nonempty_string(&mut source, "data", "image data")?;
         }
         "url" => {
             ensure_only(&source, &["type", "url"], "image source")?;
-            part.url = take_required_string(&mut source, "url", "image url")?;
+            part.url = take_required_nonempty_string(&mut source, "url", "image url")?;
         }
         "file" => return Err(AdapterError::new("image file sources cannot be converted")),
         _ => return Err(AdapterError::new("image source type is not supported")),
@@ -2218,30 +2225,30 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
         "base64" => {
             ensure_only(&source, &["type", "media_type", "data"], "document source")?;
             let media_type =
-                take_required_string(&mut source, "media_type", "document media type")?;
+                take_required_nonempty_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_PDF {
                 return Err(AdapterError::new(
                     "document base64 source only supports PDF",
                 ));
             }
             document.media_type = media_type;
-            document.data = take_required_string(&mut source, "data", "document data")?;
+            document.data = take_required_nonempty_string(&mut source, "data", "document data")?;
         }
         "text" => {
             ensure_only(&source, &["type", "media_type", "data"], "document source")?;
             let media_type =
-                take_required_string(&mut source, "media_type", "document media type")?;
+                take_required_nonempty_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_TEXT {
                 return Err(AdapterError::new(
                     "document text source only supports text/plain",
                 ));
             }
             document.media_type = media_type;
-            document.data = take_required_string(&mut source, "data", "document text")?;
+            document.data = take_required_nonempty_string(&mut source, "data", "document text")?;
         }
         "url" => {
             ensure_only(&source, &["type", "url"], "document source")?;
-            document.url = take_required_string(&mut source, "url", "document URL")?;
+            document.url = take_required_nonempty_string(&mut source, "url", "document URL")?;
         }
         _ => return Err(AdapterError::new("document source type is not supported")),
     }
@@ -2688,17 +2695,19 @@ fn chat_image_content(image: &ImagePart) -> Result<Value, AdapterError> {
 fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
     if !document.url.is_empty() {
-        return Err(AdapterError::new("Chat file does not support a URL"));
+        return Err(AdapterError::new("Chat file does not support a URL").unsupported_media());
     }
     if document.media_type != DOCUMENT_PDF {
-        return Err(AdapterError::new("Chat file only supports PDF"));
+        return Err(AdapterError::new("Chat file only supports PDF").unsupported_media());
     }
     if !document.detail.is_empty()
         || !document.title.is_empty()
         || !document.context.is_empty()
         || document.citations_enabled.is_some()
     {
-        return Err(AdapterError::new("document metadata cannot be represented"));
+        return Err(
+            AdapterError::new("document metadata cannot be represented").unsupported_media()
+        );
     }
     let mut file = Map::new();
     file.insert("file_data".into(), Value::String(document.data.clone()));
@@ -2714,7 +2723,7 @@ fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError>
 fn chat_audio_content(audio: &AudioPart) -> Result<Value, AdapterError> {
     audio.validate()?;
     if audio.format.is_empty() || !audio.media_type.is_empty() {
-        return Err(AdapterError::new("audio cannot be represented in Chat"));
+        return Err(AdapterError::new("audio cannot be represented in Chat").unsupported_media());
     }
     Ok(json!({
         "type": "input_audio",
@@ -2977,10 +2986,12 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
             }
             RequestPart::Image(image) => content.push(responses_image_item(image)?),
             RequestPart::Document(document) => content.push(responses_document_item(document)?),
-            RequestPart::Audio(_) => {
-                return Err(AdapterError::new(
-                    "audio cannot be represented in Responses",
-                ))
+            RequestPart::Audio(audio) => {
+                audio.validate()?;
+                return Err(
+                    AdapterError::new("audio cannot be represented in Responses")
+                        .unsupported_media(),
+                );
             }
             RequestPart::ToolResult(result) => {
                 if result
@@ -3036,7 +3047,9 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
         || !document.context.is_empty()
         || document.citations_enabled.is_some()
     {
-        return Err(AdapterError::new("document metadata cannot be represented"));
+        return Err(
+            AdapterError::new("document metadata cannot be represented").unsupported_media()
+        );
     }
     validate_responses_document(document)?;
     let mut item = Map::new();
@@ -3420,20 +3433,26 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
             }
             RequestPart::Image(image) => {
                 if message.role != RequestRole::User {
-                    return Err(AdapterError::new("image content cannot be represented"));
+                    image.validate()?;
+                    return Err(AdapterError::new("image content cannot be represented")
+                        .unsupported_media());
                 }
                 blocks.push(anthropic_image_block(image)?);
             }
             RequestPart::Document(document) => {
                 if message.role != RequestRole::User {
-                    return Err(AdapterError::new("document content cannot be represented"));
+                    document.validate()?;
+                    return Err(AdapterError::new("document content cannot be represented")
+                        .unsupported_media());
                 }
                 blocks.push(anthropic_document_block(document)?);
             }
-            RequestPart::Audio(_) => {
-                return Err(AdapterError::new(
-                    "audio content cannot be represented in Messages",
-                ))
+            RequestPart::Audio(audio) => {
+                audio.validate()?;
+                return Err(
+                    AdapterError::new("audio content cannot be represented in Messages")
+                        .unsupported_media(),
+                );
             }
             RequestPart::ToolCall(call) => {
                 let args = object_args(call)?;
@@ -3471,10 +3490,10 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
 }
 
 fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
-    if !image.detail.is_empty() {
-        return Err(AdapterError::new("image detail cannot be represented"));
-    }
     image.validate()?;
+    if !image.detail.is_empty() {
+        return Err(AdapterError::new("image detail cannot be represented").unsupported_media());
+    }
     let mut source = Map::new();
     if !image.url.is_empty() {
         source.insert("type".into(), Value::String("url".into()));
@@ -3493,10 +3512,12 @@ fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
 fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
     if !document.filename.is_empty() {
-        return Err(AdapterError::new("document filename cannot be represented"));
+        return Err(
+            AdapterError::new("document filename cannot be represented").unsupported_media()
+        );
     }
     if !document.detail.is_empty() {
-        return Err(AdapterError::new("document detail cannot be represented"));
+        return Err(AdapterError::new("document detail cannot be represented").unsupported_media());
     }
     let mut source = Map::new();
     if !document.url.is_empty() {
@@ -3511,9 +3532,9 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
         source.insert("media_type".into(), Value::String(DOCUMENT_PDF.into()));
         source.insert("data".into(), Value::String(document.data.clone()));
     } else {
-        return Err(AdapterError::new(
-            "document media type cannot be represented",
-        ));
+        return Err(
+            AdapterError::new("document media type cannot be represented").unsupported_media(),
+        );
     }
     let mut block = Map::new();
     block.insert("type".into(), Value::String("document".into()));
@@ -3844,12 +3865,21 @@ fn take_required_string(
 ) -> Result<String, AdapterError> {
     match object.remove(key) {
         None | Some(Value::Null) => Err(AdapterError::new(format!("{what} is required"))),
-        Some(Value::String(value)) if value.is_empty() => {
-            Err(AdapterError::new(format!("{what} must not be empty")))
-        }
         Some(Value::String(value)) => Ok(value),
         Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
     }
+}
+
+fn take_required_nonempty_string(
+    object: &mut Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, AdapterError> {
+    let value = take_required_string(object, key, what)?;
+    if value.is_empty() {
+        return Err(AdapterError::new(format!("{what} must not be empty")));
+    }
+    Ok(value)
 }
 
 fn take_optional_string(
@@ -4885,6 +4915,31 @@ mod tests {
     }
 
     #[test]
+    fn stateless_responses_overrides_cannot_repair_invalid_original_fields() {
+        for (raw, field, replacement) in [
+            (
+                r#"{"model":"build","input":[{"role":"user","content":[{"type":"input_text","text":"one","text":"two"}]}]}"#,
+                "input",
+                r#""replacement""#,
+            ),
+            (r#"{"model":"build"}"#, "input", r#""replacement""#),
+            (
+                r#"{"model":"build","input":"Q","store":null}"#,
+                "store",
+                "false",
+            ),
+        ] {
+            let (snapshot, _, _) =
+                RequestSnapshot::parse(raw.as_bytes(), Protocol::OpenAiResponses).unwrap();
+            let mut overrides = BodyOverrides::new();
+            overrides.insert(field, replacement.into());
+            let error = passthrough_responses(&snapshot, "wire", &overrides)
+                .expect_err("original admission must run before considering overlays");
+            assert!(error.is_invalid_admission(), "{error}");
+        }
+    }
+
+    #[test]
     fn stateless_responses_validates_the_effective_turn_and_controls() {
         let raw = r#"{"model":"build","stream":true,"input":[ {"role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png"}]} ],"metadata":{ "id" : "keep" }}"#;
         let (snapshot, _, stream) =
@@ -4893,6 +4948,8 @@ mod tests {
             ("input", "null"),
             ("input", "{}"),
             ("input", "[]"),
+            ("input", r#"[{"role":"user","role":"user","content":"Q"}]"#),
+            ("input", r#""Q" "trailing""#),
             ("input", "[1]"),
             ("input", r#"[{"role":"assistant","content":7}]"#),
             (
@@ -4925,6 +4982,13 @@ mod tests {
         defaults.insert_default("background", "true".into());
         assert!(passthrough_responses(&snapshot, "wire", &defaults).is_err());
 
+        let mut overrides = BodyOverrides::new();
+        overrides.insert("input", r#""replacement""#.into());
+        overrides.insert_default("input", "not-json".into());
+        let encoded = passthrough_responses(&snapshot, "wire", &overrides).unwrap();
+        let value: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(value["input"], "replacement");
+
         let encoded = passthrough_responses(&snapshot, "wire", &BodyOverrides::new()).unwrap();
         let encoded = std::str::from_utf8(&encoded).unwrap();
         for field in ["input", "metadata"] {
@@ -4944,6 +5008,62 @@ mod tests {
         assert!(decode_request(Protocol::OpenAiResponses, &invalid, false)
             .unwrap_err()
             .is_invalid_admission());
+    }
+
+    #[test]
+    fn empty_text_with_image_survives_chat_and_responses_conversion() {
+        let raw = r#"{"model":"build","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.test/image.png"}}]}]}"#;
+        let ir = decode_raw(raw, Protocol::OpenAiChat, false).expect("empty text is valid");
+        let overrides = BodyOverrides::new();
+        let chat = encode_request_value(Protocol::OpenAiChat, &ir, "wire", &overrides).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"][0],
+            json!({"type":"text","text":""})
+        );
+        let responses =
+            encode_request_value(Protocol::OpenAiResponses, &ir, "wire", &overrides).unwrap();
+        assert_eq!(
+            responses["input"][0]["content"][0],
+            json!({"type":"input_text","text":""})
+        );
+        let ir = decode_value(responses, Protocol::OpenAiResponses, false).unwrap();
+        assert!(
+            matches!(ir.messages[0].parts.as_slice(), [RequestPart::Text(text), RequestPart::Image(_)] if text.is_empty())
+        );
+    }
+
+    #[test]
+    fn well_formed_media_that_a_target_cannot_encode_is_unsupported_media() {
+        let chat_audio = include_str!(
+            "../../../testdata/conformance/request/request-same-openai-chat-audio-wav.json"
+        );
+        let fixture: Value = serde_json::from_str(chat_audio).unwrap();
+        let ir = decode_value(fixture["client_body"].clone(), Protocol::OpenAiChat, false).unwrap();
+        for target in [Protocol::OpenAiResponses, Protocol::AnthropicMessages] {
+            let error =
+                encode_request_value(target, &ir, "wire", &BodyOverrides::new()).unwrap_err();
+            assert!(error.is_unsupported_media(), "{target:?}: {error}");
+        }
+        let mut malformed = fixture["client_body"].clone();
+        malformed["messages"][0]["content"][1]["input_audio"]["data"] = json!("not base64");
+        let error = decode_value(malformed, Protocol::OpenAiChat, false).unwrap_err();
+        assert!(!error.is_unsupported_media(), "{error}");
+
+        for part in [
+            json!({"type":"input_file","file_url":"https://example.test/report.pdf"}),
+            json!({"type":"input_file","file_data":"data:text/plain;base64,SGVsbG8="}),
+        ] {
+            let ir = decode_value(
+                json!({"model":"build","input":[{"role":"user","content":[part]}]}),
+                Protocol::OpenAiResponses,
+                false,
+            )
+            .unwrap();
+            let error =
+                encode_request_value(Protocol::OpenAiChat, &ir, "wire", &BodyOverrides::new())
+                    .unwrap_err();
+            assert!(error.is_unsupported_media(), "{error}");
+        }
     }
 
     #[test]

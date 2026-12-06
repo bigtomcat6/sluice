@@ -365,7 +365,7 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
     if scheme.is_empty() || scheme.contains('/') {
         return Err(error("media URL must be absolute"));
     }
-    if scheme != "https" {
+    if !scheme.eq_ignore_ascii_case("https") {
         return Err(unsupported("media URL scheme is not supported"));
     }
     let Some(rest) = rest.strip_prefix("//") else {
@@ -384,30 +384,46 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
         ));
     }
     let host = authority_host(authority)?;
-    if provider_file_url(host, &rest[authority_end..]) {
+    // Go validates path escapes but leaves the raw (possibly signed) query alone.
+    let path = rest[authority_end..].split('?').next().unwrap_or_default();
+    if path.split('%').skip(1).any(|tail| {
+        !tail
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err(error("media URL contains an invalid path escape"));
+    }
+    if provider_file_url(host, path) {
         return Err(unsupported("media URL names a provider file resource"));
     }
     Ok(())
 }
 
 fn authority_host(authority: &str) -> Result<&str, AdapterError> {
-    let host = if let Some(after) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
         let (host, rest) = after.split_once(']').ok_or_else(|| {
             error("media URL must be absolute HTTPS without userinfo or fragment")
         })?;
-        if !rest.is_empty() && !rest.starts_with(':') {
+        if rest.is_empty() {
+            (host, "")
+        } else if let Some(port) = rest.strip_prefix(':') {
+            (host, port)
+        } else {
             return Err(error(
                 "media URL must be absolute HTTPS without userinfo or fragment",
             ));
         }
-        host
     } else {
-        authority.split(':').next().unwrap_or_default()
+        authority.split_once(':').unwrap_or((authority, ""))
     };
     if host.is_empty() {
         return Err(error(
             "media URL must be absolute HTTPS without userinfo or fragment",
         ));
+    }
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(error("media URL port is not numeric"));
     }
     Ok(host)
 }
@@ -415,7 +431,7 @@ fn authority_host(authority: &str) -> Result<&str, AdapterError> {
 /// A path on a known provider host that addresses a Files API resource is not
 /// an ordinary public URL. Classification decodes the path twice but never
 /// normalizes the reference the caller sends.
-fn provider_file_url(host: &str, rest: &str) -> bool {
+fn provider_file_url(host: &str, raw_path: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let known = matches!(
         host.as_str(),
@@ -424,7 +440,6 @@ fn provider_file_url(host: &str, rest: &str) -> bool {
     if !known {
         return false;
     }
-    let raw_path = rest.split('?').next().unwrap_or_default();
     let Some(decoded) = percent_decode(raw_path) else {
         return true;
     };
@@ -803,5 +818,27 @@ mod tests {
             validate_media_reference("https://user@images.example.test/synthetic.png").is_err()
         );
         assert!(validate_media_reference("http://files.example.test/report.pdf").is_err());
+    }
+
+    #[test]
+    fn media_reference_checks_https_ports_and_path_escapes_but_not_signed_queries() {
+        for url in [
+            "HTTPS://images.example.test:443/a%2Fb.png?sig=user@local.test%zz",
+            "hTtPs://[::1]:9/image%FF.png",
+        ] {
+            assert!(validate_media_reference(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://images.example.test:abc/image.png",
+            "https://[::1]:9a/image.png",
+            "https://images.example.test/bad%XZ.png",
+            "https://images.example.test/bad%A?sig=22",
+        ] {
+            let error = validate_media_reference(url).unwrap_err();
+            assert!(!error.is_unsupported_media(), "{url}: {error}");
+        }
+        let error =
+            validate_media_reference("HTTPS://API.OPENAI.COM.:443/v1/%66iles/file-1").unwrap_err();
+        assert!(error.is_unsupported_media(), "{error}");
     }
 }
