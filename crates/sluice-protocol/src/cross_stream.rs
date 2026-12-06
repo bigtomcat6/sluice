@@ -603,10 +603,7 @@ impl Decoder {
     fn new(protocol: Protocol) -> Self {
         match protocol {
             Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
-            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder {
-                retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
-                ..ResponsesDecoder::default()
-            }),
+            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder::new()),
             Protocol::AnthropicMessages => Self::Messages(MessagesDecoder::default()),
         }
     }
@@ -1279,7 +1276,7 @@ fn require_kind(open: &OpenBlock, expected: MessagesBlockKind) -> Result<(), Ada
 }
 
 #[derive(Default)]
-struct ResponsesDecoder {
+pub(crate) struct ResponsesDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
@@ -1290,6 +1287,24 @@ struct ResponsesDecoder {
     tools: BTreeMap<String, usize>,
     items: BTreeMap<String, ResponsesItem>,
     retained: Retained,
+}
+
+impl ResponsesDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn validate_native(
+        &mut self,
+        event: &str,
+        value: &Value,
+    ) -> Result<bool, AdapterError> {
+        self.decode(Some(event), value)
+            .map(|(_, terminal)| terminal)
+    }
 }
 
 #[derive(Default)]
