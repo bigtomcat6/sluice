@@ -54,14 +54,12 @@ func (p openCodeProvider) MarshalJSON() ([]byte, error) {
 		options := p.Options
 		options.Headers = nil
 		return json.Marshal(struct {
-			Package       string                `json:"package"`
-			Name          string                `json:"name"`
-			Compatibility openCodeCompatibility `json:"compatibility"`
-			Settings      openCodeOptions       `json:"settings"`
-			Headers       map[string]string     `json:"headers"`
-			Models        json.RawMessage       `json:"models"`
-		}{"@opencode/ai/providers/openai-compatible/responses", p.Name,
-			openCodeCompatibility{SupportsPromptCacheKey: false}, options, p.Options.Headers, models.Bytes()})
+			Package  string            `json:"package"`
+			Name     string            `json:"name"`
+			Settings openCodeOptions   `json:"settings"`
+			Headers  map[string]string `json:"headers"`
+			Models   json.RawMessage   `json:"models"`
+		}{openCodeResponsesPackage, p.Name, options, p.Options.Headers, models.Bytes()})
 	}
 	return json.Marshal(struct {
 		NPM     string          `json:"npm"`
@@ -71,32 +69,47 @@ func (p openCodeProvider) MarshalJSON() ([]byte, error) {
 	}{p.NPM, p.Name, p.Options, models.Bytes()})
 }
 
-// openCodeCompatibility is the provider-level compatibility overlay OpenCode
-// merges into every model of that provider. The Responses builder otherwise
-// sends prompt_cache_key from the session's promptCacheKey (OpenCode 2.2.5
-// packages/core/src/session/model-request.ts); this gateway is stateless and
-// rejects that field, so the generated fragment disables it explicitly.
-type openCodeCompatibility struct {
-	SupportsPromptCacheKey bool `json:"supportsPromptCacheKey"`
-}
-
 type openCodeOptions struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	BaseURL string            `json:"baseURL"`
 	APIKey  string            `json:"apiKey"`
-	// V2 Responses defaults to include=["reasoning.encrypted_content"]; an
-	// explicit empty include keeps this stateless gateway from receiving that
-	// unsupported response-only request.
-	Include *[]string `json:"include,omitempty"`
 }
 
 type openCodeModel struct {
-	Name      string        `json:"name"`
+	Name string `json:"name"`
+	// Package is the per-model wire protocol for OpenCode v2. Empty keeps the
+	// provider-level package for v1 or a caller that did not choose a protocol.
+	Package   string        `json:"package,omitempty"`
 	Limit     openCodeLimit `json:"limit"`
 	tools     bool
 	images    bool
 	reasoning bool
 	v2        bool
+}
+
+const (
+	openCodeChatPackage      = "@opencode/ai/providers/openai-compatible"
+	openCodeResponsesPackage = "@opencode/ai/providers/openai-compatible/responses"
+)
+
+// openCodeRoutePackage selects the OpenCode package whose wire protocol
+// matches the route's first target. Responses keeps the native wire shape;
+// every other Sluice protocol falls back to Chat because OpenCode's Messages
+// package always sends an anthropic-beta header this gateway rejects, and
+// Gemini/Ollama are not part of the v2 integration yet.
+func openCodeRoutePackage(graph *configured.Graph, endpointID string) string {
+	leaves, err := graph.InstanceLeaves(endpointID)
+	if err != nil || len(leaves) == 0 {
+		return openCodeChatPackage
+	}
+	provider, ok := graph.Provider(leaves[0].Upstream.Provider)
+	if !ok {
+		return openCodeChatPackage
+	}
+	if provider.API == "openai-responses" {
+		return openCodeResponsesPackage
+	}
+	return openCodeChatPackage
 }
 
 // openCodeLimit is the same conservative budget object as the control
@@ -136,9 +149,10 @@ func (m openCodeModel) MarshalJSON() ([]byte, error) {
 	if m.v2 {
 		return json.Marshal(struct {
 			Name         string               `json:"name"`
+			Package      string               `json:"package,omitempty"`
 			Limit        openCodeLimit        `json:"limit"`
 			Capabilities openCodeCapabilities `json:"capabilities"`
-		}{m.Name, m.Limit, openCodeCapabilities{Tools: m.tools, Input: input, Output: text, Reasoning: openCodeReasoning{Supported: m.reasoning}}})
+		}{m.Name, m.Package, m.Limit, openCodeCapabilities{Tools: m.tools, Input: input, Output: text, Reasoning: openCodeReasoning{Supported: m.reasoning}}})
 	}
 	return json.Marshal(struct {
 		Name       string             `json:"name"`
@@ -232,10 +246,6 @@ func openCodeRoutingFragmentJSON(cfg config.Loaded, dataTokenPath, version strin
 	p := openCodeProvider{NPM: "@ai-sdk/openai-compatible", Name: "Sluice",
 		Options: openCodeOptions{BaseURL: "http://" + cfg.Server.DataAddr + "/v1", APIKey: "{file:" + abs + "}", Headers: map[string]string{clientObservationHeader: "opencode"}},
 		Models:  map[string]openCodeModel{}, v2: version == "2"}
-	if p.v2 {
-		empty := []string{}
-		p.Options.Include = &empty
-	}
 	for _, ep := range cfg.Graph.Endpoints() {
 		if !cfg.Graph.ServesConversation(ep.ID) {
 			continue
@@ -249,7 +259,7 @@ func openCodeRoutingFragmentJSON(cfg config.Loaded, dataTokenPath, version strin
 			return nil, fmt.Errorf("endpoint %s could not project an OpenCode limit", ep.ID)
 		}
 		p.modelOrder = append(p.modelOrder, ep.ID)
-		p.Models[ep.ID] = openCodeModel{Name: ep.ID, Limit: openCodeLimit{Context: limit.Context, Input: cloneInt64Ptr(limit.Input), Output: limit.Output}, tools: spec.Tools, images: spec.Images, reasoning: spec.Reasoning, v2: p.v2}
+		p.Models[ep.ID] = openCodeModel{Name: ep.ID, Package: openCodeRoutePackage(cfg.Graph, ep.ID), Limit: openCodeLimit{Context: limit.Context, Input: cloneInt64Ptr(limit.Input), Output: limit.Output}, tools: spec.Tools, images: spec.Images, reasoning: spec.Reasoning, v2: p.v2}
 	}
 	fragment := openCodeFragment{Schema: "https://opencode.ai/config.json"}
 	if p.v2 {

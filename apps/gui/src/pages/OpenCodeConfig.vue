@@ -5,7 +5,7 @@ import { displayPath, localDateTime, sanitize } from "../control/display";
 import type { OpenCodeConfigController } from "../composables/useOpenCodeConfig";
 import type { OpenCodeQuotaController } from "../composables/useOpenCodeQuota";
 import type { useServices } from "../composables/useServices";
-import type { ModelEdit, ModelField, ModelProjection } from "../transport/opencode-config";
+import type { ModelEdit, ModelField, ModelProjection, RouteProtocol } from "../transport/opencode-config";
 import type { QuotaAgent } from "../transport/opencode-quota";
 
 const props = defineProps<{
@@ -20,6 +20,7 @@ onUnmounted(() => props.editor.setActive(false));
 const targetBlocked = computed(() => props.services.targetSelectBlocked.value || props.editor.busy.value);
 const fields = computed(() => props.editor.projection.value?.fields ?? []);
 const projection = computed(() => props.editor.projection.value);
+const routeProtocols = computed(() => projection.value?.route_protocols ?? []);
 const missing = computed(() => props.services.editorTarget.value?.missing === true);
 const sessionWarning = "写入只对新开的会话和新的子 Agent 调用生效";
 const extraWarnings = computed(() =>
@@ -187,6 +188,27 @@ function stageRouter(field: ModelField, event: Event): void {
   else props.editor.clearField(field);
 }
 
+function protocolValue(route: string): RouteProtocol | null {
+  const edit = props.editor.protocolEdits.value.find(item => item.route === route);
+  if (edit) return edit.protocol;
+  return routeProtocols.value.find(item => item.route === route)?.protocol ?? null;
+}
+
+function protocolLabel(value: RouteProtocol | null): string {
+  if (value === "chat") return "Chat";
+  if (value === "responses") return "Responses";
+  return "未知";
+}
+
+function stageProtocol(route: string, event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  if (value === "chat" || value === "responses") props.editor.stageProtocol(route, value);
+}
+
+function protocolChanged(route: string): boolean {
+  return props.editor.protocolEdits.value.some(item => item.route === route);
+}
+
 const autoFallbacks = reactive<Record<string, string>>({});
 watch(() => props.services.editorTarget.value?.path, () => {
   for (const key of Object.keys(autoFallbacks)) delete autoFallbacks[key];
@@ -328,6 +350,35 @@ function canDelete(field: ModelProjection): boolean {
     </article>
 
     <template v-if="projection">
+      <article v-if="routeProtocols.length" class="card" data-opencode-route-protocols>
+        <div class="section-heading">
+          <div><h2>路由协议</h2><p>每个已声明的 <code>sluice</code> 路由选择 OpenCode 实际使用的 Chat 或 Responses 运行时；只改该模型的 <code>package</code>，不改 Agent 引用。</p></div>
+          <StatusTag>OpenCode V2</StatusTag>
+        </div>
+        <p class="supporting" data-opencode-protocol-note>
+          Messages 运行时总会携带本网关拒绝的 <code>anthropic-beta</code> 头，因此不作为选项；Gemini 尚未实测通过，也不列出。切回与 provider 级包相同的协议会删除该模型的覆盖，恢复继承。
+        </p>
+        <div class="opencode-protocols">
+          <label v-for="row in routeProtocols" :key="row.route" class="opencode-protocol" :data-opencode-protocol="row.route">
+            <span><code>sluice/{{ sanitize(row.route) }}</code><small>当前：{{ protocolLabel(row.protocol) }}</small></span>
+            <select
+              :value="protocolValue(row.route) ?? ''"
+              :disabled="editor.busy.value || row.protocol === null"
+              :aria-label="`${row.route} 的路由协议`"
+              @change="stageProtocol(row.route, $event)"
+            >
+              <option v-if="row.protocol === null" value="" disabled>未知（保持原值）</option>
+              <option value="chat">Chat</option>
+              <option value="responses">Responses</option>
+            </select>
+            <small v-if="protocolChanged(row.route)" class="warning" :data-opencode-protocol-pending="row.route">
+              将改为：{{ protocolLabel(protocolValue(row.route)) }}
+              <button type="button" :disabled="editor.busy.value" @click="editor.clearProtocol(row.route)">清除</button>
+            </small>
+          </label>
+        </div>
+      </article>
+
       <article class="card" data-opencode-editor>
         <div class="section-heading">
           <div><h2>模型与 Agent</h2><p>只提交明确修改的字段。Router 路由缺失时会在预览中自动加入声明。</p></div>
@@ -536,6 +587,11 @@ function canDelete(field: ModelProjection): boolean {
 <style scoped>
 .opencode-config-page { max-width: 1000px; }
 .opencode-path { display: block; overflow-wrap: anywhere; white-space: pre-wrap; }
+.opencode-protocols { display: grid; gap: 10px; margin-top: 14px; }
+.opencode-protocol { display: grid; grid-template-columns: minmax(0, 1fr) minmax(140px, 0.35fr); gap: 10px 16px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.opencode-protocol span { display: grid; gap: 4px; min-width: 0; }
+.opencode-protocol small { color: var(--muted-text); font-size: 12px; }
+.opencode-protocol button { margin-left: 8px; }
 .opencode-fields { margin-top: 18px; }
 .opencode-section-title { margin: 26px 0 4px; padding-top: 18px; border-top: 1px solid var(--border); }
 .opencode-field { padding: 18px 0; border-bottom: 1px solid var(--border); }
@@ -555,6 +611,7 @@ function canDelete(field: ModelProjection): boolean {
 .opencode-auto button { margin-top: 8px; }
 @media (max-width: 640px) {
   .opencode-field-head { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .opencode-protocol { grid-template-columns: minmax(0, 1fr); }
   .opencode-config-page .action-row { align-items: stretch; }
   .opencode-config-page .action-row button { width: 100%; }
 }

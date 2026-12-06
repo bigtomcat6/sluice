@@ -27,6 +27,7 @@ const projection = {
   router_models: ["sluice/build"],
   router_declared: ["sluice/build"],
   router_disabled: [],
+  route_protocols: [],
   router_ready: true,
   warnings: ["文件保存不等于 OpenCode 已加载"],
   undo_id: "9",
@@ -49,6 +50,28 @@ describe("opencode config wire", () => {
       "editable", "field", "inherited", "input_limit", "reason", "scope", "value",
     ]);
     expect(decoded!.undo_id).toBe("9");
+  });
+
+  it("copies the exact route protocol projection without guessing unknown values", () => {
+    const withProtocols = (route_protocols: unknown[]) => ({ ...projection, route_protocols });
+    expect(decodeConfigProjection(withProtocols([
+      { route: "build", protocol: "chat" },
+      { route: "reviewer", protocol: "responses" },
+      { route: "legacy", protocol: null },
+    ]))?.route_protocols).toEqual([
+      { route: "build", protocol: "chat" },
+      { route: "reviewer", protocol: "responses" },
+      { route: "legacy", protocol: null },
+    ]);
+    for (const invalid of [
+      [{ route: "build", protocol: "messages" }],
+      [{ route: "build", protocol: "gemini" }],
+      [{ route: "bad/route", protocol: "chat" }],
+      [{ route: "Build", protocol: "chat" }],
+      [{ route: "build", protocol: "chat", secret: "PRIVATE_SENTINEL" }],
+      [{ route: "build", protocol: "chat" }, { route: "build", protocol: "responses" }],
+      [{ route: "build" }],
+    ]) expect(decodeConfigProjection(withProtocols(invalid))).toBeNull();
   });
 
   it("accepts every provider, small_model and unset inheritance states", () => {

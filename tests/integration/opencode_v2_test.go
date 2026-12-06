@@ -32,7 +32,6 @@ func TestOpenCodeV2FragmentRoutesStreamingAndToolContinuations(t *testing.T) {
 			Package  string
 			Settings struct {
 				BaseURL, APIKey string
-				Include         []string
 			}
 			Models map[string]json.RawMessage
 		}
@@ -41,7 +40,7 @@ func TestOpenCodeV2FragmentRoutesStreamingAndToolContinuations(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := fragment.Providers["sluice"]
-	if p.Package != "@opencode/ai/providers/openai-compatible/responses" || p.Settings.APIKey != "{file:"+filepath.Join(f.StateDir, "data-token")+"}" || p.Settings.Include == nil || len(p.Settings.Include) != 0 || len(p.Models) != 3 || p.Models["plan"] == nil {
+	if p.Package != "@opencode/ai/providers/openai-compatible/responses" || p.Settings.APIKey != "{file:"+filepath.Join(f.StateDir, "data-token")+"}" || len(p.Models) != 3 || p.Models["plan"] == nil {
 		t.Fatal("v2 Responses runtime/route/token contract")
 	}
 	for _, stream := range []bool{false, true} {
