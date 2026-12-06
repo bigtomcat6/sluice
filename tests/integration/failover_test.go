@@ -76,7 +76,7 @@ func failoverEndToEnd(t *testing.T, grouped bool) {
 	if post("FAILOVER_PRIVATE_SESSION", "user") != 200 {
 		t.Fatal("backup failed")
 	}
-	s := configuredFinalSnapshot(t, f)
+	s := configuredTerminalSnapshot(t, f)
 	if len(s.RecentRequests) != 1 || s.RecentRequests[0].AttemptCount != 2 || s.RecentRequests[0].EffectiveProvider == nil || *s.RecentRequests[0].EffectiveProvider != "b" || s.Selections[0].Current != "a" || len(s.Sessions) != 1 || s.Sessions[0].Provider != "b" {
 		t.Fatalf("selection/effective/binding %#v", s.RecentRequests)
 	}

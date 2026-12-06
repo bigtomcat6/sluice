@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -863,15 +864,110 @@ func configuredStaticSurfaceEqual(before, after control.Snapshot) bool {
 // activity, rather than comparing the same pre-activity cached DTO twice.
 func configuredFinalSnapshot(t testing.TB, f *configuredCoreFixture, expectedProviders ...int) control.Snapshot {
 	t.Helper()
-	before := configuredSnapshot(t, f, expectedProviders...)
-	deadline := time.Now().Add(waitBudget(5 * time.Second))
+	return configuredFreshSnapshot(t, f, nil, waitBudget(5*time.Second), expectedProviders...)
+}
+
+// configuredNewestRequestID reads the request row that the newest snapshot slot
+// will carry. Admission persists the row before dispatch, so it is durable even
+// while the 1 Hz snapshot cache still holds a generation captured before this
+// request began. The ordering matches readRoutingProjection's newest-first sort.
+func configuredNewestRequestID(t testing.TB, f *configuredCoreFixture) string {
+	t.Helper()
+	path := filepath.Join(f.StateDir, platform.DatabaseName)
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(waitBusyTimeoutPragma()); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := db.QueryRow(`SELECT request_id FROM request_records ORDER BY started_at_ms DESC, request_id ASC LIMIT 1`).Scan(&id); err != nil {
+		t.Fatalf("landed request record unavailable: %v", err)
+	}
+	return id
+}
+
+func configuredRequestByID(s control.Snapshot, id string) (control.RoutingRequest, bool) {
+	for _, request := range s.RecentRequests {
+		if request.RequestID == id {
+			return request, true
+		}
+	}
+	return control.RoutingRequest{}, false
+}
+
+// configuredRequestTerminal reports that this exact request left the
+// asynchronous in-flight 'attempting' state. Associating by request ID rejects
+// a cached generation that still only carries the previous request's terminal
+// row, which a newest-row check cannot distinguish from this request's final
+// row. A completed client response does not imply the completion writer
+// published the final row yet.
+func configuredRequestTerminal(s control.Snapshot, id string) bool {
+	request, ok := configuredRequestByID(s, id)
+	return ok && request.Status != "inflight" && request.FailoverState != "attempting"
+}
+
+func configuredRequestState(s control.Snapshot, id string) string {
+	request, ok := configuredRequestByID(s, id)
+	if !ok {
+		return "request not in snapshot"
+	}
+	return fmt.Sprintf("status=%s failover=%s attempts=%d", request.Status, request.FailoverState, request.AttemptCount)
+}
+
+// configuredWaitSnapshot waits until a published snapshot satisfies accept.
+// Unlike configuredFreshSnapshot it does not require a newer sequence, so a
+// cache generation that already contains this request's final row returns
+// immediately.
+func configuredWaitSnapshot(t testing.TB, fetch func() control.Snapshot, accept func(control.Snapshot) bool, budget time.Duration, timeout func(control.Snapshot) string) control.Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(budget)
 	for {
-		s := configuredSnapshot(t, f, expectedProviders...)
-		if s.ServerEpoch != before.ServerEpoch || s.Sequence != before.Sequence {
+		s := fetch()
+		if accept(s) {
 			return s
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("fresh final static snapshot never became observable")
+			t.Fatal(timeout(s))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func configuredWaitTerminal(t testing.TB, fetch func() control.Snapshot, id string, budget time.Duration) control.Snapshot {
+	t.Helper()
+	return configuredWaitSnapshot(t, fetch, func(s control.Snapshot) bool {
+		return configuredRequestTerminal(s, id)
+	}, budget, func(s control.Snapshot) string {
+		return fmt.Sprintf("request %s never reached its final record: %s", id, configuredRequestState(s, id))
+	})
+}
+
+func configuredTerminalSnapshot(t testing.TB, f *configuredCoreFixture, expectedProviders ...int) control.Snapshot {
+	t.Helper()
+	id := configuredNewestRequestID(t, f)
+	return configuredWaitTerminal(t, func() control.Snapshot {
+		return configuredSnapshot(t, f, expectedProviders...)
+	}, id, waitBudget(8*time.Second))
+}
+
+func configuredFreshSnapshot(t testing.TB, f *configuredCoreFixture, accept func(control.Snapshot) bool, budget time.Duration, expectedProviders ...int) control.Snapshot {
+	t.Helper()
+	before := configuredSnapshot(t, f, expectedProviders...)
+	deadline := time.Now().Add(budget)
+	for {
+		s := configuredSnapshot(t, f, expectedProviders...)
+		if (s.ServerEpoch != before.ServerEpoch || s.Sequence != before.Sequence) && (accept == nil || accept(s)) {
+			return s
+		}
+		if time.Now().After(deadline) {
+			if accept == nil {
+				t.Fatal("fresh final static snapshot never became observable")
+			}
+			t.Fatalf("newest request never reached its final record: requests=%+v", s.RecentRequests)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
