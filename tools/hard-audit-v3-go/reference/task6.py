@@ -52,7 +52,6 @@ REPLACEMENTS={
     "test_instrument_source_basename_under_wrong_root_rejected":custody("exact/foreign_basename","exact/actual_ab_decoy_trace"),
 }
 SOURCES=("internal/seal/seal.go","internal/seal/custody.go","internal/seal/custody_unix.go","internal/seal/custody_darwin.go","internal/seal/custody_linux.go","internal/seal/seal_test.go","internal/seal/seal_extra_test.go","cmd/haiv-seal/main.go","cmd/haiv-seal/main_test.go","internal/contract/code.go","internal/contract/cj2.go","internal/contract/wire.go","internal/contract/schema.go","internal/verify/report_test.go","internal/testfixture/fixtures.go","internal/testfixture/fixtures_data.go","testdata/corpus.cj2","ci/check.py","reference/task6.py","reference/task6_test.py")
-IMPLEMENTATION_DOC="docs/evidence/hard-audit-v3/task-6-sealer-primitives.md"
 def passed_events(raw):
     events=[json.loads(line) for line in raw.splitlines()]
     if any(e.get("Action") in ("fail","skip","build-fail") for e in events): raise ValueError("TASK6_FAILED_OR_SKIPPED_TEST")
@@ -69,13 +68,11 @@ def evidence():
     if p["schema_id"]!="TASK_6_EXECUTED_ASSERTION_EVIDENCE" or p["scope"]!="CURRENT_DARWIN_SYNTHETIC_NOT_OPERATIONAL" or p["mapping"]!=MAPPINGS or p["replacements"]!=REPLACEMENTS or set(p["source_sha256"])!=set(SOURCES) or p["linux_native_status"]!="BLOCKED_NOT_EXECUTED_TASK10": raise ValueError("TASK6_EVIDENCE_INCOMPLETE")
     for path,d in p["source_sha256"].items():
         if hashlib.sha256((MODULE/path).read_bytes()).hexdigest()!=d: raise ValueError("TASK6_SOURCE_EVIDENCE_MISMATCH")
-    if p["implementation_doc_sha256"]!={IMPLEMENTATION_DOC:hashlib.sha256((MODULE.parents[1]/IMPLEMENTATION_DOC).read_bytes()).hexdigest()}: raise ValueError("TASK6_IMPLEMENTATION_EVIDENCE_MISMATCH")
     raw=(PRIVATE/"task-6-resume-unit-events.jsonl").read_bytes()
     if hashlib.sha256(raw).hexdigest()!=p["events_sha256"] or passed_events(raw)!=p["passed_go_test_ids"]: raise ValueError("TASK6_EVENT_RECEIPT_MISMATCH")
     return p
 def record():
     raw=(PRIVATE/"task-6-resume-unit-events.jsonl").read_bytes()
     p=dict(schema_id="TASK_6_EXECUTED_ASSERTION_EVIDENCE",scope="CURRENT_DARWIN_SYNTHETIC_NOT_OPERATIONAL",mapping=MAPPINGS,replacements=REPLACEMENTS,linux_native_status="BLOCKED_NOT_EXECUTED_TASK10",command="./ci/check.sh unit ./...",events_sha256=hashlib.sha256(raw).hexdigest(),passed_go_test_ids=passed_events(raw),source_sha256={s:hashlib.sha256((MODULE/s).read_bytes()).hexdigest() for s in SOURCES})
-    p["implementation_doc_sha256"]={IMPLEMENTATION_DOC:hashlib.sha256((MODULE.parents[1]/IMPLEMENTATION_DOC).read_bytes()).hexdigest()}
     (MODULE/"testdata/task-6-coverage.json").write_text(json.dumps(p,indent=2)+"\n")
     return p

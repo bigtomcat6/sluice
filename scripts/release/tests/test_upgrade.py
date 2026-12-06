@@ -20,7 +20,8 @@ class UpgradeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory();cls.base=Path(cls.temp.name).resolve();cls.binary=cls.base/'router'
         repo=Path(__file__).resolve().parents[3]
-        env=os.environ.copy();env['CGO_ENABLED']='0'
+        env=os.environ.copy();env['CGO_ENABLED']='1'
+        subprocess.run(['go','run','./scripts/build-ffi','--target','darwin/arm64','--allow-unpinned-rust'],cwd=repo,env=env,check=True,capture_output=True)
         subprocess.run(['go','build','-trimpath','-buildvcs=false','-ldflags','-X sluice/internal/app.Version=0.1.0 -X sluice/internal/app.Commit='+'a'*40,'-o',str(cls.binary),'./scripts/release/tests/testhost'],cwd=repo,env=env,check=True,capture_output=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()

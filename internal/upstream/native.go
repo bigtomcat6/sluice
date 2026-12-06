@@ -25,7 +25,7 @@ func PrepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 // bound for the frozen body. Assembly and privacy already charged it to the
 // request hold; this only verifies the final size against the same bound.
 func PrepareNativeRequestWithin(route configured.Route, assembled json.RawMessage, stream bool, credential, sessionHMAC string, limit int64) (PreparedRequest, error) {
-	return prepareNativeRequest(route, assembled, stream, credential, sessionHMAC, limit, nil)
+	return prepareNativeRequest(route, assembled, stream, credential, sessionHMAC, limit, nil, false)
 }
 
 // PrepareNativeRequestWithLimits is PrepareNativeRequestWithin for a request
@@ -39,13 +39,27 @@ func PrepareNativeRequestWithLimits(route configured.Route, assembled json.RawMe
 	reserve := func() error {
 		return limits.ReserveConservative(requestbudget.ConversionBound(bodyLen))
 	}
-	return prepareNativeRequest(route, assembled, stream, credential, sessionHMAC, limits.HardCapLimit(), reserve)
+	return prepareNativeRequest(route, assembled, stream, credential, sessionHMAC, limits.HardCapLimit(), reserve, false)
+}
+
+// PrepareDecisionRequestWithLimits prepares one body that the Rust decision
+// codec already translated and validated for this exact target. It reuses the
+// ordinary path, headers and final size reservation but skips the second Go
+// schema validation, which would otherwise apply the legacy System One text
+// profile to a valid converted assets body.
+func PrepareDecisionRequestWithLimits(route configured.Route, assembled json.RawMessage, stream bool, credential, sessionHMAC string, limits requestbudget.Limits) (PreparedRequest, error) {
+	limits = limits.Normalized()
+	bodyLen := int64(len(assembled))
+	reserve := func() error {
+		return limits.ReserveConservative(requestbudget.ConversionBound(bodyLen))
+	}
+	return prepareNativeRequest(route, assembled, stream, credential, sessionHMAC, limits.HardCapLimit(), reserve, true)
 }
 
 // prepareNativeRequest owns the shared preparation path; reserve is the
 // optional bounded-expansion charge a normalization may need before it
 // allocates its output.
-func prepareNativeRequest(route configured.Route, assembled json.RawMessage, stream bool, credential, sessionHMAC string, limit int64, reserve func() error) (PreparedRequest, error) {
+func prepareNativeRequest(route configured.Route, assembled json.RawMessage, stream bool, credential, sessionHMAC string, limit int64, reserve func() error, translatedDecision bool) (PreparedRequest, error) {
 	if !credentials.ValidKey(credential) {
 		return PreparedRequest{}, errf(CodeMissingCredential, "target credential is unavailable")
 	}
@@ -60,8 +74,13 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 	if err != nil {
 		return PreparedRequest{}, errf(CodeInvalidTarget, "configured route is invalid")
 	}
-	if err := ValidateNativeBodyWithin(id, assembled, stream, limit); err != nil {
-		return PreparedRequest{}, err
+	// A body translated by the Rust decision codec has already been validated
+	// against the exact target wire. The native System One profile must not
+	// re-reject the codec's own output (for example convertible assets).
+	if !translatedDecision {
+		if err := ValidateNativeBodyWithin(id, assembled, stream, limit); err != nil {
+			return PreparedRequest{}, err
+		}
 	}
 	vibeAttribution := false
 	if id == protocol.OpenAIChat && base == mistralChatBase {
@@ -147,6 +166,25 @@ func ValidateNativeBodyWithin(id protocol.ID, body json.RawMessage, stream bool,
 		}
 		return nil
 	}
+	if descriptor.Family == protocol.FamilyDecision {
+		// The Rust codec already validated this exact translated body. This
+		// final guard repeats the shared envelope facts only: one complete
+		// non-streaming JSON object with the target model.
+		if stream {
+			return errf(CodeInvalidBody, "decision protocols do not support streaming")
+		}
+		top, err := strictBodyObject(body)
+		if err != nil {
+			return err
+		}
+		if _, exists := top["stream"]; exists {
+			return errf(CodeInvalidBody, "decision protocols do not support streaming")
+		}
+		if raw, exists := top["model"]; !exists || isNull(raw) {
+			return errf(CodeInvalidBody, "decision body has no model")
+		}
+		return nil
+	}
 	top, err := strictBodyObject(body)
 	if err != nil {
 		return err
@@ -221,6 +259,21 @@ func nativeTargetPath(id protocol.ID, model string, stream bool) (string, error)
 			return "", errf(CodeInvalidBody, "System One does not support streaming")
 		}
 		return "/systemone", nil
+	case protocol.OpenAIDecisions:
+		if stream {
+			return "", errf(CodeInvalidBody, "decision protocols do not support streaming")
+		}
+		return "/decisions", nil
+	case protocol.GeminiDecisions:
+		if stream {
+			return "", errf(CodeInvalidBody, "decision protocols do not support streaming")
+		}
+		return "/decisions", nil
+	case protocol.OpenRouterDecisions:
+		if stream {
+			return "", errf(CodeInvalidBody, "decision protocols do not support streaming")
+		}
+		return "/alpha/decisions", nil
 	}
 	return "", errf(CodeInvalidTarget, "configured route is invalid")
 }

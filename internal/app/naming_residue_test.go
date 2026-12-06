@@ -47,8 +47,6 @@ var (
 // legacyResidueSkippedPrefixes are the historical records, frozen contracts
 // and already-applied migrations from plan section 5. They are not rewritten.
 var legacyResidueSkippedPrefixes = []string{
-	"docs/superpowers/",
-	"docs/evidence/",
 	"docs/reviews/",
 	"evidence/",
 	"third_party/",

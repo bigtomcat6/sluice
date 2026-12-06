@@ -3,12 +3,14 @@ resolver = "2"
 members = [
     "crates/sluice-conformance",
     "crates/sluice-decision",
+    "crates/sluice-ffi",
     "crates/sluice-protocol",
     "crates/sluice-route",
 ]
 # The Tauri application keeps its own locked dependency graph and target
-# directory. Exclude it explicitly so root cargo commands never build the GUI.
-exclude = ["apps/gui/src-tauri"]
+# directory. The Guard ONNX helper is built and locked separately by the release
+# script. Exclude both so root cargo commands never build them.
+exclude = ["apps/gui/src-tauri", "native/guard-ort"]
 
 [workspace.package]
 version = "0.0.0"

@@ -21,6 +21,7 @@
   "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"billing\":{\"type\":\"noul\",\"noul\":0.98}},\"usage\":{\"input_tokens\":120,\"output_tokens\":12}}",
   "expect": {
     "status": 502,
-    "error_code": "upstream_failed"
+    "error_code": "upstream_failed",
+    "error_message": "upstream usage field \"total_output_tokens\" is nonzero, but the gemini-decisions response schema documents zero output tokens"
   }
 }

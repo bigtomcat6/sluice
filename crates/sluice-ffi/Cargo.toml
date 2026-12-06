@@ -1,0 +1,20 @@
+[package]
+name = "sluice-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI static library for the Sluice decision codecs"
+# The static library is linked only into Sluice Core; it is not a published crate.
+publish = false
+
+[lib]
+name = "sluice_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+sluice-decision = { path = "../sluice-decision" }
+
+[features]
+# Test-only instrumentation: an allocator that reports live/peak bytes. It is
+# never enabled by the default Core build.
+alloc-counter = []

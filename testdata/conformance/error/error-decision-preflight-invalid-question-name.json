@@ -20,6 +20,7 @@
   "expect": {
     "status": 400,
     "error_code": "invalid_body",
-    "upstream_sends": 0
+    "upstream_sends": 0,
+    "error_message": "question 1 field \"name\" must be 1-64 ASCII characters from [A-Za-z0-9_-]"
   }
 }

@@ -207,7 +207,8 @@ relay preserves the cancellation and emits no later in-stream error.
 The decision conformance fixtures under `testdata/conformance/` use a scoped
 format 2 for selected non-streaming response and error (preflight) cases. The
 common fixture header and layout are unchanged. Use format 1 for requests and
-ordinary HTTP errors, including new protocol IDs while Go defers them.
+ordinary HTTP errors. Both the Go Core replay and the Rust runner now support
+the scoped format-2 decision response and preflight assertions.
 `stream: false` is a fixture property, not a field to inject into the vendor
 body. Exact-ID Go skips record missing replay support, not passing vendor or
 conversion tests.
@@ -223,19 +224,21 @@ Format 2 is restricted to two non-streaming assertions:
 - **`kind: error`, preflight:** retain `upstream`, `client`, `upstream_model`,
   `stream: false`, and `client_body`, omit `upstream_status` and
   `upstream_body`; require `expect.status`, `expect.error_code`, and
-  `expect.upstream_sends: 0`. The harness must observe no upstream send, not
-  simulate one with status 0. `client_body` is a JSON object, or a JSON string
-  whose decoded bytes are the raw request body when testing ill-formed or
-  duplicate-key JSON. The string itself must not be sent as a JSON value.
+  `expect.upstream_sends: 0`. An optional `expect.error_message` asserts the
+  exact public diagnostic; a format-1 decision response error may use the same
+  field. The harness must observe no upstream send, not simulate one with
+  status 0. `client_body` is a JSON object, or a JSON string whose decoded
+  bytes are the raw request body when testing ill-formed or duplicate-key JSON.
+  The string itself must not be sent as a JSON value.
 
 A format-2 runner must strictly validate the case shape and reject unknown
-fields. Keep new fields out of format 1; defer cases by exact ID until a
-runner supports the requisite wire and assertion, and remove the corresponding
-skip in the change that adds replay support.
+fields. Do not add fields that change the format-1 wire shape; defer cases by
+exact ID until a runner supports the requisite wire and assertion, and remove
+the corresponding skip in the change that adds replay support.
 
 ### Exact format-2 comparison
 
-The Rust runner compares the complete decoded client JSON value, never a
+Both runners compare the complete decoded client JSON value, never a
 projected subset. Object member sets must be identical, arrays keep their order,
 JSON types must match, and numbers compare by exact decimal value without a
 floating-point round-trip: `1`, `1.0` and `1e0` are equal, while `0.1` and
@@ -257,7 +260,7 @@ classification.
 Decision conversion needs target facts that the vendor body cannot prove:
 whether the selected route independently accepts image media, structured
 state/instructions/criteria, or box questions, and whether its model is the exact
-pinned serving model. The Rust runner trusts none of these by default. The only
+pinned serving model. Neither runner trusts any of these by default. The only
 source is the strict, exact-ID manifest
 `testdata/conformance/setup/decision-routes.json`:
 

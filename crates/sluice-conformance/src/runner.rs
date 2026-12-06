@@ -17,10 +17,13 @@ use crate::json::Json;
 use crate::replay;
 use crate::setup::{self, Setup};
 
-pub const EXPECTED_DECISION_CASES: usize = 75;
+/// Five OpenAI-ingress request cases became unreachable when their upstream
+/// schemas could not express the required OpenAI usage counters; the three
+/// pair-level cases now replay as preflight refusals instead.
+pub const EXPECTED_DECISION_CASES: usize = 72;
 pub const EXPECTED_CONVERSATION_CASES: usize = 185;
-pub const EXPECTED_CONVERSATION_EXECUTED: usize = 135;
-pub const EXPECTED_CONVERSATION_SKIPPED: usize = 50;
+pub const EXPECTED_CONVERSATION_EXECUTED: usize = 185;
+pub const EXPECTED_CONVERSATION_SKIPPED: usize = 0;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,

@@ -23,6 +23,20 @@ fn gemini_and_ollama_requests_parse_once() {
     .expect("encodes");
     assert_eq!(parse_count(), 1);
 
+    // Gemini inline media, including video metadata, is decoded from the same
+    // single snapshot. No second complete parse and no media sidecar exists.
+    let gemini_media = br#"{"contents":[{"role":"user","parts":[{"text":"describe"},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}},{"inlineData":{"mimeType":"video/mp4","data":"AAAAIGZ0eXBpc29t"},"videoMetadata":{"startOffset":"1s","endOffset":"2.5s","fps":1.5}}]}],"generationConfig":{"maxOutputTokens":16}}"#;
+    let (snapshot, _, _) = RequestSnapshot::parse(gemini_media, Protocol::Gemini).expect("parses");
+    let ir = decode_request(Protocol::Gemini, &snapshot, false).expect("media decodes");
+    encode_request(
+        Protocol::Gemini,
+        &ir,
+        "wire-large",
+        &BodyOverrides::default(),
+    )
+    .expect("encodes");
+    assert_eq!(parse_count(), 2);
+
     let ollama = br#"{"model":"alias","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":16}}"#;
     let (snapshot, _, stream) = RequestSnapshot::parse(ollama, Protocol::Ollama).expect("parses");
     assert!(
@@ -37,5 +51,5 @@ fn gemini_and_ollama_requests_parse_once() {
         &BodyOverrides::default(),
     )
     .expect("encodes");
-    assert_eq!(parse_count(), 2);
+    assert_eq!(parse_count(), 3);
 }

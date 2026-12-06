@@ -155,6 +155,8 @@ pub struct ErrorExpect {
     pub terminal_absent: bool,
     /// Present only on format-2 preflight cases; must be exactly zero.
     pub upstream_sends: Option<u32>,
+    /// Exact public diagnostic rendered in the client error envelope.
+    pub error_message: Option<String>,
 }
 
 pub fn decode(entry: &Entry) -> Result<Case, String> {
@@ -583,11 +585,15 @@ fn decode_error(
                 "allow_read_error",
                 "terminal_absent",
                 "upstream_sends",
+                "error_message",
             ],
             false,
         )
     } else {
-        (vec!["status", "error_code", "upstream_sends"], true)
+        (
+            vec!["status", "error_code", "upstream_sends", "error_message"],
+            true,
+        )
     };
     let expect = object(
         require(members, "expect", path)?,
@@ -643,6 +649,13 @@ fn decode_error(
             values
         }
     };
+    let error_message = optional_string(expect, "error_message", path)?;
+    if error_message
+        .as_deref()
+        .is_some_and(|message| message.trim().is_empty())
+    {
+        return Err(format!("{path}: expect.error_message must not be blank"));
+    }
     let text = optional_string(expect, "text", path)?;
     let allow_read_error = optional_bool(expect, "allow_read_error", path)?.unwrap_or(false);
     if text.is_some() && (!stream || status != 200) {
@@ -693,6 +706,7 @@ fn decode_error(
             allow_read_error,
             terminal_absent: optional_bool(expect, "terminal_absent", path)?.unwrap_or(false),
             upstream_sends,
+            error_message,
         },
     })
 }

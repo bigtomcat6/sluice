@@ -3,9 +3,12 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,6 +58,175 @@ func allocationMainAttemptRows(t *testing.T, f *allocationAppFixture) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestAllocationCloudflareDecisionEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		allCloudflare      bool
+		full               []string
+		client             protocol.ID
+		wantStatus         int
+		wantCode, wantHost string
+	}{
+		{"saturated_incompatible_pool", true, []string{"a", "b"}, protocol.OpenRouterDecisions, 400, "unsupported_feature", ""},
+		{"mixed_compatible_free", false, nil, protocol.OpenRouterDecisions, 200, "", "b.invalid"},
+		{"mixed_compatible_full", false, []string{"b"}, protocol.OpenRouterDecisions, 429, "provider_capacity_full", ""},
+		{"native_wrap", false, nil, protocol.SystemOne, 200, "", "a.invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := allocationAppDocument([]routepolicy.Card{{Group: "pool"}}, allocationSequentialAB(), 2)
+			for i := range doc.Providers {
+				p := &doc.Providers[i]
+				if p.ID == "a" || p.ID == "b" {
+					p.Protocol = protocol.SystemOne
+					if p.ID == "a" || tc.allCloudflare {
+						p.SystemOneUpstreamFormat = protocol.SystemOneUpstreamCloudflare
+					}
+				}
+			}
+			var capture atomic.Bool
+			var cloudflareReads atomic.Int64
+			f := newAllocationAppFixture(t, doc, 25*time.Millisecond, allocationRealClock, func(s *seams) {
+				s.resolveCredential = func(_ context.Context, ref credentials.Ref) (string, error) {
+					if capture.Load() && (ref.ProviderID == "a" || tc.allCloudflare && ref.ProviderID == "b") {
+						cloudflareReads.Add(1)
+					}
+					return "KEY_" + ref.ProviderID, nil
+				}
+			})
+			for _, id := range tc.full {
+				f.limitConcurrency(id, 1)
+				held := f.occupy("occupied-"+id, id, 1)
+				t.Cleanup(func() { held.Finish(capacity.Finish{}) })
+			}
+			f.transport.set(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "a.invalid" {
+					body, _ := io.ReadAll(req.Body)
+					if !strings.HasSuffix(req.URL.Path, "/ai/run") || !strings.Contains(string(body), `"input":{"questions":`) {
+						t.Errorf("native Workers AI request not wrapped: path=%s body=%s", req.URL.Path, body)
+					}
+					return hotResponse(200, `{"success":true,"errors":[],"result":{"model":"a-up","answers":{"kind":{"type":"noul","noul":1}}}}`), nil
+				}
+				return hotResponse(200, `{"model":"b-up","answers":{"q":{"type":"noul","noul":1}}}`), nil
+			})
+			body := decisionOpenRouterBody()
+			if tc.client == protocol.SystemOne {
+				body = systemOneDispatchBody()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			w := httptest.NewRecorder()
+			capture.Store(true)
+			err := f.d.DispatchRequest(ctx, w, configured.RequestContext{Resource: string(tc.client), Protocol: tc.client}, nil, body)
+			if w.Code != tc.wantStatus || decisionClientErrorCode(w.Body.Bytes()) != tc.wantCode || (err == nil) != (tc.wantStatus == 200) {
+				t.Errorf("status=%d body=%s err=%v; want %d %s", w.Code, w.Body.String(), err, tc.wantStatus, tc.wantCode)
+			}
+			if retry := w.Header().Get("Retry-After"); (retry != "") != (tc.wantStatus == 429) {
+				t.Errorf("unexpected Retry-After %q for expected status %d", retry, tc.wantStatus)
+			}
+			if got := cloudflareReads.Load(); tc.client != protocol.SystemOne && got != 0 {
+				t.Errorf("read an incompatible credential %d times", got)
+			}
+			wantAttempts := 0
+			for _, id := range []string{"a", "b"} {
+				host := id + ".invalid"
+				want := 0
+				if host == tc.wantHost {
+					want, wantAttempts = 1, 1
+				}
+				if got := f.transport.count(host); got != want {
+					t.Errorf("%s sends=%d want %d", host, got, want)
+				}
+				if tc.client != protocol.SystemOne && (id == "a" || tc.allCloudflare) {
+					state := f.d.health.State(fakeHealthIdentity(t, f.d, id, "m1", "KEY_"+id))
+					if state.State != "unknown" || state.Requests != 0 || state.RetryAt != nil {
+						t.Errorf("incompatible leaf %s gained health evidence: %+v", id, state)
+					}
+				}
+			}
+			waitCompletionIdle(t, f.d.queue)
+			if got := allocationMainAttemptRows(t, f); got != wantAttempts {
+				t.Errorf("attempt rows=%d want %d", got, wantAttempts)
+			}
+			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records WHERE json_array_length(failover_skips) != 0`); got != 0 {
+				t.Errorf("requests with skip rows=%d want 0", got)
+			}
+			if tc.allCloudflare && countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records`) != 0 {
+				t.Error("saturated incompatible pool created an admission or capacity-wait record")
+			}
+		})
+	}
+}
+
+func TestAllocationDecisionUsageEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		second     protocol.ID
+		saturated  bool
+		wantStatus int
+		wantSends  int
+	}{
+		{"all_incompatible", protocol.OpenRouterDecisions, false, http.StatusBadRequest, 0},
+		{"all_incompatible_at_capacity", protocol.GeminiDecisions, true, http.StatusBadRequest, 0},
+		{"compatible_sibling", protocol.OpenAIDecisions, false, http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := allocationAppDocument([]routepolicy.Card{{Group: "pool"}}, allocationSequentialAB(), 1)
+			allocationMainProviderProtocol(&doc, "a", protocol.SystemOne)
+			allocationMainProviderProtocol(&doc, "b", tc.second)
+			var capture atomic.Bool
+			var incompatibleReads atomic.Int64
+			f := newAllocationAppFixture(t, doc, 25*time.Millisecond, allocationRealClock, func(s *seams) {
+				s.resolveCredential = func(_ context.Context, ref credentials.Ref) (string, error) {
+					if capture.Load() && (ref.ProviderID == "a" || ref.ProviderID == "b" && tc.wantSends == 0) {
+						incompatibleReads.Add(1)
+						if !tc.saturated {
+							return "", errors.New("missing synthetic credential")
+						}
+					}
+					return "KEY_" + ref.ProviderID, nil
+				}
+			})
+			if tc.saturated {
+				for _, id := range []string{"a", "b"} {
+					f.limitConcurrency(id, 1)
+					held := f.occupy("occupied-"+id, id, 1)
+					t.Cleanup(func() { held.Finish(capacity.Finish{}) })
+				}
+			}
+			f.transport.set(func(*http.Request) (*http.Response, error) {
+				return hotResponse(200, `{"model":"b-up","answers":[{"type":"predicate","name":"q","probability":1}],"usage":{"input_tokens":2,"output_tokens":0,"total_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`), nil
+			})
+			body := json.RawMessage(`{"model":"build","input":"decide","questions":[{"type":"predicate","name":"q","instructions":"?"}]}`)
+			capture.Store(true)
+			w, err := decisionClientDispatch(f.d, protocol.OpenAIDecisions, body)
+			if w.Code != tc.wantStatus || (err == nil) != (tc.wantStatus == http.StatusOK) {
+				t.Errorf("status=%d body=%s err=%v, want %d", w.Code, w.Body.String(), err, tc.wantStatus)
+			}
+			if tc.wantSends == 0 && (decisionClientErrorCode(w.Body.Bytes()) != "unsupported_feature" ||
+				!strings.Contains(w.Body.String(), "input_tokens_details.cache_write_tokens") ||
+				!strings.Contains(w.Body.String(), "rejected before any upstream send")) {
+				t.Errorf("missing schema preflight reason: %s", w.Body.String())
+			}
+			if reads := incompatibleReads.Load(); reads != 0 {
+				t.Errorf("resolved an incompatible credential %d times", reads)
+			}
+			if a, b := f.transport.count("a.invalid"), f.transport.count("b.invalid"); a != 0 || b != tc.wantSends {
+				t.Errorf("incompatible/second sends=%d/%d, want 0/%d", a, b, tc.wantSends)
+			}
+			waitCompletionIdle(t, f.d.queue)
+			if got := allocationMainAttemptRows(t, f); got != tc.wantSends {
+				t.Errorf("attempt rows=%d want %d", got, tc.wantSends)
+			}
+			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM allocation_bindings`); got != tc.wantSends {
+				t.Errorf("allocation bindings=%d want %d", got, tc.wantSends)
+			}
+			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records`); got != tc.wantSends {
+				t.Errorf("request records=%d want %d", got, tc.wantSends)
+			}
+		})
+	}
 }
 
 // TestAllocationMainMixedFamilyInitialZeroSend integrates the main admission

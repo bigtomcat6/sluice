@@ -848,7 +848,7 @@ func TestAllocationVersionNamespaces(t *testing.T) {
 		t.Fatal("OpenAPI global concurrency bounds changed")
 	}
 	provider := schemas["ConfigProvider"]["properties"].(map[string]any)
-	if got := schemaStringList(t, provider["protocol"].(map[string]any)["enum"]); !slices.Equal(got, []string{"openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"}) {
+	if got := schemaStringList(t, provider["protocol"].(map[string]any)["enum"]); !slices.Equal(got, []string{"openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"}) {
 		t.Fatalf("OpenAPI provider protocols = %v", got)
 	}
 	if provider["limits"].(map[string]any)["$ref"] != "#/components/schemas/RouterLimits" {

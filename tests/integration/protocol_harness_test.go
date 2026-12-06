@@ -278,10 +278,12 @@ func protocolFreeLoopback(t testing.TB) string {
 
 func protocolBaseURL(out protocol.ID, upstream string) string {
 	switch out {
-	case protocol.OpenAIChat, protocol.OpenAIResponses:
+	case protocol.OpenAIChat, protocol.OpenAIResponses, protocol.SystemOne, protocol.OpenAIDecisions:
 		return upstream + "/v1"
-	case protocol.Gemini:
+	case protocol.Gemini, protocol.GeminiDecisions:
 		return upstream + "/v1beta"
+	case protocol.OpenRouterDecisions:
+		return upstream + "/api"
 	default:
 		return upstream
 	}
@@ -733,6 +735,14 @@ func protocolRoutes(in protocol.ID, stream bool) string {
 		return "/v1beta/models/" + protocolRouteID + ":generateContent"
 	case protocol.Ollama:
 		return "/api/chat"
+	case protocol.SystemOne:
+		return "/v1/systemone"
+	case protocol.OpenAIDecisions:
+		return "/v1/decisions"
+	case protocol.GeminiDecisions:
+		return "/v1beta/decisions"
+	case protocol.OpenRouterDecisions:
+		return "/api/alpha/decisions"
 	}
 	return ""
 }

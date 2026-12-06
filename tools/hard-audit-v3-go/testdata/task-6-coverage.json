@@ -2454,8 +2454,5 @@
     "ci/check.py": "4aae5c47a50815119221b770cf7ff45840185a6b06a967949c26ea6cd7af147d",
     "reference/task6.py": "1995d5eaf6c1b3336b93e6ed3d5ff7d6c6f1a1c588f1f06ca1218be39911f697",
     "reference/task6_test.py": "427ab5ad622eafa443edf508d4848f68a657523e246c8e0fa1ff1f26a9b964a9"
-  },
-  "implementation_doc_sha256": {
-    "docs/evidence/hard-audit-v3/task-6-sealer-primitives.md": "42d04a9c3d71231d47b8af0a1f8b384169c5ee2b7ab4039a1bf8010d924bcff2"
   }
 }

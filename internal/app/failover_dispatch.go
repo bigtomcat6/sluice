@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"sluice/internal/capacity"
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
+	"sluice/internal/decisions"
 	"sluice/internal/gateway"
 	"sluice/internal/health"
 	"sluice/internal/privacy"
@@ -42,6 +44,16 @@ type coolingSkip struct {
 var errHealthCapacity = &Error{Code: "internal_error", Status: http.StatusServiceUnavailable, Message: healthRecoveryUnavailableMessage}
 
 const healthRecoveryUnavailableMessage = "健康恢复资源暂不可用"
+
+// maxDecisionFailureBytes bounds the raw decision rejection body passed to the
+// Rust classifier. It matches the existing failure-observation bound.
+const maxDecisionFailureBytes = 64 << 10
+
+// errDecisionFailureBodyTooLarge marks a decision rejection whose body crossed
+// maxDecisionFailureBytes. The prefix is not a complete vendor unit, so it is
+// treated exactly like a read failure: no classification, no retry, no health
+// evidence and no quota evidence.
+var errDecisionFailureBodyTooLarge = errors.New("decision failure body exceeds the 64 KiB bound")
 
 // maxProvisionalSwitches bounds moves caused by a failure between the
 // provisional 200 header and the first data frame. The first-token timeout has
@@ -313,6 +325,36 @@ func (d *Dispatcher) candidateGuard(sel *session.RequestSelection, ticket **heal
 func retryHTTPResult(status int, retryAfter string, start, finish time.Time, rawUsage []byte) (gateway.RelayResult, string) {
 	down, code, keepRetry := gateway.MapUpstreamStatus(status, retryAfter)
 	return gateway.RelayResult{UpstreamStatus: status, StartedAt: start, FinishedAt: finish, CommitState: gateway.CommitNo, TerminalState: gateway.TerminalFailed, DownstreamStatus: down, ErrorCode: code, RawUsage: rawUsage}, keepRetry
+}
+
+// decisionHTTPFailure classifies one non-2xx decision reply through the frozen
+// Rust classifier. Transport failures (panic, bound, invalid argument) become a
+// fixed local 502; vendor text and body bytes are never returned.
+func decisionHTTPFailure(upstream, client protocol.ID, status int, body []byte) (int, string) {
+	classified, err := decisions.TranslateError(upstream, client, status, body)
+	if err != nil || classified == nil || classified.Code == "" {
+		return 502, "upstream_failed"
+	}
+	return classified.Status, classified.Code
+}
+
+func decisionClientMessage(code string) string {
+	switch code {
+	case "content_blocked":
+		return "the upstream decision response was blocked"
+	case "upstream_rejected":
+		return "the upstream rejected the decision request"
+	default:
+		return "the upstream decision request failed"
+	}
+}
+
+// decisionFailureDetail is the only text a decision rejection may persist in
+// the detail-only history cache. Both values are typed: the real upstream status
+// and the codec's frozen adapter code. Vendor bodies, messages and any
+// configured overlay value they might echo never reach this path.
+func decisionFailureDetail(status int, code string) string {
+	return "decision upstream rejection (status " + strconv.Itoa(status) + ", code " + code + ")"
 }
 
 // imageRefusalReasonText is the fixed, readable client text for one already
@@ -2133,14 +2175,17 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		// bytes at the same frozen protocol, stream mode and root hard cap, and
 		// no rewrite ran between preparation and here. Every other path takes
 		// the full check; the expected-stream comparison below stays outside.
-		nativeChecked := nativeValidated && nativeValidatedProtocol == upstreamProtocol &&
+		sourceDecision, hasDecisionSource := gateway.DecisionSource(root)
+		translatedDecision := hasDecisionSource && protocol.IsDecision(upstreamProtocol) &&
+			!(sourceDecision == protocol.SystemOne && upstreamProtocol == protocol.SystemOne)
+		nativeChecked := translatedDecision || nativeValidated && nativeValidatedProtocol == upstreamProtocol &&
 			nativeValidatedStream == lease.Stream && nativeValidatedLimit == limit
 		var validationErr error
 		if !nativeChecked {
 			validationErr = upstream.ValidateNativeBodyWithin(upstreamProtocol, prepared.Body, lease.Stream, limit)
 		}
 		sentBody := prepared.Body
-		if validationErr == nil && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
+		if validationErr == nil && !translatedDecision && lease.Route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
 			// Privacy, capability and carry policy all see the native profile,
 			// not the final platform wrapper sent only to this frozen target.
 			sentBody, validationErr = upstream.WrapSystemOneCloudflareBody(prepared.Body, limits)
@@ -2317,7 +2362,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		var upstreamMessage string
 		provisional := prepared.ExpectedStream && !sel.ManagedFixed() && provisionalClient(sel.ClientProtocol) &&
 			(gate.State() == gateway.CommitProvisional || canSend() && nextCandidate())
-		options := gateway.RelayOptions{CommitGate: gate, AttemptCommit: attemptCommit, ProviderID: lease.Route.ProviderID, ReasoningField: prepared.ReasoningField, RedactError: redact, RequestID: sel.RequestID, ExpectedStream: prepared.ExpectedStream, StartedAt: started, PrivacyRestorer: restorer, FailureClassifier: classifier, OnFirstSemantic: ticket.Progress, OnUpstreamFailure: func(message string) { upstreamMessage = message }, ClientProtocol: sel.ClientProtocol, UpstreamProtocol: upstreamProtocol, Provisional: provisional, ProvisionalStream: stream, AbortBeforeSemantic: abortCh, SentBody: sentBody, SystemOneUpstreamFormat: lease.Route.SystemOneUpstreamFormat}
+		options := gateway.RelayOptions{CommitGate: gate, AttemptCommit: attemptCommit, ProviderID: lease.Route.ProviderID, ReasoningField: prepared.ReasoningField, RedactError: redact, RequestID: sel.RequestID, ExpectedStream: prepared.ExpectedStream, StartedAt: started, PrivacyRestorer: restorer, FailureClassifier: classifier, OnFirstSemantic: ticket.Progress, OnUpstreamFailure: func(message string) { upstreamMessage = message }, ClientProtocol: sel.ClientProtocol, UpstreamProtocol: upstreamProtocol, Provisional: provisional, ProvisionalStream: stream, AbortBeforeSemantic: abortCh, SentBody: sentBody, SystemOneUpstreamFormat: lease.Route.SystemOneUpstreamFormat, DecisionModel: lease.Route.UpstreamModel, DecisionCapabilities: gateway.DecisionCapabilities(lease.Route), ClientBody: sel.ClientBody}
 		options.Carry, options.SensitiveCarry = carry, sensitiveCarry
 		options.ReplayedCarry = carryRequest.Replaying()
 		options.ThinkingRequirement = lease.ThinkingRequirement
@@ -2617,7 +2662,29 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		}
 		received429 := d.now().UTC()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			observation, failureMessage, readErr := upstream.ReadHTTPFailureMessage(resp.Body, resp.StatusCode, classifier)
+			decisionPair := protocol.IsDecision(sel.ClientProtocol) && protocol.IsDecision(upstreamProtocol) &&
+				!(sel.ClientProtocol == protocol.SystemOne && upstreamProtocol == protocol.SystemOne)
+			var decisionBody []byte
+			var observation upstream.FailureObservation
+			var failureMessage string
+			var readErr error
+			decisionCode := ""
+			if decisionPair {
+				// The decision classifier owns vendor error bodies; the bounded
+				// raw bytes are needed once, and the ordinary observation reads
+				// the same complete copy. An over-bound prefix is incomplete:
+				// it is never classified and never counts as a trusted reply.
+				decisionBody, readErr = io.ReadAll(io.LimitReader(resp.Body, maxDecisionFailureBytes+1))
+				switch {
+				case readErr != nil:
+				case len(decisionBody) > maxDecisionFailureBytes:
+					readErr = errDecisionFailureBodyTooLarge
+				default:
+					observation, failureMessage, readErr = upstream.ReadHTTPFailureMessage(bytes.NewReader(decisionBody), resp.StatusCode, classifier)
+				}
+			} else {
+				observation, failureMessage, readErr = upstream.ReadHTTPFailureMessage(resp.Body, resp.StatusCode, classifier)
+			}
 			resp.Body.Close()
 			if gate.Terminal() {
 				return finishDownstream(resp.StatusCode, true)
@@ -2652,6 +2719,23 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			result, keepRetry := retryHTTPResult(resp.StatusCode, resp.Header.Get("Retry-After"), started, time.Now(), observation.RawUsage)
 			result.Failure = observation.Failure
 			result.NoteFailureSignals(observation)
+			decisionSafety := false
+			if decisionPair && readErr == nil {
+				status, code := decisionHTTPFailure(upstreamProtocol, sel.ClientProtocol, resp.StatusCode, decisionBody)
+				result.DownstreamStatus = status
+				result.ErrorCode = code
+				result.ClientMessage = decisionClientMessage(code)
+				decisionCode = code
+				// A documented request-level safety block is terminal: it is a
+				// content veto on this exact input, not evidence that another
+				// candidate would accept it. Health, fallback and quota all
+				// treat it like an image refusal.
+				decisionSafety = code == "content_blocked"
+				if decisionSafety {
+					result.Failure = upstream.Failure{}
+					result.NoteFailureSignals(upstream.FailureObservation{})
+				}
+			}
 			if learned {
 				// The accepted unknown-field evidence is authoritative for this
 				// exact rejection: no cooldown, no health penalty and no switch,
@@ -2667,9 +2751,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			}
 			if readErr != nil {
 				// The observation carries only the real status; no error-body
-				// classification exists for an unread body, so this response can
-				// never justify another candidate, a health penalty or account
-				// quota evidence.
+				// classification exists for an unread or over-bound body, so
+				// this response can never justify another candidate, a health
+				// penalty or account quota evidence.
 				result.Failure = upstream.Failure{}
 				result.NoteFailureSignals(upstream.FailureObservation{})
 			}
@@ -2692,19 +2776,21 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			// client template here, through the shared redacting boundary, so a
 			// later return cannot re-add a provider prefix over a credential
 			// value and downstream code only carries the cleaned text.
-			if template, ok := upstreamClientTemplate(result); ok && sel.ClientProtocol != protocol.SystemOne {
+			if template, ok := upstreamClientTemplate(result); ok && !protocol.IsDecision(sel.ClientProtocol) {
 				// Decision replies keep their native protocol/status words; the
 				// Chat upstream template is not a System One error message.
 				result.ClientMessage = gateway.ClientErrorMessage(lease.Route.ProviderID, template, redact)
 			}
 			// Task C opens exactly the ordinary request-shaped 400. The finite
-			// context, image-refusal and learned unknown-field vetoes stay
-			// terminal. A fixed managed target never changes its behavior.
-			plain400 := !sel.ManagedFixed() && readErr == nil &&
+			// context, image-refusal, decision-safety and learned unknown-field
+			// vetoes stay terminal. A fixed managed target never changes its
+			// behavior.
+			plain400 := !sel.ManagedFixed() && readErr == nil && !decisionSafety &&
 				ordinary400(resp.StatusCode, result.Failure, observation, learned, imageRefusal)
-			if learned || imageRefusal {
+			if learned || imageRefusal || decisionSafety {
 				// Count the real send, but report no upstream outcome to passive
-				// health. An image refusal is not account/provider illness.
+				// health. An image refusal or a documented safety block is not
+				// account/provider illness.
 				abandonHealth(ticket)
 			} else {
 				healthResult := result
@@ -2734,9 +2820,18 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			if !sensitiveCarry && !imageRefusal {
 				// An image refusal's upstream text can echo configuration-injected
 				// prompt or thinking content, which the request sanitizer cannot
-				// know. The finite classification, real HTTP status and attempt row
-				// stay; the raw text is never retained.
-				d.recordUpstreamFailure(ctx, out, key, failureMessage)
+				// know. A decision rejection has the same problem for provider
+				// overlay values, so it persists only the typed adapter outcome:
+				// the real status and the frozen code, never vendor text. The
+				// finite classification, real HTTP status and attempt row stay.
+				detail := failureMessage
+				if decisionPair {
+					detail = ""
+					if readErr == nil {
+						detail = decisionFailureDetail(resp.StatusCode, decisionCode)
+					}
+				}
+				d.recordUpstreamFailure(ctx, out, key, detail)
 			}
 			d.captureAttemptFailure(sel, lease, &out, result)
 			last = &out
@@ -2785,7 +2880,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			if plain400Retry {
 				ordinary400Switched = true
 			}
-			retryable := imageRetry || plain400Retry || !learned && !carryRequest.Replaying() && canSend() && readErr == nil && canFallback(result.Failure, gate, attemptCtx.Err())
+			retryable := imageRetry || plain400Retry || !learned && !carryRequest.Replaying() && canSend() && readErr == nil && canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety
 			var localCode string
 			if !retryable && attemptCtx.Err() == nil {
 				switch {
@@ -3003,7 +3098,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			}
 			// Decisions share capacity accounting, not conversation cache affinity.
 			var hold *capacity.Hold
-			if sel.ClientProtocol != protocol.SystemOne {
+			if !protocol.IsDecision(sel.ClientProtocol) {
 				hold = d.router.CapacityHold(lease.Route.ProviderID, result.FinishReason, d.now())
 				d.router.RecordAnsweredTarget(sel, lease.Route, d.now())
 			}
@@ -3301,7 +3396,7 @@ func (d *Dispatcher) finishFailover(ctx context.Context, w http.ResponseWriter, 
 			status = statusForRelayCode(result.ErrorCode)
 		}
 		message := relayErrorMessage(result, finalProvider)
-		if sel.ClientProtocol == protocol.SystemOne {
+		if protocol.IsDecision(sel.ClientProtocol) {
 			// Decision replies keep the native status/code vocabulary; the Chat
 			// upstream templates are not reused for their client message.
 			message = safeMessage(result.ErrorCode)

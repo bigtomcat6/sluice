@@ -159,6 +159,8 @@ jobs:
       GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
       GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
       GO_VERSION: go1.25.14
+      CGO_ENABLED: "1"
+      RUSTUP_TOOLCHAIN: "1.94.0"
     steps:
       - name: Check out the main event commit
         id: checkout
@@ -201,6 +203,18 @@ jobs:
             || fail "GOTOOLCHAIN is not local"
           printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
           "$go_bin" version
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Build decision static library
+        shell: bash
+        run: go run ./scripts/build-ffi --target linux/amd64
 
       - name: Race entry
         id: verify

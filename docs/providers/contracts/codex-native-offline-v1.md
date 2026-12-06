@@ -6,10 +6,7 @@ capability cells unpromoted/unverified**. This is NOT `READY_FOR_OFFLINE` for th
 source, a complete adapter contract, or permission to implement P6.4. Mandatory
 wire goldens and a lawful independently usable identity are still missing.
 
-Authority: P6 spec (`docs/superpowers/specs/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`),
-P6.4 plan (`docs/superpowers/plans/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`),
-P3/F3 (`docs/superpowers/specs/2026-10-31-provider-p3-worker.md`, parked branch `feat/magpie-compatibility-corpus`),
-P5 (`docs/superpowers/specs/2026-10-31-provider-p5-auth.md`, parked branch `feat/magpie-compatibility-corpus`),
+Authority: P6 spec, P6.4 plan, P3/F3 worker and P5 auth (research-only identifiers),
 [current dossier](../readiness/codex.md). The reviewed
 [Responses API-key subset](openai-responses-offline-v1.md) is a comparison,
 not Codex authorization or a drop-in backend contract. Parent independent review

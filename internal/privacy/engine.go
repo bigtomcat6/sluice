@@ -269,8 +269,8 @@ func (e *Engine) MaskProtocolJSON(ctx context.Context, p Policy, scope Scope, id
 		prep.body = raw
 		return prep, nil
 	}
-	if id == protocol.SystemOne {
-		// System One decision questions have no approved masking profile. A
+	if protocol.IsDecision(id) {
+		// Decision questions and answers have no approved masking profile. A
 		// disabled policy and the existing local-provider exemption return above
 		// without entering here; every other enabled target is blocked before a
 		// mapping lease or the generic conversation walker can touch business

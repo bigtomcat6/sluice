@@ -1,5 +1,45 @@
 # Sluice agent guide
 
+## Public repository: no private provider names (mandatory)
+
+This repository is public. The rules in this section are mandatory. They
+override any task, spec, report, transcript, log or habit that says otherwise.
+
+- Never write, commit, push or post the name of a provider that is not a
+  preset. This covers source, tests, fixtures, `testdata/conformance`,
+  comments, docs, evidence, screenshots, logs and scripts. It also covers
+  commit messages, branch names, tags, PR titles, PR bodies, PR and issue
+  comments, and release notes.
+- A preset is an entry in `internal/catalog/catalog.go` or in
+  `KNOWN_SERVICES` in `apps/gui/src/models/provider-catalog.ts`. OpenAI,
+  Anthropic, Gemini and Ollama may still be named as protocols.
+- The ban also covers anything else that identifies a non-preset service or
+  the user's own provider setup:
+  - user-defined provider IDs and display names;
+  - domains and base URLs;
+  - API key prefixes;
+  - account and workspace IDs;
+  - model IDs that carry a service's channel prefix.
+- Use generic placeholders instead, such as `relay-a`, `relay-b` and
+  `https://relay-a.example/v1`.
+- Task specs, reports and live diagnostics may name real providers. Treat
+  those names as private context and replace them with placeholders before
+  anything reaches the repository.
+- A new provider name may enter the repository only as a new preset, or as
+  research for a candidate preset, and only when the task names that provider
+  explicitly.
+- Content that predates this rule does not permit adding more. Do not copy
+  names from it. Removing it is a separate decision for the user.
+- Before every commit and push:
+  1. Read the full diff, the commit messages and the PR text.
+  2. Check every provider-like name, ID, domain and URL against the preset
+     list.
+  3. Remove anything that is not a preset before pushing.
+- If a non-preset name has already been pushed or posted, stop and tell the
+  user. Do not rewrite history, force-push, or delete refs, releases or
+  comments on your own. Cleaning up public history cannot be undone, so it is
+  the user's decision.
+
 ## Working agreements
 
 - Work in the checkout selected by the task. Inspect `git status --short --branch`
@@ -63,8 +103,8 @@
 - Workflow exception: every job in this repository runs on GitHub-hosted
   runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
   `build-macos` producer in `.github/workflows/release-macos.yml`, which uses
-  GitHub-hosted `macos-26` (arm64). Do not add `self-hosted`, `sluice-ci*` or
-  `sengi-*` runner labels, and do not restore Xcode Cloud as a release path.
+  GitHub-hosted `macos-26` (arm64). Do not add `self-hosted` runner labels,
+  and do not restore Xcode Cloud as a release path.
   `verify-pr.yml` runs for fork pull requests too, executing their code on
   those ephemeral runners with the read-only token and no repository secrets,
   so keep GitHub workflow approval enabled for all external contributors.
@@ -236,7 +276,8 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
 
 | Change / check | Working directory | Command |
 | --- | --- | --- |
-| Focused Go package | repository root | `go test ./internal/<package> -count=1` |
+| Focused Go package | repository root | `go run ./scripts/build-ffi --target <host> && go test ./internal/<package> -count=1` (the Core has no pure-Go fallback, so build the Rust static library first) |
+| Linked decision ABI with test instrumentation | repository root | With pinned Rust 1.94.0: `go run ./scripts/build-ffi --target <host> --features alloc-counter && CGO_ENABLED=1 go test -race -count=1 -tags sluice_ffi_alloc_counter ./internal/decisions` (the default archive is not replaced) |
 | Core + pure TUI baseline | repository root | `go run ./scripts/verify fast` |
 | Offline Core integration | repository root | `go run ./scripts/verify integration` |
 | Concurrency / lifecycle | repository root | `go run ./scripts/verify race` (internal + anchored integration concurrency/lifecycle allowlist) |
@@ -304,4 +345,3 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
   watch timeout; the same workflow run waits for the trusted gates and promotes
   automatically, so install/upgrade acceptance and a second promotion dispatch
   are not required.
-

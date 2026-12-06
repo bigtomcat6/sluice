@@ -193,7 +193,7 @@ func previewTarget(presets map[string]catalog.Template, in control.ModelPreviewR
 	if e != nil {
 		return "", "", "", historyFailure(400, "invalid_request")
 	}
-	if id == protocol.SystemOne {
+	if protocol.IsDecision(id) {
 		return "", "", "", historyFailure(400, "unsupported_protocol")
 	}
 	if in.Preset != nil {

@@ -9,7 +9,17 @@ use std::{
 use tauri::Manager;
 
 const IDENTIFIER: &str = "local.modelrouter.gui.c3-runtime";
-const LAB: &str = "/Users/example/Git/How/How/Sluice/router-lab";
+
+fn lab() -> PathBuf {
+    std::env::var_os("SLUICE_GUI_TRIAL_LAB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let base = std::env::temp_dir();
+            fs::canonicalize(&base)
+                .unwrap_or(base)
+                .join("sluice-gui-trial-lab")
+        })
+}
 
 fn allowed(identifier: &str, mode: &str, other: bool) -> bool {
     identifier == IDENTIFIER && matches!(mode, "paths" | "workflow" | "migration") && !other
@@ -107,7 +117,8 @@ pub fn mode(app: &tauri::AppHandle) -> Option<String> {
 }
 
 fn native_paths(home: &Path, config: &Path, log: &Path, env_home: &Path, mode: &str) -> bool {
-    let Some(base) = sandbox(home, Path::new(LAB), mode) else {
+    let lab = lab();
+    let Some(base) = sandbox(home, &lab, mode) else {
         return false;
     };
     home == env_home
@@ -143,9 +154,10 @@ pub fn prepare(
         std::process::exit(0);
     }
     let settings = config.join("gui-settings.json");
+    let lab = lab();
     if !private_tree(
         &settings,
-        &sandbox(home, Path::new(LAB), &mode).ok_or("c3_probe_invalid")?,
+        &sandbox(home, &lab, &mode).ok_or("c3_probe_invalid")?,
     ) || !settings.is_file()
     {
         return Err("c3_probe_invalid");
@@ -180,7 +192,8 @@ pub fn guard_settings(
     mode: &str,
 ) -> Result<(), &'static str> {
     let invalid = || "c3_probe_invalid";
-    let base = sandbox(home, Path::new(LAB), mode).ok_or_else(invalid)?;
+    let lab = lab();
+    let base = sandbox(home, &lab, mode).ok_or_else(invalid)?;
     if !settings_match(value, &base) {
         return Err(invalid());
     }
@@ -359,7 +372,8 @@ mod tests {
 
     #[test]
     fn home_requires_new_named_sandbox_not_default_lab() {
-        let lab = Path::new(LAB);
+        let lab = lab();
+        let lab = lab.as_path();
         for (name, mode) in [
             ("c3-runtime.A1", "workflow"),
             ("c3-migration.B2", "migration"),

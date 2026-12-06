@@ -68,14 +68,6 @@ regexes = ['''\AAustralia/Sydney\z''']
 
 [[allowlists]]
 targetRules = ["generic-api-key"]
-description = "Planning prose literal (not a credential) in docs/superpowers/plans/2026-10-27-opendesign-quota-integration.md"
-condition = "AND"
-paths = ['''docs/superpowers/plans/2026\-10\-27\-opendesign\-quota\-integration\.md$''']
-regexTarget = "secret"
-regexes = ['''\Aunsafe/corrupt\z''']
-
-[[allowlists]]
-targetRules = ["generic-api-key"]
 description = "Known non-credential test/public literal in internal/app/cli_test.go"
 condition = "AND"
 paths = ['''internal/app/cli_test\.go$''']

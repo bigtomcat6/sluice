@@ -425,35 +425,59 @@ impl<'a> Out<'a> {
 
     fn write(&self, out: &mut Vec<u8>) {
         match self {
-            Out::OwnedRaw(raw) => out.extend_from_slice(raw),
-            Out::Str(value) => write_string(out, value),
-            Out::OwnedStr(value) => write_string(out, value),
-            Out::Number(value) => out.extend_from_slice(value.as_bytes()),
-            Out::Bool(true) => out.extend_from_slice(b"true"),
-            Out::Bool(false) => out.extend_from_slice(b"false"),
-            Out::Null => out.extend_from_slice(b"null"),
+            Out::OwnedRaw(raw) => {
+                if crate::budget::take(raw.len()) {
+                    out.extend_from_slice(raw);
+                }
+            }
+            Out::Str(value) => Self::write_string(out, value),
+            Out::OwnedStr(value) => Self::write_string(out, value),
+            Out::Number(value) => {
+                if crate::budget::take(value.len()) {
+                    out.extend_from_slice(value.as_bytes());
+                }
+            }
+            Out::Bool(true) => Self::write_literal(out, b"true"),
+            Out::Bool(false) => Self::write_literal(out, b"false"),
+            Out::Null => Self::write_literal(out, b"null"),
             Out::Array(items) => {
-                out.push(b'[');
+                Self::write_literal(out, b"[");
                 for (index, item) in items.iter().enumerate() {
                     if index > 0 {
-                        out.push(b',');
+                        Self::write_literal(out, b",");
                     }
                     item.write(out);
                 }
-                out.push(b']');
+                Self::write_literal(out, b"]");
             }
             Out::Object(members) => {
-                out.push(b'{');
+                Self::write_literal(out, b"{");
                 for (index, (name, value)) in members.iter().enumerate() {
                     if index > 0 {
-                        out.push(b',');
+                        Self::write_literal(out, b",");
                     }
-                    write_string(out, name);
-                    out.push(b':');
+                    Self::write_string(out, name);
+                    Self::write_literal(out, b":");
                     value.write(out);
                 }
-                out.push(b'}');
+                Self::write_literal(out, b"}");
             }
+        }
+    }
+
+    fn write_literal(out: &mut Vec<u8>, bytes: &[u8]) {
+        if crate::budget::take(bytes.len()) {
+            out.extend_from_slice(bytes);
+        }
+    }
+
+    fn write_string(out: &mut Vec<u8>, value: &str) {
+        // Charge the encoded size before appending, including the quotes and
+        // any escapes, so the budget covers the actual bytes a client sees.
+        let mut encoded = Vec::new();
+        write_string(&mut encoded, value);
+        if crate::budget::take(encoded.len()) {
+            out.extend_from_slice(&encoded);
         }
     }
 }
@@ -493,6 +517,20 @@ pub(crate) fn number_text(raw: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_budget_stops_writing_at_the_limit() {
+        let value = Out::Array(vec![
+            Out::OwnedRaw(vec![b'a'; 16]),
+            Out::OwnedRaw(vec![b'b'; 16]),
+        ]);
+        let budget = crate::budget::limit_output(10);
+        let bytes = value.to_bytes();
+        assert!(budget.exceeded());
+        assert!(bytes.len() < 34);
+        drop(budget);
+        assert_eq!(value.to_bytes(), b"[aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb]");
+    }
 
     #[test]
     fn rejects_duplicate_keys_after_unescape() {

@@ -141,6 +141,31 @@ func TestSystemOneCompiledProvider(t *testing.T) {
 	}
 }
 
+func TestDecisionAPIMapping(t *testing.T) {
+	for _, row := range []struct {
+		id  protocol.ID
+		api string
+	}{
+		{protocol.SystemOne, "system-one"},
+		{protocol.OpenAIDecisions, "openai-decisions"},
+		{protocol.GeminiDecisions, "gemini-decisions"},
+		{protocol.OpenRouterDecisions, "openrouter-decisions"},
+	} {
+		api, ok := APIForProtocol(row.id)
+		if !ok || api != row.api {
+			t.Fatalf("%s API=%q ok=%v want=%q", row.id, api, ok, row.api)
+		}
+		if back, ok := ProtocolForAPI(row.api); !ok || back != row.id {
+			t.Fatalf("%q maps to %q ok=%v", row.api, back, ok)
+		}
+	}
+	for _, alias := range []string{"openai-decisions ", "gemini_decisions", "OpenRouter-Decisions", "decision"} {
+		if _, ok := ProtocolForAPI(alias); ok {
+			t.Fatalf("decision alias %q accepted", alias)
+		}
+	}
+}
+
 func TestProtocolTargetFence(t *testing.T) {
 	chatAPI, ok := APIForProtocol(protocol.OpenAIChat)
 	if !ok || chatAPI != "openai-compatible" {

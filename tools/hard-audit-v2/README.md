@@ -37,4 +37,4 @@ directory to `sys.path`.
   legacy receipt anchors) must come from trusted Main/human configuration.
 - The native launcher is a skeleton and fails closed; descendant containment and
   persistence elimination are explicitly unproved.
-- See `docs/evidence/hard-audit-v2/limitations.md` for the recorded blockers.
+- The verifier's limitations are recorded in its own source and tests.

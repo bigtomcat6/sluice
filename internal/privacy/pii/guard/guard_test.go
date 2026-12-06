@@ -686,7 +686,7 @@ func TestClampCores(t *testing.T) {
 		{1, 1},   // max(1, min(12, -1)) = 1
 		{3, 1},   // max(1, min(12, 1)) = 1
 		{4, 2},   // max(1, min(12, 2)) = 2
-		{10, 8},  // mac-m4: max(1, min(12, 8)) = 8
+		{10, 8},  // base M4: max(1, min(12, 8)) = 8
 		{14, 12}, // M5 Max-style: capped at 12
 		{32, 12}, // large box: still 12
 	} {

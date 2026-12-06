@@ -5,15 +5,13 @@ invoke a dormant package-local Go trial using production Installer/Backend/
 StartHelper. `native` uses a separate debug guard, mounted App hook, joined Rust
 observations and an isolated supervisor. Source implementation or offline tests
 alone never establish actual P20/P21/P22 acceptance; inspect each source-bound
-run's receipts and failures. Final bounded P20/P21/P22 actual runs passed; see
-[actual acceptance](../../docs/evidence/privacy-masking/2026-10-29-actual-acceptance.md)
-for recognition limits and source/run identities. The initial actual model run passed the four fixed
+run's receipts and failures. Final bounded P20/P21/P22 actual runs passed; recognition limits and
+source/run identities stay with those runs, not this repository summary. The initial actual model run passed the four fixed
 recognition cases but failed a later combined masking case; its FAIL evidence
 is preserved separately in the ignored session report.
 
-Current-source integration status is in the
-[2026-10-30 report](../../docs/evidence/privacy-masking/2026-10-30-main-integration.md).
-Later fixed-model quality and resource trials use their recorded historical
+Current-source integration status is covered by the offline tests and build in
+this checkout. Later fixed-model quality and resource trials use their recorded historical
 source fingerprints; they are not automatically rerun by this harness or by a
 merge. The separate pre-sign release GUI trial used an explicit acceptance
 variant and idle lifecycle operations. Integrated native runtime, busy

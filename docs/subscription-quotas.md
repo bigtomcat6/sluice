@@ -479,17 +479,16 @@ Known conservative semantics and limits:
 Automated verification covers synthetic reader/cache, control, running-Core,
 native transport, GUI flow/lifecycle and presentation tests, using injected
 transports and a recorder in place of the real system opener. Public
-unauthenticated probes establish route behavior only; see
-[public probe evidence](evidence/2026-10-27-quota-public-probes.json).
+unauthenticated probes establish route behavior only; see the public probe
+evidence (not included in this repository).
 
 The separately authorized 2026-10-29 real OpenDesign trial used the production
 Go client and native GUI to complete fresh-device approval, explicit binding,
 quota/wallet queries, Core and GUI restart recovery, local removal and restart
 after removal. It made zero model requests. Early transient Start timeouts remain
 recorded; successful retry is not a guarantee of future network availability.
-See the [native acceptance record](evidence/2026-10-29-opendesign-native-acceptance.md)
-and [implementation history](evidence/2026-10-27-opendesign-quota-integration.md).
-OpenCode Go and CommandCode real-account acceptance remains untested.
+See the native acceptance record and implementation history (not included in this
+repository). OpenCode Go and CommandCode real-account acceptance remains untested.
 
 The earlier [OpenDesign investigation](opendesign-quota-research.md) records the
 community/official contract comparison that motivated this scoped integration;
