@@ -2,6 +2,7 @@ import { captureCompatibility, authHeaders, discardBody, HttpError, readSnapshot
 import { decodeCondition } from "./api/decode";
 import { isAllocationMode, type AllocationMode } from "./allocation";
 import type { Condition } from "./condition";
+import { PROTOCOLS } from "./protocol-ids";
 import { instant } from "./routing-decode";
 
 export type Thinking = "follow" | "off" | "low" | "medium" | "high" | "max" | "on";
@@ -41,7 +42,7 @@ export const MAX_INSTANCE_LIMIT = Number.MAX_SAFE_INTEGER;
 // 1..1,000,000.
 export const MAX_AMD_DAILY_PTS = 1_000_000;
 export const DEFAULT_MAX_CONCURRENT_REQUESTS = 32, MAX_CONCURRENT_REQUESTS = 128;
-export const PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"] as const;
+export { PROTOCOLS };
 export type Protocol = (typeof PROTOCOLS)[number];
 export type ProtocolFamily = "conversation" | "decision";
 export const PROTOCOL_META: Record<Protocol, { label: string; base: string; path: string; family: ProtocolFamily; streaming: boolean }> = {
@@ -56,13 +57,18 @@ export const PROTOCOL_META: Record<Protocol, { label: string; base: string; path
   "openrouter-decisions": { label: "OpenRouter Decisions", base: "https://openrouter.ai/api", path: "/alpha/decisions", family: "decision", streaming: false },
 };
 export const isProtocol = (v: unknown): v is Protocol => typeof v === "string" && PROTOCOLS.includes(v as Protocol);
+// Core's optional additive declaration lists extra wires on the same custom
+// account. They are always conversation protocols; the primary may not repeat.
+export const CONVERSATION_PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama"] as const;
+export type ConversationProtocol = (typeof CONVERSATION_PROTOCOLS)[number];
+export const isConversationProtocol = (v: unknown): v is ConversationProtocol => typeof v === "string" && (CONVERSATION_PROTOCOLS as readonly string[]).includes(v);
 // clear_price is PUT-only UI intent: it explicitly restores catalog pricing.
 // GET never emits it; omitting price without this flag preserves the saved one.
 export interface ConfigModel { id: string; name?: string; context_limit: number; output_limit: number; thinking?: Exclude<Thinking, "follow">; thinking_levels?: Thinking[]; thinking_known?: boolean; capabilities?: CapabilityValues; price?: Price; clear_price?: true }
 export interface SavedAuth { type: "api" | "opencode" | "env"; ref?: string; env?: string; has_key: boolean; key_hint: string }
 export type Credential = { type: "api"; key: string } | { type: "opencode"; ref: string } | { type: "env"; env: string };
 export type ThinkingStyle = "deepseek" | "chat_template_kwargs";
-export interface ConfigProvider { protocol: Protocol; id: string; name?: string; preset: string | null; base_url?: string; cache_ttl_seconds: number; auth: SavedAuth; models: ConfigProviderModel[]; limits?: RouterLimits; openrouter_quantizations?: string[]; thinking_style?: ThinkingStyle; amd_daily_pts_limit?: number; first_token_timeout_exempt?: boolean; upstream_stream?: "follow" | "whole"; system_one_upstream_format?: "cloudflare-workers-ai"; billing?: Billing }
+export interface ConfigProvider { protocol: Protocol; id: string; name?: string; preset: string | null; base_url?: string; cache_ttl_seconds: number; auth: SavedAuth; models: ConfigProviderModel[]; additional_protocols?: ConversationProtocol[]; limits?: RouterLimits; openrouter_quantizations?: string[]; thinking_style?: ThinkingStyle; amd_daily_pts_limit?: number; first_token_timeout_exempt?: boolean; upstream_stream?: "follow" | "whole"; system_one_upstream_format?: "cloudflare-workers-ai"; billing?: Billing }
 // One entry of a route list, a failover member or a rule branch: one concrete
 // instance {provider, model} or one group reference. The legacy provider-only
 // form is only valid in an un-converted legacy route or group.
@@ -288,6 +294,19 @@ function auth(v: unknown): SavedAuth {
   return { type: r.type as SavedAuth["type"], has_key: r.has_key, key_hint: r.key_hint, ...(r.ref === undefined ? {} : { ref: str(r.ref) }), ...(r.env === undefined ? {} : { env: str(r.env) }) };
 }
 const LEGACY_LINK_KEYS = ["failover", "target_group", "providers"];
+// Exact Core wire rule for the optional additive declaration: at most four
+// distinct conversation wires besides a conversation primary, never a preset
+// provider. An empty array is valid on the wire and round-trips as the clear
+// spelling; GET normally omits it.
+function validAdditionalProtocols(list: readonly unknown[], protocol: Protocol, preset: string | null): boolean {
+  return list.length <= 4 && preset === null && isConversationProtocol(protocol) &&
+    list.every(isConversationProtocol) && new Set([protocol, ...list]).size === list.length + 1;
+}
+function additionalProtocolsValue(v: unknown, protocol: Protocol, preset: string | null): ConversationProtocol[] {
+  const list = arr(v, item => isConversationProtocol(item) ? item : fail(), 4);
+  if (!validAdditionalProtocols(list, protocol, preset)) return fail();
+  return list;
+}
 // A pre-v5 document (target groups, per-route failover, legacy provider lists)
 // means this Core is older than the GUI; never reinterpret it.
 function legacyShape(r: Record<string, unknown>): boolean {
@@ -311,10 +330,12 @@ export function decodeConfig(raw: unknown): ConfigDocument {
     providers: arr(r.providers, v => {
       if (!v || typeof v !== "object" || Array.isArray(v)) return fail();
       if (!Object.hasOwn(v, "protocol")) throw new ConfigUpgradeRequiredError();
-      const p = obj(v, ["protocol", "id", "preset", "cache_ttl_seconds", "auth", "models"], ["name", "base_url", "limits", "openrouter_quantizations", "thinking_style", "amd_daily_pts_limit", "first_token_timeout_exempt", "upstream_stream", "system_one_upstream_format", "billing"]);
+      const p = obj(v, ["protocol", "id", "preset", "cache_ttl_seconds", "auth", "models"], ["name", "base_url", "additional_protocols", "limits", "openrouter_quantizations", "thinking_style", "amd_daily_pts_limit", "first_token_timeout_exempt", "upstream_stream", "system_one_upstream_format", "billing"]);
       if (!isProtocol(p.protocol) || p.thinking_style !== undefined && !isThinkingStyle(p.thinking_style)) return fail();
-      return { protocol: p.protocol, id: str(p.id, 64), ...(p.name === undefined ? {} : { name: str(p.name, 256) }), preset: p.preset === null ? null : str(p.preset, 64),
+      const preset = p.preset === null ? null : str(p.preset, 64);
+      return { protocol: p.protocol, id: str(p.id, 64), ...(p.name === undefined ? {} : { name: str(p.name, 256) }), preset,
         ...(p.base_url === undefined ? {} : { base_url: str(p.base_url) }), cache_ttl_seconds: num(p.cache_ttl_seconds, 0, 86400), auth: auth(p.auth),
+        ...(p.additional_protocols === undefined ? {} : { additional_protocols: additionalProtocolsValue(p.additional_protocols, p.protocol, preset) }),
         // Only a real local cap is a saved value; explicit 0 exists solely as
         // the draft/PUT clear spelling and must never come back from GET.
         ...(p.amd_daily_pts_limit === undefined ? {} : { amd_daily_pts_limit: num(p.amd_daily_pts_limit, 1, MAX_AMD_DAILY_PTS) }),
@@ -693,6 +714,7 @@ export function configIssues(doc: ConfigDocument, loading = false): string[] {
   for (const p of doc.providers) {
     if (!isProtocol(p.protocol)) issues.push("提供商协议无效");
     if (p.protocol !== "openai-chat" && p.preset !== null) issues.push("预设仅用于 OpenAI Chat，其他协议请使用自定义地址");
+    if (p.additional_protocols !== undefined && !validAdditionalProtocols(p.additional_protocols, p.protocol, p.preset)) issues.push("附加协议必须是最多 4 个不重复、不含主协议的会话协议，且仅适用于自定义会话提供商");
     if (p.protocol !== "openai-chat" && (p.thinking_style !== undefined || p.openrouter_quantizations !== undefined)) issues.push("非 OpenAI Chat 不能保留 Chat 专属 thinking_style 或 OpenRouter quantizations");
     if (p.name !== undefined && !textOK(p.name) || !integer(p.cache_ttl_seconds, 0, 86400)) issues.push("提供商名称或缓存保留时间无效（0–86400 整数）");
     if (p.first_token_timeout_exempt !== undefined && typeof p.first_token_timeout_exempt !== "boolean") issues.push("首字超时排除必须是布尔值");
@@ -736,7 +758,7 @@ export function buildConfigPut(base: ConfigDocument, draft: ConfigDocument, cred
       obj(credential, ["type", credential.type === "api" ? "key" : credential.type === "opencode" ? "ref" : "env"]);
       if (credential.type === "api" ? !textOK(credential.key, 8192) : credential.type === "opencode" ? !textOK(credential.ref) || /[{}]/.test(credential.ref) : !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(credential.env)) return fail();
     }
-    return { protocol: p.protocol, id: p.id, ...(p.name === undefined ? {} : { name: p.name }), preset: p.preset, ...(p.base_url === undefined ? {} : { base_url: p.base_url }), cache_ttl_seconds: p.cache_ttl_seconds,
+    return { protocol: p.protocol, id: p.id, ...(p.name === undefined ? {} : { name: p.name }), preset: p.preset, ...(p.base_url === undefined ? {} : { base_url: p.base_url }), ...(p.additional_protocols === undefined ? {} : { additional_protocols: [...p.additional_protocols] }), cache_ttl_seconds: p.cache_ttl_seconds,
       // A v4 client always names limits explicitly: an object keeps the edited
       // declaration and {} clears the saved scope.
       limits: putLimits(p.limits),

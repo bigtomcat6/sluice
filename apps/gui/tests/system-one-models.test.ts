@@ -407,7 +407,7 @@ it("keeps the Chat ModelForm output editor and validation hint", () => {
   expect(wrapper.find("[data-system-one-output]").exists()).toBe(false);
 });
 
-it("ModelImportDrawer blocks a System One account before any catalog request", async () => {
+it("ModelImportDrawer blocks System One catalog actions before any request", async () => {
   const base = systemOneDocument();
   const calls: string[] = [];
   const wrapper = mount(ModelImportDrawer, {
@@ -420,7 +420,10 @@ it("ModelImportDrawer blocks a System One account before any catalog request", a
   await flushPromises();
   expect(calls).toEqual([]);
   expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
-  expect(wrapper.get("fieldset").attributes("disabled")).toBeDefined();
+  // The decision account keeps its provider selector reachable; only discovery
+  // and import are refused.
+  expect(wrapper.get("fieldset").attributes("disabled")).toBeUndefined();
+  expect(wrapper.findAll("button").find(button => button.text() === "导入")!.attributes("disabled")).toBeDefined();
   expect(wrapper.find('[data-model-row="decision-model-preview"]').exists()).toBe(false);
 });
 
@@ -447,6 +450,70 @@ it("ModelImportDrawer rejects a new decision protocol before any catalog request
   expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
   expect(wrapper.get("[data-decision-catalog]").text()).toContain("本地 models.dev");
   expect(wrapper.get("form").text()).toContain("手动");
+});
+
+it("keeps decision account navigation usable and only blocks its catalog actions", async () => {
+  const raw: any = {
+    router_version: 6, revision: "a".repeat(64), models: [], providers: [
+      { protocol: "openai-decisions", id: "decision-a", name: "Decision A", preset: null, base_url: "https://api.openai.com/v1", cache_ttl_seconds: 120, auth: { type: "api", has_key: true, key_hint: "abcd" }, models: [] },
+      { protocol: "openai-decisions", id: "decision-b", name: "Decision B", preset: null, base_url: "https://api.openai.com/v1", cache_ttl_seconds: 120, auth: { type: "api", has_key: true, key_hint: "abcd" }, models: [] },
+      { protocol: "openai-chat", id: "chat", name: "Chat", preset: null, base_url: "https://chat.invalid/v1", cache_ttl_seconds: 120, auth: { type: "api", has_key: true, key_hint: "abcd" }, models: [] },
+    ], links: [], schedules: [], groups: [], presets: [], max_concurrent_requests: 32,
+  };
+  const base = decodeConfig(raw);
+  const calls: string[] = [];
+  const fetch = async (url: string) => {
+    calls.push(url);
+    return Response.json({
+      provider: "chat", config_revision: base.revision, status: "loaded", updated_at: "2026-12-06T00:00:00Z",
+      items: [{
+        upstream_id: "vendor/model", suggested_id: "model", importable: true, conflict: false, ambiguous: false,
+        name: "Model", context_limit: 64000, output_limit: 8000,
+        declared_capabilities: { tools: null, vision: null, reasoning: null }, source_metadata: {}, list_price: null,
+      }],
+      next_cursor: null, total: 1, truncated: false, list_source: "provider",
+      reference_provider: null, reference_updated_at: null, reference_version: null, reference_providers: [],
+    });
+  };
+  const wrapper = mount(ModelImportDrawer, {
+    props: { base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "", fetch },
+  });
+  wrappers.push(wrapper);
+  await flushPromises();
+  expect(calls).toEqual([]);
+  expect(wrapper.get("fieldset").attributes("disabled")).toBeUndefined();
+  expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
+  const account = wrapper.get<HTMLSelectElement>("[data-account-select]");
+  expect(account.element.disabled).toBe(false);
+  const importButton = () => wrapper.findAll("button").find(button => button.text() === "导入")!;
+  expect(importButton().attributes("disabled")).toBeDefined();
+  expect(wrapper.get("[data-refresh]").attributes("disabled")).toBeDefined();
+  expect(wrapper.get("[data-refresh-reference]").attributes("disabled")).toBeDefined();
+
+  // Switching decision accounts is local and never touches the network.
+  await account.setValue("decision-b");
+  await flushPromises();
+  expect(calls).toEqual([]);
+
+  // A conversation account is selectable, loads its catalog and replaces the
+  // decision banner; returning to a decision account makes no request and
+  // leaves the provider list and account selector enabled.
+  const chatGroup = wrapper.findAll("[data-provider-group]").find(node => node.text().includes("Chat"))!;
+  expect(chatGroup.attributes("disabled")).toBeUndefined();
+  await chatGroup.trigger("click");
+  await flushPromises();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("/providers/chat/models/catalog");
+  expect(wrapper.find("[data-decision-catalog]").exists()).toBe(false);
+  expect(wrapper.find('[data-model-row="vendor/model"]').exists()).toBe(true);
+  const decisionGroup = wrapper.findAll("[data-provider-group]").find(node => node.text().includes("Decision A"))!;
+  await decisionGroup.trigger("click");
+  await flushPromises();
+  expect(calls).toHaveLength(1);
+  expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
+  expect(importButton().attributes("disabled")).toBeDefined();
+  expect(wrapper.get("fieldset").attributes("disabled")).toBeUndefined();
+  wrapper.unmount();
 });
 
 it("rejects saving an unreplaced WorkspaceId placeholder before any save event", async () => {

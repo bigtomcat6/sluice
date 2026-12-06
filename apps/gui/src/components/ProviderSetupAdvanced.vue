@@ -19,8 +19,10 @@ function chooseProtocol(event: Event) {
     protocolNote.value = "预设仅用于 OpenAI Chat；请先把预设改为自定义";
     return;
   }
+  // A saved System One envelope may survive a round-trip protocol switch in
+  // the draft; the writer only submits it when the final protocol still is
+  // System One, so switching away cannot erase it.
   props.provider.protocol = next;
-  if (next !== "system-one") delete props.provider.system_one_upstream_format;
   protocolNote.value = "";
 }
 function setBillingKind(value: string) {

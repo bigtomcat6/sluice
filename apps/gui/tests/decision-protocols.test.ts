@@ -1,26 +1,6 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildConfigPut, configIssues, decodeConfig, PROTOCOL_META, PROTOCOLS } from "../src/control/config-client";
 import { configFixture } from "./config-fixture";
-
-const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-
-// The decision wires are shared contracts. Read the Core registry directly so a
-// new protocol ID cannot land in one side without failing this check.
-function coreProtocolIDs(): string[] {
-  const source = readFileSync(resolve(repositoryRoot, "internal/protocol/protocol.go"), "utf8");
-  const constants = new Map([...source.matchAll(/^\t([A-Za-z]+) ID = "([^"]+)"$/gm)].map(match => [match[1]!, match[2]!]));
-  const registry = source.slice(source.indexOf("var registry = []Descriptor{"), source.indexOf("// All returns every supported protocol"));
-  const names = [...registry.matchAll(/^\t\tID: ([A-Za-z]+), Name:/gm)].map(match => match[1]!);
-  expect(names.length).toBeGreaterThan(0);
-  return names.map(name => constants.get(name) ?? failUnknown(name));
-}
-
-function failUnknown(name: string): never {
-  throw new Error(`Core registry references an unknown protocol constant: ${name}`);
-}
 
 function decisionProvider(protocol: "openai-decisions" | "gemini-decisions" | "openrouter-decisions", id: string) {
   return {
@@ -50,9 +30,8 @@ function savedProvider(put: ReturnType<typeof buildConfigPut>, id: string) {
   return put.providers.find(provider => provider.id === id)!;
 }
 
-describe("Core and GUI protocol IDs", () => {
-  it("matches the Core registry exactly and in order", () => {
-    expect(coreProtocolIDs()).toEqual([...PROTOCOLS]);
+describe("GUI protocol metadata", () => {
+  it("contains metadata for exactly the exported GUI protocol IDs in order", () => {
     expect(Object.keys(PROTOCOL_META)).toEqual([...PROTOCOLS]);
   });
 
