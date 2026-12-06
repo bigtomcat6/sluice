@@ -49,6 +49,9 @@ it("omits base_url for a preset and accepts opencode/env credentials", async () 
 it("rejects unsupported or malformed preview targets before any request", async () => {
   const cases: PreviewInput[] = [
     input({ protocol: "system-one" }),
+    input({ protocol: "openai-decisions" }),
+    input({ protocol: "gemini-decisions" }),
+    input({ protocol: "openrouter-decisions" }),
     input({ preset: "openrouter", base_url: "https://provider.invalid/v1" }),
     input({ preset: "openrouter", protocol: "gemini", base_url: undefined }),
     input({ base_url: "" }),

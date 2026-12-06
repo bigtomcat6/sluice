@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ConfigDocument, ConfigProvider, ConfigProviderModel } from "../control/config-client";
 import { PROTOCOL_META, reachableProviders } from "../control/config-client";
+import { DECISION_PROTOCOL_CATALOG_NOTE, DECISION_PROTOCOL_PRIVACY_NOTE, decisionProtocolDescription, isDecisionProtocol } from "../models/decision-protocols";
 import type { Snapshot } from "../control/api/schema";
 import type { FetchLike } from "../control/api/client";
 import type { ProviderQuotaModel } from "../composables/useProviderQuota";
@@ -40,6 +41,7 @@ const hostLabel = computed(() => {
   try { return new URL(base).host || sanitize(base) || "未知"; } catch { return sanitize(base) || "未知"; }
 });
 const connectionSummary = computed(() => `${hostLabel.value} · ${PROTOCOL_META[props.provider.protocol].label} · ${credentialSource(props.provider)}`);
+const decisionDescription = computed(() => decisionProtocolDescription(props.provider.protocol));
 
 const currentRouteIDs = computed(() => props.connected ? props.snapshot?.selections.filter(selection => selection.current === props.provider.id).map(selection => sanitize(selection.endpoint)) ?? [] : null);
 const memberGroups = computed(() => props.document.groups.filter(group => reachableProviders(props.document, [{ group: group.id }]).includes(props.provider.id)));
@@ -140,6 +142,7 @@ async function loadFreeModels() {
   catalogRequest?.abort();
   freeModels.value = new Set();
   if (!props.connected || !props.fetch || !props.snapshot) return;
+  if (isDecisionProtocol(props.provider.protocol)) return;
   const wanted = new Set(props.provider.models.map(upstreamID));
   if (!wanted.size) return;
   const request = new AbortController();
@@ -233,9 +236,10 @@ onBeforeUnmount(() => { refusalRequest?.abort(); catalogRequest?.abort(); });
         <details class="detail-section detail-disclosure connection-section">
           <summary><span>连接</span><span class="detail-meta">{{ connectionSummary }}</span></summary>
           <div class="connection-body">
-            <dl class="service-facts"><dt>服务地址</dt><dd class="service-endpoint">{{ sanitize(baseURL(provider)) || "未知" }}</dd><dt>协议</dt><dd data-provider-protocol>{{ PROTOCOL_META[provider.protocol].label }}（{{ provider.protocol }}）</dd><dt>推理凭据</dt><dd>{{ credentialSource(provider) }}</dd><dt>提供商 ID</dt><dd><code>{{ sanitize(provider.id) }}</code></dd><dt>缓存保留时间</dt><dd>{{ provider.cache_ttl_seconds }} 秒<template v-if="provider.protocol === 'system-one'">（System One 不提供 conversation continuation）</template></dd></dl>
+            <dl class="service-facts"><dt>服务地址</dt><dd class="service-endpoint">{{ sanitize(baseURL(provider)) || "未知" }}</dd><dt>协议</dt><dd data-provider-protocol>{{ PROTOCOL_META[provider.protocol].label }}（{{ provider.protocol }}）</dd><dt>推理凭据</dt><dd>{{ credentialSource(provider) }}</dd><dt>提供商 ID</dt><dd><code>{{ sanitize(provider.id) }}</code></dd><dt>缓存保留时间</dt><dd>{{ provider.cache_ttl_seconds }} 秒<template v-if="provider.protocol === 'system-one'">（System One 不提供 conversation continuation）</template><template v-else-if="decisionDescription">（该 decision 协议不提供 conversation continuation）</template></dd></dl>
             <details class="detail-subdisclosure"><summary>凭据状态说明</summary><p class="supporting">{{ credentialObservation(credentialState) }}。{{ credentialExplanation }}</p></details>
             <details v-if="provider.protocol === 'system-one'" class="detail-subdisclosure" data-system-one-detail><summary>System One 说明</summary><p class="supporting">原生 decision · 非流式 · 不与对话协议互转；目标路径 <code>{{ PROTOCOL_META[provider.protocol].path }}</code>。尚不支持 masking：隐私策略启用且该提供商不属于既有本地豁免时，请求会以 <code>privacy_blocked</code> 阻断；不会自动关闭策略。Session header 可选；不带 header 时每个请求使用独立身份，并占用共享 binding 配额（上限 10000、保留 14 天），不提供聊天 continuation；header 和 nonce 不是新的鉴权方式。模型目录不支持 System One，不会发起探测。</p></details>
+            <details v-else-if="decisionDescription" class="detail-subdisclosure" data-decision-detail><summary>{{ PROTOCOL_META[provider.protocol].label }} 说明</summary><p class="supporting" data-decision-note>{{ decisionDescription }}</p><p class="supporting" data-decision-privacy>{{ DECISION_PROTOCOL_PRIVACY_NOTE }}</p><p class="supporting" data-decision-catalog>{{ DECISION_PROTOCOL_CATALOG_NOTE }}</p></details>
           </div>
         </details>
       </div>

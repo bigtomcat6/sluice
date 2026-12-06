@@ -31,6 +31,23 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 
+  it.each([
+    ["openai-decisions", "https://api.openai.com/v1", "/decisions"],
+    ["gemini-decisions", "https://generativelanguage.googleapis.com/v1beta", "/decisions"],
+    ["openrouter-decisions", "https://openrouter.ai/api", "/alpha/decisions"],
+  ] as const)("accepts %s as a non-stream decision protocol at its exact base and path", (protocol, base, path) => {
+    const raw = configFixture();
+    const provider = raw.providers[1] as Record<string, unknown>;
+    provider.protocol = protocol;
+    provider.base_url = base;
+    const decoded = decodeConfig(raw);
+    expect(PROTOCOL_META[protocol]).toMatchObject({ base, path, family: "decision", streaming: false });
+    expect(configIssues(decoded)).toEqual([]);
+    const put = buildConfigPut(decoded, decoded);
+    expect(put.providers[1]).toMatchObject({ protocol, base_url: base, preset: null });
+    expect(put.providers[1]).not.toHaveProperty("system_one_upstream_format");
+  });
+
   it("accepts system-one as a native non-stream decision protocol with reference-only examples", () => {
     expect(PROTOCOL_META["system-one"]).toMatchObject({
       label: "System One",
@@ -62,6 +79,87 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 
+  it("accepts and round-trips Core additional_protocols on a custom conversation provider", () => {
+    const raw: any = configFixture();
+    raw.providers[1].additional_protocols = ["openai-responses", "anthropic-messages"];
+    const base = decodeConfig(raw);
+    expect(base.providers[1]!.additional_protocols).toEqual(["openai-responses", "anthropic-messages"]);
+    expect(configIssues(base)).toEqual([]);
+    const draft = structuredClone(base);
+    draft.providers[1]!.name = "Renamed";
+    draft.providers[1]!.models[0]!.limits = { concurrency: 4 };
+    const put = buildConfigPut(base, draft);
+    expect(put.providers[1]).toMatchObject({
+      name: "Renamed", additional_protocols: ["openai-responses", "anthropic-messages"], limits: {},
+    });
+    expect(put.providers[1]!.models[0]!.limits).toEqual({ concurrency: 4 });
+    expect(put.providers[0]).not.toHaveProperty("additional_protocols");
+    expect(put.providers[2]).not.toHaveProperty("additional_protocols");
+  });
+
+  it("round-trips the absent, empty and non-empty additional_protocols config states", () => {
+    for (const [label, additional, wire] of [
+      ["absent", undefined, false],
+      ["empty", [], true],
+      ["non-empty", ["gemini"], true],
+    ] as const) {
+      const raw: any = configFixture();
+      if (additional !== undefined) raw.providers[1].additional_protocols = [...additional];
+      const document = decodeConfig(raw);
+      expect(document.providers[1]!.additional_protocols, label).toEqual(additional === undefined ? undefined : [...additional]);
+      const put = buildConfigPut(document, document);
+      expect(put.providers[1]!.additional_protocols, label).toEqual(additional === undefined ? undefined : [...additional]);
+      expect(Object.hasOwn(put.providers[1]!, "additional_protocols"), label).toBe(wire);
+    }
+  });
+
+  it("accepts additional_protocols in a mixed conversation and decision document", () => {
+    const raw: any = configFixture();
+    raw.providers[1].additional_protocols = ["openai-responses"];
+    raw.providers.push({
+      protocol: "openai-decisions", id: "decision", preset: null, base_url: PROTOCOL_META["openai-decisions"].base,
+      cache_ttl_seconds: 0, auth: { type: "env", env: "CORE_KEY", has_key: false, key_hint: "" }, models: [],
+    });
+    const base = decodeConfig(raw);
+    expect(configIssues(base)).toEqual([]);
+    const put = buildConfigPut(base, base);
+    expect(put.providers.map(provider => provider.protocol)).toEqual(["openai-chat", "openai-chat", "openai-chat", "openai-decisions"]);
+    expect(put.providers[1]).toMatchObject({ additional_protocols: ["openai-responses"] });
+    expect(put.providers[2]).not.toHaveProperty("additional_protocols");
+    expect(put.providers[3]).not.toHaveProperty("additional_protocols");
+  });
+
+  it("rejects invalid additional_protocols wire declarations without changing the Core schema", () => {
+    const cases: Array<(provider: Record<string, unknown>) => void> = [
+      provider => { provider.preset = "openrouter"; provider.additional_protocols = ["openai-responses"]; },
+      provider => { provider.additional_protocols = ["system-one"]; },
+      provider => { provider.additional_protocols = ["chat"]; },
+      provider => { provider.additional_protocols = ["openai-chat"]; },
+      provider => { provider.additional_protocols = ["openai-responses", "openai-responses"]; },
+      provider => { provider.additional_protocols = ["openai-responses", "anthropic-messages", "gemini", "ollama", "openai-chat"]; },
+      provider => { provider.protocol = "openai-decisions"; provider.base_url = PROTOCOL_META["openai-decisions"].base; provider.additional_protocols = ["openai-responses"]; },
+      provider => { provider.additional_protocols = "openai-responses"; },
+      provider => { provider.additional_protocols = [null]; },
+    ];
+    for (const mutate of cases) {
+      const raw: any = configFixture();
+      mutate(raw.providers[1] as Record<string, unknown>);
+      expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+    }
+  });
+
+  it("blocks a draft whose changed primary makes its saved additional_protocols invalid", () => {
+    const raw: any = configFixture();
+    raw.providers[1].additional_protocols = ["openai-responses"];
+    const base = decodeConfig(raw);
+    const draft = structuredClone(base);
+    draft.providers[1]!.protocol = "system-one";
+    draft.providers[1]!.base_url = PROTOCOL_META["system-one"].base;
+    expect(configIssues(draft).join(" ")).toContain("附加协议");
+    expect(() => buildConfigPut(base, draft)).toThrow("配置数据无效");
+    expect(draft.providers[1]!.additional_protocols).toEqual(["openai-responses"]);
+  });
+
   it("preserves the saved Workers AI opt-in on an unrelated config save", () => {
     const raw = configFixture();
     Object.assign(raw.providers[1], {
@@ -83,6 +181,16 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
     provider.protocol = "system-one";
     provider.system_one_upstream_format = "some-other-envelope";
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+  });
+
+  it.each(["openai-decisions", "gemini-decisions", "openrouter-decisions"] as const)("rejects the System One envelope selector on %s", protocol => {
+    const raw = configFixture();
+    Object.assign(raw.providers[1], {
+      protocol,
+      base_url: PROTOCOL_META[protocol].base,
+      system_one_upstream_format: "cloudflare-workers-ai",
+    });
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 

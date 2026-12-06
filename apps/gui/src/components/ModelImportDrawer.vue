@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,onUnmounted,ref,toRef,watch} from 'vue';
 import type {ConfigDocument,Credential,ConfigProvider} from '../control/config-client';
-import {validBaseURL} from '../control/config-client';
+import {PROTOCOL_META,validBaseURL} from '../control/config-client';
 import {acquiredLimits,availableImportID,buildImportDraft,catalogLimits,describeModels,importDocument,parseLimitInput,prefillLimitSources,resolveDefaultLimits,type AcquiredLimit,type CatalogItem,type CatalogItemComparison,type DescribeResponse,type ImportSelection} from '../control/model-catalog-client';
 import {providerDisplayGroups,type ProviderDisplayGroup} from '../models/provider-groups';
 import {displayModelName,exactTokens,shortTokens,splitId} from '../models/display';
@@ -9,6 +9,7 @@ import {useModelCatalog} from '../composables/useModelCatalog';
 import type {FetchLike} from '../control/api/client';
 import {sanitize} from '../control/display';
 import {SYSTEM_ONE_OUTPUT_NOTE} from '../models/system-one';
+import {DECISION_PROTOCOL_CATALOG_NOTE,isDecisionProtocol} from '../models/decision-protocols';
 import {CONTROL_URL} from '../transport/tauri-fetch';
 import BrandLogo from './BrandLogo.vue';
 import ModelPicker,{type PickerGroup,type PickerRow} from './ModelPicker.vue';
@@ -22,7 +23,10 @@ const entries=ref<Record<string,Entry>>(Object.create(null)),localError=ref(''),
 const groups=computed(()=>providerDisplayGroups(props.base.providers,props.base.presets));
 const groupKey=ref(groups.value[0]?.key??''),accountID=ref(groups.value[0]?.providers[0]?.id??'');
 const provider=ref(accountID.value),referenceChoice=ref('');
-const flow=useModelCatalog(provider,toRef(props,'identity'),props.fetch,computed(()=>referenceChoice.value||null));
+const currentProvider=computed(()=>props.base.providers.find(item=>item.id===provider.value)??null);
+const decision=computed(()=>!!currentProvider.value&&isDecisionProtocol(currentProvider.value.protocol));
+const catalogNote=computed(()=>systemOne.value?'System One 不支持模型目录；请关闭后手动添加模型并填写上下文上限（输出上限按 System One 规则等于上下文）。':DECISION_PROTOCOL_CATALOG_NOTE);
+const flow=useModelCatalog(provider,toRef(props,'identity'),props.fetch,computed(()=>referenceChoice.value||null),()=>!decision.value);
 const {items,cursor,updatedAt,status,error,refreshError,busy:reading,listSource,referenceProvider,referenceUpdatedAt,referenceVersion,referenceProviders,scopeRevision}=flow;
 const group=computed(()=>groups.value.find(item=>item.key===groupKey.value)??groups.value[0]??null);
 const account=computed(()=>group.value?.providers.find(item=>item.id===accountID.value)??group.value?.providers[0]??null);
@@ -34,12 +38,15 @@ const systemOne=computed(()=>account.value?.protocol==='system-one');
 const entry=computed(()=>selectedItem.value?entries.value['$'+selectedItem.value.upstream_id]:undefined);
 const selection=computed(()=>Object.values(entries.value).filter(item=>item.selected));
 const stale=computed(()=>!props.identity.endsWith('/'+props.base.revision));
-const blocked=computed(()=>props.busy||!props.available||stale.value);
+// The provider/account navigation must stay usable on a decision-only account:
+// only the catalog network actions and the import itself are refused there.
+const formBlocked=computed(()=>props.busy||!props.available||stale.value);
+const blocked=computed(()=>decision.value||formBlocked.value);
 const canApply=computed(()=>{if(blocked.value||reading.value||!selection.value.length||!account.value)return false;try{buildImportDraft(props.base,account.value.id,selection.value);return true}catch{return false}});
 // Display only: a "Vendor: " prefix matching the row logo is hidden; the stored name is unchanged.
 const shownName=(item:CatalogItem)=>displayModelName(sanitize(item.name||item.upstream_id),item.suggested_id);
 const pickerGroups=computed<PickerGroup[]>(()=>account.value?[{key:account.value.id,name:sanitize(account.value.name||account.value.id),rows:items.value.map(item=>({id:item.upstream_id,name:shownName(item),logoId:item.suggested_id,logoName:shownName(item)}))}]:[]);
-const emptyText=(text:string)=>text.trim()?`没有匹配「${text}」的模型。`:reading.value?'正在读取模型列表…':account.value?(referenceIsList.value?'参考目录没有可用模型；可在右上角 ⋯ 更新 models.dev 参考。':referenceProviders.value.length?'该账号没有已缓存的模型；点右上角刷新获取。':'该账号没有已缓存的模型；可在右上角 ⋯ 更新 models.dev 参考。'):'没有可用的已保存 AI 服务账号。';
+const emptyText=(text:string)=>text.trim()?`没有匹配「${text}」的模型。`:decision.value?(systemOne.value?'System One 不支持模型目录；可选择其他账号，或关闭后手动添加模型。':'该 decision 协议不支持模型目录；可选择其他账号，或关闭后手动添加模型。'):reading.value?'正在读取模型列表…':account.value?(referenceIsList.value?'参考目录没有可用模型；可在右上角 ⋯ 更新 models.dev 参考。':referenceProviders.value.length?'该账号没有已缓存的模型；点右上角刷新获取。':'该账号没有已缓存的模型；可在右上角 ⋯ 更新 models.dev 参考。'):'没有可用的已保存 AI 服务账号。';
 const showId=(row:PickerRow)=>(row.name??'').toLowerCase()!==row.id.toLowerCase();
 
 let describeEpoch=0;
@@ -87,7 +94,7 @@ function applyDescribe(current:Entry,response:DescribeResponse,item:CatalogItem)
  if(current.contextOrigin==='default'&&result.context_limit!==null){
    current.context=result.context_limit;current.contextOrigin='catalog';
  }
- if(!systemOne.value&&current.outputOrigin==='default'){
+ if(!systemOne.value&&!decision.value&&current.outputOrigin==='default'){
    // A synthesized output is a default capped by the effective chosen context,
    // which may be a user-edited value rather than the response's context.
    const resolved=resolveDefaultLimits(current.context,outputDefaulted?null:result.output_limit);
@@ -97,7 +104,7 @@ function applyDescribe(current:Entry,response:DescribeResponse,item:CatalogItem)
 function scheduleDescribe(current:Entry,item:CatalogItem){
  const key='$'+item.upstream_id;
  cancelDescribe(key);
- if(systemOne.value||current.contextOrigin==='saved'||current.outputOrigin==='saved')return;
+ if(systemOne.value||decision.value||current.contextOrigin==='saved'||current.outputOrigin==='saved')return;
  if(current.contextOrigin!=='default'&&current.outputOrigin!=='default')return;
  const epoch=describeEpoch,providerId=provider.value,upstream=item.upstream_id;
  const timer=setTimeout(()=>{
@@ -283,7 +290,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
 <template>
  <form data-model-import @submit.prevent="apply">
   <header class="acq-head"><h2>从服务商获取</h2><button type="button" class="icon-button acq-icon" aria-label="关闭" :disabled="busy" @click="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></header>
-  <fieldset :disabled="blocked">
+  <fieldset :disabled="formBlocked">
    <div class="import-layout">
     <nav class="import-providers" aria-label="已保存的 AI 服务">
      <button v-for="item in groups" :key="item.key" type="button" class="import-provider" :data-provider-group="item.key" :aria-pressed="item.key===group?.key" @click="chooseGroup(item.key)">
@@ -295,9 +302,10 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
      <p v-if="!groups.length" class="supporting">没有已保存的 AI 服务。</p>
     </nav>
     <div class="import-main">
+     <p v-if="decision" class="acq-line warning acq-banner" data-decision-catalog role="alert">{{catalogNote}}</p>
      <p v-if="refreshError" class="acq-line warning acq-banner" data-provider-refresh-error role="alert">{{refreshError}}</p>
      <p v-if="referenceIsList" class="acq-line warning acq-banner" data-reference-unverified role="status">参考目录；当前账号可用性未验证。可显式勾选导入，但能力、上限与账号权限需自行确认。<template v-if="listSource==='opendesign-plugin'"> OpenDesign 运行时 Key 与控制 Key 不同，目录不验证凭据。</template></p>
-     <ModelPicker v-model:query="query" class="acq-picker" :groups="pickerGroups" :group-heads="false" :selected="selected" :rail="false" :hover-detail="false" :disabled="blocked" :empty-text="emptyText" placeholder="选择一个模型查看详情" search-placeholder="搜索名称或 ID" @select="selected=$event">
+     <ModelPicker v-model:query="query" class="acq-picker" :groups="pickerGroups" :group-heads="false" :selected="selected" :rail="false" :hover-detail="false" :disabled="formBlocked" :empty-text="emptyText" placeholder="选择一个模型查看详情" search-placeholder="搜索名称或 ID" @select="selected=$event">
       <template #lead><select v-if="group && group.providers.length>1" v-model="accountID" class="acq-account" aria-label="账号" data-account-select><option v-for="item in group.providers" :key="item.id" :value="item.id">{{accountLabel(item)}}</option></select></template>
       <template #toolbar>
        <span class="acq-age" :class="{stale:status==='expired'||status==='stale'}" data-catalog-age :title="updatedAt?`上次成功获取：${updatedAt}`:'尚未成功获取'">{{age}}</span>
@@ -305,7 +313,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
        <details ref="menu" class="acq-menu"><summary class="icon-button acq-icon" aria-label="更多操作" title="更多操作"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg></summary>
         <div class="acq-menu-pop">
          <p v-if="referenceMeta" class="acq-reference-meta" data-reference-meta :title="referenceMeta"><span data-reference-source>{{referenceSourceLabel}}</span><template v-if="referenceProviderName"> · <span data-reference-provider>{{referenceProviderName}}</span></template><template v-if="referenceVersion"> · <span data-reference-version>版本 {{sanitize(referenceVersion)}}</span></template><template v-if="listSource==='opendesign-plugin'"> · <span data-reference-age>无更新时间</span> · <span data-reference-key-hint>运行时 Key 与控制 Key 不同，目录不验证凭据</span></template><template v-else> · <span data-reference-age :title="referenceUpdatedAt??''">参考更新 {{referenceAge}}</span></template></p>
-         <label v-if="referenceOptions.length" class="acq-reference-field"><span>参考目录</span><select v-model="referenceChoice" data-reference-select :disabled="blocked||!account" aria-label="参考目录" @change="chooseReference"><option value="">自动匹配</option><option v-for="option in referenceOptions" :key="option.id" :value="option.id">{{option.label}}</option></select></label>
+         <label v-if="referenceOptions.length" class="acq-reference-field"><span>参考目录</span><select v-model="referenceChoice" data-reference-select :disabled="formBlocked||!account" aria-label="参考目录" @change="chooseReference"><option value="">自动匹配</option><option v-for="option in referenceOptions" :key="option.id" :value="option.id">{{option.label}}</option></select></label>
          <p v-else class="acq-menu-note" data-reference-empty>更新 models.dev 参考</p>
          <button type="button" data-refresh-reference :disabled="reading||blocked||!account" :aria-busy="refreshReferenceBusy" title="联网更新 models.dev 目录参考；不刷新服务商模型列表，也不改变“上次成功”时间" @click="refreshReference">{{refreshReferenceBusy?'正在更新 models.dev 参考…':'更新 models.dev 参考'}}</button>
         </div>

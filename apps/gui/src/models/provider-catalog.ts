@@ -54,6 +54,9 @@ const CUSTOM_SUMMARIES: Record<Protocol, string> = {
   gemini: "generateContent",
   ollama: "本机 11434",
   "system-one": "原生 decision",
+  "openai-decisions": "决策 · 非流式",
+  "gemini-decisions": "决策 · 非流式",
+  "openrouter-decisions": "决策 · 非流式",
 };
 
 function endpointGroupKey(baseUrl: string): string {

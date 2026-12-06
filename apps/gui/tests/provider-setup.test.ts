@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { reactive, ref } from "vue";
 import ProviderSetup from "../src/components/ProviderSetup.vue";
-import { buildConfigPut, configIssues, decodeConfig, type ConfigDocument } from "../src/control/config-client";
+import { buildConfigPut, configIssues, decodeConfig, PROTOCOL_META, type ConfigDocument } from "../src/control/config-client";
 import type { FetchLike } from "../src/control/api/client";
 import { configFixture } from "./config-fixture";
 import { mountProviderSetup } from "./provider-setup-host";
@@ -116,6 +116,33 @@ it("renders custom protocol tiles without an icon or fallback initial", () => {
   expect(preset.classes()).not.toContain("setup-tile--custom");
   expect(preset.find(".setup-tile-logo img").exists()).toBe(true);
   expect(x.wrapper.get('[data-provider-tile="opendesign"]').find(".setup-tile-logo img").exists()).toBe(true);
+});
+
+it.each(["openai-decisions", "gemini-decisions", "openrouter-decisions"] as const)("creates %s from its custom tile and keeps credential-free describe available", async protocol => {
+  const calls: string[] = [];
+  const fetch: FetchLike = async url => {
+    calls.push(url);
+    if (url.endsWith("/models/describe")) {
+      return Response.json({ items: [{ id: "vendor/manual", context_limit: 64000, output_limit: 8000, match: "exact" }] });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const x = setup({ fetch });
+  await x.wrapper.get(`[data-provider-tile="protocol:${protocol}"]`).trigger("click");
+  await flushPromises();
+  const provider = x.document.providers.at(-1)!;
+  expect(provider).toMatchObject({ protocol, preset: null, base_url: "" });
+  expect(x.wrapper.find("[data-read-models]").exists()).toBe(false);
+  expect(x.wrapper.find("[data-decision-models]").exists()).toBe(true);
+  expect(x.wrapper.find("[data-row-output]").exists()).toBe(false);
+  await x.wrapper.get('input[name="base_url"]').setValue(PROTOCOL_META[protocol].base);
+  await x.wrapper.get("[data-manual-upstream]").setValue("vendor/manual");
+  await x.wrapper.get("[data-manual-add]").trigger("click");
+  await flushPromises();
+  expect(calls.some(url => url.endsWith("/models/preview"))).toBe(false);
+  expect(calls.some(url => url.endsWith("/models/describe"))).toBe(true);
+  expect(x.wrapper.find("[data-row-output]").exists()).toBe(true);
+  expect(x.wrapper.text()).toContain("docs/decision-protocols.md");
 });
 
 it("deduplicates the default name and id for a second provider of the same service", async () => {

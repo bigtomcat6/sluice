@@ -2,14 +2,14 @@ import { describe, expect, it } from "vitest"
 import { DecodeError, decodeSnapshot } from "../src/control/api/decode"
 import { hotSnapshotFixture } from "./control/test-fixtures"
 
-const ACCEPTED = ["openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"] as const
+const ACCEPTED = ["openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"] as const
 
 function wire(): Record<string, any> {
   return JSON.parse(JSON.stringify(hotSnapshotFixture()))
 }
 
 describe("protocol snapshot api mapping", () => {
-  it("accepts exactly the six compiled read-only api values", () => {
+  it("accepts exactly the nine compiled read-only api values", () => {
     for (const api of ACCEPTED) {
       const s = wire()
       s.providers[0].api = api
