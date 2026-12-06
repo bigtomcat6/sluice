@@ -21,9 +21,14 @@ use serde_json::{Map, Number, Value};
 
 use crate::protocol::Protocol;
 
+mod selected;
+pub(crate) use selected::decode_number_tokens;
+
 const MAX_REQUEST_FIELDS: usize = 512;
 const MAX_OPTION_FIELDS: usize = 16;
 const MAX_ALIAS_BYTES: usize = 1024;
+/// Absolute input/output ceiling for the selected conversation operation.
+pub const SELECTED_REQUEST_MAX_BYTES: usize = 512 << 20;
 
 /// Test-only observation counter, compiled only when debug assertions are on
 /// (the test profile). Production release builds pay nothing; the parse-once
@@ -43,7 +48,22 @@ pub fn reset_parse_count() {
     PARSE_COUNT.store(0, Ordering::SeqCst);
 }
 
-type Fields<'a> = BTreeMap<Cow<'a, str>, (&'a RawValue, &'a RawValue)>;
+type Fields<'a> = BTreeMap<Cow<'a, str>, (&'a str, IndexedValue<'a>)>;
+
+#[derive(Debug)]
+enum IndexedValue<'a> {
+    Raw(&'a RawValue),
+    Span(&'a str),
+}
+
+impl<'a> IndexedValue<'a> {
+    fn get(&self) -> &'a str {
+        match self {
+            Self::Raw(raw) => raw.get(),
+            Self::Span(span) => span,
+        }
+    }
+}
 
 /// Top-level body fields an adapter may replace or add. Values are already
 /// serialized JSON, so applying them never requires a second parse of the
@@ -145,6 +165,33 @@ impl<'a> RequestSnapshot<'a> {
                 "the request body must be a JSON object with at most 512 fields".to_string()
             }
         })?;
+        Self::from_fields(body.len(), protocol, fields, true)
+    }
+
+    /// Index a gateway-selected request under the admitted byte cap and Go's
+    /// structural limits. The standalone rewrite's local field limits do not
+    /// apply: the selected codec decides whether a valid field is supported.
+    pub fn parse_selected(
+        body: &'a [u8],
+        protocol: Protocol,
+        hard_cap: usize,
+    ) -> Result<(Self, String, bool), String> {
+        if hard_cap == 0 || hard_cap > SELECTED_REQUEST_MAX_BYTES || body.len() > hard_cap {
+            return Err("request exceeds the selected byte limit".to_owned());
+        }
+        #[cfg(debug_assertions)]
+        PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
+        let fields =
+            selected::index(body).map_err(|_| "invalid selected request JSON".to_owned())?;
+        Self::from_fields(body.len(), protocol, fields, false)
+    }
+
+    fn from_fields(
+        body_len: usize,
+        protocol: Protocol,
+        fields: Fields<'a>,
+        rewrite_options: bool,
+    ) -> Result<(Self, String, bool), String> {
         let model = match fields.get("model") {
             Some((_, raw)) => serde_json::from_str::<String>(raw.get())
                 .ok()
@@ -165,7 +212,7 @@ impl<'a> RequestSnapshot<'a> {
                 .map_err(|_| "stream must be a boolean".to_string())?,
             None => protocol.default_stream(),
         };
-        let chat_options = if protocol == Protocol::OpenAiChat && stream {
+        let chat_options = if rewrite_options && protocol == Protocol::OpenAiChat && stream {
             Some(match fields.get("stream_options") {
                 Some((_, raw)) if raw.get() != "null" => {
                     parse_object(raw.get().as_bytes(), MAX_OPTION_FIELDS, "stream_options.")
@@ -187,7 +234,7 @@ impl<'a> RequestSnapshot<'a> {
             Self {
                 fields,
                 chat_options,
-                body_len: body.len(),
+                body_len,
             },
             model,
             stream,
@@ -210,7 +257,7 @@ impl<'a> RequestSnapshot<'a> {
             if index > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(raw_key.get().as_bytes());
+            out.extend_from_slice(raw_key.as_bytes());
             out.push(b':');
             out.extend_from_slice(value.get().as_bytes());
         }
@@ -272,7 +319,7 @@ impl<'a> RequestSnapshot<'a> {
             if key == "stream_options" && self.chat_options.is_some() {
                 continue;
             }
-            write_field(out, raw_key, value)?;
+            write_field(out, raw_key, value.get())?;
         }
         for (key, raw) in overrides
             .iter()
@@ -304,7 +351,7 @@ impl<'a> RequestSnapshot<'a> {
             out.write_all(b",\"stream_options\":{\"include_usage\":true")?;
             for (key, (raw_key, value)) in options {
                 if key != "include_usage" {
-                    write_field(out, raw_key, value)?;
+                    write_field(out, raw_key, value.get())?;
                 }
             }
             out.write_all(b"}")?;
@@ -344,7 +391,11 @@ impl<'a> RequestSnapshot<'a> {
     /// Borrowed raw JSON value for metadata fields the scheduler inspects
     /// without walking nested `messages`.
     pub fn raw_value(&self, name: &str) -> Option<&'a serde_json::value::RawValue> {
-        self.fields.get(name).map(|(_, raw)| *raw)
+        match &self.fields.get(name)?.1 {
+            IndexedValue::Raw(raw) => Some(raw),
+            // The selected codec uses `raw_field` to consume its indexed spans.
+            IndexedValue::Span(span) => serde_json::from_str(span).ok(),
+        }
     }
 
     /// Resolve the field value a downstream adapter will actually send:
@@ -412,7 +463,7 @@ impl<'a> RequestSnapshot<'a> {
     /// False positives can only over-constrain a candidate that explicitly
     /// declares `vision = false`; the protocol defaults allow vision.
     pub fn may_reference_images(&self) -> bool {
-        let has_image_marker = |raw: &&serde_json::value::RawValue| {
+        let has_image_marker = |raw: &IndexedValue<'_>| {
             let bytes = raw.get().as_bytes();
             bytes.windows(11).any(|w| w == b"\"image_url\"")
                 || bytes.windows(13).any(|w| w == b"\"input_image\"")
@@ -473,11 +524,11 @@ impl Write for CountBytes {
     }
 }
 
-fn write_field(out: &mut impl Write, key: &RawValue, value: &RawValue) -> io::Result<()> {
+fn write_field(out: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
     out.write_all(b",")?;
-    out.write_all(key.get().as_bytes())?;
+    out.write_all(key.as_bytes())?;
     out.write_all(b":")?;
-    out.write_all(value.get().as_bytes())
+    out.write_all(value.as_bytes())
 }
 
 fn write_named_raw(out: &mut impl Write, key: &str, raw: &str) -> io::Result<()> {
@@ -529,7 +580,7 @@ fn parse_object<'a>(
                         self.1, name
                     )));
                 }
-                fields.insert(name, (raw_key, map.next_value()?));
+                fields.insert(name, (quoted, IndexedValue::Raw(map.next_value()?)));
             }
             Ok(fields)
         }

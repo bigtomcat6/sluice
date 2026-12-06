@@ -23,6 +23,56 @@ fn base_options<'a>(model: &'a str, stream: bool, carry: &'a [CarryRecord]) -> R
     }
 }
 
+#[test]
+fn late_responses_refusal_takes_priority_over_the_byte_bound() {
+    let raw = br#"{"model":"a","messages":[{"role":"user","content":"hello"}]}"#;
+    let (snapshot, _, _) = RequestSnapshot::parse(raw, Protocol::OpenAiChat).unwrap();
+    let mut options = base_options("wire", false, &[]);
+    options.hard_cap = raw.len();
+    options.intent = Some(RequestReasoning::Adaptive);
+    let error = convert_request(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        &snapshot,
+        &options,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.error,
+        RequestConversionError::UnsupportedFeature { .. }
+    ));
+}
+
+#[test]
+fn selected_responses_bound_is_exact_with_and_without_direct_encoding() {
+    let raw = br#"{"model":"a","messages":[{"role":"user","content":"hello"}]}"#;
+    let source = Protocol::OpenAiChat;
+    let target = Protocol::OpenAiResponses;
+    let (snapshot, _, _) = RequestSnapshot::parse_selected(raw, source, raw.len()).unwrap();
+    for intent in [None, Some(RequestReasoning::Effort("max".to_owned()))] {
+        let mut options = base_options("wire", false, &[]);
+        options.allow_max_effort = intent.is_some();
+        options.intent = intent;
+        let expected = convert_request(source, target, &snapshot, &options).unwrap();
+        if options.allow_max_effort {
+            let json: Value = serde_json::from_slice(&expected.body).unwrap();
+            assert_eq!(json["reasoning"]["effort"], "max");
+        }
+        options.hard_cap = expected.body.len();
+        assert_eq!(
+            convert_request(source, target, &snapshot, &options).unwrap(),
+            expected
+        );
+        options.hard_cap -= 1;
+        assert_eq!(
+            convert_request(source, target, &snapshot, &options)
+                .unwrap_err()
+                .error,
+            RequestConversionError::TooLarge
+        );
+    }
+}
+
 fn convert(
     source: Protocol,
     target: Protocol,

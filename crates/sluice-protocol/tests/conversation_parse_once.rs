@@ -24,7 +24,7 @@ fn conversion_parses_the_inbound_body_exactly_once() {
     };
     reset_parse_count();
     let (snapshot, _, parsed_stream) =
-        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("parse");
+        RequestSnapshot::parse_selected(body, Protocol::OpenAiChat, 1 << 20).expect("parse");
     let options = RequestOptions {
         body_stream: parsed_stream,
         ..options

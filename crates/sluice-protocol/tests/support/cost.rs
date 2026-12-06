@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One measured conversion, shared by the cost report and the regression guard.
 
-use sluice_protocol::cross_request::{decode_request, encode_request};
+use sluice_protocol::cross_request::{convert_request, RequestOptions};
 use sluice_protocol::cross_stream::{ParsedFrame, StreamTranslator};
-use sluice_protocol::snapshot::BodyOverrides;
+use sluice_protocol::snapshot::SELECTED_REQUEST_MAX_BYTES;
 use sluice_protocol::{Protocol, RequestSnapshot};
 
 use super::alloc::{measure, AllocStats};
@@ -12,10 +12,29 @@ use super::fixture;
 pub fn request_conversion(from: Protocol, to: Protocol) -> Result<Vec<u8>, String> {
     let body = fixture::source_body(from);
     let (snapshot, _, stream) =
-        RequestSnapshot::parse(body, from).map_err(|error| format!("parse: {error}"))?;
-    let ir = decode_request(from, &snapshot, stream).map_err(|error| format!("decode: {error}"))?;
-    encode_request(to, &ir, fixture::MODEL, &BodyOverrides::default())
-        .map_err(|error| format!("encode: {error}"))
+        RequestSnapshot::parse_selected(body, from, SELECTED_REQUEST_MAX_BYTES)
+            .map_err(|error| format!("parse: {error}"))?;
+    convert_request(
+        from,
+        to,
+        &snapshot,
+        &RequestOptions {
+            model: fixture::MODEL,
+            stream,
+            body_stream: stream,
+            default_max_tokens: None,
+            max_tokens_override: None,
+            intent: None,
+            allow_max_effort: false,
+            strict: true,
+            chat_reasoning_field: "",
+            output_limit: None,
+            hard_cap: SELECTED_REQUEST_MAX_BYTES,
+            carry: &[],
+        },
+    )
+    .map(|result| result.body)
+    .map_err(|failure| format!("convert: {:?}", failure.error))
 }
 
 pub fn stream_conversion(from: Protocol, to: Protocol) -> Result<(usize, usize, bool), String> {

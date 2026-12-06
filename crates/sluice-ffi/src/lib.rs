@@ -32,7 +32,7 @@ use sluice_protocol::cross_request::{
     convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
     RequestPhase,
 };
-use sluice_protocol::snapshot::RequestSnapshot;
+use sluice_protocol::snapshot::{RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
 use sluice_protocol::Protocol as ConversationProtocol;
 
 /// Incremented only for an incompatible C layout or semantic change.
@@ -478,7 +478,7 @@ pub unsafe extern "C" fn sluice_decision_translate_error(
 /// The conversation request entry bounds the input body and the serialized
 /// output independently, each up to 512 MiB. It is not an aggregate and the
 /// decision ABI keeps its 32 MiB bound unchanged.
-pub const CONVERSATION_MAX_IO_BYTES: usize = 512 * 1024 * 1024;
+pub const CONVERSATION_MAX_IO_BYTES: usize = SELECTED_REQUEST_MAX_BYTES;
 
 /// Options are a small fixed record. They are bounded independently from the
 /// request body and the carry metadata.
@@ -816,14 +816,15 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
                 Err(_) => return STATUS_INVALID_ARGUMENT,
             }
         };
-        let (snapshot, parsed_stream) = match RequestSnapshot::parse(body, source) {
-            Ok((snapshot, _, parsed_stream)) => (snapshot, parsed_stream),
-            Err(_) => {
-                out.status = 400;
-                out.code = CONVERSATION_CODE_INVALID_BODY;
-                return STATUS_OK;
-            }
-        };
+        let (snapshot, parsed_stream) =
+            match RequestSnapshot::parse_selected(body, source, hard_cap) {
+                Ok((snapshot, _, parsed_stream)) => (snapshot, parsed_stream),
+                Err(_) => {
+                    out.status = 400;
+                    out.code = CONVERSATION_CODE_INVALID_BODY;
+                    return STATUS_OK;
+                }
+            };
         let intent = options.intent.as_ref().map(|intent| {
             if intent.disabled {
                 sluice_protocol::cross_request::RequestReasoning::Disabled
@@ -1062,6 +1063,55 @@ mod tests {
         assert_eq!(
             shared(1, 1, CONVERSATION_MAX_IO_BYTES, CONVERSATION_MAX_IO_BYTES),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn selected_snapshot_allows_a_typed_refusal_past_512_fields() {
+        use std::fmt::Write as _;
+
+        let mut body = String::from(
+            r#"{"model":"a","messages":[{"role":"user","content":"x"}],"max_output_tokens":1"#,
+        );
+        for i in 0..510 {
+            write!(&mut body, ",\"unused_{i}\":0").unwrap();
+        }
+        body.push('}');
+        let options = br#"{"model":"wire","stream":false,"strict":true,"chat_reasoning_field":""}"#;
+        let source = b"openai-chat";
+        let target = b"openai-responses";
+        let mut out = SluiceConversationOutput::empty();
+        // SAFETY: each nonempty input range and the output are live for the call.
+        let status = unsafe {
+            sluice_conversation_request_v1(
+                source.as_ptr(),
+                source.len(),
+                target.as_ptr(),
+                target.len(),
+                options.as_ptr(),
+                options.len(),
+                ptr::null(),
+                0,
+                body.as_ptr(),
+                body.len(),
+                body.len(),
+                &mut out,
+            )
+        };
+        let result = (out.status, out.code, out.flags);
+        // SAFETY: the output was initialized by the call above.
+        unsafe {
+            sluice_ffi_buffer_free(out.data, out.len);
+            sluice_ffi_buffer_free(out.field, out.field_len);
+        }
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(
+            result,
+            (
+                400,
+                CONVERSATION_CODE_UNSUPPORTED_FEATURE,
+                CONVERSATION_FLAG_UNSUPPORTED_FIELD
+            )
         );
     }
 

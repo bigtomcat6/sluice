@@ -14,12 +14,14 @@
 //! than reinterpreting it, matching the gateway's recorded loss. This module
 //! has no loss list, so the same unrepresentable cases return [`AdapterError`].
 
+use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Number, Value};
 
 use crate::adapter::{AdapterConversion, AdapterError};
@@ -27,7 +29,84 @@ use crate::media::{
     self, AudioPart, DocumentPart, ImagePart, VideoPart, DOCUMENT_PDF, DOCUMENT_TEXT, VIDEO_MP4,
 };
 use crate::protocol::Protocol;
-use crate::snapshot::{strict_json_value, BodyOverrides, RequestSnapshot, StrictJsonError};
+use crate::snapshot::{
+    decode_number_tokens, strict_json_value, BodyOverrides, RequestSnapshot, StrictJsonError,
+};
+
+/// Selected conversion keeps ordinary i64s inline. Other numbers live in a
+/// per-call raw token table, indexed by the unsigned range above i64::MAX.
+/// That range cannot contain an input integer in the selected IR: even a
+/// literal in the reserved range is interned. The typed integer readers and
+/// wire serializers below are the only consumers of these handles.
+#[derive(Default)]
+struct RequestNumbers(Option<RefCell<Vec<Box<RawValue>>>>);
+
+impl RequestNumbers {
+    const FIRST_HANDLE: u64 = i64::MAX as u64 + 1;
+
+    fn exact() -> Self {
+        Self(Some(RefCell::new(Vec::new())))
+    }
+
+    fn decode(&self, raw: &str) -> Result<Value, StrictJsonError> {
+        let Some(tokens) = &self.0 else {
+            return strict_json_value(raw);
+        };
+        let mut tokens = tokens.borrow_mut();
+        decode_number_tokens(raw, |raw| {
+            if raw != "-0" {
+                if let Ok(integer) = raw.parse::<i64>() {
+                    return integer.into();
+                }
+            }
+            let handle = Self::FIRST_HANDLE + tokens.len() as u64;
+            let raw = serde_json::from_str::<&RawValue>(raw).expect("validated number token");
+            tokens.push(raw.to_owned());
+            handle.into()
+        })
+    }
+
+    fn raw(&self, number: &Number) -> Option<Ref<'_, RawValue>> {
+        let index = usize::try_from(number.as_u64()?.checked_sub(Self::FIRST_HANDLE)?).ok()?;
+        Ref::filter_map(self.0.as_ref()?.borrow(), |tokens| {
+            tokens.get(index).map(Box::as_ref)
+        })
+        .ok()
+    }
+
+    fn integer(&self, value: &Value) -> Option<i64> {
+        let number = value.as_number()?;
+        number
+            .as_i64()
+            .or_else(|| self.raw(number)?.get().parse().ok())
+    }
+
+    // Embedded JSON is serialized as data, not as a protocol envelope.
+    fn json_text(&self, value: &Value) -> serde_json::Result<String> {
+        if self.0.is_some() {
+            serde_json::to_string(&RequestWire {
+                value,
+                numbers: self,
+                thinking_order: false,
+            })
+        } else {
+            serde_json::to_string(value)
+        }
+    }
+}
+
+struct RequestFields<'s, 'a> {
+    snapshot: &'s RequestSnapshot<'a>,
+    numbers: &'s RequestNumbers,
+}
+
+impl<'a> std::ops::Deref for RequestFields<'_, 'a> {
+    type Target = RequestSnapshot<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.snapshot
+    }
+}
 
 /// One user or assistant turn in the shared request representation.
 #[derive(Debug, Clone, PartialEq)]
@@ -407,12 +486,20 @@ pub fn decode_request(
     snapshot: &RequestSnapshot<'_>,
     stream: bool,
 ) -> Result<RequestIr, AdapterError> {
-    decode_request_with(from, snapshot, stream, true)
+    decode_request_with(
+        from,
+        &RequestFields {
+            snapshot,
+            numbers: &RequestNumbers::default(),
+        },
+        stream,
+        true,
+    )
 }
 
 fn decode_request_with(
     from: Protocol,
-    snapshot: &RequestSnapshot<'_>,
+    snapshot: &RequestFields<'_, '_>,
     stream: bool,
     admission: bool,
 ) -> Result<RequestIr, AdapterError> {
@@ -430,7 +517,7 @@ fn decode_request_with(
             let raw = snapshot
                 .raw_field("input")
                 .ok_or_else(|| AdapterError::invalid("input is required"))?;
-            Some(parse_json_value(raw, "input")?)
+            Some(parse_json_value_with(raw, "input", snapshot.numbers)?)
         }
     } else {
         None
@@ -484,14 +571,17 @@ pub fn encode_request(
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
     if to == Protocol::OpenAiResponses && overrides.is_empty() {
-        if let Some(encoded) = encode_responses_direct(ir, model) {
-            return Ok(encoded);
+        if let Some(encoded) =
+            encode_responses_direct(ir, model, usize::MAX, &RequestNumbers::default())
+        {
+            return encoded
+                .map_err(|_| AdapterError::invalid("converted request could not be encoded"));
         }
     }
     let value = encode_request_value(to, ir, model, overrides)?;
     let hint = json_size_hint(&value);
     let mut out = Vec::with_capacity(hint.saturating_add(4096));
-    write_request_value(&mut out, &value)
+    write_request_value(&mut out, &value, &RequestNumbers::default())
         .map_err(|_| AdapterError::invalid("converted request could not be encoded"))?;
     Ok(out)
 }
@@ -504,42 +594,67 @@ pub fn encode_request(
 /// local to request output instead: Go writes the enabled Messages thinking
 /// budget as `type` then `budget_tokens`, while every other request object is
 /// deterministic by sorted key.
-fn write_request_value(writer: impl std::io::Write, value: &Value) -> serde_json::Result<()> {
-    serde_json::to_writer(writer, &RequestWire(value))
+fn write_request_value(
+    writer: impl std::io::Write,
+    value: &Value,
+    numbers: &RequestNumbers,
+) -> serde_json::Result<()> {
+    serde_json::to_writer(
+        writer,
+        &RequestWire {
+            value,
+            numbers,
+            thinking_order: true,
+        },
+    )
 }
 
-struct RequestWire<'a>(&'a Value);
+struct RequestWire<'a> {
+    value: &'a Value,
+    numbers: &'a RequestNumbers,
+    thinking_order: bool,
+}
+
+impl<'a> RequestWire<'a> {
+    fn member(&self, value: &'a Value) -> Self {
+        Self { value, ..*self }
+    }
+}
 
 impl Serialize for RequestWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.value {
             Value::Null => serializer.serialize_unit(),
             Value::Bool(value) => serializer.serialize_bool(*value),
-            Value::Number(value) => value.serialize(serializer),
+            Value::Number(value) => match self.numbers.raw(value) {
+                Some(raw) => raw.serialize(serializer),
+                None => value.serialize(serializer),
+            },
             Value::String(value) => serializer.serialize_str(value),
             Value::Array(values) => {
                 let mut sequence = serializer.serialize_seq(Some(values.len()))?;
                 for value in values {
-                    sequence.serialize_element(&RequestWire(value))?;
+                    sequence.serialize_element(&self.member(value))?;
                 }
                 sequence.end()
             }
             Value::Object(members) => {
                 let mut object = serializer.serialize_map(Some(members.len()))?;
-                let budget = members
-                    .get("budget_tokens")
-                    .filter(|_| members.get("type").and_then(Value::as_str) == Some("enabled"));
+                let budget = members.get("budget_tokens").filter(|_| {
+                    self.thinking_order
+                        && members.get("type").and_then(Value::as_str) == Some("enabled")
+                });
                 if let Some(budget) = budget {
                     object.serialize_entry("type", "enabled")?;
-                    object.serialize_entry("budget_tokens", &RequestWire(budget))?;
+                    object.serialize_entry("budget_tokens", &self.member(budget))?;
                     for (key, value) in members {
                         if key != "type" && key != "budget_tokens" {
-                            object.serialize_entry(key, &RequestWire(value))?;
+                            object.serialize_entry(key, &self.member(value))?;
                         }
                     }
                 } else {
                     for (key, value) in members {
-                        object.serialize_entry(key, &RequestWire(value))?;
+                        object.serialize_entry(key, &self.member(value))?;
                     }
                 }
                 object.end()
@@ -555,11 +670,18 @@ impl Serialize for RequestWire<'_> {
 /// this focused writer does not cover, so the caller falls back to the general
 /// encoder. The general encoder is therefore authoritative for error text and
 /// error precedence.
-fn encode_responses_direct(ir: &RequestIr, model: &str) -> Option<Vec<u8>> {
+fn encode_responses_direct(
+    ir: &RequestIr,
+    model: &str,
+    limit: usize,
+    numbers: &RequestNumbers,
+) -> Option<Result<Vec<u8>, RequestConversionError>> {
     if ir_has_media(ir) {
         return None;
     }
-    encode_responses_plain(ir, model).ok()
+    encode_responses_plain(ir, model, limit, numbers)
+        .ok()
+        .map(LimitedOutput::finish)
 }
 
 fn ir_has_media(ir: &RequestIr) -> bool {
@@ -576,7 +698,12 @@ fn ir_has_media(ir: &RequestIr) -> bool {
     has_media(&ir.system) || ir.messages.iter().any(|message| has_media(&message.parts))
 }
 
-fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, AdapterError> {
+fn encode_responses_plain<'a>(
+    ir: &RequestIr,
+    model: &str,
+    limit: usize,
+    numbers: &'a RequestNumbers,
+) -> Result<LimitedOutput<'a>, AdapterError> {
     refuse_foreign_signatures(ir, Protocol::OpenAiResponses)?;
     if ir
         .system
@@ -608,7 +735,7 @@ fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, Adapte
         return Err(AdapterError::new("sampling cannot be represented"));
     }
 
-    let mut out = Vec::with_capacity(responses_plain_size_hint(ir, model));
+    let mut out = LimitedOutput::new(limit, responses_plain_size_hint(ir, model), numbers);
     out.push(b'{');
     let mut first = true;
     write_direct_field(&mut out, &mut first, "model", |out| {
@@ -622,7 +749,7 @@ fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, Adapte
         })?;
     }
     write_direct_field(&mut out, &mut first, "input", |out| {
-        let start = out.len();
+        let start = out.out.len();
         out.push(b'[');
         let mut first_item = true;
         for message in &ir.messages {
@@ -636,7 +763,7 @@ fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, Adapte
         if first_item {
             // The general encoder writes `null`, not `[]`, when the source
             // conversation contributes no items.
-            out.truncate(start);
+            out.out.truncate(start);
             out.extend_from_slice(b"null");
         } else {
             out.push(b']');
@@ -817,7 +944,7 @@ fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, Adapte
 }
 
 fn direct_user_items(
-    out: &mut Vec<u8>,
+    out: &mut LimitedOutput<'_>,
     first_item: &mut bool,
     parts: &[RequestPart],
 ) -> Result<(), AdapterError> {
@@ -871,7 +998,7 @@ fn direct_user_items(
 }
 
 fn direct_assistant_items(
-    out: &mut Vec<u8>,
+    out: &mut LimitedOutput<'_>,
     first_item: &mut bool,
     parts: &[RequestPart],
 ) -> Result<(), AdapterError> {
@@ -942,7 +1069,7 @@ fn direct_assistant_items(
                 out.extend_from_slice(b",\"name\":");
                 write_direct_str(out, &call.name);
                 out.extend_from_slice(b",\"arguments\":");
-                write_direct_str(out, &responses_argument_text(call));
+                write_direct_str(out, &argument_text(call, out.numbers));
                 out.push(b'}');
             }
             _ => return Err(AdapterError::new("assistant content cannot be represented")),
@@ -954,18 +1081,18 @@ fn direct_assistant_items(
     Ok(())
 }
 
-fn write_direct_item_sep(out: &mut Vec<u8>, first: &mut bool) {
+fn write_direct_item_sep(out: &mut LimitedOutput<'_>, first: &mut bool) {
     if !*first {
         out.push(b',');
     }
     *first = false;
 }
 
-fn write_direct_field(
-    out: &mut Vec<u8>,
+fn write_direct_field<'a>(
+    out: &mut LimitedOutput<'a>,
     first: &mut bool,
     key: &str,
-    write: impl FnOnce(&mut Vec<u8>) -> Result<(), AdapterError>,
+    write: impl FnOnce(&mut LimitedOutput<'a>) -> Result<(), AdapterError>,
 ) -> Result<(), AdapterError> {
     if !*first {
         out.push(b',');
@@ -977,11 +1104,11 @@ fn write_direct_field(
     write(out)
 }
 
-fn write_direct_str(out: &mut Vec<u8>, text: &str) {
-    serde_json::to_writer(out, text).expect("JSON string serializes to a byte vector");
+fn write_direct_str(out: &mut LimitedOutput<'_>, text: &str) {
+    serde_json::to_writer(out, text).expect("writing a JSON string cannot fail");
 }
 
-fn write_direct_joined(out: &mut Vec<u8>, parts: &[RequestPart], separator: &str) {
+fn write_direct_joined(out: &mut LimitedOutput<'_>, parts: &[RequestPart], separator: &str) {
     let mut texts = parts.iter().filter_map(|part| match part {
         RequestPart::Text { text, .. } => Some(text.as_str()),
         _ => None,
@@ -993,9 +1120,17 @@ fn write_direct_joined(out: &mut Vec<u8>, parts: &[RequestPart], separator: &str
     write_direct_str(out, &text_of(parts, separator));
 }
 
-fn write_direct_value(out: &mut Vec<u8>, value: &Value) -> Result<(), AdapterError> {
-    serde_json::to_writer(out, value)
-        .map_err(|_| AdapterError::new("converted request could not be encoded"))
+fn write_direct_value(out: &mut LimitedOutput<'_>, value: &Value) -> Result<(), AdapterError> {
+    let numbers = out.numbers;
+    serde_json::to_writer(
+        out,
+        &RequestWire {
+            value,
+            numbers,
+            thinking_order: false,
+        },
+    )
+    .map_err(|_| AdapterError::new("converted request could not be encoded"))
 }
 
 fn direct_escaped_len(text: &str) -> usize {
@@ -1139,7 +1274,14 @@ pub fn encode_request_value(
     model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Value, AdapterError> {
-    encode_request_value_with(to, ir, model, overrides, &EncodeOptions::default())
+    encode_request_value_with(
+        to,
+        ir,
+        model,
+        overrides,
+        &EncodeOptions::default(),
+        &RequestNumbers::default(),
+    )
 }
 
 fn encode_request_value_with(
@@ -1148,16 +1290,17 @@ fn encode_request_value_with(
     model: &str,
     overrides: &BodyOverrides,
     options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     if to != Protocol::Gemini {
         refuse_foreign_signatures(ir, to)?;
     }
     let value = match to {
-        Protocol::OpenAiChat => encode_chat(ir, model, options)?,
-        Protocol::OpenAiResponses => encode_responses(ir, model, options)?,
-        Protocol::AnthropicMessages => encode_messages(ir, model, overrides, options)?,
-        Protocol::Gemini => encode_gemini(ir)?,
-        Protocol::Ollama => encode_ollama(ir, model)?,
+        Protocol::OpenAiChat => encode_chat(ir, model, options, numbers)?,
+        Protocol::OpenAiResponses => encode_responses(ir, model, options, numbers)?,
+        Protocol::AnthropicMessages => encode_messages(ir, model, overrides, options, numbers)?,
+        Protocol::Gemini => encode_gemini(ir, numbers)?,
+        Protocol::Ollama => encode_ollama(ir, model, numbers)?,
     };
     finalize_body(value, to, ir.stream, model, overrides)
 }
@@ -1596,7 +1739,7 @@ fn native_optional_wire_string<'a>(
 // ---------------------------------------------------------------------------
 // Decoding
 
-fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<bool, AdapterError> {
+fn decode_chat(snapshot: &RequestFields<'_, '_>, ir: &mut RequestIr) -> Result<bool, AdapterError> {
     if let Some(options) = json_field(snapshot, "stream_options")? {
         let options = as_object(&options, "stream_options")?;
         ensure_only(options, &["include_usage"], "stream_options")?;
@@ -1605,7 +1748,7 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<boo
         }
     }
     if let Some(n) = json_field(snapshot, "n")? {
-        if as_i64(&n, "n")? != 1 {
+        if as_i64(&n, "n", snapshot.numbers)? != 1 {
             return Err(AdapterError::unsupported(
                 "only a single choice can be converted",
             ));
@@ -2365,38 +2508,38 @@ fn decode_chat_response_format(raw: &Value) -> Result<RequestFormat, AdapterErro
 }
 
 fn decode_responses(
-    snapshot: &RequestSnapshot<'_>,
+    snapshot: &RequestFields<'_, '_>,
     ir: &mut RequestIr,
     raw_input: Value,
 ) -> Result<(), AdapterError> {
     for key in ["previous_response_id", "conversation", "prompt"] {
-        if snapshot.raw_value(key).is_some() {
+        if snapshot.raw_field(key).is_some() {
             return Err(AdapterError::unsupported_field(
                 key,
                 format!("stateful Responses field {key} cannot be converted"),
             ));
         }
     }
-    if snapshot.raw_value("item_reference").is_some() {
+    if snapshot.raw_field("item_reference").is_some() {
         return Err(AdapterError::unsupported_field(
             "item_reference",
             "stateful Responses field item_reference cannot be converted",
         ));
     }
-    if let Some(raw) = snapshot.raw_value("store") {
+    if let Some(raw) = snapshot.raw_field("store") {
         // `store` is a retention control, not a state reference: an explicit
         // boolean converts, and the two OpenAI targets keep it exact while
         // Messages drops it with the other hints. Only `null` is invalid.
         if raw_is_null(raw) {
             return Err(AdapterError::invalid("store must be a boolean"));
         }
-        ir.store = Some(as_bool(&json_from_raw(raw, "store")?, "store")?);
+        ir.store = Some(as_bool(&parse_json_value(raw, "store")?, "store")?);
     }
-    if let Some(raw) = snapshot.raw_value("background") {
+    if let Some(raw) = snapshot.raw_field("background") {
         let background = if raw_is_null(raw) {
             false
         } else {
-            as_bool(&json_from_raw(raw, "background")?, "background")?
+            as_bool(&parse_json_value(raw, "background")?, "background")?
         };
         if background || raw_is_null(raw) {
             return Err(AdapterError::unsupported_field(
@@ -2405,11 +2548,11 @@ fn decode_responses(
             ));
         }
     }
-    if let Some(raw) = snapshot.raw_value("include") {
+    if let Some(raw) = snapshot.raw_field("include") {
         if raw_is_null(raw) {
             return Err(AdapterError::invalid("include must be an array"));
         }
-        let include = json_from_raw(raw, "include")?;
+        let include = parse_json_value(raw, "include")?;
         for entry in as_array(&include, "include")? {
             let value = as_str(entry, "include entry")?;
             if value != "reasoning.encrypted_content" {
@@ -2421,14 +2564,14 @@ fn decode_responses(
             ir.include_encrypted = true;
         }
     }
-    if let Some(raw) = snapshot.raw_value("stream_options") {
+    if let Some(raw) = snapshot.raw_field("stream_options") {
         if raw_is_null(raw) {
             return Err(AdapterError::unsupported_field(
                 "stream_options",
                 "stream_options requests cannot be converted",
             ));
         }
-        let options = json_from_raw(raw, "stream_options")?;
+        let options = parse_json_value(raw, "stream_options")?;
         if !as_object(&options, "stream_options")?.is_empty() {
             return Err(AdapterError::unsupported_field(
                 "stream_options",
@@ -2468,7 +2611,7 @@ fn decode_responses(
     if let Some(raw) = json_field(snapshot, "tool_choice")? {
         ir.tool_choice = Some(decode_openai_tool_choice(&raw, false)?);
     }
-    if snapshot.raw_value("parallel_tool_calls").is_some() {
+    if snapshot.raw_field("parallel_tool_calls").is_some() {
         ir.parallel_tool_calls = present_bool(snapshot, "parallel_tool_calls")?;
     }
     ir.max_tokens = optional_i64(snapshot, "max_output_tokens")?;
@@ -3189,10 +3332,13 @@ fn decode_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
     })
 }
 
-fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_messages(
+    snapshot: &RequestFields<'_, '_>,
+    ir: &mut RequestIr,
+) -> Result<(), AdapterError> {
     let raw_max = json_field(snapshot, "max_tokens")?
         .ok_or_else(|| AdapterError::invalid("max_tokens is required"))?;
-    let max_tokens = as_i64(&raw_max, "max_tokens")?;
+    let max_tokens = as_i64(&raw_max, "max_tokens", snapshot.numbers)?;
     if max_tokens <= 0 {
         return Err(AdapterError::invalid(
             "max_tokens must be a positive integer",
@@ -3227,7 +3373,7 @@ fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result
         decode_messages_tool_choice(&raw, ir)?;
     }
     if let Some(raw) = json_field(snapshot, "thinking")? {
-        ir.reasoning = Some(decode_messages_thinking(&raw)?);
+        ir.reasoning = Some(decode_messages_thinking(&raw, snapshot.numbers)?);
     }
     if let Some(raw) = json_field(snapshot, "output_config")? {
         decode_messages_output_config(&raw, ir)?;
@@ -3560,14 +3706,20 @@ fn decode_messages_tool_choice(raw: &Value, ir: &mut RequestIr) -> Result<(), Ad
     Ok(())
 }
 
-fn decode_messages_thinking(raw: &Value) -> Result<RequestReasoning, AdapterError> {
+fn decode_messages_thinking(
+    raw: &Value,
+    numbers: &RequestNumbers,
+) -> Result<RequestReasoning, AdapterError> {
     let thinking = as_object(raw, "thinking")?;
     let kind = required_str(thinking, "type", "thinking type")?;
     match kind.as_str() {
         "enabled" => {
             ensure_only(thinking, &["type", "budget_tokens"], "thinking")?;
-            let budget = optional_member_i64(thinking, "budget_tokens", "thinking budget_tokens")?
-                .ok_or_else(|| AdapterError::invalid("thinking budget_tokens must be positive"))?;
+            let budget =
+                optional_member_i64(thinking, "budget_tokens", "thinking budget_tokens", numbers)?
+                    .ok_or_else(|| {
+                        AdapterError::invalid("thinking budget_tokens must be positive")
+                    })?;
             if budget < 1 {
                 return Err(AdapterError::invalid(
                     "thinking budget_tokens must be positive",
@@ -3614,9 +3766,9 @@ fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), 
 // ---------------------------------------------------------------------------
 // Gemini
 
-fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_gemini(snapshot: &RequestFields<'_, '_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
     for key in ["model", "stream", "cachedContent"] {
-        if snapshot.raw_value(key).is_some() {
+        if snapshot.raw_field(key).is_some() {
             return Err(AdapterError::unsupported(
                 "Gemini request carries unsupported state",
             ));
@@ -3633,6 +3785,7 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         let parts = decode_gemini_parts(
             member(content, "parts").ok_or_else(|| AdapterError::invalid("parts is required"))?,
             allow_media,
+            snapshot.numbers,
         )?;
         if parts.is_empty() {
             continue;
@@ -3658,6 +3811,7 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
             member(system, "parts")
                 .ok_or_else(|| AdapterError::invalid("systemInstruction parts is required"))?,
             false,
+            snapshot.numbers,
         )?;
         for part in parts {
             match part {
@@ -3680,7 +3834,7 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         decode_gemini_tool_config(&raw, ir)?;
     }
     if let Some(raw) = json_field(snapshot, "generationConfig")? {
-        decode_gemini_generation(&raw, ir)?;
+        decode_gemini_generation(&raw, ir, snapshot.numbers)?;
     }
     if let Some(raw) = json_field(snapshot, "safetySettings")? {
         if !as_array(&raw, "safetySettings")?.is_empty() {
@@ -3692,7 +3846,11 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
     Ok(())
 }
 
-fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart>, AdapterError> {
+fn decode_gemini_parts(
+    raw: &Value,
+    allow_media: bool,
+    numbers: &RequestNumbers,
+) -> Result<Vec<RequestPart>, AdapterError> {
     let items = as_array(raw, "parts")?;
     let mut parts = Vec::new();
     for raw_part in items {
@@ -3754,7 +3912,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             let call_id = optional_str(result, "id", "functionResponse id")?;
             let name = required_str(result, "name", "functionResponse name")?;
             let (text, is_error) = match member(result, "response") {
-                Some(raw) => gemini_response_text(raw)?,
+                Some(raw) => gemini_response_text(raw, numbers)?,
                 None => (String::new(), false),
             };
             parts.push(RequestPart::ToolResult(ToolResultPart {
@@ -3772,7 +3930,7 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
                     "multimodal content cannot be converted",
                 ));
             }
-            parts.push(decode_gemini_inline_data(part)?);
+            parts.push(decode_gemini_inline_data(part, numbers)?);
             continue;
         }
         if member(part, "fileData").is_some() {
@@ -3786,7 +3944,10 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
     Ok(parts)
 }
 
-fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, AdapterError> {
+fn decode_gemini_inline_data(
+    part: &Map<String, Value>,
+    numbers: &RequestNumbers,
+) -> Result<RequestPart, AdapterError> {
     ensure_only(part, &["inlineData", "videoMetadata"], "part")?;
     let Some(raw_inline) = member(part, "inlineData") else {
         return Err(AdapterError::invalid("inlineData is required"));
@@ -3830,7 +3991,7 @@ fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, A
             Ok(RequestPart::Audio(audio))
         }
         VIDEO_MP4 => {
-            let video = decode_gemini_video(part, media_type, data)?;
+            let video = decode_gemini_video(part, media_type, data, numbers)?;
             Ok(RequestPart::Video(video))
         }
         _ if media_type.starts_with("audio/") => {
@@ -3861,6 +4022,7 @@ fn decode_gemini_video(
     part: &Map<String, Value>,
     media_type: String,
     data: String,
+    numbers: &RequestNumbers,
 ) -> Result<VideoPart, AdapterError> {
     let mut video = VideoPart {
         media_type,
@@ -3888,13 +4050,12 @@ fn decode_gemini_video(
                     AdapterError::unsupported("video fps cannot be null").unsupported_media()
                 );
             }
-            let Some(fps) = raw_fps.as_f64() else {
-                return Err(AdapterError::invalid("video fps must be a finite number"));
-            };
-            if !fps.is_finite() {
-                return Err(AdapterError::invalid("video fps must be a finite number"));
-            }
-            video.fps = raw_fps.to_string();
+            let number = raw_fps
+                .as_number()
+                .ok_or_else(|| AdapterError::invalid("video fps must be a finite number"))?;
+            video.fps = numbers
+                .raw(number)
+                .map_or_else(|| number.to_string(), |raw| raw.get().to_owned());
         }
     }
     video.validate()?;
@@ -3919,7 +4080,11 @@ fn video_offset_string(
     Ok(value.to_string())
 }
 
-fn gemini_media_part(role: RequestRole, part: &RequestPart) -> Result<Value, AdapterError> {
+fn gemini_media_part(
+    role: RequestRole,
+    part: &RequestPart,
+    numbers: &RequestNumbers,
+) -> Result<Value, AdapterError> {
     if role != RequestRole::User {
         return Err(AdapterError::unsupported(
             "multimodal content cannot be represented in model history",
@@ -3930,7 +4095,7 @@ fn gemini_media_part(role: RequestRole, part: &RequestPart) -> Result<Value, Ada
         RequestPart::Image(image) => gemini_image_part(image),
         RequestPart::Document(document) => gemini_document_part(document),
         RequestPart::Audio(audio) => gemini_audio_part(audio),
-        RequestPart::Video(video) => gemini_video_part(video),
+        RequestPart::Video(video) => gemini_video_part(video, numbers),
         _ => unreachable!("only media parts reach the Gemini media encoder"),
     }
 }
@@ -3989,7 +4154,7 @@ fn gemini_audio_part(audio: &AudioPart) -> Result<Value, AdapterError> {
     Ok(gemini_inline_data(&audio.media_type, &audio.data))
 }
 
-fn gemini_video_part(video: &VideoPart) -> Result<Value, AdapterError> {
+fn gemini_video_part(video: &VideoPart, numbers: &RequestNumbers) -> Result<Value, AdapterError> {
     video.validate()?;
     let mut part = Map::new();
     part.insert(
@@ -4008,7 +4173,8 @@ fn gemini_video_part(video: &VideoPart) -> Result<Value, AdapterError> {
             meta.insert("endOffset".into(), Value::String(video.end_offset.clone()));
         }
         if !video.fps.is_empty() {
-            let fps = serde_json::from_str::<Value>(&video.fps)
+            let fps = numbers
+                .decode(&video.fps)
                 .map_err(|_| AdapterError::invalid("video fps must be a finite number"))?;
             meta.insert("fps".into(), fps);
         }
@@ -4017,7 +4183,10 @@ fn gemini_video_part(video: &VideoPart) -> Result<Value, AdapterError> {
     Ok(Value::Object(part))
 }
 
-fn gemini_response_text(raw: &Value) -> Result<(String, bool), AdapterError> {
+fn gemini_response_text(
+    raw: &Value,
+    numbers: &RequestNumbers,
+) -> Result<(String, bool), AdapterError> {
     let response = as_object(raw, "functionResponse response")?;
     if response.len() == 1 {
         for key in ["output", "result", "content", "error"] {
@@ -4028,7 +4197,8 @@ fn gemini_response_text(raw: &Value) -> Result<(String, bool), AdapterError> {
             }
         }
     }
-    serde_json::to_string(raw)
+    numbers
+        .json_text(raw)
         .map(|text| (text, false))
         .map_err(|_| AdapterError::invalid("functionResponse response must be an object"))
 }
@@ -4120,7 +4290,11 @@ fn decode_gemini_tool_config(raw: &Value, ir: &mut RequestIr) -> Result<(), Adap
     Ok(())
 }
 
-fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_gemini_generation(
+    raw: &Value,
+    ir: &mut RequestIr,
+    numbers: &RequestNumbers,
+) -> Result<(), AdapterError> {
     let config = as_object(raw, "generationConfig")?;
     ensure_only(
         config,
@@ -4142,7 +4316,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
         ],
         "generationConfig",
     )?;
-    ir.max_tokens = optional_member_i64(config, "maxOutputTokens", "maxOutputTokens")?;
+    ir.max_tokens = optional_member_i64(config, "maxOutputTokens", "maxOutputTokens", numbers)?;
     if ir.max_tokens.is_some_and(|value| value < 0) {
         return Err(AdapterError::invalid(
             "maxOutputTokens must not be negative",
@@ -4150,15 +4324,15 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
     }
     ir.temperature = optional_member_number(config, "temperature", "temperature")?;
     ir.top_p = optional_member_number(config, "topP", "topP")?;
-    ir.top_k = optional_member_i64(config, "topK", "topK")?;
-    ir.seed = optional_member_i64(config, "seed", "seed")?;
+    ir.top_k = optional_member_i64(config, "topK", "topK", numbers)?;
+    ir.seed = optional_member_i64(config, "seed", "seed", numbers)?;
     ir.presence_penalty = optional_member_number(config, "presencePenalty", "presencePenalty")?;
     ir.frequency_penalty = optional_member_number(config, "frequencyPenalty", "frequencyPenalty")?;
     if let Some(raw) = member(config, "stopSequences") {
         ir.stop = decode_stop(raw, "stopSequences")?;
     }
     if let Some(raw) = member(config, "candidateCount") {
-        if as_i64(raw, "candidateCount")? != 1 {
+        if as_i64(raw, "candidateCount", numbers)? != 1 {
             return Err(AdapterError::unsupported(
                 "only a single candidate can be converted",
             ));
@@ -4211,7 +4385,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
             }
             ir.reasoning = Some(RequestReasoning::Effort(level));
         } else if let Some(budget) = member(thinking, "thinkingBudget") {
-            let budget = as_i64(budget, "thinkingBudget")?;
+            let budget = as_i64(budget, "thinkingBudget", numbers)?;
             ir.reasoning = Some(match budget {
                 0 => RequestReasoning::Disabled,
                 value if value < 0 => RequestReasoning::Adaptive,
@@ -4230,7 +4404,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
     Ok(())
 }
 
-fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
+fn encode_gemini(ir: &RequestIr, numbers: &RequestNumbers) -> Result<Value, AdapterError> {
     let mut contents = Vec::new();
     for message in merge_turns(&ir.messages) {
         let role = match message.role {
@@ -4270,7 +4444,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                         function.insert("id".into(), Value::String(call.id.clone()));
                     }
                     function.insert("name".into(), Value::String(call.name.clone()));
-                    function.insert("args".into(), object_args(call)?);
+                    function.insert("args".into(), object_args(call, numbers)?);
                     let mut value = json!({"functionCall": function});
                     if !call.signature.is_empty() {
                         value["thoughtSignature"] = Value::String(call.signature.clone());
@@ -4318,7 +4492,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                 | RequestPart::Document(_)
                 | RequestPart::Audio(_)
                 | RequestPart::Video(_) => {
-                    parts.push(gemini_media_part(message.role, part)?);
+                    parts.push(gemini_media_part(message.role, part, numbers)?);
                 }
             }
         }
@@ -4471,7 +4645,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
 // ---------------------------------------------------------------------------
 // Ollama
 
-fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_ollama(snapshot: &RequestFields<'_, '_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
     let raw_messages = json_field(snapshot, "messages")?
         .ok_or_else(|| AdapterError::invalid("messages is required"))?;
     let messages = as_array(&raw_messages, "messages")?;
@@ -4479,7 +4653,7 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         return Err(AdapterError::invalid("messages must not be empty"));
     }
     for raw in messages {
-        decode_ollama_message(raw, ir)?;
+        decode_ollama_message(raw, ir, snapshot.numbers)?;
     }
     if let Some(raw) = json_field(snapshot, "tools")? {
         ir.tools = decode_ollama_tools(&raw)?;
@@ -4528,15 +4702,16 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         )?;
         ir.temperature = optional_member_number(options, "temperature", "temperature")?;
         ir.top_p = optional_member_number(options, "top_p", "top_p")?;
-        ir.top_k = optional_member_i64(options, "top_k", "top_k")?;
-        ir.max_tokens = optional_member_i64(options, "num_predict", "num_predict")?;
+        ir.top_k = optional_member_i64(options, "top_k", "top_k", snapshot.numbers)?;
+        ir.max_tokens =
+            optional_member_i64(options, "num_predict", "num_predict", snapshot.numbers)?;
         if ir.max_tokens.is_some_and(|value| value < 0) {
             return Err(AdapterError::invalid("num_predict must not be negative"));
         }
         if let Some(raw) = member(options, "stop") {
             ir.stop = decode_stop(raw, "stop")?;
         }
-        ir.seed = optional_member_i64(options, "seed", "seed")?;
+        ir.seed = optional_member_i64(options, "seed", "seed", snapshot.numbers)?;
         ir.presence_penalty =
             optional_member_number(options, "presence_penalty", "presence_penalty")?;
         ir.frequency_penalty =
@@ -4559,7 +4734,11 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
     Ok(())
 }
 
-fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_ollama_message(
+    raw: &Value,
+    ir: &mut RequestIr,
+    numbers: &RequestNumbers,
+) -> Result<(), AdapterError> {
     let message = as_object(raw, "message")?;
     let role = required_str(message, "role", "message role")?;
     match role.as_str() {
@@ -4639,14 +4818,14 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                         Some(Value::Object(_)) => (
                             arguments.cloned(),
                             arguments
-                                .map(|value| serde_json::to_string(value).unwrap_or_default())
+                                .map(|value| numbers.json_text(value).unwrap_or_default())
                                 .unwrap_or_default(),
                         ),
                         Some(Value::String(text)) => {
                             if text.trim().is_empty() {
                                 (Some(json!({})), text.clone())
                             } else if let Some(object) =
-                                strict_json_value(text).ok().filter(Value::is_object)
+                                numbers.decode(text).ok().filter(Value::is_object)
                             {
                                 (Some(object), text.clone())
                             } else {
@@ -4731,7 +4910,11 @@ fn decode_ollama_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
     Ok(tools)
 }
 
-fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
+fn encode_ollama(
+    ir: &RequestIr,
+    model: &str,
+    numbers: &RequestNumbers,
+) -> Result<Value, AdapterError> {
     let mut messages = Vec::new();
     if !ir.system.is_empty() {
         let mut text = Vec::new();
@@ -4829,7 +5012,7 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                                 "id": call.id,
                                 "function": {
                                     "name": call.name,
-                                    "arguments": object_args(call)?,
+                                    "arguments": object_args(call, numbers)?,
                                 }
                             }));
                         }
@@ -5063,6 +5246,7 @@ fn encode_chat(
     ir: &RequestIr,
     model: &str,
     options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     let mut messages = Vec::new();
     if !ir.system.is_empty() {
@@ -5138,7 +5322,7 @@ fn encode_chat(
                 }
             }
             RequestRole::Assistant => {
-                messages.push(chat_assistant_message(&message.parts, options)?);
+                messages.push(chat_assistant_message(&message.parts, options, numbers)?);
             }
         }
     }
@@ -5234,6 +5418,7 @@ fn encode_chat(
 fn chat_assistant_message(
     parts: &[RequestPart],
     options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     let mut text = Vec::new();
     let mut reasoning = Vec::new();
@@ -5254,7 +5439,7 @@ fn chat_assistant_message(
                     reasoning.push(thinking.text.clone());
                 }
             }
-            RequestPart::ToolCall(call) => calls.push(chat_tool_call(call)),
+            RequestPart::ToolCall(call) => calls.push(chat_tool_call(call, numbers)),
             RequestPart::ToolResult(_) => {
                 return Err(AdapterError::unsupported(
                     "assistant content cannot be represented",
@@ -5396,24 +5581,24 @@ fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
     }))
 }
 
-fn chat_tool_call(call: &ToolCallPart) -> Value {
+fn chat_tool_call(call: &ToolCallPart, numbers: &RequestNumbers) -> Value {
     json!({
         "id": call.id,
         "type": "function",
         "function": {
             "name": call.name,
-            "arguments": chat_argument_text(call),
+            "arguments": argument_text(call, numbers),
         },
     })
 }
 
-fn chat_argument_text(call: &ToolCallPart) -> String {
+fn argument_text(call: &ToolCallPart, numbers: &RequestNumbers) -> String {
     if !call.args_text.is_empty() || call.args.is_none() {
         return call.args_text.clone();
     }
     call.args
         .as_ref()
-        .map(|args| serde_json::to_string(args).unwrap_or_default())
+        .map(|args| numbers.json_text(args).unwrap_or_default())
         .unwrap_or_default()
 }
 
@@ -5481,12 +5666,15 @@ fn encode_responses(
     ir: &RequestIr,
     model: &str,
     options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     let mut input = Vec::new();
     for message in &ir.messages {
         match message.role {
             RequestRole::User => responses_user_items(&mut input, &message.parts)?,
-            RequestRole::Assistant => responses_assistant_items(&mut input, &message.parts)?,
+            RequestRole::Assistant => {
+                responses_assistant_items(&mut input, &message.parts, numbers)?
+            }
         }
     }
 
@@ -5736,6 +5924,7 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
 fn responses_assistant_items(
     input: &mut Vec<Value>,
     parts: &[RequestPart],
+    numbers: &RequestNumbers,
 ) -> Result<(), AdapterError> {
     let mut content = Vec::new();
     let mut phase: Option<RequestPhase> = None;
@@ -5815,7 +6004,7 @@ fn responses_assistant_items(
                     "type": "function_call",
                     "call_id": call.id,
                     "name": call.name,
-                    "arguments": responses_argument_text(call),
+                    "arguments": argument_text(call, numbers),
                 }));
             }
             RequestPart::ToolResult(_) => {
@@ -5832,16 +6021,6 @@ fn responses_assistant_items(
     }
     flush(input, &mut content, &phase);
     Ok(())
-}
-
-fn responses_argument_text(call: &ToolCallPart) -> String {
-    if !call.args_text.is_empty() || call.args.is_none() {
-        return call.args_text.clone();
-    }
-    call.args
-        .as_ref()
-        .map(|args| serde_json::to_string(args).unwrap_or_default())
-        .unwrap_or_default()
 }
 
 fn responses_tools(tools: &[RequestTool]) -> Vec<Value> {
@@ -5908,6 +6087,7 @@ fn encode_messages(
     model: &str,
     overrides: &BodyOverrides,
     options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     let max_tokens = match options.default_max_tokens {
         Some(default) => ir.max_tokens.or(Some(default)).unwrap_or(0),
@@ -5937,7 +6117,7 @@ fn encode_messages(
 
     let mut messages = Vec::new();
     for message in merge_turns(&ir.messages) {
-        let blocks = messages_blocks(&message)?;
+        let blocks = messages_blocks(&message, numbers)?;
         if !blocks.is_empty() {
             messages.push(json!({
                 "role": match message.role {
@@ -6081,7 +6261,10 @@ fn messages_tool_choice(ir: &RequestIr) -> Option<Value> {
     choice
 }
 
-fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError> {
+fn messages_blocks(
+    message: &RequestMessage,
+    numbers: &RequestNumbers,
+) -> Result<Vec<Value>, AdapterError> {
     let mut results = Vec::new();
     let mut blocks = Vec::new();
     for part in &message.parts {
@@ -6154,7 +6337,7 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
                 .unsupported_media());
             }
             RequestPart::ToolCall(call) => {
-                let args = object_args(call)?;
+                let args = object_args(call, numbers)?;
                 blocks.push(json!({
                     "type": "tool_use",
                     "id": anthropic_tool_id(&call.id),
@@ -6256,7 +6439,7 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
     Ok(Value::Object(block))
 }
 
-fn object_args(call: &ToolCallPart) -> Result<Value, AdapterError> {
+fn object_args(call: &ToolCallPart, numbers: &RequestNumbers) -> Result<Value, AdapterError> {
     if let Some(args) = &call.args {
         if args.is_object() {
             return Ok(args.clone());
@@ -6268,7 +6451,7 @@ fn object_args(call: &ToolCallPart) -> Result<Value, AdapterError> {
     if call.args_text.trim().is_empty() {
         return Ok(json!({}));
     }
-    match strict_json_value(&call.args_text) {
+    match numbers.decode(&call.args_text) {
         Ok(value @ Value::Object(_)) => Ok(value),
         Err(StrictJsonError::DuplicateKey) => Err(AdapterError::invalid(
             "tool call arguments repeat an object key",
@@ -6514,22 +6697,26 @@ fn set_number(out: &mut Map<String, Value>, key: &str, value: &Option<Number>) {
     }
 }
 
-fn json_field(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<Value>, AdapterError> {
-    let Some(raw) = snapshot.raw_value(name) else {
+fn json_field(snapshot: &RequestFields<'_, '_>, name: &str) -> Result<Option<Value>, AdapterError> {
+    let Some(raw) = snapshot.raw_field(name) else {
         return Ok(None);
     };
-    if raw.get().trim() == "null" {
+    if raw_is_null(raw) {
         return Ok(None);
     }
-    parse_json_value(raw.get(), name).map(Some)
-}
-
-fn json_from_raw(raw: &serde_json::value::RawValue, name: &str) -> Result<Value, AdapterError> {
-    parse_json_value(raw.get(), name)
+    parse_json_value_with(raw, name, snapshot.numbers).map(Some)
 }
 
 fn parse_json_value(raw: &str, name: &str) -> Result<Value, AdapterError> {
-    strict_json_value(raw).map_err(|error| match error {
+    parse_json_value_with(raw, name, &RequestNumbers::default())
+}
+
+fn parse_json_value_with(
+    raw: &str,
+    name: &str,
+    numbers: &RequestNumbers,
+) -> Result<Value, AdapterError> {
+    numbers.decode(raw).map_err(|error| match error {
         StrictJsonError::DuplicateKey => {
             AdapterError::invalid(format!("{name} repeats an object key"))
         }
@@ -6537,12 +6724,12 @@ fn parse_json_value(raw: &str, name: &str) -> Result<Value, AdapterError> {
     })
 }
 
-fn raw_is_null(raw: &serde_json::value::RawValue) -> bool {
-    raw.get().trim() == "null"
+fn raw_is_null(raw: &str) -> bool {
+    raw.trim() == "null"
 }
 
 fn optional_text(
-    snapshot: &RequestSnapshot<'_>,
+    snapshot: &RequestFields<'_, '_>,
     name: &str,
 ) -> Result<Option<String>, AdapterError> {
     json_field(snapshot, name)?
@@ -6551,7 +6738,7 @@ fn optional_text(
 }
 
 fn optional_object(
-    snapshot: &RequestSnapshot<'_>,
+    snapshot: &RequestFields<'_, '_>,
     name: &str,
 ) -> Result<Option<Value>, AdapterError> {
     match json_field(snapshot, name)? {
@@ -6561,14 +6748,14 @@ fn optional_object(
     }
 }
 
-fn optional_i64(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<i64>, AdapterError> {
+fn optional_i64(snapshot: &RequestFields<'_, '_>, name: &str) -> Result<Option<i64>, AdapterError> {
     json_field(snapshot, name)?
-        .map(|value| as_i64(&value, name))
+        .map(|value| as_i64(&value, name, snapshot.numbers))
         .transpose()
 }
 
 fn optional_number(
-    snapshot: &RequestSnapshot<'_>,
+    snapshot: &RequestFields<'_, '_>,
     name: &str,
 ) -> Result<Option<Number>, AdapterError> {
     json_field(snapshot, name)?
@@ -6577,13 +6764,13 @@ fn optional_number(
 }
 
 fn present_bool(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<bool>, AdapterError> {
-    let Some(raw) = snapshot.raw_value(name) else {
+    let Some(raw) = snapshot.raw_field(name) else {
         return Ok(None);
     };
     if raw_is_null(raw) {
         return Err(AdapterError::unsupported(format!("{name} cannot be null")));
     }
-    let value = json_from_raw(raw, name)?;
+    let value = parse_json_value(raw, name)?;
     Ok(Some(as_bool(&value, name)?))
 }
 
@@ -6593,7 +6780,7 @@ fn parse_optional_i64(raw: &str) -> Result<Option<i64>, AdapterError> {
     if value.is_null() {
         return Ok(None);
     }
-    as_i64(&value, "body override").map(Some)
+    as_i64(&value, "body override", &RequestNumbers::default()).map(Some)
 }
 
 fn as_object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>, AdapterError> {
@@ -6702,9 +6889,9 @@ fn as_bool(value: &Value, what: &str) -> Result<bool, AdapterError> {
         .ok_or_else(|| AdapterError::invalid(format!("{what} must be a boolean")))
 }
 
-fn as_i64(value: &Value, what: &str) -> Result<i64, AdapterError> {
-    value
-        .as_i64()
+fn as_i64(value: &Value, what: &str, numbers: &RequestNumbers) -> Result<i64, AdapterError> {
+    numbers
+        .integer(value)
         .ok_or_else(|| AdapterError::invalid(format!("{what} must be an integer")))
 }
 
@@ -6755,9 +6942,10 @@ fn optional_member_i64(
     object: &Map<String, Value>,
     key: &str,
     what: &str,
+    numbers: &RequestNumbers,
 ) -> Result<Option<i64>, AdapterError> {
     member(object, key)
-        .map(|value| as_i64(value, what))
+        .map(|value| as_i64(value, what, numbers))
         .transpose()
 }
 
@@ -7078,10 +7266,14 @@ pub fn convert_request(
     if !options.strict || options.model.is_empty() {
         return Err(RequestConversionError::InvalidBody.into());
     }
-    let mut ir =
-        decode_request_for_conversion(source, snapshot, options.stream).map_err(|error| {
-            RequestConversionFailure::from(RequestConversionError::from_adapter(error))
-        })?;
+    let numbers = RequestNumbers::exact();
+    let fields = RequestFields {
+        snapshot,
+        numbers: &numbers,
+    };
+    let mut ir = decode_request_with(source, &fields, options.stream, false).map_err(|error| {
+        RequestConversionFailure::from(RequestConversionError::from_adapter(error))
+    })?;
     // Every conversation source except Gemini carries its stream flag in the
     // body, and the decoded request is compared against the frozen mode after
     // the source shape is accepted. Gemini selects the mode in the path.
@@ -7108,24 +7300,33 @@ pub fn convert_request(
         allow_max_effort: options.allow_max_effort,
         default_max_tokens: options.default_max_tokens,
     };
-    // The unbounded public encoder's direct writer cannot be used here:
-    // this operation must charge each serialized write to the admitted cap.
-    let value = encode_request_value_with(
-        target,
-        &ir,
-        options.model,
-        &BodyOverrides::default(),
-        &encode_options,
-    )
+    let direct = if target == Protocol::OpenAiResponses {
+        encode_responses_direct(&ir, options.model, options.hard_cap, &numbers)
+    } else {
+        None
+    };
+    let body = match direct {
+        Some(result) => result,
+        None => {
+            let value = encode_request_value_with(
+                target,
+                &ir,
+                options.model,
+                &BodyOverrides::default(),
+                &encode_options,
+                &numbers,
+            )
+            .map_err(|error| RequestConversionFailure {
+                error: RequestConversionError::from_adapter(error),
+                restore_losses,
+            })?;
+            serialize_bounded(&value, options.hard_cap, &numbers)
+        }
+    }
     .map_err(|error| RequestConversionFailure {
-        error: RequestConversionError::from_adapter(error),
+        error,
         restore_losses,
     })?;
-    let body =
-        serialize_bounded(&value, options.hard_cap).map_err(|error| RequestConversionFailure {
-            error,
-            restore_losses,
-        })?;
     // Encoder observations exist only after the output was bounded and
     // encoded; the restore observations above survive an earlier failure.
     let mut losses = restore_losses.union(encoder_losses(target, &ir, &encode_options));
@@ -7316,44 +7517,75 @@ fn restore_carry(
     Ok(())
 }
 
-/// Serialize one target value while charging every byte to the admitted bound.
-fn serialize_bounded(value: &Value, limit: usize) -> Result<Vec<u8>, RequestConversionError> {
-    struct Limited {
-        out: Vec<u8>,
-        limit: usize,
-        exceeded: bool,
+struct LimitedOutput<'a> {
+    out: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+    numbers: &'a RequestNumbers,
+}
+
+impl<'a> LimitedOutput<'a> {
+    fn new(limit: usize, hint: usize, numbers: &'a RequestNumbers) -> Self {
+        Self {
+            out: Vec::with_capacity(hint.min(limit)),
+            limit,
+            exceeded: false,
+            numbers,
+        }
     }
-    impl std::io::Write for Limited {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.out.len().saturating_add(buf.len()) > self.limit {
-                self.exceeded = true;
-                return Err(std::io::Error::other(
-                    "converted request exceeds the admitted bound",
-                ));
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        // Continue semantic validation after overflow, but never grow the buffer.
+        if self.exceeded || bytes.len() > self.limit - self.out.len() {
+            self.exceeded = true;
+        } else {
+            let needed = self.out.len() + bytes.len();
+            if needed > self.out.capacity() {
+                let capacity = self
+                    .out
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(needed)
+                    .min(self.limit);
+                self.out.reserve_exact(capacity - self.out.len());
             }
-            self.out.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            self.out.extend_from_slice(bytes);
         }
     }
-    let mut writer = Limited {
-        out: Vec::new(),
-        limit,
-        exceeded: false,
-    };
-    if write_request_value(&mut writer, value).is_err() {
-        return if writer.exceeded {
+
+    fn finish(self) -> Result<Vec<u8>, RequestConversionError> {
+        if self.exceeded {
             Err(RequestConversionError::TooLarge)
         } else {
-            Err(RequestConversionError::InvalidBody)
-        };
+            Ok(self.out)
+        }
     }
-    if writer.out.len() > limit {
-        return Err(RequestConversionError::TooLarge);
+}
+
+impl std::io::Write for LimitedOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
-    Ok(writer.out)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_bounded(
+    value: &Value,
+    limit: usize,
+    numbers: &RequestNumbers,
+) -> Result<Vec<u8>, RequestConversionError> {
+    let mut writer = LimitedOutput::new(limit, json_size_hint(value).saturating_add(4096), numbers);
+    write_request_value(&mut writer, value, numbers)
+        .map_err(|_| RequestConversionError::InvalidBody)?;
+    writer.finish()
 }
 
 /// True when the target drops at least one OpenAI hint member. These are
@@ -7376,14 +7608,6 @@ fn hint_dropped(target: Protocol, ir: &RequestIr) -> bool {
         }
         Protocol::OpenAiResponses => false,
     }
-}
-
-fn decode_request_for_conversion(
-    from: Protocol,
-    snapshot: &RequestSnapshot<'_>,
-    stream: bool,
-) -> Result<RequestIr, AdapterError> {
-    decode_request_with(from, snapshot, stream, false)
 }
 
 #[cfg(test)]
