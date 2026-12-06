@@ -9,6 +9,9 @@ export interface OpenCodeTarget {
 export type ModelField = { kind: "root" } | { kind: "small_model" } | { kind: "agent"; agent_id: string };
 export type ModelEdit = { field: ModelField; value: string | null };
 export type AutoEdit = { field: ModelField; router: string; fallback: string };
+export type RouteProtocol = "chat" | "responses";
+export type RouteProtocolEdit = { route: string; protocol: RouteProtocol };
+export type RouteProtocolProjection = { route: string; protocol: RouteProtocol | null };
 export type AgentScope = "primary" | "subagent" | "all";
 export type ModelProjection = {
   field: ModelField;
@@ -28,12 +31,13 @@ export interface ConfigProjection {
   router_models: string[];
   router_declared: string[];
   router_disabled: string[];
+  route_protocols: RouteProtocolProjection[];
   router_ready: boolean;
   warnings: string[];
   undo_id: string | null;
 }
 export type EditIntent =
-  | { kind: "edit"; edits: ModelEdit[]; sync_router: boolean; auto?: AutoEdit[] }
+  | { kind: "edit"; edits: ModelEdit[]; sync_router: boolean; auto?: AutoEdit[]; protocols?: RouteProtocolEdit[] }
   | { kind: "undo"; undo_id: string };
 export interface ConfigPreviewRequest {
   generation: string;
@@ -160,6 +164,21 @@ function safeScope(value: unknown): value is AgentScope {
   return value === "primary" || value === "subagent" || value === "all";
 }
 
+function safeRoute(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
+}
+
+function safeRouteProtocol(value: unknown): value is RouteProtocol {
+  return value === "chat" || value === "responses";
+}
+
+function decodeRouteProtocolProjection(value: unknown): RouteProtocolProjection | null {
+  const item = record(value);
+  if (!item || !exactKeys(item, ["route", "protocol"]) || !safeRoute(item.route)) return null;
+  if (item.protocol !== null && !safeRouteProtocol(item.protocol)) return null;
+  return { route: item.route, protocol: item.protocol };
+}
+
 function decodeModelProjection(value: unknown): ModelProjection | null {
   const item = record(value);
   if (!item || !exactKeys(item, [
@@ -248,8 +267,8 @@ export function decodeConfigProjection(value: unknown): ConfigProjection | null 
   const item = record(value);
   if (!item || !exactKeys(item, [
     "target", "baseline_id", "exists", "fields", "opencode_models",
-    "router_models", "router_declared", "router_disabled", "router_ready",
-    "warnings", "undo_id",
+    "router_models", "router_declared", "router_disabled", "route_protocols",
+    "router_ready", "warnings", "undo_id",
   ])) return null;
   const target = decodeStrictTarget(item.target);
   const fields = decodeProjectionFields(item.fields);
@@ -257,8 +276,15 @@ export function decodeConfigProjection(value: unknown): ConfigProjection | null 
   const router = decodeStringList(item.router_models, safeRouterModelRef);
   const declared = decodeStringList(item.router_declared, safeRouterModelRef);
   const disabled = decodeStringList(item.router_disabled, safeToken);
+  const routeProtocols = Array.isArray(item.route_protocols)
+    && item.route_protocols.length <= MAX_ARRAY
+    ? Array.from(item.route_protocols, decodeRouteProtocolProjection)
+    : null;
   const warnings = decodeStringList(item.warnings, safeText);
-  if (!target || !fields || !opencode || !router || !declared || !disabled || !warnings) return null;
+  if (!target || !fields || !opencode || !router || !declared || !disabled
+    || !routeProtocols || routeProtocols.some(protocol => protocol === null)
+    || new Set(routeProtocols.map(protocol => protocol!.route)).size !== routeProtocols.length
+    || !warnings) return null;
   if (!numericId(item.baseline_id) || typeof item.exists !== "boolean"
     || typeof item.router_ready !== "boolean") return null;
   if (item.undo_id !== null && !numericId(item.undo_id)) return null;
@@ -271,6 +297,7 @@ export function decodeConfigProjection(value: unknown): ConfigProjection | null 
     router_models: router,
     router_declared: declared,
     router_disabled: disabled,
+    route_protocols: routeProtocols as RouteProtocolProjection[],
     router_ready: item.router_ready,
     warnings,
     undo_id: item.undo_id as string | null,

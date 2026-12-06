@@ -754,17 +754,34 @@ pub(super) fn load_completed(
     }
 }
 
-pub(super) fn undo_changes(record: &UndoRecord, current: &Value) -> Result<Vec<FieldChange>, Code> {
+pub(super) fn undo_changes(
+    record: &UndoRecord,
+    current: &Value,
+    format: Format,
+) -> Result<Vec<FieldChange>, Code> {
     validate_record(record)?;
     if record.state != JournalState::Completed
         || (record.fields.is_empty() && record.owned_plugin.is_none())
     {
         return Err(Code::OpencodeConflict);
     }
+    let after_write = document::parse(&record.next_bytes, format)?.value;
     let mut changes = Vec::with_capacity(record.fields.len());
     for field in &record.fields {
         if get_path(current, &field.path) != field.after.as_ref() {
             return Err(Code::OpencodeConflict);
+        }
+        // Restoring a removed leaf can rebuild parents this write pruned, but
+        // not ancestors it left behind and someone later removed or retyped.
+        if field.before.is_some() && field.after.is_none() {
+            for length in 1..field.path.len() {
+                let ancestor = &field.path[..length];
+                if matches!(get_path(&after_write, ancestor), Some(Value::Object(_)))
+                    && !matches!(get_path(current, ancestor), Some(Value::Object(_)))
+                {
+                    return Err(Code::OpencodeConflict);
+                }
+            }
         }
         changes.push(FieldChange {
             path: field.path.clone(),
@@ -804,7 +821,7 @@ pub(super) fn plan_undo(
         }
     }
     let current = document::parse(raw, format)?.value;
-    let changes = undo_changes(record, &current)?;
+    let changes = undo_changes(record, &current, format)?;
     let mut next = document::apply(raw, format, &changes)?;
     next = undo_owned_plugin(record, &next, format)?;
     let original = record
@@ -1028,6 +1045,131 @@ mod tests {
             Some(Code::OpencodeTokenStale)
         );
         assert!(plan_undo(&record, &next, Format::Json, None).is_ok());
+    }
+
+    fn package_reset_record() -> UndoRecord {
+        let next = serde_json::json!({
+            "providers": {"sluice": {"models": {"build": {}}}}
+        })
+        .to_string()
+        .into_bytes();
+        UndoRecord {
+            version: VERSION,
+            id: "1".into(),
+            state: JournalState::Completed,
+            target_path: PathBuf::from("/tmp/opencode.json"),
+            directory_identity: DirectoryIdentity { dev: 1, ino: 2 },
+            original_stamp: None,
+            last_published_stamp: Some(StoredStamp {
+                dev: 1,
+                ino: 2,
+                mode: 0o100600,
+                modified_secs: 1,
+                modified_nanos: 0,
+            }),
+            original_bytes: Some(
+                serde_json::json!({
+                    "providers": {"sluice": {"models": {"build": {
+                        "package": "@opencode/ai/providers/openai-compatible"
+                    }}}}
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            next_bytes: next,
+            fields: vec![UndoField {
+                path: vec![
+                    "providers".into(),
+                    "sluice".into(),
+                    "models".into(),
+                    "build".into(),
+                    "package".into(),
+                ],
+                before: Some(serde_json::json!(
+                    "@opencode/ai/providers/openai-compatible"
+                )),
+                after: None,
+            }],
+            owned_plugin: None,
+        }
+    }
+
+    #[test]
+    fn undo_refuses_to_recreate_a_deleted_provider_or_route() {
+        let record = package_reset_record();
+        // The write removed the package override; undo restores it. That must
+        // not resurrect a provider or route the user deleted afterwards.
+        for current in [
+            serde_json::json!({"providers": {}}),
+            serde_json::json!({"providers": {"sluice": {"models": {}}}}),
+            serde_json::json!({"providers": {"sluice": "gone"}}),
+        ] {
+            assert_eq!(
+                undo_changes(&record, &current, Format::Json).err(),
+                Some(Code::OpencodeConflict),
+                "{current}"
+            );
+        }
+        // The container still exists: restoring one leaf is allowed and writes
+        // only that leaf.
+        let current = serde_json::json!({
+            "providers": {"sluice": {"models": {"build": {}}}}
+        });
+        let changes = undo_changes(&record, &current, Format::Json).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].value,
+            Some(serde_json::json!(
+                "@opencode/ai/providers/openai-compatible"
+            ))
+        );
+        let applied =
+            document::apply(current.to_string().as_bytes(), Format::Json, &changes).unwrap();
+        let value: Value = serde_json::from_slice(&applied).unwrap();
+        assert_eq!(
+            value["providers"]["sluice"]["models"]["build"]["package"],
+            "@opencode/ai/providers/openai-compatible"
+        );
+    }
+
+    #[test]
+    fn undo_of_pruning_restores_route_only_if_surviving_ancestors_remain() {
+        let mut added = package_reset_record();
+        let original = br#"{"providers":{"sluice":{"name":"Sluice"},"other":{}}}"#;
+        let saved = br#"{"providers":{"sluice":{"name":"Sluice","models":{"build":{"package":"chat"}}},"other":{}}}"#;
+        added.original_bytes = Some(original.to_vec());
+        added.next_bytes = saved.to_vec();
+        added.fields[0].before = None;
+        added.fields[0].after = Some(serde_json::json!("chat"));
+
+        let pruned = plan_undo(&added, saved, Format::Json, None).unwrap();
+        assert_eq!(
+            document::parse(&pruned.next, Format::Json).unwrap().value,
+            document::parse(original, Format::Json).unwrap().value
+        );
+        let undone = UndoRecord {
+            id: "2".into(),
+            original_bytes: Some(added.next_bytes.clone()),
+            next_bytes: pruned.next,
+            fields: pruned.fields,
+            ..added
+        };
+
+        let edited = br#"{"providers":{"sluice":{"name":"Renamed"},"other":{"keep":true}}}"#;
+        let restored = plan_undo(&undone, edited, Format::Json, None).unwrap();
+        assert_eq!(
+            document::parse(&restored.next, Format::Json).unwrap().value,
+            serde_json::json!({"providers": {
+                "sluice": {"name": "Renamed", "models": {"build": {"package": "chat"}}},
+                "other": {"keep": true}
+            }})
+        );
+
+        let deleted = br#"{"providers":{"other":{"keep":true}}}"#;
+        assert_eq!(
+            plan_undo(&undone, deleted, Format::Json, None).err(),
+            Some(Code::OpencodeConflict)
+        );
     }
 
     #[test]

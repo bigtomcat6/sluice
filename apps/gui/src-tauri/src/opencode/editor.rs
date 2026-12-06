@@ -78,6 +78,40 @@ pub struct AutoEdit {
     fallback: String,
 }
 
+// Per-route OpenCode v2 wire protocol. Only the two runtimes this gateway can
+// serve are selectable: the Messages package always sends an anthropic-beta
+// header that Core rejects, and Gemini remains unverified, so both stay out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteProtocol {
+    Chat,
+    Responses,
+}
+
+impl RouteProtocol {
+    fn package(self) -> &'static str {
+        match self {
+            Self::Chat => CHAT_PACKAGE,
+            Self::Responses => PACKAGE,
+        }
+    }
+
+    fn from_package(package: &str) -> Option<Self> {
+        match package {
+            CHAT_PACKAGE => Some(Self::Chat),
+            PACKAGE => Some(Self::Responses),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteProtocolEdit {
+    route: String,
+    protocol: RouteProtocol,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditIntent {
@@ -88,6 +122,9 @@ pub enum EditIntent {
         /// may be approved without changing the file; it never writes a second
         /// model field.
         auto: Vec<AutoEdit>,
+        /// Per-route OpenCode v2 package overrides. The route must already be
+        /// declared in the canonical provider; agent references are untouched.
+        protocols: Vec<RouteProtocolEdit>,
     },
     Undo {
         undo_id: String,
@@ -101,6 +138,7 @@ struct EditIntentWire {
     edits: Option<Vec<ModelEdit>>,
     sync_router: Option<bool>,
     auto: Option<Vec<AutoEdit>>,
+    protocols: Option<Vec<RouteProtocolEdit>>,
     undo_id: Option<String>,
 }
 
@@ -112,14 +150,16 @@ impl<'de> Deserialize<'de> for EditIntent {
             wire.edits,
             wire.sync_router,
             wire.auto,
+            wire.protocols,
             wire.undo_id,
         ) {
-            ("edit", Some(edits), Some(sync_router), auto, None) => Ok(Self::Edit {
+            ("edit", Some(edits), Some(sync_router), auto, protocols, None) => Ok(Self::Edit {
                 edits,
                 sync_router,
                 auto: auto.unwrap_or_default(),
+                protocols: protocols.unwrap_or_default(),
             }),
-            ("undo", None, None, None, Some(undo_id)) => Ok(Self::Undo { undo_id }),
+            ("undo", None, None, None, None, Some(undo_id)) => Ok(Self::Undo { undo_id }),
             _ => Err(serde::de::Error::custom("invalid edit intent")),
         }
     }
@@ -151,6 +191,15 @@ pub struct ModelProjection {
     input_limit: Option<u64>,
     reason: Option<String>,
 }
+
+// Effective v2 package for one declared canonical route: the model package
+// when present, otherwise the provider-level package. None means neither is a
+// recognized Chat/Responses runtime, so the editor must not guess one.
+#[derive(Clone, Debug, Serialize)]
+pub struct RouteProtocolProjection {
+    route: String,
+    protocol: Option<RouteProtocol>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentScope {
@@ -169,6 +218,7 @@ pub struct ConfigProjection {
     router_models: Vec<String>,
     router_declared: Vec<String>,
     router_disabled: Vec<String>,
+    route_protocols: Vec<RouteProtocolProjection>,
     router_ready: bool,
     warnings: Vec<String>,
     undo_id: Option<String>,
@@ -1148,6 +1198,40 @@ fn check_edit_sibling(
     Ok(())
 }
 
+fn route_protocols(value: &Value) -> Vec<RouteProtocolProjection> {
+    let Some((entry, Version::V2)) = router_entry(value, ROUTER_PROVIDER) else {
+        return Vec::new();
+    };
+    let provider = entry
+        .get("package")
+        .and_then(Value::as_str)
+        .and_then(RouteProtocol::from_package);
+    let Some(models) = entry.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        // The wire decoder accepts only route slugs; one unrelated model key
+        // must not invalidate the whole editor projection.
+        .filter(|(route, _)| crate::control::slug(route))
+        .filter_map(|(route, model)| {
+            let model = model.as_object()?;
+            // An explicit per-model package wins over the provider value even
+            // when it is not a runtime this editor knows: that route is then
+            // unknown/read-only, never misreported as the provider fallback.
+            let protocol = match model.get("package") {
+                Some(Value::String(package)) => RouteProtocol::from_package(package),
+                Some(_) => None,
+                None => provider,
+            };
+            Some(RouteProtocolProjection {
+                route: route.clone(),
+                protocol,
+            })
+        })
+        .collect()
+}
+
 fn projection(baseline: &Baseline, undo_id: Option<String>) -> Result<ConfigProjection, Code> {
     let mut fields = vec![root_projection(baseline.value.get("model"))];
     let mut warnings = Vec::new();
@@ -1289,6 +1373,10 @@ fn projection(baseline: &Baseline, undo_id: Option<String>) -> Result<ConfigProj
         router_models: router_models.into_iter().take(MAX_FIELDS).collect(),
         router_declared: declared.into_iter().take(MAX_FIELDS).collect(),
         router_disabled: disabled_ids,
+        route_protocols: route_protocols(&baseline.value)
+            .into_iter()
+            .take(MAX_FIELDS)
+            .collect(),
         router_ready: ready,
         warnings,
         undo_id,
@@ -1363,6 +1451,7 @@ fn path_label(path: &[String]) -> String {
         let name = path[1].as_str();
         return match path.get(2).map(String::as_str) {
             Some("package") => format!("{name} 包"),
+            Some("name") => format!("{name} 名称"),
             Some("settings") if path.get(3).is_some_and(|key| key == "baseURL") => {
                 format!("{name} 接入地址")
             }
@@ -1381,6 +1470,7 @@ fn path_label(path: &[String]) -> String {
             }
             Some("models") if path.len() >= 5 => match path[4].as_str() {
                 "name" => format!("路由 {} 名称", path[3]),
+                "package" => format!("路由 {} 协议", path[3]),
                 "limit" if path.len() == 6 => format!("路由 {} 的 {} 限制", path[3], path[5]),
                 "limit" => format!("路由 {} 限制值", path[3]),
                 "tool_call" => format!("路由 {} 工具调用能力", path[3]),
@@ -1662,10 +1752,9 @@ fn capability_shape_conflict(
 
 struct GeneratedRouter<'a> {
     version: Version,
+    name: &'a str,
     package: &'a str,
     options: &'a Map<String, Value>,
-    include: bool,
-    compatibility: bool,
     marker_key: String,
     models: &'a Map<String, Value>,
 }
@@ -1716,6 +1805,13 @@ fn validate_router_entry(
                 return Err(Code::OpencodeConflict);
             }
             let model = model.as_object().ok_or(Code::OpencodeConflict)?;
+            if version == Version::V2
+                && model
+                    .get("package")
+                    .is_some_and(|package| !package.is_string())
+            {
+                return Err(Code::OpencodeConflict);
+            }
             if model
                 .get("variants")
                 .is_some_and(|variants| !valid_variants(variants, version))
@@ -1747,6 +1843,26 @@ fn merge_router_entry(
         Version::V1 => ("npm", "options"),
         Version::V2 => ("package", "settings"),
     };
+    // A new provider takes the CLI fragment's display name verbatim, so both
+    // entry points produce the same provider. An existing name is user-owned
+    // and is never rewritten by a sync.
+    if existing.is_none() {
+        push_leaf(
+            changes,
+            current,
+            vec![providers_key.into(), id.into(), "name".into()],
+            Value::String(generated.name.into()),
+        )?;
+        // With no route leaves to create the container, keep the CLI's empty map.
+        if generated.models.is_empty() {
+            push_leaf(
+                changes,
+                current,
+                vec![providers_key.into(), id.into(), "models".into()],
+                Value::Object(Map::new()),
+            )?;
+        }
+    }
     let options = existing
         .and_then(|entry| entry.get(options_key))
         .and_then(Value::as_object);
@@ -1815,45 +1931,9 @@ fn merge_router_entry(
             }
         }
     }
-    // OpenCode's Responses default asks for encrypted reasoning; the empty
-    // include keeps that request out of this stateless gateway.
-    if version == Version::V2
-        && generated.include
-        && options.and_then(|options| options.get("include")).is_none()
-    {
-        push_leaf(
-            changes,
-            current,
-            vec![
-                providers_key.into(),
-                id.into(),
-                options_key.into(),
-                "include".into(),
-            ],
-            Value::Array(vec![]),
-        )?;
-    }
-    // OpenCode otherwise sends prompt_cache_key from the session affinity; this
-    // gateway is stateless and rejects it. Preserve any explicit user value and
-    // other compatibility members instead of replacing the whole object.
-    if version == Version::V2
-        && generated.compatibility
-        && existing
-            .and_then(|entry| entry.get("compatibility"))
-            .is_none_or(|compatibility| compatibility.get("supportsPromptCacheKey").is_none())
-    {
-        push_leaf(
-            changes,
-            current,
-            vec![
-                providers_key.into(),
-                id.into(),
-                "compatibility".into(),
-                "supportsPromptCacheKey".into(),
-            ],
-            Value::Bool(false),
-        )?;
-    }
+    // Request-shaping members such as `include` and `compatibility` are left
+    // exactly as the user wrote them: Core now accepts the standard Responses
+    // cache fields, so this writer no longer seeds a disabling overlay.
     let header_path = match version {
         Version::V1 => vec![
             providers_key.into(),
@@ -1946,6 +2026,40 @@ fn merge_router_entry(
             ],
             Value::String(name.into()),
         )?;
+        if version == Version::V2 && generated.version == Version::V2 {
+            if let Some(value) = generated_model.get("package") {
+                let package = value.as_str().ok_or(Code::OpencodeUnsupported)?;
+                if !recognized_package(package) {
+                    return Err(Code::OpencodeUnsupported);
+                }
+                let existing_package = existing_model.and_then(|model| model.get("package"));
+                if let Some(existing) = existing_package {
+                    // A per-route choice made through the settings page is
+                    // durable: a later provider-fragment sync only seeds a
+                    // missing package and never overwrites a recognized one.
+                    if !existing.as_str().is_some_and(recognized_package) {
+                        return Err(Code::OpencodeConflict);
+                    }
+                } else if existing_model.is_none() {
+                    // Seed only a route this sync introduces. An existing route
+                    // that inherits the provider package keeps that inheritance:
+                    // writing Core's current default would silently change its
+                    // runtime, including after a deliberate protocol reset.
+                    push_leaf(
+                        changes,
+                        current,
+                        vec![
+                            providers_key.into(),
+                            id.into(),
+                            "models".into(),
+                            route.clone(),
+                            "package".into(),
+                        ],
+                        Value::String(package.into()),
+                    )?;
+                }
+            }
+        }
         let mut leaves = vec![("context", limit.context)];
         if let Some(input) = limit.input {
             leaves.push(("input", input));
@@ -2012,6 +2126,10 @@ pub(super) fn merge_provider(
         Version::V1 => ("npm", "options"),
         Version::V2 => ("package", "settings"),
     };
+    let generated_name = generated
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(Code::OpencodeUnsupported)?;
     let generated_package = generated
         .get(package_key)
         .and_then(Value::as_str)
@@ -2027,29 +2145,6 @@ pub(super) fn merge_provider(
         .get(options_key)
         .and_then(Value::as_object)
         .ok_or(Code::OpencodeUnsupported)?;
-    let include = match version {
-        Version::V1 => false,
-        Version::V2 => match generated_options.get("include") {
-            None => false,
-            Some(value) if value.as_array().is_some_and(Vec::is_empty) => true,
-            Some(_) => return Err(Code::OpencodeUnsupported),
-        },
-    };
-    let compatibility = match version {
-        Version::V1 => false,
-        Version::V2 => match generated.get("compatibility") {
-            None => false,
-            Some(value) => {
-                let compatibility = value.as_object().ok_or(Code::OpencodeUnsupported)?;
-                if compatibility.len() != 1
-                    || compatibility.get("supportsPromptCacheKey") != Some(&Value::Bool(false))
-                {
-                    return Err(Code::OpencodeUnsupported);
-                }
-                true
-            }
-        },
-    };
     let generated_headers = match version {
         Version::V1 => generated_options.get("headers"),
         Version::V2 => generated.get("headers"),
@@ -2071,10 +2166,9 @@ pub(super) fn merge_provider(
         .ok_or(Code::OpencodeUnsupported)?;
     let generated = GeneratedRouter {
         version,
+        name: generated_name,
         package: generated_package,
         options: generated_options,
-        include,
-        compatibility,
         marker_key,
         models: generated_models,
     };
@@ -2299,17 +2393,9 @@ fn merge_declared_route(
             return Err(Code::OpencodeConflict);
         }
     }
-    // Only an explicit incompatible value is a conflict. An absent
-    // compatibility member is left as the user wrote it: this append-only path
-    // does not rewrite connection or request settings.
-    if version == Version::V2
-        && entry
-            .get("compatibility")
-            .and_then(|compatibility| compatibility.get("supportsPromptCacheKey"))
-            .is_some_and(|value| value != &Value::Bool(false))
-    {
-        return Err(Code::OpencodeConflict);
-    }
+    // Request-shaping members are user-owned: this append-only path neither
+    // reads nor rewrites `include` or `compatibility`, so an explicit legacy
+    // value is preserved byte-for-byte.
     let live_models = generated
         .get("models")
         .and_then(Value::as_object)
@@ -2322,8 +2408,27 @@ fn merge_declared_route(
     let existing_models = entry.get("models").and_then(Value::as_object);
     if let Some(existing) = existing_models.and_then(|models| models.get(reference.route)) {
         // Already declared: keep it untouched. Re-picking it in another row
-        // must not produce a second write of the same leaf.
-        return if existing == &declaration {
+        // must not produce a second write of the same leaf. The model package
+        // is an independent per-route choice (including a route written before
+        // per-route packages existed and still inheriting the provider), so it
+        // never has to agree with Core's current default here.
+        let mut expected = declaration.clone();
+        let mut actual = existing.clone();
+        if version == Version::V2 {
+            if existing
+                .get("package")
+                .is_some_and(|package| !package.as_str().is_some_and(recognized_package))
+            {
+                return Err(Code::OpencodeConflict);
+            }
+            if let Some(object) = expected.as_object_mut() {
+                object.remove("package");
+            }
+            if let Some(object) = actual.as_object_mut() {
+                object.remove("package");
+            }
+        }
+        return if actual == expected {
             Ok(())
         } else {
             Err(Code::OpencodeConflict)
@@ -2380,6 +2485,10 @@ fn create_router_entry(
     if markers.len() != 1 || headers.get(&markers[0]).and_then(Value::as_str) != Some("opencode") {
         return Err(Code::OpencodeConflict);
     }
+    let name = generated
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(Code::OpencodeConflict)?;
     let package = generated
         .get("package")
         .and_then(Value::as_str)
@@ -2387,15 +2496,6 @@ fn create_router_entry(
     if !recognized_package(package) {
         return Err(Code::OpencodeConflict);
     }
-    let include = options
-        .get("include")
-        .is_some_and(|value| value.as_array().is_some_and(Vec::is_empty));
-    let compatibility = generated
-        .get("compatibility")
-        .and_then(Value::as_object)
-        .is_some_and(|value| {
-            value.len() == 1 && value.get("supportsPromptCacheKey") == Some(&Value::Bool(false))
-        });
     let models = generated
         .get("models")
         .and_then(Value::as_object)
@@ -2415,10 +2515,9 @@ fn create_router_entry(
         // The live fragment is native V2; merge_router_entry converts package
         // and capabilities when the target entry is V1.
         version: Version::V2,
+        name,
         package,
         options,
-        include,
-        compatibility,
         marker_key: markers[0].clone(),
         models: &selected,
     };
@@ -2498,6 +2597,72 @@ fn approve_auto(
     Ok(approved)
 }
 
+fn apply_route_protocols(
+    changes: &mut Vec<UndoField>,
+    current: &Value,
+    protocols: &[RouteProtocolEdit],
+) -> Result<(), Code> {
+    if protocols.is_empty() {
+        return Ok(());
+    }
+    if !router_enabled(current, ROUTER_PROVIDER) {
+        return Err(Code::OpencodeConflict);
+    }
+    let Some((entry, Version::V2)) = router_entry(current, ROUTER_PROVIDER) else {
+        // V1 has no per-model runtime field and stays byte-for-byte unchanged.
+        return Err(Code::OpencodeUnsupported);
+    };
+    let provider_package = entry
+        .get("package")
+        .and_then(Value::as_str)
+        .and_then(RouteProtocol::from_package);
+    let models = entry
+        .get("models")
+        .and_then(Value::as_object)
+        .ok_or(Code::OpencodeConflict)?;
+    let mut seen = BTreeSet::new();
+    for edit in protocols {
+        if !crate::control::slug(&edit.route) || !seen.insert(edit.route.as_str()) {
+            return Err(Code::OpencodeUnsupported);
+        }
+        let model = models
+            .get(&edit.route)
+            .and_then(Value::as_object)
+            .ok_or(Code::OpencodeConflict)?;
+        if let Some(package) = model.get("package") {
+            let package = package.as_str().ok_or(Code::OpencodeConflict)?;
+            if RouteProtocol::from_package(package).is_none() {
+                return Err(Code::OpencodeConflict);
+            }
+        }
+        // Selecting the provider package removes the override so a later
+        // provider-level change stays authoritative; other picks write one
+        // leaf. The package is never inherited from an unknown value.
+        let after = if provider_package == Some(edit.protocol) {
+            None
+        } else {
+            Some(Value::String(edit.protocol.package().into()))
+        };
+        let path = vec![
+            "providers".into(),
+            ROUTER_PROVIDER.into(),
+            "models".into(),
+            edit.route.clone(),
+            "package".into(),
+        ];
+        let before = get_path(current, &path).cloned();
+        if before == after {
+            continue;
+        }
+        changes.push(UndoField {
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn build_edit_plan(
     baseline: &Baseline,
@@ -2517,6 +2682,7 @@ fn build_edit_plan(
         route,
         ownership,
         &[],
+        &[],
     )
 }
 
@@ -2530,8 +2696,9 @@ fn build_edit_plan_ext(
     route: Option<&RouteBinding>,
     ownership: EntryOwnership,
     auto: &[AutoEdit],
+    protocols: &[RouteProtocolEdit],
 ) -> Result<(Plan, ConfigPreview), Code> {
-    if edits.len() > MAX_EDITS || auto.len() > MAX_EDITS {
+    if edits.len() > MAX_EDITS || auto.len() > MAX_EDITS || protocols.len() > MAX_EDITS {
         return Err(Code::ConfigInvalid);
     }
     let projected = projection(baseline, None)?;
@@ -2679,6 +2846,18 @@ fn build_edit_plan_ext(
             }
         }
     }
+    let protocol_changes = {
+        let mut changes = Vec::new();
+        apply_route_protocols(&mut changes, &baseline.value, protocols)?;
+        changes
+    };
+    let protocol_changed = !protocol_changes.is_empty();
+    for change in protocol_changes {
+        if changes.iter().any(|existing| existing.path == change.path) {
+            return Err(Code::OpencodeConflict);
+        }
+        changes.push(change);
+    }
     // Only routes the user actually picked are declared here. This path is
     // append-only: it never rewrites the provider's package, endpoint, key,
     // headers or compatibility. The explicit full-provider upgrade (legacy
@@ -2738,6 +2917,9 @@ fn build_edit_plan_ext(
                 changes.push(change);
             }
         }
+    }
+    if protocol_changed {
+        written_ids.push(ROUTER_PROVIDER);
     }
     if !chosen_routes.is_empty() {
         written_ids.extend(chosen_routes.iter().map(|chosen| chosen.provider));
@@ -3704,6 +3886,7 @@ pub async fn opencode_config_preview(
             edits,
             sync_router,
             auto,
+            protocols,
         } => {
             let route = if route_needed(&baseline, edits, *sync_router)? {
                 Some(load_route(&app, &store, &baseline).await?)
@@ -3721,6 +3904,7 @@ pub async fn opencode_config_preview(
                 route.as_ref(),
                 ownership,
                 auto,
+                protocols,
             )?
         }
     };
@@ -4209,17 +4393,16 @@ mod tests {
     fn provider() -> Value {
         json!({
             "package": "@opencode/ai/providers/openai-compatible/responses",
-            "name": "ModelRouter",
-            "compatibility": {"supportsPromptCacheKey": false},
+            "name": "Sluice",
             "settings": {
                 "baseURL": "http://127.0.0.1:19002/v1",
-                "apiKey": "{file:/fixture/state/data-token}",
-                "include": []
+                "apiKey": "{file:/fixture/state/data-token}"
             },
             "headers": {"X-ModelRouter-Client": "opencode"},
             "models": {
                 "build": {
                     "name": "build",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
                     "limit": {"context": 200000, "output": 100000},
                     "capabilities": {
                         "tools": true,
@@ -4371,14 +4554,355 @@ mod tests {
     }
 
     #[test]
+    fn provider_sync_keeps_a_per_route_protocol_choice() {
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"build":{"name":"build","package":"@opencode/ai/providers/openai-compatible","limit":{"context":200000,"output":100000},"capabilities":{"tools":true,"input":["text","image"],"output":["text"],"reasoning":{"supported":true}}}}}}}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let baseline = fixture.baseline("1");
+        let changes = merge_router_owned(&baseline.value, &provider()).unwrap();
+        assert!(!changes.iter().any(|change| {
+            change.path
+                == vec![
+                    "providers".to_string(),
+                    "sluice".to_string(),
+                    "models".to_string(),
+                    "build".to_string(),
+                    "package".to_string(),
+                ]
+        }));
+        assert_eq!(
+            baseline.value["providers"]["sluice"]["models"]["build"]["package"],
+            "@opencode/ai/providers/openai-compatible"
+        );
+    }
+
+    #[test]
+    fn merge_declared_route_accepts_an_untouched_model_for_every_router_id() {
+        let generated = provider();
+        for id in ROUTER_PROVIDERS {
+            let mut entry = generated.clone();
+            entry["models"]["build"]
+                .as_object_mut()
+                .unwrap()
+                .remove("package");
+            let raw = serde_json::to_vec(&json!({"providers": {id: entry}})).unwrap();
+            let fixture = Fixture::new("opencode.json", &raw);
+            let baseline = fixture.baseline("1");
+            let reference = RouterRef {
+                provider: id,
+                route: "build",
+                variant: None,
+            };
+            let ownership = if id == ROUTER_PROVIDER {
+                EntryOwnership::Proven
+            } else {
+                EntryOwnership::Absent
+            };
+            let mut changes = Vec::new();
+            merge_declared_route(
+                &mut changes,
+                &baseline.value,
+                &generated,
+                &reference,
+                ownership,
+            )
+            .unwrap();
+            assert!(changes.is_empty(), "{id}: {changes:?}");
+        }
+    }
+
+    #[test]
+    fn merge_declared_route_keeps_an_existing_per_route_protocol_choice() {
+        let generated = provider();
+        let live_model = generated["models"]["build"].as_object().unwrap();
+        let mut declaration = route_declaration(Version::V2, live_model).unwrap();
+        declaration.as_object_mut().unwrap().remove("package");
+        let mut entry = generated.clone();
+        entry["models"] = json!({"build": declaration});
+        let raw = serde_json::to_vec(&json!({"providers": {"sluice": entry}})).unwrap();
+        let fixture = Fixture::new("opencode.json", &raw);
+        let baseline = fixture.baseline("1");
+        let reference = RouterRef {
+            provider: ROUTER_PROVIDER,
+            route: "build",
+            variant: None,
+        };
+        let mut changes = Vec::new();
+        merge_declared_route(
+            &mut changes,
+            &baseline.value,
+            &generated,
+            &reference,
+            EntryOwnership::Proven,
+        )
+        .unwrap();
+        assert!(changes.is_empty());
+
+        // The user's settings-page choice may differ from Core's current first
+        // target; re-picking that route must preserve it, not reject the edit.
+        let mut chosen = declaration.clone();
+        chosen["package"] = json!(CHAT_PACKAGE);
+        let mut entry = generated.clone();
+        entry["models"] = json!({"build": chosen});
+        let raw = serde_json::to_vec(&json!({"providers": {"sluice": entry}})).unwrap();
+        let fixture = Fixture::new("opencode.json", &raw);
+        let baseline = fixture.baseline("1");
+        merge_declared_route(
+            &mut Vec::new(),
+            &baseline.value,
+            &generated,
+            &reference,
+            EntryOwnership::Proven,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn route_protocol_switch_writes_one_model_package_and_keeps_agent_refs() {
+        let raw = br#"{
+  "model": "sluice/build",
+  "agents": {"reviewer": {"mode": "subagent", "model": "sluice/reviewer"}},
+  "providers": {
+    "sluice": {
+      "package": "@opencode/ai/providers/openai-compatible/responses",
+      "settings": {"baseURL": "http://127.0.0.1:19002/v1", "apiKey": "{file:/fixture/state/data-token}"},
+      "headers": {"X-ModelRouter-Client": "opencode"},
+      "models": {
+        "build": {"name": "build", "limit": {"context": 1000, "output": 100}, "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}}},
+        "reviewer": {"name": "reviewer", "limit": {"context": 1000, "output": 100}, "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}}}
+      }
+    }
+  }
+}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let baseline = fixture.baseline("1");
+        let projected = projection(&baseline, None).unwrap();
+        assert_eq!(
+            projected
+                .route_protocols
+                .iter()
+                .map(|row| (row.route.as_str(), row.protocol))
+                .collect::<Vec<_>>(),
+            vec![
+                ("build", Some(RouteProtocol::Responses)),
+                ("reviewer", Some(RouteProtocol::Responses)),
+            ]
+        );
+
+        let edit = RouteProtocolEdit {
+            route: "reviewer".into(),
+            protocol: RouteProtocol::Chat,
+        };
+        let (plan, preview) = build_edit_plan_ext(
+            &baseline,
+            "2".into(),
+            "draft".into(),
+            &[],
+            false,
+            None,
+            EntryOwnership::Proven,
+            &[],
+            &[edit],
+        )
+        .unwrap();
+        assert_eq!(plan.fields.len(), 1);
+        assert_eq!(
+            plan.fields[0].path,
+            ["providers", "sluice", "models", "reviewer", "package"]
+        );
+        assert_eq!(
+            plan.fields[0].after,
+            Some(json!("@opencode/ai/providers/openai-compatible"))
+        );
+        assert!(preview.lines.iter().any(|line| line.contains("协议")));
+        let next = document::parse(&plan.next, Format::Json).unwrap().value;
+        assert_eq!(next["model"], "sluice/build");
+        assert_eq!(next["agents"]["reviewer"]["model"], "sluice/reviewer");
+        assert!(next["providers"]["sluice"]["models"]["build"]
+            .get("package")
+            .is_none());
+        assert_eq!(
+            next["providers"]["sluice"]["models"]["reviewer"]["package"],
+            "@opencode/ai/providers/openai-compatible"
+        );
+
+        // Selecting the provider-level package again removes the override, so
+        // the previous provider declaration becomes authoritative again.
+        let round_trip = Baseline {
+            raw: Some(plan.next.clone()),
+            value: next,
+            ..baseline
+        };
+        let (undo, _) = build_edit_plan_ext(
+            &round_trip,
+            "3".into(),
+            "draft".into(),
+            &[],
+            false,
+            None,
+            EntryOwnership::Proven,
+            &[],
+            &[RouteProtocolEdit {
+                route: "reviewer".into(),
+                protocol: RouteProtocol::Responses,
+            }],
+        )
+        .unwrap();
+        assert_eq!(undo.fields.len(), 1);
+        assert_eq!(undo.fields[0].after, None);
+        let restored = document::parse(&undo.next, Format::Json).unwrap().value;
+        assert_eq!(restored, document::parse(raw, Format::Json).unwrap().value);
+    }
+
+    #[test]
+    fn full_sync_keeps_an_existing_inherited_route_runtime() {
+        // The file inherits Responses for `build` from the provider package.
+        // Core now reports a different first target for the same route; a sync
+        // must not pin that new default and silently change the runtime. The
+        // same holds after the settings page reset an override: the route is
+        // inherited again and stays inherited.
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"build":{"name":"build","limit":{"context":1,"output":1},"capabilities":{"tools":true,"input":["text"],"output":["text"],"reasoning":{"supported":true}}},"reviewer":{"name":"old","package":"@opencode/ai/providers/openai-compatible/responses","limit":{"context":1,"output":1},"capabilities":{"tools":true,"input":["text"],"output":["text"],"reasoning":{"supported":true}}}}}}}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let baseline = fixture.baseline("1");
+        let mut generated = provider();
+        generated["models"]["build"]["package"] = json!(CHAT_PACKAGE);
+        generated["models"]["reviewer"] = json!({
+            "name": "reviewer",
+            "package": CHAT_PACKAGE,
+            "limit": {"context": 1, "output": 1},
+            "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}}
+        });
+        let changes = merge_router_owned(&baseline.value, &generated).unwrap();
+        for route in ["build", "reviewer"] {
+            assert!(
+                !changes.iter().any(|change| change.path
+                    == vec![
+                        "providers".to_string(),
+                        "sluice".to_string(),
+                        "models".to_string(),
+                        route.to_string(),
+                        "package".to_string(),
+                    ]),
+                "{route}: {changes:?}"
+            );
+        }
+        // Only a route this sync introduces gets a seeded package.
+        let mut new_route = generated.clone();
+        new_route["models"]["added"] = json!({
+            "name": "added",
+            "package": CHAT_PACKAGE,
+            "limit": {"context": 1, "output": 1},
+            "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}}
+        });
+        let changes = merge_router_owned(&baseline.value, &new_route).unwrap();
+        assert!(changes.iter().any(|change| change.path
+            == vec![
+                "providers".to_string(),
+                "sluice".to_string(),
+                "models".to_string(),
+                "added".to_string(),
+                "package".to_string(),
+            ]));
+    }
+
+    #[test]
+    fn route_protocol_projection_skips_non_route_keys_and_keeps_unknown_read_only() {
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"build":{"name":"build"},"Reviewer":{"name":"not a route"},"other":{"name":"other","package":"@opencode/ai/providers/anthropic-messages"},"unknown":{"name":"unknown","package":42}}}}}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let projected = projection(&fixture.baseline("1"), None).unwrap();
+        assert_eq!(
+            projected
+                .route_protocols
+                .iter()
+                .map(|row| (row.route.as_str(), row.protocol))
+                .collect::<Vec<_>>(),
+            vec![
+                // build inherits Responses; other has an explicit unknown
+                // runtime and must not be reported as the provider fallback.
+                ("build", Some(RouteProtocol::Responses)),
+                ("other", None),
+                ("unknown", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_protocol_effective_value_uses_provider_fallback_and_v1_stays_out() {
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"build":{"name":"build","limit":{"context":1,"output":1},"capabilities":{"tools":true,"input":["text"],"output":["text"],"reasoning":{"supported":true}}},"reviewer":{"name":"reviewer","package":"@opencode/ai/providers/openai-compatible","limit":{"context":1,"output":1},"capabilities":{"tools":true,"input":["text"],"output":["text"],"reasoning":{"supported":true}}}}}}}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let baseline = fixture.baseline("1");
+        let projected = projection(&baseline, None).unwrap();
+        assert_eq!(
+            projected
+                .route_protocols
+                .iter()
+                .map(|row| (row.route.as_str(), row.protocol))
+                .collect::<Vec<_>>(),
+            vec![
+                ("build", Some(RouteProtocol::Responses)),
+                ("reviewer", Some(RouteProtocol::Chat)),
+            ]
+        );
+        let mut changes = Vec::new();
+        apply_route_protocols(
+            &mut changes,
+            &baseline.value,
+            &[RouteProtocolEdit {
+                route: "build".into(),
+                protocol: RouteProtocol::Responses,
+            }],
+        )
+        .unwrap();
+        assert!(changes.is_empty());
+
+        let v1 = json!({"provider":{"sluice":{"npm":V1_PACKAGE,"models":{"build":{}}}}});
+        assert_eq!(
+            apply_route_protocols(
+                &mut Vec::new(),
+                &v1,
+                &[RouteProtocolEdit {
+                    route: "build".into(),
+                    protocol: RouteProtocol::Chat,
+                }],
+            ),
+            Err(Code::OpencodeUnsupported)
+        );
+    }
+
+    #[test]
+    fn merge_declared_route_accepts_a_legacy_model_without_package() {
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"build":{"name":"build","limit":{"context":200000,"output":100000},"capabilities":{"tools":true,"input":["text","image"],"output":["text"],"reasoning":{"supported":true}}}}}}}"#;
+        let fixture = Fixture::new("opencode.json", raw);
+        let baseline = fixture.baseline("1");
+        let mut changes = Vec::new();
+        merge_declared_route(
+            &mut changes,
+            &baseline.value,
+            &provider(),
+            &RouterRef {
+                provider: ROUTER_PROVIDER,
+                route: "build",
+                variant: None,
+            },
+            EntryOwnership::Proven,
+        )
+        .unwrap();
+        assert!(changes.is_empty());
+    }
+
+    #[test]
     fn merge_preserves_an_explicit_chat_runtime() {
         let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"old"},"models":{"old":{}}}}}"#;
         let fixture = Fixture::new("opencode.json", raw);
         let baseline = fixture.baseline("1");
         let changes = merge_router_owned(&baseline.value, &provider()).unwrap();
-        assert!(!changes
-            .iter()
-            .any(|change| change.path.last().is_some_and(|key| key == "package")));
+        assert!(!changes.iter().any(|change| {
+            change.path
+                == vec![
+                    "providers".to_string(),
+                    "sluice".to_string(),
+                    "package".to_string(),
+                ]
+        }));
         let fields: Vec<FieldChange> = changes
             .iter()
             .map(|change| FieldChange {
@@ -4393,41 +4917,34 @@ mod tests {
             "@opencode/ai/providers/openai-compatible"
         );
         assert_eq!(
+            parsed["providers"]["sluice"]["models"]["build"]["package"],
+            "@opencode/ai/providers/openai-compatible/responses"
+        );
+        assert_eq!(
             parsed["providers"]["sluice"]["settings"]["baseURL"],
             "http://127.0.0.1:19002/v1"
         );
-        assert_eq!(
-            parsed["providers"]["sluice"]["settings"]["include"],
-            json!([])
-        );
+        // The cache workaround is no longer generated, and an existing entry
+        // keeps whatever the user wrote.
+        assert!(parsed["providers"]["sluice"]["settings"]
+            .get("include")
+            .is_none());
+        assert!(parsed["providers"]["sluice"].get("compatibility").is_none());
         assert!(parsed["providers"]["sluice"]["models"]["build"].is_object());
     }
 
     #[test]
-    fn merge_adds_prompt_cache_compatibility_without_replacing_other_members() {
-        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"old"},"compatibility":{"requireFinishReason":false},"models":{"old":{}}}}}"#;
-        let fixture = Fixture::new("opencode.json", raw);
+    fn fresh_creation_takes_the_cli_provider_name_and_every_model() {
+        let mut generated = provider();
+        generated["models"]["reviewer"] = json!({
+            "name": "reviewer",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "limit": {"context": 1000, "output": 100},
+            "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}}
+        });
+        let fixture = Fixture::new("opencode.json", b"{}");
         let baseline = fixture.baseline("1");
-        let changes = merge_router_owned(&baseline.value, &provider()).unwrap();
-        let added = changes
-            .iter()
-            .find(|change| {
-                change
-                    .path
-                    .last()
-                    .is_some_and(|key| key == "supportsPromptCacheKey")
-            })
-            .expect("compatibility leaf");
-        assert_eq!(
-            added.path,
-            vec![
-                "providers",
-                "sluice",
-                "compatibility",
-                "supportsPromptCacheKey"
-            ]
-        );
-        assert_eq!(added.after, Some(json!(false)));
+        let changes = merge_router(&baseline.value, &generated).unwrap();
         let fields: Vec<FieldChange> = changes
             .iter()
             .map(|change| FieldChange {
@@ -4435,44 +4952,87 @@ mod tests {
                 value: change.after.clone(),
             })
             .collect();
+        let next = document::apply(b"{}", Format::Json, &fields).unwrap();
+        let parsed = document::parse(&next, Format::Json).unwrap().value;
+        // Complete provider parity with `sluice integrate opencode`: the same
+        // name, connection, headers and every route, not only one model.
+        assert_eq!(parsed["providers"]["sluice"], generated);
+        assert_eq!(parsed["providers"]["sluice"]["name"], "Sluice");
+        assert_eq!(
+            parsed["providers"]["sluice"]["models"]
+                .as_object()
+                .map(|models| models.len()),
+            Some(2)
+        );
+
+        // An existing entry keeps its own display name.
+        let existing = br#"{"providers":{"sluice":{"name":"Mine","package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:19002/v1","apiKey":"{file:/fixture/state/data-token}"},"headers":{"X-ModelRouter-Client":"opencode"},"models":{"old":{}}}}}"#;
+        let fixture = Fixture::new("opencode.json", existing);
+        let baseline = fixture.baseline("1");
+        let changes = merge_router_owned(&baseline.value, &provider()).unwrap();
+        assert!(!changes.iter().any(|change| change.path
+            == vec![
+                "providers".to_string(),
+                "sluice".to_string(),
+                "name".to_string(),
+            ]));
+    }
+
+    #[test]
+    fn fresh_empty_provider_matches_cli_without_filling_existing_entries() {
+        let generated: Value = serde_json::from_str(include_str!(
+            "../../../../../testdata/model-capabilities/opencode-v2-empty-provider.json"
+        ))
+        .unwrap();
+        let raw = b"{}";
+        let changes = merge_router(&json!({}), &generated).unwrap();
+        let fields: Vec<FieldChange> = changes
+            .into_iter()
+            .map(|change| FieldChange {
+                path: change.path,
+                value: change.after,
+            })
+            .collect();
         let next = document::apply(raw, Format::Json, &fields).unwrap();
         let parsed = document::parse(&next, Format::Json).unwrap().value;
-        assert_eq!(
-            parsed["providers"]["sluice"]["compatibility"]["supportsPromptCacheKey"],
-            json!(false)
-        );
-        assert_eq!(
-            parsed["providers"]["sluice"]["compatibility"]["requireFinishReason"],
-            json!(false)
+        assert_eq!(parsed["providers"]["sluice"], generated);
+
+        let mut existing = generated.clone();
+        existing.as_object_mut().unwrap().remove("models");
+        assert!(
+            merge_router_owned(&json!({"providers": {"sluice": existing}}), &generated)
+                .unwrap()
+                .is_empty()
         );
     }
 
     #[test]
-    fn merge_preserves_an_explicit_prompt_cache_compatibility_value() {
-        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"old"},"compatibility":{"supportsPromptCacheKey":true},"models":{"old":{}}}}}"#;
+    fn merge_preserves_explicit_cache_members_byte_for_byte() {
+        let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"old","include":["reasoning.encrypted_content"]},"compatibility":{"requireFinishReason":false,"supportsPromptCacheKey":true},"models":{"old":{}}}}}"#;
         let fixture = Fixture::new("opencode.json", raw);
         let baseline = fixture.baseline("1");
         let changes = merge_router_owned(&baseline.value, &provider()).unwrap();
-        assert!(!changes.iter().any(|change| change
-            .path
-            .last()
-            .is_some_and(|key| key == "supportsPromptCacheKey")));
-        // A non-object compatibility member is still a conflict, not a silent overwrite.
+        assert!(!changes.iter().any(|change| {
+            change
+                .path
+                .last()
+                .is_some_and(|key| matches!(key.as_str(), "include" | "supportsPromptCacheKey"))
+        }));
+        assert!(!changes.iter().any(|change| change.path
+            == vec![
+                "providers".to_string(),
+                "sluice".to_string(),
+                "compatibility".to_string(),
+                "requireFinishReason".to_string(),
+            ]));
+        // A non-object compatibility member is still a structural conflict,
+        // not a silent overwrite.
         let raw = br#"{"providers":{"sluice":{"package":"@opencode/ai/providers/openai-compatible/responses","settings":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"old"},"compatibility":true,"models":{"old":{}}}}}"#;
         let fixture = Fixture::new("opencode.json", raw);
         let baseline = fixture.baseline("1");
         assert_eq!(
             merge_router_owned(&baseline.value, &provider()).err(),
             Some(Code::OpencodeConflict)
-        );
-        // A generated compatibility object outside the supported leaf is refused.
-        let mut generated = provider();
-        generated["compatibility"]["supportsPromptCacheKey"] = json!(true);
-        let fixture = Fixture::new("opencode.json", b"{}");
-        let baseline = fixture.baseline("1");
-        assert_eq!(
-            merge_router(&baseline.value, &generated).err(),
-            Some(Code::OpencodeUnsupported)
         );
     }
 
@@ -4490,7 +5050,7 @@ mod tests {
     fn provider_v1() -> Value {
         json!({
             "npm": "@ai-sdk/openai-compatible",
-            "name": "ModelRouter",
+            "name": "Sluice",
             "options": {
                 "baseURL": "http://127.0.0.1:19002/v1",
                 "apiKey": "{file:/fixture/state/data-token}",
@@ -5082,6 +5642,90 @@ mod tests {
         assert!(changes
             .iter()
             .any(|change| change.path.get(4).map(String::as_str) == Some("capabilities")));
+        assert!(changes.iter().any(|change| {
+            change.path
+                == vec![
+                    "providers".to_string(),
+                    "sluice".to_string(),
+                    "models".to_string(),
+                    "build".to_string(),
+                    "package".to_string(),
+                ]
+                && change.after == Some(json!("@opencode/ai/providers/openai-compatible"))
+        }));
+    }
+
+    #[test]
+    fn shared_core_opencode_v2_responses_fixture_keeps_route_protocol_and_agent_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../testdata/model-capabilities/opencode-v2-responses-model.json");
+        let raw = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "shared Core fixture {} must exist for this interop test: {error}",
+                path.display()
+            )
+        });
+        let value = document::parse(&raw, Format::Json).unwrap().value;
+        let mut provider = provider();
+        provider["models"] = json!({"build": value});
+        let fixture = Fixture::new(
+            "opencode.json",
+            br#"{"model":"sluice/build","agents":{"reviewer":{"mode":"subagent","model":"sluice/reviewer"}}}"#,
+        );
+        let baseline = fixture.baseline("1");
+        let changes = merge_router(&baseline.value, &provider).unwrap();
+        assert!(
+            changes.iter().any(|change| {
+                change.path
+                    == vec![
+                        "providers".to_string(),
+                        "sluice".to_string(),
+                        "models".to_string(),
+                        "build".to_string(),
+                        "package".to_string(),
+                    ]
+                    && change.after
+                        == Some(json!("@opencode/ai/providers/openai-compatible/responses"))
+            }),
+            "{changes:?}"
+        );
+        let fields: Vec<FieldChange> = changes
+            .iter()
+            .map(|change| FieldChange {
+                path: change.path.clone(),
+                value: change.after.clone(),
+            })
+            .collect();
+        let next = document::apply(
+            baseline.raw.as_deref().unwrap_or_default(),
+            Format::Json,
+            &fields,
+        )
+        .unwrap();
+        let parsed = document::parse(&next, Format::Json).unwrap().value;
+        assert_eq!(parsed["model"], "sluice/build");
+        assert_eq!(parsed["agents"]["reviewer"]["model"], "sluice/reviewer");
+        assert_eq!(
+            parsed["providers"]["sluice"]["models"]["build"]["package"],
+            "@opencode/ai/providers/openai-compatible/responses"
+        );
+        let projected = projection(
+            &Baseline {
+                raw: Some(next),
+                value: parsed,
+                ..baseline
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            projected
+                .route_protocols
+                .iter()
+                .map(|row| (row.route.as_str(), row.protocol))
+                .collect::<Vec<_>>(),
+            vec![("build", Some(RouteProtocol::Responses))]
+        );
     }
 
     #[test]
@@ -6531,7 +7175,7 @@ mod tests {
             owned_plugin: None,
         };
         assert_eq!(
-            undo::undo_changes(&record, &baseline.value).unwrap_err(),
+            undo::undo_changes(&record, &baseline.value, Format::Jsonc).unwrap_err(),
             Code::OpencodeConflict
         );
         let record = UndoRecord {
@@ -6542,7 +7186,7 @@ mod tests {
             }],
             ..record
         };
-        assert!(undo::undo_changes(&record, &baseline.value).is_ok());
+        assert!(undo::undo_changes(&record, &baseline.value, Format::Jsonc).is_ok());
         let prune = undo::prune_changes(
             &record,
             &json!({}),
@@ -7022,6 +7666,7 @@ mod tests {
             router_models: vec!["local-router/build".into()],
             router_declared: vec!["local-router/build".into()],
             router_disabled: vec![],
+            route_protocols: vec![],
             router_ready: true,
             warnings: vec!["文件保存不等于 OpenCode 已加载".into()],
             undo_id: Some("9".into()),
@@ -7038,6 +7683,7 @@ mod tests {
             "router_models": ["local-router/build"],
             "router_declared": ["local-router/build"],
             "router_disabled": [],
+            "route_protocols": [],
             "router_ready": true,
             "warnings": ["文件保存不等于 OpenCode 已加载"],
             "undo_id": "9"
@@ -9105,6 +9751,7 @@ mod tests {
             None,
             EntryOwnership::Proven,
             &[auto],
+            &[],
         )
         .unwrap();
         assert!(plan.fields.is_empty());
@@ -9159,6 +9806,7 @@ mod tests {
                 None,
                 EntryOwnership::Proven,
                 &[wrong],
+                &[],
             )
             .unwrap_err(),
             Code::OpencodeUnsupported
@@ -9200,6 +9848,7 @@ mod tests {
                 None,
                 EntryOwnership::Proven,
                 &[fallback("openai/gpt-6.2-sol")],
+                &[],
             )
             .unwrap_err(),
             Code::OpencodeUnsupported
@@ -9213,6 +9862,7 @@ mod tests {
             None,
             EntryOwnership::Proven,
             &[fallback("openai/gpt-6.2-sol#high")],
+            &[],
         )
         .unwrap();
         assert!(plan.fields.is_empty());
@@ -9345,6 +9995,7 @@ mod tests {
                 None,
                 EntryOwnership::Proven,
                 &[binding(fallback)],
+                &[],
             )
             .unwrap()
             .0
@@ -9407,6 +10058,7 @@ mod tests {
                 router: quota_proof().model.into(),
                 fallback: "openai/gpt".into(),
             }],
+            &[],
         )
         .unwrap();
         arm_after_publish_mutation(baseline.raw.clone().unwrap());

@@ -76,6 +76,7 @@ function projection(patch: Partial<ConfigProjection> = {}): ConfigProjection {
     router_models: ["sluice/build"],
     router_declared: ["sluice/build"],
     router_disabled: [],
+    route_protocols: [],
     router_ready: true,
     warnings: ["写入只对新开的会话和新的子 Agent 调用生效"],
     undo_id: "9",
@@ -1148,4 +1149,64 @@ it("an automatic switch discards only the switched Agent draft and keeps other d
   expect(x.editor.edits.value).toEqual([{ field: reviewer, value: "openai/keep" }]);
   expect(x.editor.preview.value).toBeNull();
   expect(x.editor.message.value).toContain("该 Agent 的 Router 额度已用完");
+});
+
+it("stages a per-route protocol without touching agent model references", async () => {
+  const x = directHarness();
+  await flushPromises();
+  const current = x.editor.projection.value!;
+  x.editor.projection.value = {
+    ...current,
+    route_protocols: [
+      { route: "build", protocol: "responses" },
+      { route: "reviewer", protocol: "chat" },
+    ],
+    fields: current.fields.map(field => field.field.kind === "agent" && field.field.agent_id === "reviewer"
+      ? { ...field, value: "sluice/reviewer", editable: true, inherited: false, reason: null }
+      : field),
+  };
+  await nextTick();
+  expect(x.wrapper.find("[data-opencode-route-protocols]").exists()).toBe(true);
+  expect(x.wrapper.get('[data-opencode-protocol="reviewer"]').text()).toContain("当前：Chat");
+
+  await x.wrapper.get('[data-opencode-protocol="reviewer"] select').setValue("responses");
+  await flushPromises();
+  expect(x.editor.protocolEdits.value).toEqual([{ route: "reviewer", protocol: "responses" }]);
+  expect(x.editor.edits.value).toEqual([]);
+  expect(x.editor.hasDraft()).toBe(true);
+
+  await x.editor.prepare();
+  const request = x.calls.filter(call => call.command === "opencode_config_preview").at(-1)?.args?.request as ConfigPreviewRequest;
+  expect(request.intent).toEqual({
+    kind: "edit",
+    edits: [],
+    sync_router: false,
+    protocols: [{ route: "reviewer", protocol: "responses" }],
+  });
+  expect(x.wrapper.get('[data-opencode-protocol="reviewer"]').text()).toContain("当前：Chat");
+  expect(x.wrapper.get("[data-opencode-protocol-pending]").text()).toContain("将改为：Responses");
+});
+
+it("clears a staged protocol and disables an unrecognized package", async () => {
+  const x = directHarness();
+  await flushPromises();
+  const current = x.editor.projection.value!;
+  x.editor.projection.value = {
+    ...current,
+    route_protocols: [
+      { route: "build", protocol: "chat" },
+      { route: "legacy", protocol: null },
+    ],
+  };
+  await nextTick();
+  const legacy = x.wrapper.get('[data-opencode-protocol="legacy"] select');
+  expect(legacy.attributes("disabled")).toBeDefined();
+
+  await x.wrapper.get('[data-opencode-protocol="build"] select').setValue("responses");
+  await flushPromises();
+  expect(x.editor.hasDraft()).toBe(true);
+  await x.wrapper.get("[data-opencode-protocol-pending] button").trigger("click");
+  await flushPromises();
+  expect(x.editor.protocolEdits.value).toEqual([]);
+  expect(x.editor.hasDraft()).toBe(false);
 });

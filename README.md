@@ -589,14 +589,12 @@ does not qualify this source, its state schema, or a newly built package.
 - Print defaults to the OpenCode v1 `provider` map with `npm` and `options`.
   `--opencode-version 2` emits the native v2 `providers` map, `package` set to
   `@opencode/ai/providers/openai-compatible/responses`, and `settings` for the
-  same URL and file reference. V2 adds `settings.include: []` because OpenCode's
-  Responses runtime otherwise requests encrypted reasoning, and
-  `compatibility.supportsPromptCacheKey: false` because OpenCode 2.2.5 otherwise
-  sends a `prompt_cache_key`. Core now accepts both as documented OpenAI hints
-  (see the protocol section above), so this is a compatibility choice preserved
-  by the current writer rather than a gateway refusal; an existing explicit
-  v2 Chat package, include, or compatibility value is preserved by the GUI writer
-  instead of being silently switched or overwritten. In the GUI, choose v1 or v2 in
+  same URL and file reference. V2 writes neither `settings.include` nor
+  `compatibility.supportsPromptCacheKey`: the Responses path keeps OpenCode's
+  standard encrypted-reasoning include and session `prompt_cache_key`, and an
+  existing explicit v2 Chat package, include or compatibility value is preserved
+  by the GUI writer instead of being silently switched or overwritten. This
+  requires a Core with the Responses acceptance work. In the GUI, choose v1 or v2 in
   Applications or the fragment dialog before checking, previewing, writing or
   copying the provider-only fragment. This is separate from the current V2
   **OpenCode 配置** model editor, which edits root/primary-Agent model fields in
