@@ -426,7 +426,7 @@ class ToolchainTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args,0)
             with patch('scripts.release.build_macos._run_logged',side_effect=execute):
                 proof=verify_release(root,tools,root/'verify',{'CGO_ENABLED':'0','ROUTER_VERSION':'0.1.0','ROUTER_COMMIT':'a'*40,'GOMAXPROCS':'64'})
-            self.assertEqual([g['name'] for g in proof['gates']],['gui-types','gui-build','rust-tests','gui-tests','release-python','go-fast','go-integration','go-platform'])
+            self.assertEqual([g['name'] for g in proof['gates']],['rust-ffi','gui-types','gui-build','rust-tests','gui-tests','release-python','go-fast','go-integration','go-platform'])
             self.assertFalse(any('race' in arg for args,env in seen for arg in args))
             self.assertTrue(all(env['CGO_ENABLED']=='1' for args,env in seen))
             self.assertTrue(all(env['GOMAXPROCS']=='64' for args,env in seen))

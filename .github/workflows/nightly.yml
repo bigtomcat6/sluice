@@ -21,7 +21,7 @@ name: nightly
 #   the SHA published by resolve and verifies HEAD before running. The selected
 #   SHA therefore survives a race runner that loses communication: GitHub
 #   already has it from the completed resolve job.
-# - The race job downloads the go1.25.14 linux-amd64 archive from go.dev,
+# - The race job downloads the go1.27.1 linux-amd64 archive from go.dev,
 #   checks its pinned SHA-256 before unpacking, and runs it with
 #   GOTOOLCHAIN=local: no setup-go, no GitHub Actions cache, no other toolchain
 #   download. The only action in this job is the repository's allowlisted,
@@ -156,9 +156,9 @@ jobs:
     env:
       # GOTOOLCHAIN=local keeps Go from downloading another toolchain.
       GOTOOLCHAIN: local
-      GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
-      GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
-      GO_VERSION: go1.25.14
+      GO_ARCHIVE: go1.27.1.linux-amd64.tar.gz
+      GO_ARCHIVE_SHA256: 63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
+      GO_VERSION: go1.27.1
       CGO_ENABLED: "1"
       RUSTUP_TOOLCHAIN: "1.94.0"
     steps:

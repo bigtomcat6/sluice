@@ -10,8 +10,13 @@ name: verify
 #
 # Every job runs on GitHub-hosted ubuntu-24.04. Go and Bun are downloaded from
 # their official release URLs and checked against pinned SHA-256 digests. The
-# Rust job uses the hosted Rustup with one pinned toolchain, and the actions are
-# the repository's commit-pinned actions/checkout,
+# Go pins are the same release versions recorded in
+# scripts/release/toolchains.json; the toolchain_pins job runs the Python guard
+# that fails when a workflow and that manifest drift. The intentionally
+# separate go_minimum job uses Go 1.25 only to prove the compiler declared by
+# go.mod can still build the real Core with the Rust FFI; it is not the release
+# Go. The Rust job uses the hosted Rustup with one pinned toolchain, and the
+# actions are the repository's commit-pinned actions/checkout,
 # actions/cache (Rust) and actions/cache/restore (Go). The separate
 # warm-go-cache.yml workflow is the only actions/cache/save user and runs only
 # on pushes to main. The repository allowlist must admit both cache sub-actions
@@ -244,6 +249,18 @@ jobs:
           esac
           emit "$run_go" "$run_rust"
 
+  toolchain_pins:
+    name: toolchain pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Check CI Go pins against the release manifest
+        run: python3 -m unittest scripts.release.tests.test_ci_toolchains -v
+
   fast:
     name: fast (internal Go + locked Bun TUI)
     needs: changes
@@ -281,9 +298,9 @@ jobs:
       - name: Install pinned Go toolchain
         shell: bash
         env: &go-toolchain
-          GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
-          GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
-          GO_VERSION: go1.25.14
+          GO_ARCHIVE: go1.27.1.linux-amd64.tar.gz
+          GO_ARCHIVE_SHA256: 63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
+          GO_VERSION: go1.27.1
         run: &install-go |
           set -euo pipefail
           archive="$RUNNER_TEMP/$GO_ARCHIVE"
@@ -359,6 +376,55 @@ jobs:
           go run ./scripts/build-ffi --target linux/amd64 --features alloc-counter
           go test -race -count=1 -tags sluice_ffi_alloc_counter ./internal/decisions
 
+  # Intentional exception to the release-Go pins: prove that the compiler
+  # declared by go.mod's minimum can still build the real Core with the Rust
+  # FFI. This is a build check only; the release compiler is Go 1.27.1.
+  go_minimum:
+    name: go 1.25 minimum compiler compatibility (exception)
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "1"
+      RUSTUP_TOOLCHAIN: "1.94.0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified official commit
+        with:
+          persist-credentials: false
+      - name: Install pinned minimum Go toolchain
+        shell: bash
+        env:
+          GO_ARCHIVE: go1.25.14.linux-amd64.tar.gz
+          GO_ARCHIVE_SHA256: a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
+          GO_VERSION: go1.25.14
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/$GO_ARCHIVE"
+          curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f -- "$archive"
+          go_bin="$RUNNER_TEMP/go/bin/go"
+          [ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \
+            || { printf '::error::unpacked Go is not %s\n' "$GO_VERSION"; exit 1; }
+          [ "$("$go_bin" env GOTOOLCHAIN)" = local ] \
+            || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+          "$go_bin" version
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - name: Build decision static library
+        run: go run ./scripts/build-ffi --target linux/amd64
+      - name: Build the real Core with cgo
+        run: go build ./...
+
   # Darwin/amd64 is built natively on a hosted Intel macOS runner. The Core
   # now always links the Rust decision static library, so a CGO-disabled Linux
   # cross-build cannot represent the default Core.
@@ -379,9 +445,9 @@ jobs:
       - name: Install pinned Go toolchain
         shell: bash
         env:
-          GO_ARCHIVE: go1.25.14.darwin-amd64.tar.gz
-          GO_ARCHIVE_SHA256: b09087a67d5792a8b0fcbf74212d62560c94ac8a8fd750ff920d8cb5f1e20118
-          GO_VERSION: go1.25.14
+          GO_ARCHIVE: go1.27.1.darwin-amd64.tar.gz
+          GO_ARCHIVE_SHA256: 8f8f52c6649542cf027bbc9b9c68d1ec042f9f34808a40413f0b8b3f66f3caa4
+          GO_VERSION: go1.27.1
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/$GO_ARCHIVE"
@@ -539,7 +605,7 @@ jobs:
 
   conformance:
     name: conformance
-    needs: [changes, fast, darwin_amd64, gui, integration, rust]
+    needs: [changes, toolchain_pins, fast, go_minimum, darwin_amd64, gui, integration, rust]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -548,7 +614,9 @@ jobs:
         shell: bash
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          TOOLCHAIN_PINS_RESULT: ${{ needs.toolchain_pins.result }}
           FAST_RESULT: ${{ needs.fast.result }}
+          GO_MINIMUM_RESULT: ${{ needs.go_minimum.result }}
           DARWIN_AMD64_RESULT: ${{ needs.darwin_amd64.result }}
           GUI_RESULT: ${{ needs.gui.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
@@ -588,7 +656,9 @@ jobs:
           [ "$RUN_GO" = true ] || [ "$RUN_RUST" = true ] \
             || fail "path detection selected no verification track"
 
+          check_result toolchain_pins "$TOOLCHAIN_PINS_RESULT" true
           check_result fast "$FAST_RESULT" "$RUN_GO"
+          check_result go_minimum "$GO_MINIMUM_RESULT" "$RUN_GO"
           check_result darwin_amd64 "$DARWIN_AMD64_RESULT" "$RUN_GO"
           check_result gui "$GUI_RESULT" "$RUN_GO"
           check_result integration "$INTEGRATION_RESULT" "$RUN_GO"

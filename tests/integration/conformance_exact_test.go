@@ -90,6 +90,26 @@ func TestExactConformanceJSONRejectsDuplicateAndTrailing(t *testing.T) {
 	}
 }
 
+func TestExactConformanceJSONOwnsSyntaxAndTrailingDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", "malformed JSON"},
+		{`!`, "malformed JSON"},
+		{`[1,]`, "malformed JSON"},
+		{`[1`, "malformed JSON"},
+		{`{x:1}`, "malformed JSON"},
+		{`{"a":}`, "malformed JSON"},
+		{`{"a":1`, "malformed JSON"},
+		{`{} {`, "malformed JSON"},
+		{`{} []`, "trailing data"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			if _, err := parseExactConformanceJSON([]byte(tc.raw)); err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestExactConformanceJSONUnicode(t *testing.T) {
 	for _, tc := range []struct{ name, raw, equivalent string }{
 		{"high_key", `{"\uD800":1}`, `{"�":1}`},
@@ -211,6 +231,10 @@ func TestFormatTwoLoaderRejectsAmbiguousDocuments(t *testing.T) {
 		formatTwoResponseFixture("response-exact-trailing", `{"model":"fixture-model","answers":[]}`,
 			`{"model":"fixture-model","answers":[]}`)+` {"extra":true}`,
 		"trailing data")
+	requireStrictConformanceFailure(t, "response", "response-exact-malformed-suffix",
+		formatTwoResponseFixture("response-exact-malformed-suffix", `{"model":"fixture-model","answers":[]}`,
+			`{"model":"fixture-model","answers":[]}`)+` {`,
+		"malformed JSON")
 	requireStrictConformanceFailure(t, "response", "response-exact-exponent",
 		formatTwoResponseFixture("response-exact-exponent", `{"model":"fixture-model","answers":[]}`,
 			`{"model":"fixture-model","answers":[],"usage":{"total":1e999999999999999999999999}}`),
@@ -250,6 +274,16 @@ func TestFormatTwoLoaderRejectsFieldsOutsidePhaseSchema(t *testing.T) {
 			}
 			requireStrictConformanceFailure(t, tc.kind, id, strings.Replace(raw, tc.old, tc.new, 1), tc.field)
 		})
+	}
+}
+
+func TestFormatTwoLoaderReportsFirstTypeErrorInKeyOrder(t *testing.T) {
+	const id = "response-multiple-bad-types"
+	raw := formatTwoResponseFixture(id, `{}`, `{}`)
+	raw = strings.Replace(raw, `"upstream_model": "fixture-model"`, `"upstream_model": 123`, 1)
+	raw = strings.Replace(raw, `"stream": false`, `"stream": "false"`, 1)
+	for range 32 {
+		requireStrictConformanceFailure(t, "response", id, raw, "format 2 stream must be a JSON boolean")
 	}
 }
 

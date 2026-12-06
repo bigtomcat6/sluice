@@ -19,6 +19,23 @@
     "url": "https://go.dev/dl/go1.27.1.darwin-arm64.tar.gz",
     "sha256": "ee215d57e0ec269c60cc9ceca68e6bda321ba9ee5afe24f4b0988703c2d87d12"
   },
+  "ci_go": {
+    "linux-amd64": {
+      "version": "1.27.1",
+      "archive": "go1.27.1.linux-amd64.tar.gz",
+      "sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445"
+    },
+    "darwin-amd64": {
+      "version": "1.27.1",
+      "archive": "go1.27.1.darwin-amd64.tar.gz",
+      "sha256": "8f8f52c6649542cf027bbc9b9c68d1ec042f9f34808a40413f0b8b3f66f3caa4"
+    },
+    "minimum": {
+      "version": "1.25.14",
+      "archive": "go1.25.14.linux-amd64.tar.gz",
+      "sha256": "a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712"
+    }
+  },
   "rust": {
     "version": "1.94.0",
     "components": [

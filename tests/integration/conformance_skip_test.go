@@ -6,6 +6,7 @@ package integration
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -97,9 +98,10 @@ func TestConformanceSkipManifestRejectsInvalidManifests(t *testing.T) {
 	}{
 		{"empty file", "", "is empty"},
 		{"null", "null", "not null"},
-		{"malformed", "[", "skip manifest"},
+		{"malformed", "[", "malformed JSON"},
 		{"object root", "{}", "JSON array"},
 		{"trailing data", "[] []", "trailing data"},
+		{"malformed suffix", "[] {", "malformed JSON"},
 		{"invalid UTF-8", "[{\"id\":\"request-one\",\"reason\":\"\xff\"}]", "UTF-8"},
 		{"unknown field", `[{"id":"request-one","reason":"pending","extra":true}]`, "unknown field"},
 		{"case alias id", `[{"ID":"request-one","reason":"pending"}]`, "unknown field"},
@@ -117,8 +119,8 @@ func TestConformanceSkipManifestRejectsInvalidManifests(t *testing.T) {
 		{"blank reason", `[{"id":"request-one","reason":" \t\n"}]`, "reason is required"},
 		{"missing reason", `[{"id":"request-one"}]`, "reason is required"},
 		{"null reason", `[{"id":"request-one","reason":null}]`, "reason is required"},
-		{"non-string id", `[{"id":1,"reason":"pending"}]`, "cannot unmarshal number"},
-		{"non-string reason", `[{"id":"request-one","reason":1}]`, "cannot unmarshal number"},
+		{"non-string id", `[{"id":1,"reason":"pending"}]`, "id must be a JSON string"},
+		{"non-string reason", `[{"id":"request-one","reason":1}]`, "reason must be a JSON string"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,7 +131,26 @@ func TestConformanceSkipManifestRejectsInvalidManifests(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
 			}
+			if strings.Contains(err.Error(), "cannot unmarshal") || strings.Contains(err.Error(), "unexpected EOF") {
+				t.Fatalf("manifest error leaked decoder wording: %v", err)
+			}
 		})
+	}
+}
+
+func TestConformanceSkipManifestNamesMalformedSuffixFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unimplemented-go.json")
+	if err := os.WriteFile(path, []byte(`[] {`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := readConformanceSkipManifest(path, "Go", map[string]bool{"request-one": true})
+	if err == nil {
+		t.Fatal("malformed suffix manifest was accepted")
+	}
+	if !strings.Contains(err.Error(), "malformed JSON") ||
+		!strings.Contains(err.Error(), "unimplemented-go.json") ||
+		strings.Contains(err.Error(), "trailing data") {
+		t.Fatalf("unexpected manifest diagnostic: %v", err)
 	}
 }
 
@@ -308,6 +329,65 @@ func TestConformanceUnlistedFixturesFailStrictValidation(t *testing.T) {
 	}
 }
 
+func TestConformanceStrictLoaderOwnsTypeDiagnostics(t *testing.T) {
+	raw := `{
+		"format": 1,
+		"kind": "request",
+		"id": "request-wrong-type",
+		"description": "wrong stream type",
+		"inbound": "openai-chat",
+		"target": "openai-chat",
+		"upstream_model": "fixture-model",
+		"stream": "false",
+		"client_body": {},
+		"expect": {"path": "/v1/chat/completions", "headers": {}, "body": {}}
+	}`
+	inventory, err := inventoryConformanceFixtures([]conformanceFixtureSource{
+		conformanceSource("request", "testdata/conformance/request/request-wrong-type.json", raw),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err, fatal := runConformanceValidation(func(tb conformanceTestFatal) error {
+		_, err := prepareConformanceReplay(tb, inventory, []byte("[]"), []byte("[]"))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("manifest setup: %v", err)
+	}
+	if !strings.Contains(fatal, "stream: must be a JSON boolean") {
+		t.Fatalf("unexpected strict diagnostic: %s", fatal)
+	}
+	if strings.Contains(fatal, "cannot unmarshal") {
+		t.Fatalf("strict diagnostic leaked decoder wording: %s", fatal)
+	}
+}
+
+func TestFormatOneLoaderReportsFirstTypeErrorInKeyOrder(t *testing.T) {
+	const id = "request-multiple-bad-types"
+	raw := `{"format":1,"kind":"request","id":"request-multiple-bad-types",
+		"description":"multiple wrong types","upstream_model":123,"stream":"false"}`
+	for range 32 {
+		requireStrictConformanceFailure(t, "request", id, raw, "stream: must be a JSON boolean")
+	}
+}
+
+func TestFormatOneLoaderOwnsEmbeddedSSEJSONDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ data, want string }{
+		{`{"type":`, "malformed JSON"},
+		{`{"type":1}`, "data.type must be a JSON string"},
+		{`{"type":"response.created"} {}`, "trailing data"},
+	} {
+		const id = "response-bad-sse-json"
+		fixture := fmt.Sprintf(`{"format":1,"kind":"response","id":%q,
+			"description":"invalid SSE data","upstream_model":"fixture-model","stream":true,
+			"upstream":"openai-responses","client":"openai-responses","client_body":{},
+			"upstream_body":%q}`, id, "event: response.created\ndata: "+tc.data+"\n\n")
+		requireStrictConformanceFailure(t, "response", id, fixture,
+			"upstream_body is not strict SSE: event \"response.created\": "+tc.want)
+	}
+}
+
 func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 	header := func(format int, kind, id, description string) string {
 		return fmt.Sprintf(`{"format":%d,"kind":%q,"id":%q,"description":%q}`, format, kind, id, description)
@@ -320,7 +400,12 @@ func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 		{
 			"malformed json",
 			[]conformanceFixtureSource{conformanceSource("request", "request-bad.json", `{"format":1,`)},
-			"EOF",
+			"malformed JSON",
+		},
+		{
+			"malformed suffix",
+			[]conformanceFixtureSource{conformanceSource("request", "request-suffix.json", `{"format":1,"kind":"request","id":"request-one","description":"ok"} {`)},
+			"malformed JSON",
 		},
 		{
 			"deferred missing description",
@@ -389,6 +474,14 @@ func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
+			}
+			if tc.name == "malformed json" {
+				// The loader owns this exact diagnostic, including the file.
+				// The standard library's EOF wording is not part of it.
+				want := "conformance fixture request-bad.json: malformed JSON"
+				if err.Error() != want {
+					t.Fatalf("malformed JSON error = %q, want %q", err, want)
+				}
 			}
 		})
 	}

@@ -1,8 +1,10 @@
+import contextlib
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -27,9 +29,19 @@ def legacy_key(tools,repo,args,cwd,env,context):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 
+def write_rust_ffi_artifacts(repo):
+    archive=repo/'build/rust-lib/darwin-arm64/libsluice_ffi.a'
+    stamp=repo/'internal/decisions/ffi_archive_default_darwin_arm64.h'
+    archive.parent.mkdir(parents=True,exist_ok=True)
+    stamp.parent.mkdir(parents=True,exist_ok=True)
+    archive.write_bytes(b'fixture rust archive\n')
+    stamp.write_text('//go:build !sluice_ffi_alloc_counter\n\n'
+                     '#define SLUICE_FFI_ARCHIVE_SHA256 "fixture"\n')
+
+
 class Runner:
-    def __init__(self,fail=None):
-        self.calls=[];self.fail=fail
+    def __init__(self,fail=None,repo=None):
+        self.calls=[];self.fail=fail;self.repo=repo
 
     def __call__(self,args,**kwargs):
         self.calls.append([str(arg) for arg in args])
@@ -37,6 +49,8 @@ class Runner:
             if kwargs.get('stdout') is not None:
                 kwargs['stdout'].write('error: fixture gate failure\n')
             raise subprocess.CalledProcessError(7,args)
+        if self.repo is not None and any('build-ffi' in str(arg) for arg in args):
+            write_rust_ffi_artifacts(self.repo)
         if kwargs.get('stdout') is not None:
             kwargs['stdout'].write('fixture gate output\n')
         return subprocess.CompletedProcess(args,0)
@@ -65,6 +79,7 @@ class RegressionTests(unittest.TestCase):
         self.repo=self.root/'repo';self.repo.mkdir()
         self.work=self.root/'work';self.work.mkdir()
         self.tools={name:self.root/name for name in TOOLS}
+        write_rust_ffi_artifacts(self.repo)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -77,15 +92,58 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(runner.calls),1)
         complete=verify(evidence,self.tools,None,runner)
         self.assertEqual(complete['status'],'passed')
-        self.assertEqual(len(runner.calls),9)  # Eight gates, Rust's Go modules are the only extra command.
+        self.assertEqual(len(complete['gates']),9)
+        self.assertEqual(gate(complete,'rust-ffi')['exit'],0)
+        self.assertEqual(gate(complete,'rust-ffi')['log'],'rust-ffi.log')
+        self.assertEqual(gate(complete,'gui-types')['source'],'reused')
+        self.assertEqual(gate(complete,'gui-types')['log'],'gui-types.log')
+        # Eight gates, rust-ffi, and Rust's Go module download.
+        self.assertEqual(len(runner.calls),10)
         verify(evidence,self.tools,None,runner)
-        self.assertEqual(len(runner.calls),9)
+        self.assertEqual(len(runner.calls),10)
+
+    def test_failed_rust_ffi_then_gui_only_resume_is_not_complete(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        failing=Runner(lambda args:any('build-ffi' in str(arg) for arg in args))
+        with self.assertRaisesRegex(ReleaseError,'release_regression_failed'):
+            verify(evidence,self.tools,None,failing)
+        self.assertFalse((self.work/'rust-ffi.json').exists())
+        resume=Runner()
+        result=verify(evidence,self.tools,['gui-types','gui-build'],resume)
+        self.assertEqual(result['status'],'partial')
+        self.assertEqual([item['name'] for item in result['gates']],
+                         build_macos.MACOS_REGRESSION_GATES)
+        self.assertNotIn('rust-ffi',[item['name'] for item in result['gates']])
+
+    def test_rust_ffi_failure_is_first_class_and_cannot_pass(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        runner=Runner(lambda args:any('build-ffi' in str(arg) for arg in args))
+        stdout=io.StringIO()
+        with contextlib.redirect_stdout(stdout),self.assertRaisesRegex(ReleaseError,'release_regression_failed'):
+            verify(evidence,self.tools,None,runner)
+        summary=next(line for line in stdout.getvalue().splitlines()
+                     if line.startswith('release_regression_summary '))
+        record=json.loads(summary.split(' ',1)[1])
+        self.assertEqual(record['status'],'failed')
+        self.assertEqual(gate(record,'rust-ffi')['exit'],7)
+        self.assertIn('rust-ffi',[item['name'] for item in record['gates']])
+        self.assertFalse((self.work/'rust-ffi.json').exists())
+        self.assertFalse((self.work/'verification.json').exists())
+        self.assertIn('fixture gate failure',(self.work/'rust-ffi.log').read_text())
+
+    def test_non_go_selection_reports_partial_without_claiming_rust_ffi(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        result=verify(evidence,self.tools,['gui-types'],Runner())
+        self.assertEqual(result['status'],'partial')
+        self.assertEqual([item['name'] for item in result['gates']],['gui-types'])
 
     def test_legacy_archive_gate_list_stays_separate_from_execution(self):
         env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull}
         def git(*args):
             return subprocess.run(['git',*args],cwd=self.repo,env=env,check=True,
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        shutil.rmtree(self.repo/'build')
+        shutil.rmtree(self.repo/'internal')
         git('init');(self.repo/'test.txt').write_text('baseline');git('add','test.txt')
         git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
             'commit','-m','fixture')
@@ -264,11 +322,53 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual({gate(result,'gui-types')['source'],
                           gate(result,'rust-tests')['source']},{'reused'})
 
+    def test_clean_worktree_linked_gate_resume_rebuilds_rust_ffi(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        verify(evidence,self.tools,None,Runner())
+        (self.work/'go-fast.json').unlink()
+        (self.work/'go-fast.log').unlink()
+        clean=self.root/'clean';clean.mkdir()
+        clean_evidence=make_evidence(clean,self.work,self.tools)
+        runner=Runner(repo=clean)
+        result=verify(clean_evidence,self.tools,['go-fast'],runner)
+        self.assertEqual(result['status'],'passed')
+        self.assertEqual(gate(result,'rust-ffi')['source'],'executed')
+        self.assertEqual(gate(result,'go-fast')['source'],'executed')
+        self.assertTrue(any('build-ffi' in arg for call in runner.calls for arg in call))
+        self.assertTrue((clean/'build/rust-lib/darwin-arm64/libsluice_ffi.a').exists())
+        self.assertTrue((clean/'internal/decisions/ffi_archive_default_darwin_arm64.h').exists())
+
+    def test_changed_cgo_header_invalidates_a_reused_rust_ffi_receipt(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        verify(evidence,self.tools,None,Runner())
+        header=self.repo/'internal/decisions/ffi_archive_default_darwin_arm64.h'
+        header.write_text(header.read_text()+'\n// changed\n')
+        (self.work/'go-fast.json').unlink()
+        (self.work/'go-fast.log').unlink()
+        runner=Runner()
+        result=verify(evidence,self.tools,['go-fast'],runner)
+        self.assertEqual(result['status'],'passed')
+        self.assertEqual(gate(result,'rust-ffi')['source'],'executed')
+        self.assertTrue(any('build-ffi' in arg for call in runner.calls for arg in call))
+
+    def test_clean_worktree_gui_resume_cannot_reuse_a_rust_ffi_receipt_without_artifacts(self):
+        evidence=make_evidence(self.repo,self.work,self.tools)
+        verify(evidence,self.tools,None,Runner())
+        clean=self.root/'clean-gui';clean.mkdir()
+        clean_evidence=make_evidence(clean,self.work,self.tools)
+        result=verify(clean_evidence,self.tools,['gui-types'],Runner())
+        self.assertEqual(result['status'],'partial')
+        self.assertNotIn('rust-ffi',[item['name'] for item in result['gates']])
+        self.assertEqual([item['name'] for item in result['gates']],
+                         build_macos.MACOS_REGRESSION_GATES)
+
     def test_untracked_or_modified_tests_cannot_reuse_a_clean_commit(self):
         env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull}
         def git(*args):
             return subprocess.run(['git',*args],cwd=self.repo,env=env,check=True,
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        shutil.rmtree(self.repo/'build')
+        shutil.rmtree(self.repo/'internal')
         git('init');(self.repo/'test.txt').write_text('baseline');git('add','test.txt')
         git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
             'commit','-m','fixture')
