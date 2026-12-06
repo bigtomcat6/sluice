@@ -3,6 +3,7 @@ package decisions
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -115,5 +116,36 @@ func TestConversationSizeCheckIsIndependentNotAggregate(t *testing.T) {
 	}
 	if err := conversationPartsWithin(1, 1, conversationMaxCarryBytes+1); !errors.Is(err, ErrConversationTooLarge) {
 		t.Fatalf("carry over its bound: %v", err)
+	}
+}
+
+func TestConversationSerializedOverflowKeepsCompletedRestoreLosses(t *testing.T) {
+	body := []byte(`{"model":"build","messages":[{"role":"user","content":"start"},` +
+		`{"role":"assistant","content":"visible","tool_calls":[{"id":"rep_a","type":"function","function":{"name":"look","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"rep_a","content":"ok"}]}`)
+	// The admitted body exactly fills the caller's cap. The foreign record
+	// completes its restore (recording thinking_signature) and the target body
+	// that now carries that summary exceeds the same cap during serialization.
+	carry := []CarryRecord{{
+		Replacement: "rep_a", Round: "r1", BeforeCall: 0, Sealed: false,
+		Items: []CarryItem{{ID: "rs_a", Summary: strings.Repeat("s", 512), Ciphertext: "cipherA"}},
+	}}
+	result, err := ConvertRequest(protocol.OpenAIChat, protocol.Ollama, body, conversationOptions(int64(len(body))), carry)
+	if result != nil {
+		result.Release()
+		t.Fatal("serialized overflow returned a sendable body")
+	}
+	if !errors.Is(err, ErrConversationTooLarge) {
+		t.Fatalf("overflow error = %v, want conversation too-large", err)
+	}
+	if errors.Is(err, ErrTooLarge) {
+		t.Fatal("conversation overflow must not reuse the 32 MiB decision error")
+	}
+	var failure *ConversationError
+	if !errors.As(err, &failure) || failure.Code != ConversationCodeTooLarge {
+		t.Fatalf("overflow failure = %#v", failure)
+	}
+	if want := []string{protocol.LossThinkingSignature}; !reflect.DeepEqual(ConversationLosses(err), want) {
+		t.Fatalf("completed restore losses = %v, want %v", ConversationLosses(err), want)
 	}
 }

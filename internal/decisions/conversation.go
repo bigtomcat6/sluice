@@ -39,6 +39,9 @@ const conversationMaxCarryBytes = 512 << 20
 // document or serialized output over its own conversation bound. It is
 // intentionally distinct from the decision codec's ErrTooLarge so a caller
 // cannot confuse the 32 MiB decision bound with the 512 MiB conversation bound.
+// A serialized-output refusal that completed the carry restore is returned as a
+// ConversationError with Code ConversationCodeTooLarge: it still matches this
+// sentinel through errors.Is and retains the completed restore losses.
 var ErrConversationTooLarge = errors.New("conversation request exceeds its admitted bound")
 
 // ConversationError codes are stable and map onto the gateway's existing
@@ -84,6 +87,14 @@ func (e *ConversationError) Error() string {
 		return fmt.Sprintf("conversation code %d: %s: %s", e.Code, e.Field, e.Detail)
 	}
 	return fmt.Sprintf("conversation code %d", e.Code)
+}
+
+// Is keeps a serialized-output bound refusal on the documented conversation
+// overflow identity. errors.Is(err, ErrConversationTooLarge) therefore stays
+// true even though the typed failure also carries the restore losses that were
+// completed before the bound check. No other code matches the sentinel.
+func (e *ConversationError) Is(target error) bool {
+	return e != nil && e.Code == ConversationCodeTooLarge && target == ErrConversationTooLarge
 }
 
 // ConversationIntent is the resolved thinking intent. Exactly one of Disabled,
@@ -335,8 +346,10 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 	if failure.Code == ConversationCodeTooLarge {
 		// The codec's own bound is the same typed conversation overflow as the
 		// pre-call checks, and never the decision codec's 32 MiB error.
+		// Return the typed failure so completed restore losses survive a later
+		// bound/encode refusal. A restore failure itself publishes none.
 		result.Release()
-		return nil, ErrConversationTooLarge
+		return nil, failure
 	}
 	if uint32(out.flags)&conversationFlagUnsupportedField != 0 {
 		failure.FieldShaped = true
@@ -438,8 +451,9 @@ func conversationLossLabels(bits uint32) []string {
 }
 
 // ConversationLosses returns the fixed labels a conversion completed before a
-// later bound or encode failure. A restore failure reports none, and an
-// unrecognized error has no labels.
+// later bound or encode failure. A restore failure reports none, a serialized
+// overflow keeps the restore losses completed before it, and an unrecognized
+// error has no labels.
 func ConversationLosses(err error) []string {
 	var failure *ConversationError
 	if !errors.As(err, &failure) {

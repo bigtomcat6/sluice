@@ -49,6 +49,25 @@ func selectedConversationOptions(req ValidatedRequest, route configured.Route, t
 	return options
 }
 
+// selectedProtocolRequestOptions projects the frozen conversation policy onto
+// the Go codec's option view. The same-wire Go codec path and the cross-wire
+// Rust operation therefore derive their default output limit, official
+// max-effort grant and Chat reasoning field from one place, never from two
+// drifting copies.
+func selectedProtocolRequestOptions(options decisions.ConversationOptions) protocol.RequestOptions {
+	projected := protocol.RequestOptions{
+		Model:              options.Model,
+		Stream:             options.Stream,
+		Strict:             options.Strict,
+		AllowMaxEffort:     options.AllowMaxEffort,
+		ChatReasoningField: options.ChatReasoningField,
+	}
+	if options.DefaultMaxTokens != nil {
+		projected.DefaultMaxTokens = *options.DefaultMaxTokens
+	}
+	return projected
+}
+
 // selectedConversationIntent projects the resolved thinking intent. The zero
 // Reasoning means an explicit on-without-level and stays distinct from a nil
 // intent, which clears any decoded value.
