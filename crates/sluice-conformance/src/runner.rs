@@ -21,9 +21,6 @@ use crate::setup::{self, Setup};
 /// schemas could not express the required OpenAI usage counters; the three
 /// pair-level cases now replay as preflight refusals instead.
 pub const EXPECTED_DECISION_CASES: usize = 72;
-pub const EXPECTED_CONVERSATION_CASES: usize = 185;
-pub const EXPECTED_CONVERSATION_EXECUTED: usize = 185;
-pub const EXPECTED_CONVERSATION_SKIPPED: usize = 0;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,
@@ -128,6 +125,11 @@ pub fn replay_decisions(loaded: &Loaded) -> Report {
 
 /// Replay every unskipped conversation case through the imported pure
 /// conversions and verify the Rust manifest is the exact remaining deferral.
+///
+/// The expected partition is derived from the validated inventory and the
+/// exact Rust manifest: each conversation fixture must be either replayed or
+/// deferred by its own ID. No corpus total is fixed here, so adding a fixture
+/// and its manifest entry extends the corpus without editing this runner.
 pub fn replay_conversations(loaded: &Loaded) -> Report {
     let mut report = Report::default();
     let mut conversation_ids = BTreeSet::new();
@@ -157,15 +159,34 @@ pub fn replay_conversations(loaded: &Loaded) -> Report {
 
     let executed: BTreeSet<String> = report.executed.iter().cloned().collect();
     let skipped: BTreeSet<String> = report.skipped.keys().cloned().collect();
-    for id in &conversation_ids {
-        if loaded.rust_skip.contains_key(id) {
-            continue;
-        }
-        if !executed.contains(id) {
-            report
-                .failures
-                .push(format!("{id}: a conversation fixture was not replayed"));
-        }
+    let expected_skipped: BTreeSet<String> = conversation_ids
+        .iter()
+        .filter(|id| loaded.rust_skip.contains_key(*id))
+        .cloned()
+        .collect();
+    let expected_executed: BTreeSet<String> = conversation_ids
+        .difference(&expected_skipped)
+        .cloned()
+        .collect();
+    for id in expected_executed.difference(&executed) {
+        report
+            .failures
+            .push(format!("{id}: a conversation fixture was not replayed"));
+    }
+    for id in executed.difference(&expected_executed) {
+        report.failures.push(format!(
+            "{id}: replayed but not an expected conversation fixture"
+        ));
+    }
+    for id in expected_skipped.difference(&skipped) {
+        report.failures.push(format!(
+            "{id}: a deferred conversation fixture was not recorded as deferred"
+        ));
+    }
+    for id in skipped.difference(&expected_skipped) {
+        report.failures.push(format!(
+            "{id}: deferred but not an expected conversation fixture"
+        ));
     }
     for id in loaded.rust_skip.keys() {
         if !conversation_ids.contains(id) {
@@ -173,32 +194,6 @@ pub fn replay_conversations(loaded: &Loaded) -> Report {
                 "{id}: Rust skip entry is not a conversation fixture"
             ));
         }
-    }
-    if executed.len() + skipped.len() != conversation_ids.len() {
-        report.failures.push(format!(
-            "conversation corpus partition has {} executed + {} deferred != {} cases",
-            executed.len(),
-            skipped.len(),
-            conversation_ids.len()
-        ));
-    }
-    if conversation_ids.len() != EXPECTED_CONVERSATION_CASES {
-        report.failures.push(format!(
-            "conversation corpus has {} cases, expected {EXPECTED_CONVERSATION_CASES}",
-            conversation_ids.len()
-        ));
-    }
-    if executed.len() != EXPECTED_CONVERSATION_EXECUTED {
-        report.failures.push(format!(
-            "conversation corpus replayed {} cases, expected {EXPECTED_CONVERSATION_EXECUTED}",
-            executed.len()
-        ));
-    }
-    if skipped.len() != EXPECTED_CONVERSATION_SKIPPED {
-        report.failures.push(format!(
-            "conversation corpus deferred {} cases, expected {EXPECTED_CONVERSATION_SKIPPED}",
-            skipped.len()
-        ));
     }
     for (id, reason) in &report.skipped {
         if reason.trim().is_empty() {
