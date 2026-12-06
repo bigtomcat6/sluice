@@ -78,6 +78,49 @@ uint32_t sluice_decision_translate_error(
     const uint8_t *upstream_body, size_t upstream_body_len,
     SluiceOutput *out);
 
+/* Additive conversation request operation. It does not change the decision ABI
+ * version, layout or 32 MiB bound. The input body and the serialized output are
+ * independently bounded by the admitted hard_cap (at most 512 MiB). Options are
+ * independently bounded to 1 MiB and carry metadata independently to 512 MiB;
+ * the parts are never summed into an aggregate. On status 200 data/len own the
+ * encoded request. On a non-200 codec outcome data/len own an optional fixed
+ * diagnostic and field/field_len own an optional safe fixed field name. Every
+ * non-null pair is freed once with sluice_ffi_buffer_free. */
+#define SLUICE_CONVERSATION_MAX_IO_BYTES (512u * 1024u * 1024u)
+#define SLUICE_CONVERSATION_MAX_OPTIONS_BYTES (1024u * 1024u)
+#define SLUICE_CONVERSATION_MAX_CARRY_BYTES (512u * 1024u * 1024u)
+
+#define SLUICE_CONVERSATION_CODE_NONE 0u
+#define SLUICE_CONVERSATION_CODE_UNSUPPORTED_FEATURE 1u
+#define SLUICE_CONVERSATION_CODE_INVALID_TOOL_CALL_ID 2u
+#define SLUICE_CONVERSATION_CODE_MISSING_MAX_TOKENS 3u
+#define SLUICE_CONVERSATION_CODE_INVALID_BODY 4u
+#define SLUICE_CONVERSATION_CODE_TOO_LARGE 5u
+#define SLUICE_CONVERSATION_CODE_CARRY_STATE 6u
+#define SLUICE_CONVERSATION_CODE_STREAM_CHANGED 7u
+
+#define SLUICE_CONVERSATION_FLAG_HINT_DROPPED 1u
+#define SLUICE_CONVERSATION_FLAG_UNSUPPORTED_FIELD 2u
+
+typedef struct SluiceConversationOutput {
+    uint8_t *data;
+    size_t len;
+    uint8_t *field;
+    size_t field_len;
+    uint16_t status;
+    uint32_t code;
+    uint32_t flags;
+} SluiceConversationOutput;
+
+uint32_t sluice_conversation_request_v1(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *options_json, size_t options_json_len,
+    const uint8_t *carry_json, size_t carry_json_len,
+    const uint8_t *body, size_t body_len,
+    size_t hard_cap,
+    SluiceConversationOutput *out);
+
 #ifdef __cplusplus
 }
 #endif

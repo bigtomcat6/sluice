@@ -1,0 +1,313 @@
+use serde_json::Value;
+use sluice_protocol::cross_request::{
+    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestOptions, RequestPhase,
+    RequestReasoning,
+};
+use sluice_protocol::snapshot::RequestSnapshot;
+use sluice_protocol::Protocol;
+
+fn base_options<'a>(model: &'a str, stream: bool, carry: &'a [CarryRecord]) -> RequestOptions<'a> {
+    RequestOptions {
+        model,
+        stream,
+        body_stream: stream,
+        default_max_tokens: None,
+        max_tokens_override: None,
+        intent: None,
+        allow_max_effort: false,
+        strict: true,
+        chat_reasoning_field: "",
+        output_limit: None,
+        hard_cap: 1 << 20,
+        carry,
+    }
+}
+
+fn convert(
+    source: Protocol,
+    target: Protocol,
+    body: &[u8],
+    options: &RequestOptions<'_>,
+) -> Result<Value, RequestConversionError> {
+    let (snapshot, _, parsed_stream) = RequestSnapshot::parse(body, source).expect("body parses");
+    let mut options = options.clone();
+    options.body_stream = parsed_stream;
+    convert_request(source, target, &snapshot, &options)
+        .map(|converted| serde_json::from_slice(&converted.body).expect("encoded JSON"))
+}
+
+#[test]
+fn ollama_tool_calls_accept_the_function_type_member() {
+    let body = br#"{"model":"a","stream":false,"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}"#;
+    let output = convert(
+        Protocol::Ollama,
+        Protocol::OpenAiResponses,
+        body,
+        &base_options("wire", false, &[]),
+    )
+    .expect("typed tool call decodes");
+    assert_eq!(output["input"][0]["type"], "function_call");
+    assert_eq!(output["input"][0]["call_id"], "c1");
+}
+
+#[test]
+fn ollama_empty_user_text_is_dropped_and_empty_messages_are_null() {
+    let body = br#"{"model":"a","stream":false,"messages":[{"role":"user","content":""}]}"#;
+    let output = convert(
+        Protocol::Ollama,
+        Protocol::Ollama,
+        body,
+        &base_options("wire", false, &[]),
+    )
+    .expect("empty user text converts");
+    assert!(output["messages"].is_null());
+}
+
+#[test]
+fn empty_target_arrays_stay_null_like_the_go_encoders() {
+    for (source, target, body) in [
+        (
+            Protocol::Ollama,
+            Protocol::OpenAiChat,
+            br#"{"model":"a","stream":false,"messages":[{"role":"user","content":""}]}"#.as_slice(),
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiResponses,
+            br#"{"model":"a","max_tokens":10,"messages":[{"role":"user","content":[]}]}"#
+                .as_slice(),
+        ),
+        (
+            Protocol::OpenAiChat,
+            Protocol::Gemini,
+            br#"{"model":"a","messages":[{"role":"user","content":[]}]}"#.as_slice(),
+        ),
+    ] {
+        let output = convert(source, target, body, &base_options("wire", false, &[]))
+            .expect("empty arrays convert");
+        match target {
+            Protocol::OpenAiChat => assert!(output["messages"].is_null(), "{output}"),
+            Protocol::OpenAiResponses => assert!(output["input"].is_null(), "{output}"),
+            Protocol::Gemini => assert!(output["contents"].is_null(), "{output}"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn carry_record() -> CarryRecord {
+    CarryRecord {
+        replacement: "router_replace_aaa".to_owned(),
+        original: "call_original".to_owned(),
+        round: "round-1".to_owned(),
+        before_call: 0,
+        has_text: true,
+        phase: Some(RequestPhase::Value("final".to_owned())),
+        items: vec![
+            CarryItem {
+                id: "rs_two".to_owned(),
+                summary: "second".to_owned(),
+                ciphertext: "cipher-two".to_owned(),
+            },
+            CarryItem {
+                id: "rs_one".to_owned(),
+                summary: "first".to_owned(),
+                ciphertext: "cipher-one".to_owned(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn carry_restore_inserts_ordered_reasoning_text_phase_and_original_ids() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let records = [carry_record()];
+    let output = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        body,
+        &base_options("gpt-6.1-terra", false, &records),
+    )
+    .expect("carry restores");
+    let input = output["input"].as_array().expect("input array");
+    assert_eq!(input[0]["type"], "message");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(input[1]["id"], "rs_two");
+    assert_eq!(input[2]["type"], "reasoning");
+    assert_eq!(input[2]["id"], "rs_one");
+    let message = &input[3];
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["phase"], "final");
+    assert_eq!(message["content"][0]["text"], "visible");
+    assert_eq!(input[4]["type"], "function_call");
+    assert_eq!(input[4]["call_id"], "call_original");
+    assert_eq!(input[5]["type"], "function_call_output");
+    assert_eq!(input[5]["call_id"], "call_original");
+}
+
+#[test]
+fn carry_position_or_record_mismatch_is_typed_and_produces_no_body() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let mut wrong = carry_record();
+    wrong.before_call = 1;
+    let error = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        body,
+        &base_options("gpt-6.1-terra", false, &[wrong]),
+    )
+    .expect_err("position mismatch");
+    assert_eq!(error, RequestConversionError::CarryState);
+
+    let missing = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        body,
+        &base_options("gpt-6.1-terra", false, &[carry_record(), carry_record()]),
+    )
+    .expect_err("duplicate record");
+    assert_eq!(missing, RequestConversionError::CarryState);
+}
+
+#[test]
+fn missing_tool_type_stays_invalid_body_before_an_unknown_member() {
+    // The Go Responses and Ollama decoders require `type` before they inspect
+    // the remaining member set. A malformed tool with both a missing type and
+    // an unknown key must keep the Go invalid_body classification.
+    let responses = br#"{"model":"a","input":[{"role":"user","content":[]}],"tools":[{"0":{}}]}"#;
+    let error = convert(
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        responses,
+        &base_options("wire", false, &[]),
+    )
+    .expect_err("missing Responses tool type");
+    assert_eq!(error, RequestConversionError::InvalidBody);
+
+    let ollama = br#"{"model":"a","stream":false,"messages":[{"role":"user","content":"x"}],"tools":[{"0":{}}]}"#;
+    let error = convert(
+        Protocol::Ollama,
+        Protocol::OpenAiChat,
+        ollama,
+        &base_options("wire", false, &[]),
+    )
+    .expect_err("missing Ollama tool type");
+    assert_eq!(error, RequestConversionError::InvalidBody);
+}
+
+#[test]
+fn non_function_tool_type_is_unsupported_like_go() {
+    for (source, target, body) in [
+        (
+            Protocol::Ollama,
+            Protocol::AnthropicMessages,
+            br#"{"model":"a","stream":false,"messages":[{"role":"user","content":""}],"tools":[{"type":""}]}"#
+                .as_slice(),
+        ),
+        (
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            br#"{"model":"a","messages":[{"role":"user","content":"x"}],"tools":[{"type":"x"}]}"#
+                .as_slice(),
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            br#"{"model":"a","max_tokens":64,"messages":[{"role":"user","content":"x"}],"tools":[{"type":"x"}]}"#
+                .as_slice(),
+        ),
+    ] {
+        let error = convert(source, target, body, &base_options("wire", false, &[]))
+            .expect_err("non-function tool type");
+        assert!(
+            matches!(
+                error,
+                RequestConversionError::UnsupportedFeature {
+                    field_shaped: false,
+                    ..
+                }
+            ),
+            "{source:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_top_level_field_is_reported_after_the_body_shape_is_decoded() {
+    let error = convert(
+        Protocol::Ollama,
+        Protocol::OpenAiResponses,
+        br#"{"model":"a","stream":false,"unknown":1,"messages":[{"role":"user"}]}"#,
+        &base_options("wire", false, &[]),
+    )
+    .expect_err("missing user content must be reported first");
+    assert_eq!(error, RequestConversionError::InvalidBody);
+}
+
+#[test]
+fn intent_override_replaces_a_decoded_value() {
+    let mut options = base_options("wire", false, &[]);
+    options.default_max_tokens = Some(10);
+    options.intent = Some(RequestReasoning::Effort("high".to_owned()));
+    let output = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        br#"{"model":"a","messages":[{"role":"user","content":"x"}],"reasoning_effort":"low"}"#,
+        &options,
+    )
+    .expect("intent override converts");
+    assert_eq!(output["reasoning_effort"], "high");
+}
+
+#[test]
+fn output_limit_override_and_bound_keep_the_go_errors() {
+    let mut options = base_options("wire", false, &[]);
+    options.max_tokens_override = Some(0);
+    let error = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        br#"{"model":"a","messages":[{"role":"user","content":"x"}]}"#,
+        &options,
+    )
+    .expect_err("zero override");
+    assert_eq!(error, RequestConversionError::MissingMaxTokens);
+
+    let mut options = base_options("wire", false, &[]);
+    options.output_limit = Some(10);
+    let error = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        br#"{"model":"a","messages":[{"role":"user","content":"x"}],"max_tokens":11}"#,
+        &options,
+    )
+    .expect_err("over bound");
+    assert_eq!(error, RequestConversionError::MissingMaxTokens);
+}
+
+#[test]
+fn hint_drop_is_reported_only_for_targets_without_the_member() {
+    let body = br#"{"model":"a","messages":[{"role":"user","content":"x"}],"reasoning_effort":"high","prompt_cache_key":"key"}"#;
+    let mut options = base_options("wire", false, &[]);
+    options.default_max_tokens = Some(10);
+    options.intent = Some(RequestReasoning::Effort("high".to_owned()));
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("parse");
+    let mut options = options.clone();
+    options.body_stream = parsed_stream;
+    let converted = convert_request(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        &snapshot,
+        &options,
+    )
+    .expect("messages target drops hints");
+    assert!(converted.dropped_hints);
+    let converted = convert_request(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        &snapshot,
+        &options,
+    )
+    .expect("chat target keeps hints");
+    assert!(!converted.dropped_hints);
+}

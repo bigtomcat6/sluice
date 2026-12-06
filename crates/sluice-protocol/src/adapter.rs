@@ -83,10 +83,28 @@ enum AdapterErrorKind {
     InterleaveBufferOverflow,
 }
 
+/// The conversion-facing classification of an adapter failure. It separates
+/// the gateway's stable categories without inspecting any message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterConversion {
+    /// The source or target shape is malformed (the gateway's invalid_body).
+    Invalid,
+    /// The target cannot represent the source value.
+    Unsupported,
+    /// A field-shaped refusal carrying one safe known field name.
+    UnsupportedField,
+    /// A tool call/result history that cannot be matched.
+    InvalidToolCallId,
+    /// The target requires a positive output token limit.
+    MissingMaxTokens,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdapterError {
     message: String,
     kind: AdapterErrorKind,
+    conversion: AdapterConversion,
+    field: Option<String>,
 }
 
 impl AdapterError {
@@ -94,7 +112,70 @@ impl AdapterError {
         Self {
             message: message.into(),
             kind: AdapterErrorKind::Protocol,
+            conversion: AdapterConversion::Invalid,
+            field: None,
         }
+    }
+
+    /// A malformed source or target shape (the gateway's invalid_body).
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::new(message)
+    }
+
+    /// A target cannot represent an otherwise valid source value.
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            conversion: AdapterConversion::Unsupported,
+            ..Self::new(message)
+        }
+    }
+
+    /// A field-shaped refusal. `field` is always one fixed known request
+    /// field, never a client-chosen extension key.
+    pub(crate) fn unsupported_field(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            conversion: AdapterConversion::UnsupportedField,
+            field: Some(field.to_string()),
+            ..Self::new(message)
+        }
+    }
+
+    /// A field-shaped refusal for a client-chosen key that is not in the fixed
+    /// known-field table. The key is never retained or echoed.
+    pub(crate) fn unknown_field(message: impl Into<String>) -> Self {
+        Self {
+            conversion: AdapterConversion::UnsupportedField,
+            field: None,
+            ..Self::new(message)
+        }
+    }
+
+    pub(crate) fn invalid_tool_call_id(message: impl Into<String>) -> Self {
+        Self {
+            conversion: AdapterConversion::InvalidToolCallId,
+            ..Self::new(message)
+        }
+    }
+
+    pub(crate) fn missing_max_tokens(message: impl Into<String>) -> Self {
+        Self {
+            conversion: AdapterConversion::MissingMaxTokens,
+            ..Self::new(message)
+        }
+    }
+
+    pub fn conversion(&self) -> AdapterConversion {
+        self.conversion
+    }
+
+    /// The safe fixed field named by a field-shaped refusal, if any.
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    /// The fixed diagnostic text. It never contains a request value.
+    pub fn detail(&self) -> &str {
+        &self.message
     }
 
     /// A retained interleaving payload exceeded a per-stream or shared limit.
@@ -105,6 +186,8 @@ impl AdapterError {
         Self {
             message: message.into(),
             kind: AdapterErrorKind::InterleaveBufferOverflow,
+            conversion: AdapterConversion::Invalid,
+            field: None,
         }
     }
 
@@ -121,6 +204,9 @@ impl AdapterError {
 
     pub(crate) fn unsupported_media(mut self) -> Self {
         self.kind = AdapterErrorKind::UnsupportedMedia;
+        if self.conversion == AdapterConversion::Invalid {
+            self.conversion = AdapterConversion::Unsupported;
+        }
         self
     }
 

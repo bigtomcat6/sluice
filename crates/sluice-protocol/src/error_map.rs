@@ -124,18 +124,39 @@ pub fn render_http_error(
 fn json_error(client: Protocol, error: &ClientError) -> serde_json::Value {
     let kind = error.error_type.as_deref();
     match client {
-        Protocol::OpenAiChat | Protocol::OpenAiResponses => json!({"error": {
+        Protocol::OpenAiChat | Protocol::OpenAiResponses => sorted(&json!({"error": {
             "message": error.message, "type": kind.unwrap_or(&error.code), "param": null, "code": error.code,
-        }}),
-        Protocol::AnthropicMessages => json!({"type": "error", "error": {
+        }})),
+        Protocol::AnthropicMessages => sorted(&json!({"type": "error", "error": {
             "type": kind.unwrap_or_else(|| messages_error_type(error.status)), "message": error.message,
-        }}),
-        Protocol::Gemini => json!({"error": {
+        }})),
+        Protocol::Gemini => sorted(&json!({"error": {
             "code": error.status,
             "message": error.message,
             "status": gemini_status(error.status),
-        }}),
+        }})),
         Protocol::Ollama => json!({"error": error.message}),
+    }
+}
+
+/// Rebuild one value with sorted object members. The imported error mapping's
+/// wire was pinned before the request encoder opted into insertion order; this
+/// keeps that surface byte-identical without changing its content.
+fn sorted(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                out.insert(key.clone(), sorted(&map[key]));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -146,9 +167,9 @@ pub fn render_stream_error(client: Protocol, error: &ClientError) -> Vec<u8> {
         Protocol::OpenAiChat => encode_event(None, &json_error(client, error).to_string()),
         Protocol::OpenAiResponses => encode_event(
             Some("error"),
-            &json!({
+            &sorted(&json!({
                 "type": "error", "code": error.code, "message": error.message, "param": null,
-            })
+            }))
             .to_string(),
         ),
         Protocol::AnthropicMessages => {

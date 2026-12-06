@@ -18,6 +18,19 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    /// Parse one conversation protocol id. The decision protocols are outside
+    /// this conversation crate and return `None`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "openai-chat" => Some(Protocol::OpenAiChat),
+            "openai-responses" => Some(Protocol::OpenAiResponses),
+            "anthropic-messages" => Some(Protocol::AnthropicMessages),
+            "gemini" => Some(Protocol::Gemini),
+            "ollama" => Some(Protocol::Ollama),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Protocol::OpenAiChat => "openai-chat",

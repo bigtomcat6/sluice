@@ -16,7 +16,7 @@
 
 use serde_json::{json, Map, Number, Value};
 
-use crate::adapter::AdapterError;
+use crate::adapter::{AdapterConversion, AdapterError};
 use crate::media::{
     self, AudioPart, DocumentPart, ImagePart, VideoPart, DOCUMENT_PDF, DOCUMENT_TEXT, VIDEO_MP4,
 };
@@ -36,12 +36,24 @@ pub enum RequestRole {
     Assistant,
 }
 
+/// Responses assistant-message phase replay data. `Null` is an explicit JSON
+/// null, `Value` is the exact phase string, and an absent `Option` is an
+/// omitted member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPhase {
+    Null,
+    Value(String),
+}
+
 /// A conversation part. Media parts keep exactly one shared source form; a
 /// target that cannot spell that source is rejected rather than stripped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestPart {
     Text {
         text: String,
+        /// Responses assistant-message replay bookkeeping: an explicit JSON
+        /// null or a phase string. Absent when None.
+        phase: Option<RequestPhase>,
         /// A Gemini `thoughtSignature` attached to this visible part. Only
         /// Gemini can carry it back on the same part; a cross target refuses
         /// rather than dropping it or reclassifying the text as reasoning.
@@ -60,6 +72,7 @@ impl RequestPart {
     fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
+            phase: None,
             signature: String::new(),
         }
     }
@@ -289,6 +302,53 @@ const OLLAMA_REQUEST_FIELDS: &[&str] = &[
     "model", "stream", "messages", "tools", "format", "options", "think",
 ];
 
+/// Every request field Go's fixed table may name in a refusal. Anything else is
+/// an unknown field and stays anonymous, so a client-chosen extension key never
+/// reaches a message or log.
+const KNOWN_REQUEST_FIELDS: &[&str] = &[
+    "model",
+    "stream",
+    "messages",
+    "input",
+    "instructions",
+    "system",
+    "contents",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "n",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "text",
+    "reasoning",
+    "reasoning_effort",
+    "verbosity",
+    "textVerbosity",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "service_tier",
+    "store",
+    "include",
+    "client_metadata",
+    "previous_response_id",
+    "conversation",
+    "prompt",
+    "background",
+    "item_reference",
+    "stream_options",
+];
+
 fn ensure_supported_top_level(
     from: Protocol,
     snapshot: &RequestSnapshot<'_>,
@@ -300,10 +360,33 @@ fn ensure_supported_top_level(
         Protocol::Gemini => GEMINI_REQUEST_FIELDS,
         Protocol::Ollama => OLLAMA_REQUEST_FIELDS,
     };
+    let mut first_disallowed: Option<&str> = None;
     for key in snapshot.field_names() {
-        if !allowed.contains(&key) {
-            return Err(AdapterError::new("request contains an unsupported field"));
+        if allowed.contains(&key) {
+            continue;
         }
+        // Only Chat and Responses name a known leftover field. The other
+        // source codecs reject the first leftover member as one anonymous
+        // unsupported-field category, matching the pinned Go behavior.
+        if !matches!(from, Protocol::OpenAiChat | Protocol::OpenAiResponses) {
+            return Err(AdapterError::unsupported(
+                "request contains an unsupported field",
+            ));
+        }
+        if first_disallowed.is_none() {
+            first_disallowed = Some(key);
+        }
+        if KNOWN_REQUEST_FIELDS.contains(&key) {
+            return Err(AdapterError::unsupported_field(
+                key,
+                format!("request contains an unsupported field: {key}"),
+            ));
+        }
+    }
+    if first_disallowed.is_some() {
+        return Err(AdapterError::unknown_field(
+            "request contains an unknown field",
+        ));
     }
     Ok(())
 }
@@ -318,28 +401,46 @@ pub fn decode_request(
     snapshot: &RequestSnapshot<'_>,
     stream: bool,
 ) -> Result<RequestIr, AdapterError> {
+    decode_request_with(from, snapshot, stream, true)
+}
+
+fn decode_request_with(
+    from: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    stream: bool,
+    admission: bool,
+) -> Result<RequestIr, AdapterError> {
     let model = snapshot.model().unwrap_or_default();
     let mut ir = RequestIr::from_source(stream, model);
     let responses_input = if from == Protocol::OpenAiResponses {
-        Some(
-            validate_responses_profile(snapshot, responses_stream(snapshot))
-                .map_err(AdapterError::invalid_admission)?,
-        )
+        if admission {
+            Some(
+                validate_responses_profile(snapshot, responses_stream(snapshot))
+                    .map_err(AdapterError::invalid_admission)?,
+            )
+        } else {
+            // The gateway already admitted this body; the selected conversion
+            // only needs the strictly parsed input value.
+            let raw = snapshot
+                .raw_field("input")
+                .ok_or_else(|| AdapterError::invalid("input is required"))?;
+            Some(parse_json_value(raw, "input")?)
+        }
     } else {
         None
     };
-    ensure_supported_top_level(from, snapshot)?;
     match from {
         Protocol::OpenAiChat => decode_chat(snapshot, &mut ir)?,
         Protocol::OpenAiResponses => decode_responses(
             snapshot,
             &mut ir,
-            responses_input.expect("Responses admission parsed its input"),
+            responses_input.expect("Responses input was read"),
         )?,
         Protocol::AnthropicMessages => decode_messages(snapshot, &mut ir)?,
         Protocol::Gemini => decode_gemini(snapshot, &mut ir)?,
         Protocol::Ollama => decode_ollama(snapshot, &mut ir)?,
     }
+    ensure_supported_top_level(from, snapshot)?;
     // Every source form is normalized here. Chat rejects a result that names
     // no earlier call, while the other protocols correlate by name/order.
     assign_tool_call_ids(&mut ir.messages)?;
@@ -365,7 +466,7 @@ pub fn encode_request(
     let hint = json_size_hint(&value);
     let mut out = Vec::with_capacity(hint.saturating_add(4096));
     serde_json::to_writer(&mut out, &value)
-        .map_err(|_| AdapterError::new("converted request could not be encoded"))?;
+        .map_err(|_| AdapterError::invalid("converted request could not be encoded"))?;
     Ok(out)
 }
 
@@ -386,13 +487,13 @@ fn refuse_foreign_signatures(ir: &RequestIr, target: Protocol) -> Result<(), Ada
 fn refuse_part_signature(part: &RequestPart, target: Protocol) -> Result<(), AdapterError> {
     match part {
         RequestPart::Text { signature, .. } if !signature.is_empty() => {
-            Err(AdapterError::new(format!(
+            Err(AdapterError::unsupported(format!(
                 "Gemini text signatures cannot be represented in {}",
                 target.as_str()
             )))
         }
         RequestPart::ToolCall(call) if !call.signature.is_empty() => {
-            Err(AdapterError::new(format!(
+            Err(AdapterError::unsupported(format!(
                 "Gemini tool signatures cannot be represented in {}",
                 target.as_str()
             )))
@@ -425,6 +526,28 @@ fn json_size_hint(value: &Value) -> usize {
     }
 }
 
+/// Options that are structural facts of one conversion rather than client
+/// request fields. The public conformance entry points keep their historical
+/// defaults; the gateway passes the exact frozen target policy here.
+#[derive(Clone, Copy)]
+pub(crate) struct EncodeOptions<'a> {
+    pub chat_reasoning_field: &'a str,
+    pub allow_max_effort: bool,
+    pub default_max_tokens: Option<i64>,
+}
+
+impl Default for EncodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            // The imported conformance codecs historically wrote this exact
+            // field when a Chat target received reasoning history.
+            chat_reasoning_field: "reasoning_content",
+            allow_max_effort: false,
+            default_max_tokens: None,
+        }
+    }
+}
+
 /// Encode a request for callers that must inspect the effective target
 /// fields or bound the allocation before serializing it for upload.
 pub fn encode_request_value(
@@ -433,13 +556,23 @@ pub fn encode_request_value(
     model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Value, AdapterError> {
+    encode_request_value_with(to, ir, model, overrides, &EncodeOptions::default())
+}
+
+fn encode_request_value_with(
+    to: Protocol,
+    ir: &RequestIr,
+    model: &str,
+    overrides: &BodyOverrides,
+    options: &EncodeOptions<'_>,
+) -> Result<Value, AdapterError> {
     if to != Protocol::Gemini {
         refuse_foreign_signatures(ir, to)?;
     }
     let value = match to {
-        Protocol::OpenAiChat => encode_chat(ir, model)?,
-        Protocol::OpenAiResponses => encode_responses(ir, model)?,
-        Protocol::AnthropicMessages => encode_messages(ir, model, overrides)?,
+        Protocol::OpenAiChat => encode_chat(ir, model, options)?,
+        Protocol::OpenAiResponses => encode_responses(ir, model, options)?,
+        Protocol::AnthropicMessages => encode_messages(ir, model, overrides, options)?,
         Protocol::Gemini => encode_gemini(ir)?,
         Protocol::Ollama => encode_ollama(ir, model)?,
     };
@@ -459,7 +592,7 @@ pub fn passthrough_responses(
     let stream = responses_stream(snapshot);
     validate_responses_profile(snapshot, stream).map_err(AdapterError::invalid_admission)?;
     if upstream_model.is_empty() {
-        return Err(AdapterError::new("upstream model is required").invalid_admission());
+        return Err(AdapterError::invalid("upstream model is required").invalid_admission());
     }
     // The original profile is admitted. Strictly parse only the entries the
     // overlay will write, reusing admission for identical profile values.
@@ -475,8 +608,9 @@ pub fn passthrough_responses(
             continue;
         }
         reject_responses_stateful_field(key).map_err(AdapterError::invalid_admission)?;
-        let value = strict_json_value(raw)
-            .map_err(|_| AdapterError::new("invalid Responses body overlay").invalid_admission())?;
+        let value = strict_json_value(raw).map_err(|_| {
+            AdapterError::invalid("invalid Responses body overlay").invalid_admission()
+        })?;
         validate_responses_field(key, &value, stream).map_err(AdapterError::invalid_admission)?;
     }
 
@@ -503,7 +637,7 @@ const RESPONSES_CONTROL_FIELDS: &[&str] =
 
 fn reject_responses_stateful_field(key: &str) -> Result<(), AdapterError> {
     if RESPONSES_STATEFUL_FIELDS.contains(&key) {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "stateful Responses requests cannot be passed through",
         ));
     }
@@ -526,7 +660,7 @@ fn validate_responses_profile(
     }
     let raw = snapshot
         .raw_field("input")
-        .ok_or_else(|| AdapterError::new("input is required"))?;
+        .ok_or_else(|| AdapterError::invalid("input is required"))?;
     let input = parse_json_value(raw, "input")?;
     validate_responses_turn(&input)?;
     Ok(input)
@@ -540,7 +674,7 @@ fn validate_responses_field(key: &str, value: &Value, stream: bool) -> Result<()
         }
         "background" => {
             if as_bool(value, "background")? {
-                return Err(AdapterError::new(
+                return Err(AdapterError::invalid(
                     "background Responses requests cannot be passed through",
                 ));
             }
@@ -548,7 +682,7 @@ fn validate_responses_field(key: &str, value: &Value, stream: bool) -> Result<()
         "include" => {
             for entry in as_array(value, "include")? {
                 if as_str(entry, "include entry")? != "reasoning.encrypted_content" {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "include only supports reasoning.encrypted_content",
                     ));
                 }
@@ -556,7 +690,7 @@ fn validate_responses_field(key: &str, value: &Value, stream: bool) -> Result<()
         }
         "stream" => {
             if as_bool(value, "stream")? != stream {
-                return Err(AdapterError::new(
+                return Err(AdapterError::invalid(
                     "Responses stream mode does not match the frozen mode",
                 ));
             }
@@ -567,7 +701,7 @@ fn validate_responses_field(key: &str, value: &Value, stream: bool) -> Result<()
             if let Some(value) = options.get("include_obfuscation") {
                 as_bool(value, "stream_options include_obfuscation")?;
                 if !stream {
-                    return Err(AdapterError::new("stream_options requires streaming"));
+                    return Err(AdapterError::invalid("stream_options requires streaming"));
                 }
             }
         }
@@ -582,11 +716,11 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
     }
     let items = as_array(input, "input")?;
     if items.is_empty() {
-        return Err(AdapterError::new("input must not be empty"));
+        return Err(AdapterError::invalid("input must not be empty"));
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = std::collections::BTreeSet::new();
-    let unresolved = || AdapterError::new("tool results are unresolved");
+    let unresolved = || AdapterError::invalid_tool_call_id("tool results are unresolved");
     for item in items {
         let item = as_object(item, "input item")?;
         let kind = match member(item, "type") {
@@ -602,7 +736,7 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                     item.get("role").and_then(Value::as_str),
                     Some("user" | "assistant" | "system" | "developer")
                 ) {
-                    return Err(AdapterError::new("message role is not supported"));
+                    return Err(AdapterError::unsupported("message role is not supported"));
                 }
                 validate_native_responses_content(
                     item.get("content"),
@@ -619,14 +753,16 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                     .get("call_id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(|| AdapterError::new("function call id is required"))?;
+                    .ok_or_else(|| {
+                        AdapterError::invalid_tool_call_id("function call id is required")
+                    })?;
                 if item
                     .get("name")
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty)
                     || !seen.insert(id)
                 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::invalid_tool_call_id(
                         "tool call requires a name and a unique id",
                     ));
                 }
@@ -634,7 +770,7 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                     .get("arguments")
                     .is_some_and(|value| !value.is_string())
                 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::invalid(
                         "function call arguments must be a string",
                     ));
                 }
@@ -646,18 +782,22 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                     .and_then(Value::as_str)
                     .is_some_and(|id| pending.remove(id))
                 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::invalid_tool_call_id(
                         "tool result matches no outstanding tool call",
                     ));
                 }
                 validate_native_responses_content(item.get("output"), false)?;
             }
             "item_reference" => {
-                return Err(AdapterError::new(
+                return Err(AdapterError::invalid(
                     "stateful Responses requests cannot be passed through",
                 ))
             }
-            _ => return Err(AdapterError::new("input contains an unsupported item type")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "input contains an unsupported item type",
+                ))
+            }
         }
     }
     if !pending.is_empty() {
@@ -671,7 +811,7 @@ fn validate_native_responses_content(
     user: bool,
 ) -> Result<(), AdapterError> {
     let Some(content) = content else {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "Responses content must be a string or an array of typed parts",
         ));
     };
@@ -683,12 +823,14 @@ fn validate_native_responses_content(
         let part = as_object(part, "content part")?;
         let kind = required_str(part, "type", "content part type")?;
         if kind.is_empty() {
-            return Err(AdapterError::new("content part type is not supported"));
+            return Err(AdapterError::unsupported(
+                "content part type is not supported",
+            ));
         }
         match kind.as_str() {
             "input_image" => {
                 if !user {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "image content is only supported in a user message",
                     )
                     .unsupported_media());
@@ -697,7 +839,7 @@ fn validate_native_responses_content(
             }
             "input_file" => {
                 if !user {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "document content is only supported in a user message",
                     )
                     .unsupported_media());
@@ -706,7 +848,8 @@ fn validate_native_responses_content(
             }
             "input_audio" | "image" | "file" | "audio" | "video" | "output_image" => {
                 return Err(
-                    AdapterError::new("media content type is not supported").unsupported_media()
+                    AdapterError::unsupported("media content type is not supported")
+                        .unsupported_media(),
                 )
             }
             _ => {}
@@ -721,15 +864,17 @@ fn validate_native_responses_image(part: &Map<String, Value>) -> Result<(), Adap
         .any(|key| !matches!(key.as_str(), "type" | "image_url" | "detail"))
     {
         return Err(
-            AdapterError::new("image content part contains an unsupported field")
+            AdapterError::unsupported("image content part contains an unsupported field")
                 .unsupported_media(),
         );
     }
     let Some(raw_reference) = part.get("image_url") else {
-        return Err(AdapterError::new("image content part source is required"));
+        return Err(AdapterError::invalid(
+            "image content part source is required",
+        ));
     };
     let Some(reference) = raw_reference.as_str() else {
-        return Err(AdapterError::new("image_url must be a string"));
+        return Err(AdapterError::invalid("image_url must be a string"));
     };
     let detail = native_image_detail(part)?;
     media::validate_image_wire_source(reference, &detail)
@@ -742,20 +887,20 @@ fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), A
             "type" | "file_data" | "file_url" | "filename" | "detail"
         )
     }) {
-        return Err(
-            AdapterError::new("document content part contains an unsupported field")
-                .unsupported_media(),
-        );
+        return Err(AdapterError::unsupported(
+            "document content part contains an unsupported field",
+        )
+        .unsupported_media());
     }
     let has_data = part.contains_key("file_data");
     let has_url = part.contains_key("file_url");
     if has_data && has_url {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "document content part names more than one source",
         ));
     }
     if !has_data && !has_url {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "document content part source is required",
         ));
     }
@@ -767,12 +912,14 @@ fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), A
         let media_type = media::document_wire_media_type(reference)?.unwrap_or_default();
         if !responses_document_media_type(media_type) {
             return Err(
-                AdapterError::new("document media type is not supported").unsupported_media()
+                AdapterError::unsupported("document media type is not supported")
+                    .unsupported_media(),
             );
         }
         if !detail.is_empty() && media_type != DOCUMENT_PDF {
             return Err(
-                AdapterError::new("document detail applies only to PDF").unsupported_media()
+                AdapterError::unsupported("document detail applies only to PDF")
+                    .unsupported_media(),
             );
         }
     } else {
@@ -780,14 +927,15 @@ fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), A
         media::validate_document_values("", "", reference, filename, "", "", &detail, None)?;
         if !detail.is_empty() && document_file_extension(filename).as_deref() != Some("pdf") {
             return Err(
-                AdapterError::new("document detail applies only to PDF").unsupported_media()
+                AdapterError::unsupported("document detail applies only to PDF")
+                    .unsupported_media(),
             );
         }
     }
     if let Some(extension) = document_file_extension(filename) {
         if !responses_document_extension(&extension) {
             return Err(
-                AdapterError::new("document filename extension is not supported")
+                AdapterError::unsupported("document filename extension is not supported")
                     .unsupported_media(),
             );
         }
@@ -799,12 +947,14 @@ fn native_image_detail(part: &Map<String, Value>) -> Result<String, AdapterError
     match part.get("detail") {
         None => Ok(String::new()),
         Some(Value::Null) => {
-            Err(AdapterError::new("image detail cannot be null").unsupported_media())
+            Err(AdapterError::unsupported("image detail cannot be null").unsupported_media())
         }
         Some(raw) => {
             let detail = as_str(raw, "input_image detail")?;
             if !media::valid_image_detail(detail) {
-                return Err(AdapterError::new("image detail is not supported").unsupported_media());
+                return Err(
+                    AdapterError::unsupported("image detail is not supported").unsupported_media()
+                );
             }
             Ok(detail.to_owned())
         }
@@ -815,13 +965,14 @@ fn native_document_detail(part: &Map<String, Value>) -> Result<String, AdapterEr
     match part.get("detail") {
         None => Ok(String::new()),
         Some(Value::Null) => {
-            Err(AdapterError::new("document detail cannot be null").unsupported_media())
+            Err(AdapterError::unsupported("document detail cannot be null").unsupported_media())
         }
         Some(raw) => {
             let detail = as_str(raw, "document detail")?;
             if !media::valid_image_detail(detail) {
                 return Err(
-                    AdapterError::new("document detail is not supported").unsupported_media()
+                    AdapterError::unsupported("document detail is not supported")
+                        .unsupported_media(),
                 );
             }
             Ok(detail.to_owned())
@@ -835,14 +986,14 @@ fn native_required_wire_string<'a>(
     what: &str,
 ) -> Result<&'a str, AdapterError> {
     let Some(raw) = part.get(key) else {
-        return Err(AdapterError::new(format!("{what} is required")));
+        return Err(AdapterError::invalid(format!("{what} is required")));
     };
     if raw.is_null() {
-        return Err(AdapterError::new(format!("{what} cannot be null")));
+        return Err(AdapterError::unsupported(format!("{what} cannot be null")));
     }
     let value = as_str(raw, what)?;
     if value.is_empty() {
-        return Err(AdapterError::new(format!("{what} must not be empty")));
+        return Err(AdapterError::invalid(format!("{what} must not be empty")));
     }
     Ok(value)
 }
@@ -872,18 +1023,20 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
     }
     if let Some(n) = json_field(snapshot, "n")? {
         if as_i64(&n, "n")? != 1 {
-            return Err(AdapterError::new("only a single choice can be converted"));
+            return Err(AdapterError::unsupported(
+                "only a single choice can be converted",
+            ));
         }
     }
 
     let raw_messages = json_field(snapshot, "messages")?
-        .ok_or_else(|| AdapterError::new("messages is required"))?;
+        .ok_or_else(|| AdapterError::invalid("messages is required"))?;
     let mut messages = match raw_messages {
         Value::Array(messages) => messages,
-        _ => return Err(AdapterError::new("messages must be an array")),
+        _ => return Err(AdapterError::invalid("messages must be an array")),
     };
     if messages.is_empty() {
-        return Err(AdapterError::new("messages must not be empty"));
+        return Err(AdapterError::invalid("messages must not be empty"));
     }
     normalize_chat_messages(&mut messages);
     let mut calls = std::collections::BTreeMap::<String, String>::new();
@@ -903,13 +1056,13 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
     let max_tokens = optional_i64(snapshot, "max_tokens")?;
     let max_completion = optional_i64(snapshot, "max_completion_tokens")?;
     if max_tokens.is_some() && max_completion.is_some() {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "max_tokens and max_completion_tokens conflict",
         ));
     }
     ir.max_tokens = max_tokens.or(max_completion);
     if ir.max_tokens.is_some_and(|value| value < 0) {
-        return Err(AdapterError::new("max_tokens must not be negative"));
+        return Err(AdapterError::invalid("max_tokens must not be negative"));
     }
 
     ir.temperature = optional_number(snapshot, "temperature")?;
@@ -937,7 +1090,9 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
             .as_deref()
             .is_some_and(|current| current != value)
         {
-            return Err(AdapterError::new("verbosity and textVerbosity conflict"));
+            return Err(AdapterError::invalid(
+                "verbosity and textVerbosity conflict",
+            ));
         }
         ir.verbosity = Some(value);
     }
@@ -962,10 +1117,10 @@ fn decode_chat_message(
     match role.as_str() {
         "system" | "developer" => {
             ensure_only(message, &["role", "content"], "message")?;
-            let content =
-                content.ok_or_else(|| AdapterError::new("system message content is required"))?;
+            let content = content
+                .ok_or_else(|| AdapterError::invalid("system message content is required"))?;
             if !ir.messages.is_empty() {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "system content after a conversation turn cannot be converted",
                 ));
             }
@@ -974,7 +1129,7 @@ fn decode_chat_message(
         "user" => {
             ensure_only(message, &["role", "content"], "message")?;
             let content =
-                content.ok_or_else(|| AdapterError::new("user message content is required"))?;
+                content.ok_or_else(|| AdapterError::invalid("user message content is required"))?;
             ir.messages.push(RequestMessage {
                 role: RequestRole::User,
                 parts: decode_chat_content(content, true)?,
@@ -997,7 +1152,7 @@ fn decode_chat_message(
             let reasoning_content = member(message, "reasoning_content");
             let reasoning = member(message, "reasoning");
             if reasoning_content.is_some() && reasoning.is_some() {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "assistant message carries two reasoning fields",
                 ));
             }
@@ -1027,7 +1182,9 @@ fn decode_chat_message(
                     if !call.id.is_empty()
                         && calls.insert(call.id.clone(), call.name.clone()).is_some()
                     {
-                        return Err(AdapterError::new("tool call ID is duplicated"));
+                        return Err(AdapterError::invalid_tool_call_id(
+                            "tool call ID is duplicated",
+                        ));
                     }
                     parts.push(RequestPart::ToolCall(call));
                 }
@@ -1042,12 +1199,13 @@ fn decode_chat_message(
         "tool" => {
             ensure_only(message, &["role", "content", "tool_call_id"], "message")?;
             let call_id = required_str(message, "tool_call_id", "tool_call_id")?;
-            let name = calls
-                .get(&call_id)
-                .cloned()
-                .ok_or_else(|| AdapterError::new("tool result matches no earlier tool call"))?;
+            let name = calls.get(&call_id).cloned().ok_or_else(|| {
+                AdapterError::invalid_tool_call_id("tool result matches no earlier tool call")
+            })?;
             if call_id.is_empty() || !answered.insert(call_id.clone()) {
-                return Err(AdapterError::new("tool call has no unique earlier call"));
+                return Err(AdapterError::invalid_tool_call_id(
+                    "tool call has no unique earlier call",
+                ));
             }
             let content_is_array = content.as_ref().is_some_and(Value::is_array);
             let content = match content {
@@ -1064,11 +1222,11 @@ fn decode_chat_message(
             append_tool_result(ir, part);
         }
         "function" => {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "legacy function messages cannot be converted",
             ))
         }
-        _ => return Err(AdapterError::new("message role is not recognized")),
+        _ => return Err(AdapterError::unsupported("message role is not recognized")),
     }
     Ok(())
 }
@@ -1079,7 +1237,7 @@ fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>
     }
     let mut items = match raw {
         Value::Array(items) => items,
-        _ => return Err(AdapterError::new("content must be an array")),
+        _ => return Err(AdapterError::invalid("content must be an array")),
     };
     let mut parts = Vec::new();
     for mut raw_item in items.drain(..) {
@@ -1112,9 +1270,15 @@ fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>
                 parts.push(RequestPart::Audio(decode_chat_audio(item)?));
             }
             "image_url" | "file" | "input_audio" => {
-                return Err(AdapterError::new("multimodal content cannot be converted"))
+                return Err(AdapterError::unsupported(
+                    "multimodal content cannot be converted",
+                ))
             }
-            _ => return Err(AdapterError::new("content part type is not supported")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "content part type is not supported",
+                ))
+            }
         }
     }
     Ok(parts)
@@ -1123,7 +1287,7 @@ fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>
 fn decode_chat_image(item: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(item, &["type", "image_url"], "content part")?;
     let Some(Value::Object(mut image)) = item.remove("image_url") else {
-        return Err(AdapterError::new("image_url part requires image_url"));
+        return Err(AdapterError::invalid("image_url part requires image_url"));
     };
     ensure_only(&image, &["url", "detail"], "image_url")?;
     let url = take_required_nonempty_string(&mut image, "url", "image_url url")?;
@@ -1134,7 +1298,7 @@ fn decode_chat_image(item: &mut Map<String, Value>) -> Result<ImagePart, Adapter
 fn decode_chat_document(item: &mut Map<String, Value>) -> Result<DocumentPart, AdapterError> {
     ensure_only(item, &["type", "file"], "content part")?;
     let Some(Value::Object(mut file)) = item.remove("file") else {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "document content part source is required",
         ));
     };
@@ -1143,7 +1307,7 @@ fn decode_chat_document(item: &mut Map<String, Value>) -> Result<DocumentPart, A
     let reference = take_required_nonempty_string(&mut file, "file_data", "file data")?;
     let document = media::document_from_wire_data_owned(reference, filename, String::new(), true)?;
     if document.media_type != DOCUMENT_PDF {
-        return Err(AdapterError::new("Chat file only supports PDF"));
+        return Err(AdapterError::unsupported("Chat file only supports PDF"));
     }
     Ok(document)
 }
@@ -1151,7 +1315,9 @@ fn decode_chat_document(item: &mut Map<String, Value>) -> Result<DocumentPart, A
 fn decode_chat_audio(item: &mut Map<String, Value>) -> Result<AudioPart, AdapterError> {
     ensure_only(item, &["type", "input_audio"], "content part")?;
     let Some(Value::Object(mut audio)) = item.remove("input_audio") else {
-        return Err(AdapterError::new("input_audio part requires input_audio"));
+        return Err(AdapterError::invalid(
+            "input_audio part requires input_audio",
+        ));
     };
     ensure_only(&audio, &["data", "format"], "input_audio")?;
     let data = take_required_nonempty_string(&mut audio, "data", "audio data")?;
@@ -1164,18 +1330,18 @@ fn decode_chat_tool_call(raw: &Value) -> Result<ToolCallPart, AdapterError> {
     ensure_only(call, &["id", "type", "function"], "tool call")?;
     let kind = optional_str(call, "type", "tool call type")?;
     if !kind.is_empty() && kind != "function" {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "only function tool calls can be converted",
         ));
     }
     let id = optional_str(call, "id", "tool call id")?;
     let raw_function = member(call, "function")
-        .ok_or_else(|| AdapterError::new("tool call function is required"))?;
+        .ok_or_else(|| AdapterError::invalid("tool call function is required"))?;
     let function = as_object(raw_function, "tool call function")?;
     ensure_only(function, &["name", "arguments"], "tool call function")?;
     let name = required_str(function, "name", "tool call name")?;
     if name.is_empty() {
-        return Err(AdapterError::new("tool call name must not be empty"));
+        return Err(AdapterError::invalid("tool call name must not be empty"));
     }
     let arguments = optional_str(function, "arguments", "tool call arguments")?;
     Ok(ToolCallPart {
@@ -1195,12 +1361,12 @@ fn decode_chat_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
         ensure_only(tool, &["type", "function"], "tool")?;
         let kind = required_str(tool, "type", "tool type")?;
         if kind != "function" {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "only client function tools can be converted",
             ));
         }
         let raw_function = member(tool, "function")
-            .ok_or_else(|| AdapterError::new("function tool requires function"))?;
+            .ok_or_else(|| AdapterError::invalid("function tool requires function"))?;
         let function = as_object(raw_function, "tool function")?;
         ensure_only(
             function,
@@ -1218,12 +1384,12 @@ fn decode_tool_definition(
 ) -> Result<RequestTool, AdapterError> {
     let name = required_str(function, "name", "tool name")?;
     if name.is_empty() {
-        return Err(AdapterError::new("tool name must not be empty"));
+        return Err(AdapterError::invalid("tool name must not be empty"));
     }
     let description = optional_str(function, "description", "tool description")?;
     let parameters = match member(function, schema_key) {
         Some(raw) if !raw.is_object() => {
-            return Err(AdapterError::new("tool parameters must be an object"))
+            return Err(AdapterError::invalid("tool parameters must be an object"))
         }
         Some(raw) => raw.clone(),
         None => empty_schema(),
@@ -1243,7 +1409,7 @@ fn decode_openai_tool_choice(raw: &Value, nested: bool) -> Result<RequestToolCho
             "auto" => Ok(RequestToolChoice::Auto),
             "none" => Ok(RequestToolChoice::None),
             "required" => Ok(RequestToolChoice::Required),
-            _ => Err(AdapterError::new("tool_choice is not recognized")),
+            _ => Err(AdapterError::invalid("tool_choice is not recognized")),
         };
     }
     let choice = as_object(raw, "tool_choice")?;
@@ -1254,13 +1420,13 @@ fn decode_openai_tool_choice(raw: &Value, nested: bool) -> Result<RequestToolCho
     }
     let kind = required_str(choice, "type", "tool_choice type")?;
     if kind != "function" {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "only a named function tool_choice can be converted",
         ));
     }
     let name = if nested {
         let function = member(choice, "function")
-            .ok_or_else(|| AdapterError::new("tool_choice function is required"))?;
+            .ok_or_else(|| AdapterError::invalid("tool_choice function is required"))?;
         let function = as_object(function, "tool_choice function")?;
         ensure_only(function, &["name"], "tool_choice function")?;
         required_str(function, "name", "tool_choice name")?
@@ -1303,11 +1469,13 @@ fn decode_chat_response_format(raw: &Value) -> Result<RequestFormat, AdapterErro
         "json_schema" => {
             ensure_only(format, &["type", "json_schema"], "response_format")?;
             let raw_schema = member(format, "json_schema").ok_or_else(|| {
-                AdapterError::new("json_schema response format requires json_schema")
+                AdapterError::invalid("json_schema response format requires json_schema")
             })?;
             decode_schema_format(raw_schema)
         }
-        _ => Err(AdapterError::new("response_format type is not recognized")),
+        _ => Err(AdapterError::invalid(
+            "response_format type is not recognized",
+        )),
     }
 }
 
@@ -1318,14 +1486,16 @@ fn decode_responses(
 ) -> Result<(), AdapterError> {
     for key in ["previous_response_id", "conversation", "prompt"] {
         if snapshot.raw_value(key).is_some() {
-            return Err(AdapterError::new(
-                "stateful Responses requests cannot be converted",
+            return Err(AdapterError::unsupported_field(
+                key,
+                format!("stateful Responses field {key} cannot be converted"),
             ));
         }
     }
     if snapshot.raw_value("item_reference").is_some() {
-        return Err(AdapterError::new(
-            "stateful Responses requests cannot be converted",
+        return Err(AdapterError::unsupported_field(
+            "item_reference",
+            "stateful Responses field item_reference cannot be converted",
         ));
     }
     if let Some(raw) = snapshot.raw_value("store") {
@@ -1333,7 +1503,7 @@ fn decode_responses(
         // boolean converts, and the two OpenAI targets keep it exact while
         // Messages drops it with the other hints. Only `null` is invalid.
         if raw_is_null(raw) {
-            return Err(AdapterError::new("store must be a boolean"));
+            return Err(AdapterError::invalid("store must be a boolean"));
         }
         ir.store = Some(as_bool(&json_from_raw(raw, "store")?, "store")?);
     }
@@ -1344,20 +1514,22 @@ fn decode_responses(
             as_bool(&json_from_raw(raw, "background")?, "background")?
         };
         if background || raw_is_null(raw) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported_field(
+                "background",
                 "background Responses requests cannot be converted",
             ));
         }
     }
     if let Some(raw) = snapshot.raw_value("include") {
         if raw_is_null(raw) {
-            return Err(AdapterError::new("include requests cannot be converted"));
+            return Err(AdapterError::invalid("include must be an array"));
         }
         let include = json_from_raw(raw, "include")?;
         for entry in as_array(&include, "include")? {
             let value = as_str(entry, "include entry")?;
             if value != "reasoning.encrypted_content" {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported_field(
+                    "include",
                     "include only supports reasoning.encrypted_content",
                 ));
             }
@@ -1366,13 +1538,15 @@ fn decode_responses(
     }
     if let Some(raw) = snapshot.raw_value("stream_options") {
         if raw_is_null(raw) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported_field(
+                "stream_options",
                 "stream_options requests cannot be converted",
             ));
         }
         let options = json_from_raw(raw, "stream_options")?;
         if !as_object(&options, "stream_options")?.is_empty() {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported_field(
+                "stream_options",
                 "stream_options requests cannot be converted",
             ));
         }
@@ -1395,10 +1569,12 @@ fn decode_responses(
                 decode_responses_item(raw, ir)?;
             }
         }
-        _ => return Err(AdapterError::new("input must be an array")),
+        _ => return Err(AdapterError::invalid("input must be an array")),
     }
     if ir.messages.is_empty() {
-        return Err(AdapterError::new("input must contain a conversation turn"));
+        return Err(AdapterError::invalid(
+            "input must contain a conversation turn",
+        ));
     }
 
     if let Some(raw) = json_field(snapshot, "tools")? {
@@ -1412,7 +1588,9 @@ fn decode_responses(
     }
     ir.max_tokens = optional_i64(snapshot, "max_output_tokens")?;
     if ir.max_tokens.is_some_and(|value| value < 0) {
-        return Err(AdapterError::new("max_output_tokens must not be negative"));
+        return Err(AdapterError::invalid(
+            "max_output_tokens must not be negative",
+        ));
     }
     ir.temperature = optional_number(snapshot, "temperature")?;
     ir.top_p = optional_number(snapshot, "top_p")?;
@@ -1433,7 +1611,7 @@ fn decode_responses(
         let effort = normalize_effort(&effort)?;
         if let Some(RequestReasoning::Effort(current)) = &ir.reasoning {
             if current != &effort {
-                return Err(AdapterError::new(
+                return Err(AdapterError::invalid(
                     "reasoning.effort and reasoning_effort conflict",
                 ));
             }
@@ -1446,7 +1624,9 @@ fn decode_responses(
             .as_deref()
             .is_some_and(|current| current != value)
         {
-            return Err(AdapterError::new("text.verbosity and verbosity conflict"));
+            return Err(AdapterError::invalid(
+                "text.verbosity and verbosity conflict",
+            ));
         }
         ir.verbosity = Some(value);
     }
@@ -1456,7 +1636,7 @@ fn decode_responses(
             .as_deref()
             .is_some_and(|current| current != value)
         {
-            return Err(AdapterError::new(
+            return Err(AdapterError::invalid(
                 "text.verbosity and textVerbosity conflict",
             ));
         }
@@ -1474,7 +1654,7 @@ fn decode_responses(
 fn decode_responses_item(raw: Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
     let mut item = match raw {
         Value::Object(item) => item,
-        _ => return Err(AdapterError::new("input item must be an object")),
+        _ => return Err(AdapterError::invalid("input item must be an object")),
     };
     let mut kind = optional_str(&item, "type", "input item type")?;
     if kind.is_empty() && member(&item, "role").is_some() {
@@ -1489,10 +1669,14 @@ fn decode_responses_item(raw: Value, ir: &mut RequestIr) -> Result<(), AdapterEr
             append_assistant_part(ir, part);
             Ok(())
         }
-        "item_reference" => Err(AdapterError::new(
-            "stateful Responses requests cannot be converted",
+        "item_reference" => Err(AdapterError::unsupported_field(
+            "item_reference",
+            "stateful Responses field item_reference cannot be converted",
         )),
-        _ => Err(AdapterError::new("input item type is not supported")),
+        _ => Err(AdapterError::unsupported_field(
+            "input",
+            "input contains an unsupported item type",
+        )),
     }
 }
 
@@ -1501,6 +1685,7 @@ fn decode_responses_message(
     ir: &mut RequestIr,
 ) -> Result<(), AdapterError> {
     let role = required_str(item, "role", "message role")?;
+    let mut phase = None;
     if role == "assistant" {
         ensure_only(
             item,
@@ -1510,34 +1695,44 @@ fn decode_responses_message(
         if let Some(status) = member(item, "status") {
             let status = as_str(status, "message status")?;
             if status != "completed" {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "assistant message status cannot be converted",
                 ));
             }
         }
-        // An id and phase are Responses replay bookkeeping. No cross target
-        // in this matrix can consume either, and Sluice does not treat their
-        // omission as loss; validate them and leave them out of the IR.
+        // An id is Responses replay bookkeeping. No cross target in this
+        // matrix can consume it, and Sluice does not treat its omission as
+        // loss; validate it and leave it out of the IR. The phase is carried
+        // on assistant text so a restored reasoning history replays it.
         if let Some(raw_id) = member(item, "id") {
             as_str(raw_id, "message id")?;
         }
-        if let Some(raw_phase) = item.get("phase") {
-            if !raw_phase.is_null() {
-                as_str(raw_phase, "message phase")?;
-            }
-        }
+        phase = match item.get("phase") {
+            None => None,
+            Some(Value::Null) => Some(RequestPhase::Null),
+            Some(value) => Some(RequestPhase::Value(
+                as_str(value, "message phase")?.to_string(),
+            )),
+        };
     } else {
         ensure_only(item, &["type", "role", "content"], "message")?;
     }
     let raw_content = item
         .remove("content")
         .filter(|value| !value.is_null())
-        .ok_or_else(|| AdapterError::new("message content is required"))?;
-    let parts = decode_responses_content(raw_content, role == "user")?;
+        .ok_or_else(|| AdapterError::invalid("message content is required"))?;
+    let mut parts = decode_responses_content(raw_content, role == "user")?;
+    if phase.is_some() {
+        for part in &mut parts {
+            if let RequestPart::Text { phase: target, .. } = part {
+                *target = phase.clone();
+            }
+        }
+    }
     match role.as_str() {
         "system" | "developer" => {
             if !ir.messages.is_empty() {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "system content after a conversation turn cannot be converted",
                 ));
             }
@@ -1545,7 +1740,7 @@ fn decode_responses_message(
                 .iter()
                 .any(|part| !matches!(part, RequestPart::Text { .. }))
             {
-                return Err(AdapterError::new("system content must be text"));
+                return Err(AdapterError::invalid("system content must be text"));
             }
             ir.system.extend(parts);
         }
@@ -1554,7 +1749,7 @@ fn decode_responses_message(
             parts,
         }),
         "assistant" => append_assistant_parts(ir, parts),
-        _ => return Err(AdapterError::new("message role is not recognized")),
+        _ => return Err(AdapterError::unsupported("message role is not recognized")),
     }
     Ok(())
 }
@@ -1568,7 +1763,7 @@ fn decode_responses_content(
     }
     let mut items = match raw {
         Value::Array(items) => items,
-        _ => return Err(AdapterError::new("content must be an array")),
+        _ => return Err(AdapterError::invalid("content must be an array")),
     };
     let mut parts = Vec::new();
     for mut raw_item in items.drain(..) {
@@ -1576,10 +1771,17 @@ fn decode_responses_content(
         let kind = required_str(item, "type", "content part type")?;
         match kind.as_str() {
             "input_text" | "output_text" => {
-                ensure_only(item, &["type", "text", "annotations"], "content part")?;
+                if !only_keys(item, &["type", "text", "annotations"]) {
+                    return Err(AdapterError::unsupported_field(
+                        "input",
+                        "input contains an unsupported text field",
+                    ));
+                }
                 if let Some(annotations) = member(item, "annotations") {
                     if !as_array(annotations, "annotations")?.is_empty() {
-                        return Err(AdapterError::new("content citations cannot be converted"));
+                        return Err(AdapterError::unsupported(
+                            "content citations cannot be converted",
+                        ));
                     }
                 }
                 parts.push(RequestPart::text(take_required_string(
@@ -1611,9 +1813,15 @@ fn decode_responses_content(
                 parts.push(RequestPart::Document(decode_responses_document(item)?));
             }
             "input_image" | "input_file" | "input_audio" => {
-                return Err(AdapterError::new("multimodal content cannot be converted"))
+                return Err(AdapterError::unsupported(
+                    "multimodal content cannot be converted",
+                ))
             }
-            _ => return Err(AdapterError::new("content part type is not supported")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "content part type is not supported",
+                ))
+            }
         }
     }
     Ok(parts)
@@ -1635,12 +1843,12 @@ fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPa
     let has_data = item.contains_key("file_data");
     let has_url = item.contains_key("file_url");
     if has_data && has_url {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "document content part names more than one source",
         ));
     }
     if !has_data && !has_url {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "document content part source is required",
         ));
     }
@@ -1650,7 +1858,9 @@ fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPa
         let reference = take_required_nonempty_string(item, "file_data", "file data")?;
         let document = media::document_from_wire_data_owned(reference, filename, detail, false)?;
         if document.media_type != DOCUMENT_PDF && !document.detail.is_empty() {
-            return Err(AdapterError::new("document detail applies only to PDF"));
+            return Err(AdapterError::unsupported(
+                "document detail applies only to PDF",
+            ));
         }
         document
     } else {
@@ -1672,18 +1882,22 @@ fn decode_responses_document(item: &mut Map<String, Value>) -> Result<DocumentPa
 /// vocabulary a Responses upstream actually speaks.
 fn validate_responses_document(document: &DocumentPart) -> Result<(), AdapterError> {
     if document.url.is_empty() && !responses_document_media_type(&document.media_type) {
-        return Err(AdapterError::new("document media type is not supported").unsupported_media());
+        return Err(
+            AdapterError::unsupported("document media type is not supported").unsupported_media(),
+        );
     }
     if let Some(extension) = document_file_extension(&document.filename) {
         if !responses_document_extension(&extension) {
             return Err(
-                AdapterError::new("document filename extension is not supported")
+                AdapterError::unsupported("document filename extension is not supported")
                     .unsupported_media(),
             );
         }
     }
     if !document.detail.is_empty() && !document_is_pdf(document) {
-        return Err(AdapterError::new("document detail applies only to PDF").unsupported_media());
+        return Err(
+            AdapterError::unsupported("document detail applies only to PDF").unsupported_media(),
+        );
     }
     Ok(())
 }
@@ -1885,7 +2099,7 @@ fn decode_responses_call_output(
     let call_id = required_str(item, "call_id", "function_call_output call_id")?;
     let output = item
         .remove("output")
-        .ok_or_else(|| AdapterError::new("function_call_output output is required"))?;
+        .ok_or_else(|| AdapterError::invalid("function_call_output output is required"))?;
     let content = decode_responses_content(output, false)?;
     let part = RequestPart::ToolResult(ToolResultPart {
         call_id,
@@ -1902,7 +2116,12 @@ fn decode_responses_reasoning(
     raw: &Value,
 ) -> Result<(Option<RequestReasoning>, Option<String>), AdapterError> {
     let reasoning = as_object(raw, "reasoning")?;
-    ensure_only(reasoning, &["effort", "summary"], "reasoning")?;
+    if !only_keys(reasoning, &["effort", "summary"]) {
+        return Err(AdapterError::unsupported_field(
+            "reasoning",
+            "reasoning options cannot be converted",
+        ));
+    }
     let effort = match member(reasoning, "effort") {
         None => None,
         Some(Value::Null) => None,
@@ -1944,7 +2163,9 @@ fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Result<RequestP
     let summary = decode_responses_reasoning_text(item, "summary", "summary_text")?;
     let content = decode_responses_reasoning_text(item, "content", "reasoning_text")?;
     if summary.is_some() && content.is_some() && summary != content {
-        return Err(AdapterError::new("reasoning summary and content conflict"));
+        return Err(AdapterError::unsupported(
+            "reasoning summary and content conflict",
+        ));
     }
     let text = summary.or(content).unwrap_or_default();
     Ok(RequestPart::Thinking(ThinkingPart {
@@ -1971,7 +2192,9 @@ fn decode_responses_reasoning_text(
         ensure_only(entry, &["type", "text"], "reasoning entry")?;
         let kind = required_str(entry, "type", "reasoning part type")?;
         if kind != expected_kind {
-            return Err(AdapterError::new("reasoning part type is not supported"));
+            return Err(AdapterError::unsupported(
+                "reasoning part type is not supported",
+            ));
         }
         let value = required_str(entry, "text", "reasoning text")?;
         text.push(RequestPart::text(value));
@@ -1984,17 +2207,21 @@ fn decode_responses_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError>
     let mut out = Vec::new();
     for raw_tool in tools {
         let tool = as_object(raw_tool, "tool")?;
+        // The Go Responses decoder requires the type before it checks the
+        // remaining member set, so a missing type stays invalid_body even when
+        // another unknown key is present.
+        let kind = required_str(tool, "type", "tool type")?;
+        if kind != "function" {
+            return Err(AdapterError::unsupported_field(
+                "tools",
+                "only client function tools can be converted",
+            ));
+        }
         ensure_only(
             tool,
             &["type", "name", "description", "parameters", "strict"],
             "tool function",
         )?;
-        let kind = required_str(tool, "type", "tool type")?;
-        if kind != "function" {
-            return Err(AdapterError::new(
-                "only client function tools can be converted",
-            ));
-        }
         out.push(decode_tool_definition(tool, "parameters")?);
     }
     Ok(out)
@@ -2004,7 +2231,12 @@ fn decode_responses_text(
     raw: &Value,
 ) -> Result<(Option<RequestFormat>, Option<String>), AdapterError> {
     let text = as_object(raw, "text")?;
-    ensure_only(text, &["format", "verbosity"], "text")?;
+    if !only_keys(text, &["format", "verbosity"]) {
+        return Err(AdapterError::unsupported_field(
+            "text",
+            "text options cannot be converted",
+        ));
+    }
     let verbosity = match member(text, "verbosity") {
         None => None,
         Some(Value::Null) => None,
@@ -2020,7 +2252,12 @@ fn decode_responses_text(
     let kind = required_str(format, "type", "text format type")?;
     let format = match kind.as_str() {
         "text" | "json_object" => {
-            ensure_only(format, &["type"], "text format")?;
+            if !only_keys(format, &["type"]) {
+                return Err(AdapterError::unsupported_field(
+                    "text",
+                    "text format contains an unsupported field",
+                ));
+            }
             Some(RequestFormat {
                 kind: if kind == "text" {
                     RequestFormatKind::Text
@@ -2034,7 +2271,7 @@ fn decode_responses_text(
             })
         }
         "json_schema" => Some(decode_schema_format(raw_format)?),
-        _ => return Err(AdapterError::new("text format type is not recognized")),
+        _ => return Err(AdapterError::invalid("text format type is not recognized")),
     };
     Ok((format, verbosity))
 }
@@ -2050,7 +2287,7 @@ fn decode_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
     let description = optional_str(spec, "description", "response format description")?;
     let schema = match member(spec, "schema") {
         Some(raw) if !raw.is_object() => {
-            return Err(AdapterError::new(
+            return Err(AdapterError::invalid(
                 "response format schema must be an object",
             ))
         }
@@ -2069,10 +2306,12 @@ fn decode_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
 
 fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
     let raw_max = json_field(snapshot, "max_tokens")?
-        .ok_or_else(|| AdapterError::new("max_tokens is required"))?;
+        .ok_or_else(|| AdapterError::invalid("max_tokens is required"))?;
     let max_tokens = as_i64(&raw_max, "max_tokens")?;
     if max_tokens <= 0 {
-        return Err(AdapterError::new("max_tokens must be a positive integer"));
+        return Err(AdapterError::invalid(
+            "max_tokens must be a positive integer",
+        ));
     }
     ir.max_tokens = Some(max_tokens);
 
@@ -2081,13 +2320,13 @@ fn decode_messages(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result
     }
 
     let raw_messages = json_field(snapshot, "messages")?
-        .ok_or_else(|| AdapterError::new("messages is required"))?;
+        .ok_or_else(|| AdapterError::invalid("messages is required"))?;
     let messages = match raw_messages {
         Value::Array(messages) => messages,
-        _ => return Err(AdapterError::new("messages must be an array")),
+        _ => return Err(AdapterError::invalid("messages must be an array")),
     };
     if messages.is_empty() {
-        return Err(AdapterError::new("messages must not be empty"));
+        return Err(AdapterError::invalid("messages must not be empty"));
     }
     for raw in messages {
         let message = decode_messages_message(raw)?;
@@ -2128,7 +2367,7 @@ fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError>
         ensure_only(block, &["type", "text"], "system block")?;
         let kind = required_str(block, "type", "system block type")?;
         if kind != "text" {
-            return Err(AdapterError::new("system blocks must be text"));
+            return Err(AdapterError::invalid("system blocks must be text"));
         }
         let text = required_str(block, "text", "system text")?;
         parts.push(RequestPart::text(text));
@@ -2139,19 +2378,19 @@ fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError>
 fn decode_messages_message(raw: Value) -> Result<RequestMessage, AdapterError> {
     let mut message = match raw {
         Value::Object(message) => message,
-        _ => return Err(AdapterError::new("message must be an object")),
+        _ => return Err(AdapterError::invalid("message must be an object")),
     };
     ensure_only(&message, &["role", "content"], "message")?;
     let role = required_str(&message, "role", "message role")?;
     let role = match role.as_str() {
         "user" => RequestRole::User,
         "assistant" => RequestRole::Assistant,
-        _ => return Err(AdapterError::new("message role is not recognized")),
+        _ => return Err(AdapterError::unsupported("message role is not recognized")),
     };
     let raw_content = message
         .remove("content")
         .filter(|value| !value.is_null())
-        .ok_or_else(|| AdapterError::new("message content is required"))?;
+        .ok_or_else(|| AdapterError::invalid("message content is required"))?;
     let parts = decode_messages_content(raw_content, role == RequestRole::User)?;
     Ok(RequestMessage { role, parts })
 }
@@ -2165,7 +2404,7 @@ fn decode_messages_content(
     }
     let mut blocks = match raw {
         Value::Array(blocks) => blocks,
-        _ => return Err(AdapterError::new("content must be an array")),
+        _ => return Err(AdapterError::invalid("content must be an array")),
     };
     let mut parts = Vec::new();
     for raw_block in blocks.drain(..) {
@@ -2178,7 +2417,7 @@ fn decode_messages_content(
 fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, AdapterError> {
     let mut block = match raw {
         Value::Object(block) => block,
-        _ => return Err(AdapterError::new("content block must be an object")),
+        _ => return Err(AdapterError::invalid("content block must be an object")),
     };
     let kind = required_str(&block, "type", "content block type")?;
     match kind.as_str() {
@@ -2196,9 +2435,9 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
             let name = required_str(&block, "name", "tool_use name")?;
             let input = block
                 .remove("input")
-                .ok_or_else(|| AdapterError::new("tool_use input must be an object"))?;
+                .ok_or_else(|| AdapterError::invalid("tool_use input must be an object"))?;
             if !input.is_object() {
-                return Err(AdapterError::new("tool_use input must be an object"));
+                return Err(AdapterError::invalid("tool_use input must be an object"));
             }
             Ok(RequestPart::ToolCall(ToolCallPart {
                 id,
@@ -2256,17 +2495,19 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
         "document" if allow_media => {
             Ok(RequestPart::Document(decode_messages_document(&mut block)?))
         }
-        "image" | "document" | "search_result" => {
-            Err(AdapterError::new("multimodal content cannot be converted"))
-        }
-        _ => Err(AdapterError::new("content block type is not supported")),
+        "image" | "document" | "search_result" => Err(AdapterError::unsupported(
+            "multimodal content cannot be converted",
+        )),
+        _ => Err(AdapterError::unsupported(
+            "content block type is not supported",
+        )),
     }
 }
 
 fn decode_messages_image(block: &mut Map<String, Value>) -> Result<ImagePart, AdapterError> {
     ensure_only(block, &["type", "source"], "image block")?;
     let Some(Value::Object(mut source)) = block.remove("source") else {
-        return Err(AdapterError::new("image block source is required"));
+        return Err(AdapterError::invalid("image block source is required"));
     };
     let kind = required_str(&source, "type", "image source type")?;
     let mut part = ImagePart::default();
@@ -2281,8 +2522,16 @@ fn decode_messages_image(block: &mut Map<String, Value>) -> Result<ImagePart, Ad
             ensure_only(&source, &["type", "url"], "image source")?;
             part.url = take_required_nonempty_string(&mut source, "url", "image url")?;
         }
-        "file" => return Err(AdapterError::new("image file sources cannot be converted")),
-        _ => return Err(AdapterError::new("image source type is not supported")),
+        "file" => {
+            return Err(AdapterError::unsupported(
+                "image file sources cannot be converted",
+            ))
+        }
+        _ => {
+            return Err(AdapterError::unsupported(
+                "image source type is not supported",
+            ))
+        }
     }
     part.validate()?;
     Ok(part)
@@ -2301,7 +2550,7 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
         ..DocumentPart::default()
     };
     let Some(Value::Object(mut source)) = block.remove("source") else {
-        return Err(AdapterError::new("document block source is required"));
+        return Err(AdapterError::invalid("document block source is required"));
     };
     let kind = required_str(&source, "type", "document source type")?;
     match kind.as_str() {
@@ -2310,7 +2559,7 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
             let media_type =
                 take_required_nonempty_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_PDF {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "document base64 source only supports PDF",
                 ));
             }
@@ -2322,7 +2571,7 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
             let media_type =
                 take_required_nonempty_string(&mut source, "media_type", "document media type")?;
             if media_type != DOCUMENT_TEXT {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "document text source only supports text/plain",
                 ));
             }
@@ -2333,7 +2582,11 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
             ensure_only(&source, &["type", "url"], "document source")?;
             document.url = take_required_nonempty_string(&mut source, "url", "document URL")?;
         }
-        _ => return Err(AdapterError::new("document source type is not supported")),
+        _ => {
+            return Err(AdapterError::unsupported(
+                "document source type is not supported",
+            ))
+        }
     }
     document.validate()?;
     Ok(document)
@@ -2345,7 +2598,11 @@ fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterE
     }
     let mut blocks = match raw {
         Value::Array(blocks) => blocks,
-        _ => return Err(AdapterError::new("tool result content must be an array")),
+        _ => {
+            return Err(AdapterError::invalid(
+                "tool result content must be an array",
+            ))
+        }
     };
     let mut parts = Vec::new();
     for mut raw_block in blocks.drain(..) {
@@ -2353,7 +2610,7 @@ fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterE
         ensure_only(block, &["type", "text"], "tool result block")?;
         let kind = required_str(block, "type", "tool result block type")?;
         if kind != "text" {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "tool result content cannot be represented",
             ));
         }
@@ -2371,17 +2628,17 @@ fn decode_messages_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> 
     let mut out = Vec::new();
     for raw_tool in tools {
         let tool = as_object(raw_tool, "tool")?;
+        let kind = optional_str(tool, "type", "tool type")?;
+        if !kind.is_empty() && kind != "custom" {
+            return Err(AdapterError::unsupported(
+                "only client function tools can be converted",
+            ));
+        }
         ensure_only(
             tool,
             &["type", "name", "description", "input_schema", "strict"],
             "tool function",
         )?;
-        let kind = optional_str(tool, "type", "tool type")?;
-        if !kind.is_empty() && kind != "custom" {
-            return Err(AdapterError::new(
-                "only client function tools can be converted",
-            ));
-        }
         out.push(decode_tool_definition(tool, "input_schema")?);
     }
     Ok(out)
@@ -2400,10 +2657,12 @@ fn decode_messages_tool_choice(raw: &Value, ir: &mut RequestIr) -> Result<(), Ad
         "any" => RequestToolChoice::Required,
         "none" => RequestToolChoice::None,
         "tool" => RequestToolChoice::Tool(required_str(choice, "name", "tool_choice name")?),
-        _ => return Err(AdapterError::new("tool_choice type is not recognized")),
+        _ => return Err(AdapterError::invalid("tool_choice type is not recognized")),
     };
     if kind != "tool" && member(choice, "name").is_some() {
-        return Err(AdapterError::new("tool_choice name is not supported"));
+        return Err(AdapterError::unsupported(
+            "tool_choice name is not supported",
+        ));
     }
     if let Some(disable) = optional_bool(
         choice,
@@ -2423,9 +2682,11 @@ fn decode_messages_thinking(raw: &Value) -> Result<RequestReasoning, AdapterErro
         "enabled" => {
             ensure_only(thinking, &["type", "budget_tokens"], "thinking")?;
             let budget = optional_member_i64(thinking, "budget_tokens", "thinking budget_tokens")?
-                .ok_or_else(|| AdapterError::new("thinking budget_tokens must be positive"))?;
+                .ok_or_else(|| AdapterError::invalid("thinking budget_tokens must be positive"))?;
             if budget < 1 {
-                return Err(AdapterError::new("thinking budget_tokens must be positive"));
+                return Err(AdapterError::invalid(
+                    "thinking budget_tokens must be positive",
+                ));
             }
             Ok(RequestReasoning::Budget(budget))
         }
@@ -2437,7 +2698,7 @@ fn decode_messages_thinking(raw: &Value) -> Result<RequestReasoning, AdapterErro
             ensure_only(thinking, &["type"], "thinking")?;
             Ok(RequestReasoning::Adaptive)
         }
-        _ => Err(AdapterError::new("thinking type is not recognized")),
+        _ => Err(AdapterError::invalid("thinking type is not recognized")),
     }
 }
 
@@ -2449,13 +2710,15 @@ fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), 
     };
     let effort = as_str(raw_effort, "output_config effort")?.to_lowercase();
     if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-        return Err(AdapterError::new("output_config effort is not recognized"));
+        return Err(AdapterError::invalid(
+            "output_config effort is not recognized",
+        ));
     }
     if matches!(
         ir.reasoning,
         Some(RequestReasoning::Disabled) | Some(RequestReasoning::Budget(_))
     ) {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "thinking and output_config.effort conflict",
         ));
     }
@@ -2469,13 +2732,13 @@ fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), 
 fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
     for key in ["model", "stream", "cachedContent"] {
         if snapshot.raw_value(key).is_some() {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "Gemini request carries unsupported state",
             ));
         }
     }
     let raw_contents = json_field(snapshot, "contents")?
-        .ok_or_else(|| AdapterError::new("contents is required"))?;
+        .ok_or_else(|| AdapterError::invalid("contents is required"))?;
     let contents = as_array(&raw_contents, "contents")?;
     for raw in contents {
         let content = as_object(raw, "content")?;
@@ -2483,7 +2746,7 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         let role = optional_str(content, "role", "content role")?;
         let allow_media = role.is_empty() || role == "user";
         let parts = decode_gemini_parts(
-            member(content, "parts").ok_or_else(|| AdapterError::new("parts is required"))?,
+            member(content, "parts").ok_or_else(|| AdapterError::invalid("parts is required"))?,
             allow_media,
         )?;
         if parts.is_empty() {
@@ -2495,11 +2758,11 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
                 role: RequestRole::User,
                 parts,
             }),
-            _ => return Err(AdapterError::new("content role is not recognized")),
+            _ => return Err(AdapterError::invalid("content role is not recognized")),
         }
     }
     if ir.messages.is_empty() {
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "contents must contain a conversation turn",
         ));
     }
@@ -2508,18 +2771,20 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         ensure_only(system, &["parts"], "systemInstruction")?;
         let parts = decode_gemini_parts(
             member(system, "parts")
-                .ok_or_else(|| AdapterError::new("systemInstruction parts is required"))?,
+                .ok_or_else(|| AdapterError::invalid("systemInstruction parts is required"))?,
             false,
         )?;
         for part in parts {
             match part {
-                RequestPart::Text { text, signature } => {
+                RequestPart::Text {
+                    text, signature, ..
+                } => {
                     if !signature.is_empty() {
-                        return Err(AdapterError::new("systemInstruction must be text"));
+                        return Err(AdapterError::invalid("systemInstruction must be text"));
                     }
                     ir.system.push(RequestPart::text(text))
                 }
-                _ => return Err(AdapterError::new("systemInstruction must be text")),
+                _ => return Err(AdapterError::invalid("systemInstruction must be text")),
             }
         }
     }
@@ -2534,7 +2799,9 @@ fn decode_gemini(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
     }
     if let Some(raw) = json_field(snapshot, "safetySettings")? {
         if !as_array(&raw, "safetySettings")?.is_empty() {
-            return Err(AdapterError::new("safety settings cannot be converted"));
+            return Err(AdapterError::unsupported(
+                "safety settings cannot be converted",
+            ));
         }
     }
     Ok(())
@@ -2559,7 +2826,11 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
                     origin: Some(Protocol::Gemini),
                 }));
             } else {
-                parts.push(RequestPart::Text { text, signature });
+                parts.push(RequestPart::Text {
+                    text,
+                    phase: None,
+                    signature,
+                });
             }
             continue;
         }
@@ -2572,7 +2843,9 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
             let name = required_str(call, "name", "functionCall name")?;
             let args = match member(call, "args") {
                 Some(raw) if raw.is_object() => Some(raw.clone()),
-                Some(_) => return Err(AdapterError::new("functionCall args must be an object")),
+                Some(_) => {
+                    return Err(AdapterError::invalid("functionCall args must be an object"))
+                }
                 None => Some(json!({})),
             };
             parts.push(RequestPart::ToolCall(ToolCallPart {
@@ -2587,7 +2860,9 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
         if let Some(raw_result) = member(part, "functionResponse") {
             ensure_only(part, &["functionResponse", "thoughtSignature"], "part")?;
             if !optional_str(part, "thoughtSignature", "thoughtSignature")?.is_empty() {
-                return Err(AdapterError::new("signed tool results cannot be converted"));
+                return Err(AdapterError::unsupported(
+                    "signed tool results cannot be converted",
+                ));
             }
             let result = as_object(raw_result, "functionResponse")?;
             ensure_only(result, &["id", "name", "response"], "functionResponse")?;
@@ -2608,17 +2883,20 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
         }
         if member(part, "inlineData").is_some() {
             if !allow_media {
-                return Err(AdapterError::new("multimodal content cannot be converted"));
+                return Err(AdapterError::unsupported(
+                    "multimodal content cannot be converted",
+                ));
             }
             parts.push(decode_gemini_inline_data(part)?);
             continue;
         }
         if member(part, "fileData").is_some() {
             return Err(
-                AdapterError::new("Gemini file data cannot be converted").unsupported_media()
+                AdapterError::unsupported("Gemini file data cannot be converted")
+                    .unsupported_media(),
             );
         }
-        return Err(AdapterError::new("part type is not supported"));
+        return Err(AdapterError::unsupported("part type is not supported"));
     }
     Ok(parts)
 }
@@ -2626,10 +2904,10 @@ fn decode_gemini_parts(raw: &Value, allow_media: bool) -> Result<Vec<RequestPart
 fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, AdapterError> {
     ensure_only(part, &["inlineData", "videoMetadata"], "part")?;
     let Some(raw_inline) = member(part, "inlineData") else {
-        return Err(AdapterError::new("inlineData is required"));
+        return Err(AdapterError::invalid("inlineData is required"));
     };
     if raw_inline.is_null() {
-        return Err(AdapterError::new("inlineData cannot be null").unsupported_media());
+        return Err(AdapterError::unsupported("inlineData cannot be null").unsupported_media());
     }
     let inline = as_object(raw_inline, "inlineData")?;
     ensure_only(inline, &["mimeType", "data"], "inlineData")?;
@@ -2639,7 +2917,8 @@ fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, A
         DOCUMENT_PDF => {
             if member(part, "videoMetadata").is_some() {
                 return Err(
-                    AdapterError::new("video metadata requires inline video").unsupported_media()
+                    AdapterError::unsupported("video metadata requires inline video")
+                        .unsupported_media(),
                 );
             }
             let document = DocumentPart {
@@ -2653,7 +2932,8 @@ fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, A
         media::AUDIO_WAV | media::AUDIO_MP3 | media::AUDIO_MPEG => {
             if member(part, "videoMetadata").is_some() {
                 return Err(
-                    AdapterError::new("video metadata requires inline video").unsupported_media()
+                    AdapterError::unsupported("video metadata requires inline video")
+                        .unsupported_media(),
                 );
             }
             let audio = AudioPart {
@@ -2669,15 +2949,16 @@ fn decode_gemini_inline_data(part: &Map<String, Value>) -> Result<RequestPart, A
             Ok(RequestPart::Video(video))
         }
         _ if media_type.starts_with("audio/") => {
-            Err(AdapterError::new("audio media type is not supported").unsupported_media())
+            Err(AdapterError::unsupported("audio media type is not supported").unsupported_media())
         }
         _ if media_type.starts_with("video/") => {
-            Err(AdapterError::new("video media type is not supported").unsupported_media())
+            Err(AdapterError::unsupported("video media type is not supported").unsupported_media())
         }
         _ => {
             if member(part, "videoMetadata").is_some() {
                 return Err(
-                    AdapterError::new("video metadata requires inline video").unsupported_media()
+                    AdapterError::unsupported("video metadata requires inline video")
+                        .unsupported_media(),
                 );
             }
             let image = ImagePart {
@@ -2703,10 +2984,14 @@ fn decode_gemini_video(
     };
     if let Some(raw_meta) = part.get("videoMetadata") {
         if raw_meta.is_null() {
-            return Err(AdapterError::new("videoMetadata cannot be null").unsupported_media());
+            return Err(
+                AdapterError::unsupported("videoMetadata cannot be null").unsupported_media()
+            );
         }
         let Some(raw_meta) = member(part, "videoMetadata") else {
-            return Err(AdapterError::new("videoMetadata cannot be null").unsupported_media());
+            return Err(
+                AdapterError::unsupported("videoMetadata cannot be null").unsupported_media()
+            );
         };
         let meta = as_object(raw_meta, "videoMetadata")?;
         ensure_only(meta, &["startOffset", "endOffset", "fps"], "videoMetadata")?;
@@ -2714,13 +2999,15 @@ fn decode_gemini_video(
         video.end_offset = video_offset_string(meta, "endOffset", "video end offset")?;
         if let Some(raw_fps) = meta.get("fps") {
             if raw_fps.is_null() {
-                return Err(AdapterError::new("video fps cannot be null").unsupported_media());
+                return Err(
+                    AdapterError::unsupported("video fps cannot be null").unsupported_media()
+                );
             }
             let Some(fps) = raw_fps.as_f64() else {
-                return Err(AdapterError::new("video fps must be a finite number"));
+                return Err(AdapterError::invalid("video fps must be a finite number"));
             };
             if !fps.is_finite() {
-                return Err(AdapterError::new("video fps must be a finite number"));
+                return Err(AdapterError::invalid("video fps must be a finite number"));
             }
             video.fps = raw_fps.to_string();
         }
@@ -2738,21 +3025,21 @@ fn video_offset_string(
         return Ok(String::new());
     };
     if raw.is_null() {
-        return Err(AdapterError::new(format!("{what} cannot be null")).unsupported_media());
+        return Err(AdapterError::unsupported(format!("{what} cannot be null")).unsupported_media());
     }
     let value = as_str(raw, what)?;
     if value.is_empty() {
-        return Err(AdapterError::new(format!("{what} must not be empty")));
+        return Err(AdapterError::invalid(format!("{what} must not be empty")));
     }
     Ok(value.to_string())
 }
 
 fn gemini_media_part(role: RequestRole, part: &RequestPart) -> Result<Value, AdapterError> {
     if role != RequestRole::User {
-        return Err(
-            AdapterError::new("multimodal content cannot be represented in model history")
-                .unsupported_media(),
-        );
+        return Err(AdapterError::unsupported(
+            "multimodal content cannot be represented in model history",
+        )
+        .unsupported_media());
     }
     match part {
         RequestPart::Image(image) => gemini_image_part(image),
@@ -2770,7 +3057,7 @@ fn gemini_inline_data(media_type: &str, data: &str) -> Value {
 fn gemini_image_part(image: &ImagePart) -> Result<Value, AdapterError> {
     image.validate()?;
     if !image.url.is_empty() || !image.detail.is_empty() {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "image URLs or detail cannot be represented as Gemini inline content",
         )
         .unsupported_media());
@@ -2781,14 +3068,15 @@ fn gemini_image_part(image: &ImagePart) -> Result<Value, AdapterError> {
 fn gemini_document_part(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
     if !document.url.is_empty() {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "document URLs cannot be represented as Gemini inline content",
         )
         .unsupported_media());
     }
     if document.media_type != DOCUMENT_PDF {
         return Err(
-            AdapterError::new("Gemini inline documents only support PDF").unsupported_media(),
+            AdapterError::unsupported("Gemini inline documents only support PDF")
+                .unsupported_media(),
         );
     }
     if !document.filename.is_empty()
@@ -2797,7 +3085,7 @@ fn gemini_document_part(document: &DocumentPart) -> Result<Value, AdapterError> 
         || !document.detail.is_empty()
         || document.citations_enabled.is_some()
     {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "document metadata cannot be represented in Gemini inline content",
         )
         .unsupported_media());
@@ -2808,10 +3096,10 @@ fn gemini_document_part(document: &DocumentPart) -> Result<Value, AdapterError> 
 fn gemini_audio_part(audio: &AudioPart) -> Result<Value, AdapterError> {
     audio.validate()?;
     if !audio.format.is_empty() || audio.media_type.is_empty() {
-        return Err(
-            AdapterError::new("audio cannot be represented as Gemini inline content")
-                .unsupported_media(),
-        );
+        return Err(AdapterError::unsupported(
+            "audio cannot be represented as Gemini inline content",
+        )
+        .unsupported_media());
     }
     Ok(gemini_inline_data(&audio.media_type, &audio.data))
 }
@@ -2836,7 +3124,7 @@ fn gemini_video_part(video: &VideoPart) -> Result<Value, AdapterError> {
         }
         if !video.fps.is_empty() {
             let fps = serde_json::from_str::<Value>(&video.fps)
-                .map_err(|_| AdapterError::new("video fps must be a finite number"))?;
+                .map_err(|_| AdapterError::invalid("video fps must be a finite number"))?;
             meta.insert("fps".into(), fps);
         }
         part.insert("videoMetadata".into(), Value::Object(meta));
@@ -2857,7 +3145,7 @@ fn gemini_response_text(raw: &Value) -> Result<(String, bool), AdapterError> {
     }
     serde_json::to_string(raw)
         .map(|text| (text, false))
-        .map_err(|_| AdapterError::new("functionResponse response must be an object"))
+        .map_err(|_| AdapterError::invalid("functionResponse response must be an object"))
 }
 
 fn decode_gemini_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
@@ -2887,7 +3175,7 @@ fn decode_gemini_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
                 member(decl, "parameters"),
             ) {
                 (Some(_), Some(_)) => {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::invalid(
                         "function declaration carries two schemas",
                     ))
                 }
@@ -2935,11 +3223,11 @@ fn decode_gemini_tool_config(raw: &Value, ir: &mut RequestIr) -> Result<(), Adap
         "ANY" => match names.as_slice() {
             [] => RequestToolChoice::Required,
             [name] => RequestToolChoice::Tool(name.clone()),
-            _ => return Err(AdapterError::new("ANY allows more than one function")),
+            _ => return Err(AdapterError::invalid("ANY allows more than one function")),
         },
         "VALIDATED" => RequestToolChoice::Required,
         _ => {
-            return Err(AdapterError::new(
+            return Err(AdapterError::invalid(
                 "functionCallingConfig mode is not recognized",
             ))
         }
@@ -2971,7 +3259,9 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
     )?;
     ir.max_tokens = optional_member_i64(config, "maxOutputTokens", "maxOutputTokens")?;
     if ir.max_tokens.is_some_and(|value| value < 0) {
-        return Err(AdapterError::new("maxOutputTokens must not be negative"));
+        return Err(AdapterError::invalid(
+            "maxOutputTokens must not be negative",
+        ));
     }
     ir.temperature = optional_member_number(config, "temperature", "temperature")?;
     ir.top_p = optional_member_number(config, "topP", "topP")?;
@@ -2984,7 +3274,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
     }
     if let Some(raw) = member(config, "candidateCount") {
         if as_i64(raw, "candidateCount")? != 1 {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "only a single candidate can be converted",
             ));
         }
@@ -2995,7 +3285,9 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
         member(config, "responseSchema"),
     ) {
         (Some(_), Some(_)) => {
-            return Err(AdapterError::new("generationConfig carries two schemas"))
+            return Err(AdapterError::unsupported(
+                "generationConfig carries two schemas",
+            ))
         }
         (Some(raw), None) => Some(raw.clone()),
         (None, Some(raw)) => Some(openapi_schema(raw)?),
@@ -3006,7 +3298,11 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
             ("text/plain", false) | ("", false) => RequestFormatKind::Text,
             ("application/json", false) => RequestFormatKind::JsonObject,
             ("application/json", true) => RequestFormatKind::JsonSchema,
-            _ => return Err(AdapterError::new("response format is not recognized")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "response format is not recognized",
+                ))
+            }
         };
         ir.response_format = Some(RequestFormat {
             kind,
@@ -3026,7 +3322,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
         if let Some(level) = member(thinking, "thinkingLevel") {
             let level = as_str(level, "thinkingLevel")?.to_lowercase();
             if !matches!(level.as_str(), "low" | "medium" | "high") {
-                return Err(AdapterError::new("thinkingLevel is not recognized"));
+                return Err(AdapterError::unsupported("thinkingLevel is not recognized"));
             }
             ir.reasoning = Some(RequestReasoning::Effort(level));
         } else if let Some(budget) = member(thinking, "thinkingBudget") {
@@ -3041,7 +3337,7 @@ fn decode_gemini_generation(raw: &Value, ir: &mut RequestIr) -> Result<(), Adapt
     if let Some(raw) = member(config, "responseModalities") {
         let modalities = as_array(raw, "responseModalities")?;
         if modalities.len() != 1 || modalities[0].as_str() != Some("TEXT") {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "only text response modalities can be converted",
             ));
         }
@@ -3059,7 +3355,9 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         let mut parts = Vec::new();
         for part in &message.parts {
             match part {
-                RequestPart::Text { text, signature } => {
+                RequestPart::Text {
+                    text, signature, ..
+                } => {
                     if !text.is_empty() || !signature.is_empty() {
                         let mut value = json!({"text": text});
                         if !signature.is_empty() {
@@ -3076,9 +3374,13 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                         }
                         parts.push(value);
                     } else if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                        return Err(AdapterError::new("thinking signatures cannot be converted"));
+                        return Err(AdapterError::unsupported(
+                            "thinking signatures cannot be converted",
+                        ));
                     } else if !thinking.text.is_empty() {
-                        return Err(AdapterError::new("thinking history cannot be represented"));
+                        return Err(AdapterError::unsupported(
+                            "thinking history cannot be represented",
+                        ));
                     }
                 }
                 RequestPart::ToolCall(call) => {
@@ -3096,21 +3398,25 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                 }
                 RequestPart::ToolResult(result) => {
                     if result.name.is_empty() {
-                        return Err(AdapterError::new("tool result names no tool call"));
+                        return Err(AdapterError::invalid_tool_call_id(
+                            "tool result names no tool call",
+                        ));
                     }
                     let mut content = Vec::new();
                     for part in &result.content {
                         match part {
-                            RequestPart::Text { text, signature } => {
+                            RequestPart::Text {
+                                text, signature, ..
+                            } => {
                                 if !signature.is_empty() {
-                                    return Err(AdapterError::new(
+                                    return Err(AdapterError::unsupported(
                                         "Gemini tool result signatures cannot be represented",
                                     ));
                                 }
                                 content.push(text.as_str());
                             }
                             _ => {
-                                return Err(AdapterError::new(
+                                return Err(AdapterError::unsupported(
                                     "tool result content cannot be represented",
                                 ))
                             }
@@ -3140,16 +3446,24 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         }
     }
     let mut out = Map::new();
-    out.insert("contents".into(), Value::Array(contents));
+    out.insert(
+        "contents".into(),
+        if contents.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(contents)
+        },
+    );
     if !ir.system.is_empty() {
         let mut text = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text {
-                    text: value,
-                    signature: _,
-                } => text.push(value.as_str()),
-                _ => return Err(AdapterError::new("system content cannot be represented")),
+                RequestPart::Text { text: value, .. } => text.push(value.as_str()),
+                _ => {
+                    return Err(AdapterError::unsupported(
+                        "system content cannot be represented",
+                    ))
+                }
             }
         }
         out.insert(
@@ -3161,7 +3475,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         let mut declarations = Vec::new();
         for tool in &ir.tools {
             if tool.strict == Some(true) {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "tool strict has no exact Gemini spelling",
                 ));
             }
@@ -3204,7 +3518,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
         );
     }
     if ir.parallel_tool_calls == Some(false) {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "parallel tool calls cannot be represented",
         ));
     }
@@ -3244,7 +3558,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
             }
             RequestReasoning::Budget(value) => {
                 if *value < 0 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "thinking budget is not a non-negative integer",
                     ));
                 }
@@ -3255,7 +3569,7 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
             }
             RequestReasoning::Effort(effort) => {
                 if !matches!(effort.as_str(), "low" | "medium" | "high") {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "reasoning effort has no exact Gemini spelling",
                     ));
                 }
@@ -3278,10 +3592,10 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
 
 fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
     let raw_messages = json_field(snapshot, "messages")?
-        .ok_or_else(|| AdapterError::new("messages is required"))?;
+        .ok_or_else(|| AdapterError::invalid("messages is required"))?;
     let messages = as_array(&raw_messages, "messages")?;
     if messages.is_empty() {
-        return Err(AdapterError::new("messages must not be empty"));
+        return Err(AdapterError::invalid("messages must not be empty"));
     }
     for raw in messages {
         decode_ollama_message(raw, ir)?;
@@ -3292,7 +3606,7 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
     if let Some(raw) = json_field(snapshot, "format")? {
         if let Some(text) = raw.as_str() {
             if text != "json" {
-                return Err(AdapterError::new("format is not recognized"));
+                return Err(AdapterError::invalid("format is not recognized"));
             }
             ir.response_format = Some(RequestFormat {
                 kind: RequestFormatKind::JsonObject,
@@ -3310,7 +3624,7 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
                 strict: None,
             });
         } else {
-            return Err(AdapterError::new(
+            return Err(AdapterError::invalid(
                 "format must be a string or a schema object",
             ));
         }
@@ -3336,7 +3650,7 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
         ir.top_k = optional_member_i64(options, "top_k", "top_k")?;
         ir.max_tokens = optional_member_i64(options, "num_predict", "num_predict")?;
         if ir.max_tokens.is_some_and(|value| value < 0) {
-            return Err(AdapterError::new("num_predict must not be negative"));
+            return Err(AdapterError::invalid("num_predict must not be negative"));
         }
         if let Some(raw) = member(options, "stop") {
             ir.stop = decode_stop(raw, "stop")?;
@@ -3354,11 +3668,11 @@ fn decode_ollama(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(
             Value::String(level) => {
                 let level = level.to_lowercase();
                 if !matches!(level.as_str(), "low" | "medium" | "high") {
-                    return Err(AdapterError::new("think level is not recognized"));
+                    return Err(AdapterError::unsupported("think level is not recognized"));
                 }
                 RequestReasoning::Effort(level)
             }
-            _ => return Err(AdapterError::new("think must be a boolean or a level")),
+            _ => return Err(AdapterError::invalid("think must be a boolean or a level")),
         });
     }
     Ok(())
@@ -3371,7 +3685,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
         "system" => {
             ensure_only(message, &["role", "content"], "message")?;
             if !ir.messages.is_empty() {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "system content after a conversation turn cannot be converted",
                 ));
             }
@@ -3382,14 +3696,18 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
             ensure_only(message, &["role", "content", "images"], "message")?;
             if let Some(images) = member(message, "images") {
                 if !as_array(images, "images")?.is_empty() {
-                    return Err(AdapterError::new("multimodal content cannot be converted"));
+                    return Err(AdapterError::unsupported(
+                        "multimodal content cannot be converted",
+                    ));
                 }
             }
             let text = required_str(message, "content", "user content")?;
-            ir.messages.push(RequestMessage {
-                role: RequestRole::User,
-                parts: vec![RequestPart::text(text)],
-            });
+            if !text.is_empty() {
+                ir.messages.push(RequestMessage {
+                    role: RequestRole::User,
+                    parts: vec![RequestPart::text(text)],
+                });
+            }
         }
         "assistant" => {
             ensure_only(
@@ -3419,11 +3737,18 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
             if let Some(raw_calls) = member(message, "tool_calls") {
                 for raw_call in as_array(raw_calls, "tool_calls")? {
                     let call = as_object(raw_call, "tool call")?;
-                    ensure_only(call, &["id", "function"], "tool call")?;
+                    ensure_only(call, &["id", "type", "function"], "tool call")?;
+                    let kind = optional_str(call, "type", "tool call type")?;
+                    if !kind.is_empty() && kind != "function" {
+                        return Err(AdapterError::unsupported(
+                            "only function tool calls can be converted",
+                        ));
+                    }
                     let id = optional_str(call, "id", "tool call id")?;
                     let function = as_object(
-                        member(call, "function")
-                            .ok_or_else(|| AdapterError::new("tool call function is required"))?,
+                        member(call, "function").ok_or_else(|| {
+                            AdapterError::invalid("tool call function is required")
+                        })?,
                         "tool call function",
                     )?;
                     ensure_only(function, &["name", "arguments"], "tool call function")?;
@@ -3436,12 +3761,23 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                                 .map(|value| serde_json::to_string(value).unwrap_or_default())
                                 .unwrap_or_default(),
                         ),
-                        Some(Value::String(text)) => (
-                            strict_json_value(text).ok().filter(Value::is_object),
-                            text.clone(),
-                        ),
+                        Some(Value::String(text)) => {
+                            if text.trim().is_empty() {
+                                (Some(json!({})), text.clone())
+                            } else if let Some(object) =
+                                strict_json_value(text).ok().filter(Value::is_object)
+                            {
+                                (Some(object), text.clone())
+                            } else {
+                                return Err(AdapterError::invalid(
+                                    "tool call arguments must be one JSON object",
+                                ));
+                            }
+                        }
                         Some(_) => {
-                            return Err(AdapterError::new("tool call arguments must be an object"))
+                            return Err(AdapterError::invalid(
+                                "tool call arguments must be an object",
+                            ))
                         }
                         None => (Some(json!({})), String::new()),
                     };
@@ -3481,7 +3817,7 @@ fn decode_ollama_message(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterE
                 }),
             );
         }
-        _ => return Err(AdapterError::new("message role is not recognized")),
+        _ => return Err(AdapterError::unsupported("message role is not recognized")),
     }
     Ok(())
 }
@@ -3491,15 +3827,22 @@ fn decode_ollama_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
     let mut tools = Vec::new();
     for raw_tool in items {
         let item = as_object(raw_tool, "tool")?;
-        ensure_only(item, &["type", "function"], "tool")?;
+        // The Go Ollama decoder requires the type before it checks the member
+        // set, so a missing type stays invalid_body even with an unknown key.
         if required_str(item, "type", "tool type")? != "function" {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "only client function tools can be converted",
             ));
         }
+        ensure_only(item, &["type", "function"], "tool")?;
         let function = as_object(
             member(item, "function")
-                .ok_or_else(|| AdapterError::new("function tool requires function"))?,
+                .ok_or_else(|| AdapterError::invalid("function tool requires function"))?,
+            "tool function",
+        )?;
+        ensure_only(
+            function,
+            &["name", "description", "parameters", "strict"],
             "tool function",
         )?;
         tools.push(decode_tool_definition(function, "parameters")?);
@@ -3513,11 +3856,12 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
         let mut text = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text {
-                    text: value,
-                    signature: _,
-                } => text.push(value.as_str()),
-                _ => return Err(AdapterError::new("system content cannot be represented")),
+                RequestPart::Text { text: value, .. } => text.push(value.as_str()),
+                _ => {
+                    return Err(AdapterError::unsupported(
+                        "system content cannot be represented",
+                    ))
+                }
             }
         }
         messages.push(json!({"role": "system", "content": text.join("\n\n")}));
@@ -3528,20 +3872,16 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 let mut text = Vec::new();
                 for part in &message.parts {
                     match part {
-                        RequestPart::Text {
-                            text: value,
-                            signature: _,
-                        } => text.push(value.clone()),
+                        RequestPart::Text { text: value, .. } => text.push(value.clone()),
                         RequestPart::ToolResult(result) => {
                             let mut content = Vec::new();
                             for part in &result.content {
                                 match part {
-                                    RequestPart::Text {
-                                        text: value,
-                                        signature: _,
-                                    } => content.push(value.as_str()),
+                                    RequestPart::Text { text: value, .. } => {
+                                        content.push(value.as_str())
+                                    }
                                     _ => {
-                                        return Err(AdapterError::new(
+                                        return Err(AdapterError::unsupported(
                                             "tool result content cannot be represented",
                                         ))
                                     }
@@ -3558,22 +3898,30 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                         }
                         RequestPart::Image(image) => {
                             image.validate()?;
-                            return Err(AdapterError::new("image cannot be represented in Ollama")
-                                .unsupported_media());
+                            return Err(AdapterError::unsupported(
+                                "image cannot be represented in Ollama",
+                            )
+                            .unsupported_media());
                         }
                         RequestPart::Document(document) => {
                             document.validate()?;
-                            return Err(AdapterError::new(
+                            return Err(AdapterError::unsupported(
                                 "document cannot be represented in Ollama",
                             )
                             .unsupported_media());
                         }
                         RequestPart::Video(video) => {
                             video.validate()?;
-                            return Err(AdapterError::new("video cannot be represented in Ollama")
-                                .unsupported_media());
+                            return Err(AdapterError::unsupported(
+                                "video cannot be represented in Ollama",
+                            )
+                            .unsupported_media());
                         }
-                        _ => return Err(AdapterError::new("user content cannot be represented")),
+                        _ => {
+                            return Err(AdapterError::unsupported(
+                                "user content cannot be represented",
+                            ))
+                        }
                     }
                 }
                 if !text.is_empty() {
@@ -3586,13 +3934,10 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 let mut calls = Vec::new();
                 for part in &message.parts {
                     match part {
-                        RequestPart::Text {
-                            text: value,
-                            signature: _,
-                        } => text.push(value.as_str()),
+                        RequestPart::Text { text: value, .. } => text.push(value.as_str()),
                         RequestPart::Thinking(reasoning) => {
                             if !reasoning.signature.is_empty() || !reasoning.opaque.is_empty() {
-                                return Err(AdapterError::new(
+                                return Err(AdapterError::unsupported(
                                     "thinking signatures cannot be converted",
                                 ));
                             }
@@ -3610,12 +3955,12 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                             }));
                         }
                         RequestPart::ToolResult(_) => {
-                            return Err(AdapterError::new(
+                            return Err(AdapterError::unsupported(
                                 "assistant content cannot be represented",
                             ))
                         }
                         _ => {
-                            return Err(AdapterError::new(
+                            return Err(AdapterError::unsupported(
                                 "assistant content cannot be represented",
                             ))
                         }
@@ -3636,9 +3981,35 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
     }
     let mut out = Map::new();
     out.insert("model".into(), Value::String(model.to_string()));
-    out.insert("messages".into(), Value::Array(messages));
+    out.insert(
+        "messages".into(),
+        if messages.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(messages)
+        },
+    );
     if !ir.tools.is_empty() {
+        if ir.tools.iter().any(|tool| tool.strict == Some(true)) {
+            return Err(AdapterError::unsupported(
+                "tool strict has no exact Ollama spelling",
+            ));
+        }
         out.insert("tools".into(), Value::Array(chat_tools(&ir.tools)));
+    }
+    if ir
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| !matches!(choice, RequestToolChoice::Auto))
+    {
+        return Err(AdapterError::unsupported(
+            "tool choice has no exact Ollama spelling",
+        ));
+    }
+    if ir.parallel_tool_calls == Some(false) {
+        return Err(AdapterError::unsupported(
+            "parallel tool calls cannot be represented",
+        ));
     }
     if let Some(format) = &ir.response_format {
         match format.kind {
@@ -3679,7 +4050,7 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 out.insert("think".into(), Value::Bool(false));
             }
             RequestReasoning::Budget(_) => {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "reasoning budget has no exact Ollama spelling",
                 ))
             }
@@ -3688,7 +4059,7 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
             }
             RequestReasoning::Effort(effort) => {
                 if !matches!(effort.as_str(), "low" | "medium" | "high") {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "reasoning effort has no exact Ollama spelling",
                     ));
                 }
@@ -3713,21 +4084,25 @@ fn document_citations(object: &Map<String, Value>) -> Result<Option<bool>, Adapt
         return Ok(None);
     };
     if raw.is_null() {
-        return Err(AdapterError::new("document citations cannot be null"));
+        return Err(AdapterError::unsupported(
+            "document citations cannot be null",
+        ));
     }
     let citations = as_object(raw, "document citations")?;
     ensure_only(citations, &["enabled"], "document citations")?;
     let Some(raw_enabled) = citations.get("enabled") else {
-        return Err(AdapterError::new("document citations require enabled"));
+        return Err(AdapterError::invalid("document citations require enabled"));
     };
     if raw_enabled.is_null() {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "document citations enabled cannot be null",
         ));
     }
     let enabled = as_bool(raw_enabled, "document citations enabled")?;
     if enabled {
-        return Err(AdapterError::new("document citations cannot be enabled"));
+        return Err(AdapterError::unsupported(
+            "document citations cannot be enabled",
+        ));
     }
     Ok(Some(false))
 }
@@ -3805,16 +4180,22 @@ fn normalize_chat_messages(messages: &mut Vec<Value>) {
 // ---------------------------------------------------------------------------
 // Encoding
 
-fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
+fn encode_chat(
+    ir: &RequestIr,
+    model: &str,
+    options: &EncodeOptions<'_>,
+) -> Result<Value, AdapterError> {
     let mut messages = Vec::new();
     if !ir.system.is_empty() {
         let mut system = Vec::new();
         for part in &ir.system {
             match part {
-                RequestPart::Text { text, signature: _ } => {
-                    system.push(RequestPart::text(text.clone()))
+                RequestPart::Text { text, .. } => system.push(RequestPart::text(text.clone())),
+                _ => {
+                    return Err(AdapterError::unsupported(
+                        "system content cannot be represented",
+                    ))
                 }
-                _ => return Err(AdapterError::new("system content cannot be represented")),
             }
         }
         messages.push(json!({
@@ -3835,10 +4216,7 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                         continue;
                     }
                     match part {
-                        RequestPart::Text {
-                            text: value,
-                            signature: _,
-                        } => {
+                        RequestPart::Text { text: value, .. } => {
                             text.push_str(value);
                             content.push(json!({"type": "text", "text": value}));
                         }
@@ -3856,10 +4234,16 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                         }
                         RequestPart::Video(video) => {
                             video.validate()?;
-                            return Err(AdapterError::new("video cannot be represented in Chat")
-                                .unsupported_media());
+                            return Err(AdapterError::unsupported(
+                                "video cannot be represented in Chat",
+                            )
+                            .unsupported_media());
                         }
-                        _ => return Err(AdapterError::new("user content cannot be represented")),
+                        _ => {
+                            return Err(AdapterError::unsupported(
+                                "user content cannot be represented",
+                            ))
+                        }
                     }
                 }
                 if !content.is_empty() {
@@ -3875,14 +4259,21 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                 }
             }
             RequestRole::Assistant => {
-                messages.push(chat_assistant_message(&message.parts)?);
+                messages.push(chat_assistant_message(&message.parts, options)?);
             }
         }
     }
 
     let mut out = Map::new();
     out.insert("model".into(), Value::String(model.to_string()));
-    out.insert("messages".into(), Value::Array(messages));
+    out.insert(
+        "messages".into(),
+        if messages.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(messages)
+        },
+    );
     if !ir.tools.is_empty() {
         out.insert("tools".into(), Value::Array(chat_tools(&ir.tools)));
     }
@@ -3898,7 +4289,7 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
     set_number(&mut out, "temperature", &ir.temperature);
     set_number(&mut out, "top_p", &ir.top_p);
     if ir.top_k.is_some() {
-        return Err(AdapterError::new("sampling cannot be represented"));
+        return Err(AdapterError::unsupported("sampling cannot be represented"));
     }
     if !ir.stop.is_empty() {
         out.insert("stop".into(), json!(ir.stop));
@@ -3919,7 +4310,7 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
             out.insert("reasoning_effort".into(), Value::String("none".into()));
         }
         Some(RequestReasoning::Budget(_)) => {
-            return Err(AdapterError::new(
+            return Err(AdapterError::unsupported(
                 "reasoning budget has no exact Chat spelling",
             ))
         }
@@ -3961,33 +4352,37 @@ fn encode_chat(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
     Ok(Value::Object(out))
 }
 
-fn chat_assistant_message(parts: &[RequestPart]) -> Result<Value, AdapterError> {
+fn chat_assistant_message(
+    parts: &[RequestPart],
+    options: &EncodeOptions<'_>,
+) -> Result<Value, AdapterError> {
     let mut text = Vec::new();
     let mut reasoning = Vec::new();
     let mut calls = Vec::new();
     for part in parts {
         match part {
-            RequestPart::Text {
-                text: value,
-                signature: _,
-            } => text.push(RequestPart::text(value.clone())),
+            RequestPart::Text { text: value, .. } => text.push(RequestPart::text(value.clone())),
             RequestPart::Thinking(thinking) => {
                 if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                    return Err(AdapterError::new("thinking signatures cannot be converted"));
+                    return Err(AdapterError::unsupported(
+                        "thinking signatures cannot be converted",
+                    ));
                 }
-                if thinking.origin == Some(Protocol::OpenAiChat) {
-                    if !thinking.text.is_empty() {
-                        reasoning.push(thinking.text.clone());
-                    }
-                } else if !thinking.text.is_empty() {
-                    return Err(AdapterError::new("thinking history cannot be represented"));
+                if !thinking.text.is_empty() {
+                    reasoning.push(thinking.text.clone());
                 }
             }
             RequestPart::ToolCall(call) => calls.push(chat_tool_call(call)),
             RequestPart::ToolResult(_) => {
-                return Err(AdapterError::new("assistant content cannot be represented"))
+                return Err(AdapterError::unsupported(
+                    "assistant content cannot be represented",
+                ))
             }
-            _ => return Err(AdapterError::new("assistant content cannot be represented")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "assistant content cannot be represented",
+                ))
+            }
         }
     }
     let content = if !text.is_empty() || calls.is_empty() {
@@ -3999,8 +4394,13 @@ fn chat_assistant_message(parts: &[RequestPart]) -> Result<Value, AdapterError> 
     message.insert("role".into(), Value::String("assistant".into()));
     message.insert("content".into(), content);
     if !reasoning.is_empty() {
+        if options.chat_reasoning_field.is_empty() {
+            return Err(AdapterError::unsupported(
+                "thinking history has no exact Chat spelling",
+            ));
+        }
         message.insert(
-            "reasoning_content".into(),
+            options.chat_reasoning_field.into(),
             Value::String(reasoning.join("\n\n")),
         );
     }
@@ -4031,10 +4431,12 @@ fn chat_image_content(image: &ImagePart) -> Result<Value, AdapterError> {
 fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
     if !document.url.is_empty() {
-        return Err(AdapterError::new("Chat file does not support a URL").unsupported_media());
+        return Err(
+            AdapterError::unsupported("Chat file does not support a URL").unsupported_media(),
+        );
     }
     if document.media_type != DOCUMENT_PDF {
-        return Err(AdapterError::new("Chat file only supports PDF").unsupported_media());
+        return Err(AdapterError::unsupported("Chat file only supports PDF").unsupported_media());
     }
     if !document.detail.is_empty()
         || !document.title.is_empty()
@@ -4042,7 +4444,8 @@ fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError>
         || document.citations_enabled.is_some()
     {
         return Err(
-            AdapterError::new("document metadata cannot be represented").unsupported_media()
+            AdapterError::unsupported("document metadata cannot be represented")
+                .unsupported_media(),
         );
     }
     let mut file = Map::new();
@@ -4059,7 +4462,9 @@ fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError>
 fn chat_audio_content(audio: &AudioPart) -> Result<Value, AdapterError> {
     audio.validate()?;
     if audio.format.is_empty() || !audio.media_type.is_empty() {
-        return Err(AdapterError::new("audio cannot be represented in Chat").unsupported_media());
+        return Err(
+            AdapterError::unsupported("audio cannot be represented in Chat").unsupported_media(),
+        );
     }
     Ok(json!({
         "type": "input_audio",
@@ -4069,19 +4474,19 @@ fn chat_audio_content(audio: &AudioPart) -> Result<Value, AdapterError> {
 
 fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
     if result.call_id.is_empty() {
-        return Err(AdapterError::new("tool result has no call ID"));
+        return Err(AdapterError::unsupported("tool result has no call ID"));
     }
     if result
         .content
         .iter()
         .any(|part| !matches!(part, RequestPart::Text { .. }))
     {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "tool result content cannot be represented",
         ));
     }
     if result.is_error {
-        return Err(AdapterError::new(
+        return Err(AdapterError::unsupported(
             "tool error flag has no exact Chat spelling",
         ));
     }
@@ -4089,11 +4494,11 @@ fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
         let mut parts = Vec::new();
         for part in &result.content {
             match part {
-                RequestPart::Text { text, signature: _ } => {
+                RequestPart::Text { text, .. } => {
                     parts.push(json!({"type": "text", "text": text}));
                 }
                 _ => {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "tool result content cannot be represented",
                     ))
                 }
@@ -4191,7 +4596,11 @@ fn chat_format(format: &RequestFormat) -> Value {
     Value::Object(out)
 }
 
-fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
+fn encode_responses(
+    ir: &RequestIr,
+    model: &str,
+    options: &EncodeOptions<'_>,
+) -> Result<Value, AdapterError> {
     let mut input = Vec::new();
     for message in &ir.messages {
         match message.role {
@@ -4208,14 +4617,23 @@ fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> 
             .iter()
             .any(|part| !matches!(part, RequestPart::Text { .. }))
         {
-            return Err(AdapterError::new("system content cannot be represented"));
+            return Err(AdapterError::unsupported(
+                "system content cannot be represented",
+            ));
         }
         out.insert(
             "instructions".into(),
             Value::String(text_of(&ir.system, "\n\n")),
         );
     }
-    out.insert("input".into(), Value::Array(input));
+    out.insert(
+        "input".into(),
+        if input.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(input)
+        },
+    );
     if !ir.tools.is_empty() {
         out.insert("tools".into(), Value::Array(responses_tools(&ir.tools)));
     }
@@ -4231,14 +4649,16 @@ fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> 
     set_number(&mut out, "temperature", &ir.temperature);
     set_number(&mut out, "top_p", &ir.top_p);
     if !ir.stop.is_empty() {
-        return Err(AdapterError::new("stop sequences cannot be represented"));
+        return Err(AdapterError::unsupported(
+            "stop sequences cannot be represented",
+        ));
     }
     if ir.top_k.is_some()
         || ir.seed.is_some()
         || ir.presence_penalty.is_some()
         || ir.frequency_penalty.is_some()
     {
-        return Err(AdapterError::new("sampling cannot be represented"));
+        return Err(AdapterError::unsupported("sampling cannot be represented"));
     }
     if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
         let mut reasoning = Map::new();
@@ -4250,23 +4670,24 @@ fn encode_responses(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> 
                 reasoning.insert("effort".into(), Value::String("none".into()));
             }
             Some(RequestReasoning::Budget(_)) => {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "reasoning budget has no exact Responses spelling",
                 ))
             }
             Some(RequestReasoning::Effort(effort)) => {
-                if !matches!(
+                let exact = matches!(
                     effort.as_str(),
                     "minimal" | "low" | "medium" | "high" | "xhigh"
-                ) {
-                    return Err(AdapterError::new(
+                ) || (options.allow_max_effort && effort == "max");
+                if !exact {
+                    return Err(AdapterError::unsupported(
                         "reasoning effort has no exact Responses spelling",
                     ));
                 }
                 reasoning.insert("effort".into(), Value::String(effort.clone()));
             }
             Some(RequestReasoning::Adaptive) => {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "Responses cannot express thinking without a level",
                 ))
             }
@@ -4317,7 +4738,7 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
     let mut content = Vec::new();
     for part in parts {
         match part {
-            RequestPart::Text { text, signature: _ } => {
+            RequestPart::Text { text, .. } => {
                 content.push(json!({"type": "input_text", "text": text}));
             }
             RequestPart::Image(image) => content.push(responses_image_item(image)?),
@@ -4325,14 +4746,14 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
             RequestPart::Audio(audio) => {
                 audio.validate()?;
                 return Err(
-                    AdapterError::new("audio cannot be represented in Responses")
+                    AdapterError::unsupported("audio cannot be represented in Responses")
                         .unsupported_media(),
                 );
             }
             RequestPart::Video(video) => {
                 video.validate()?;
                 return Err(
-                    AdapterError::new("video cannot be represented in Responses")
+                    AdapterError::unsupported("video cannot be represented in Responses")
                         .unsupported_media(),
                 );
             }
@@ -4342,7 +4763,7 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
                     .iter()
                     .any(|part| !matches!(part, RequestPart::Text { .. }))
                 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "tool result content cannot be represented",
                     ));
                 }
@@ -4359,7 +4780,11 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
                     "output": text_of(&result.content, "\n"),
                 }));
             }
-            _ => return Err(AdapterError::new("user content cannot be represented")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "user content cannot be represented",
+                ))
+            }
         }
     }
     if !content.is_empty() {
@@ -4391,7 +4816,8 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
         || document.citations_enabled.is_some()
     {
         return Err(
-            AdapterError::new("document metadata cannot be represented").unsupported_media()
+            AdapterError::unsupported("document metadata cannot be represented")
+                .unsupported_media(),
         );
     }
     validate_responses_document(document)?;
@@ -4431,24 +4857,48 @@ fn responses_assistant_items(
     parts: &[RequestPart],
 ) -> Result<(), AdapterError> {
     let mut content = Vec::new();
+    let mut phase: Option<RequestPhase> = None;
+    let flush = |input: &mut Vec<Value>, content: &mut Vec<Value>, phase: &Option<RequestPhase>| {
+        if content.is_empty() {
+            return;
+        }
+        let mut item = Map::new();
+        item.insert("type".into(), Value::String("message".into()));
+        item.insert("role".into(), Value::String("assistant".into()));
+        if let Some(phase) = phase {
+            item.insert(
+                "phase".into(),
+                match phase {
+                    RequestPhase::Null => Value::Null,
+                    RequestPhase::Value(value) => Value::String(value.clone()),
+                },
+            );
+        }
+        item.insert("content".into(), Value::Array(std::mem::take(content)));
+        input.push(Value::Object(item));
+    };
     for part in parts {
         match part {
-            RequestPart::Text { text, signature: _ } => {
+            RequestPart::Text {
+                text,
+                phase: part_phase,
+                ..
+            } => {
+                if !content.is_empty() && *part_phase != phase {
+                    flush(input, &mut content, &phase);
+                }
+                phase = part_phase.clone();
                 content.push(json!({"type": "output_text", "text": text}));
             }
             RequestPart::Thinking(thinking) => {
                 if thinking.origin == Some(Protocol::OpenAiResponses) && !thinking.opaque.is_empty()
                 {
                     if !thinking.signature.is_empty() {
-                        return Err(AdapterError::new("signed thinking cannot be converted"));
+                        return Err(AdapterError::unsupported(
+                            "signed thinking cannot be converted",
+                        ));
                     }
-                    if !content.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": std::mem::take(&mut content),
-                        }));
-                    }
+                    flush(input, &mut content, &phase);
                     let mut summary = Vec::new();
                     if !thinking.text.is_empty() {
                         summary.push(json!({"type": "summary_text", "text": thinking.text}));
@@ -4467,20 +4917,18 @@ fn responses_assistant_items(
                     continue;
                 }
                 if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                    return Err(AdapterError::new("signed thinking cannot be converted"));
+                    return Err(AdapterError::unsupported(
+                        "signed thinking cannot be converted",
+                    ));
                 }
                 if !thinking.text.is_empty() {
-                    return Err(AdapterError::new("thinking history cannot be represented"));
+                    return Err(AdapterError::unsupported(
+                        "thinking history cannot be represented",
+                    ));
                 }
             }
             RequestPart::ToolCall(call) => {
-                if !content.is_empty() {
-                    input.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": std::mem::take(&mut content),
-                    }));
-                }
+                flush(input, &mut content, &phase);
                 input.push(json!({
                     "type": "function_call",
                     "call_id": call.id,
@@ -4489,18 +4937,18 @@ fn responses_assistant_items(
                 }));
             }
             RequestPart::ToolResult(_) => {
-                return Err(AdapterError::new("assistant content cannot be represented"))
+                return Err(AdapterError::unsupported(
+                    "assistant content cannot be represented",
+                ))
             }
-            _ => return Err(AdapterError::new("assistant content cannot be represented")),
+            _ => {
+                return Err(AdapterError::unsupported(
+                    "assistant content cannot be represented",
+                ))
+            }
         }
     }
-    if !content.is_empty() {
-        input.push(json!({
-            "type": "message",
-            "role": "assistant",
-            "content": content,
-        }));
-    }
+    flush(input, &mut content, &phase);
     Ok(())
 }
 
@@ -4577,10 +5025,14 @@ fn encode_messages(
     ir: &RequestIr,
     model: &str,
     overrides: &BodyOverrides,
+    options: &EncodeOptions<'_>,
 ) -> Result<Value, AdapterError> {
-    let max_tokens = resolve_messages_max_tokens(ir.max_tokens, overrides)?;
+    let max_tokens = match options.default_max_tokens {
+        Some(default) => ir.max_tokens.or(Some(default)).unwrap_or(0),
+        None => resolve_messages_max_tokens(ir.max_tokens, overrides)?,
+    };
     if max_tokens <= 0 {
-        return Err(AdapterError::new(
+        return Err(AdapterError::missing_max_tokens(
             "Anthropic Messages requires a positive output token limit",
         ));
     }
@@ -4594,7 +5046,9 @@ fn encode_messages(
             .iter()
             .any(|part| !matches!(part, RequestPart::Text { .. }))
         {
-            return Err(AdapterError::new("system content cannot be represented"));
+            return Err(AdapterError::unsupported(
+                "system content cannot be represented",
+            ));
         }
         out.insert("system".into(), Value::String(text_of(&ir.system, "\n\n")));
     }
@@ -4612,7 +5066,14 @@ fn encode_messages(
             }));
         }
     }
-    out.insert("messages".into(), Value::Array(messages));
+    out.insert(
+        "messages".into(),
+        if messages.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(messages)
+        },
+    );
 
     if !ir.tools.is_empty() {
         let mut tools = Vec::new();
@@ -4628,7 +5089,7 @@ fn encode_messages(
             item.insert("input_schema".into(), tool.parameters.clone());
             if let Some(strict) = tool.strict {
                 if strict {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "tool strict has no exact Messages spelling",
                     ));
                 }
@@ -4651,7 +5112,7 @@ fn encode_messages(
         }
         Some(RequestReasoning::Budget(budget)) => {
             if *budget < 1024 {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "thinking budget is below the target minimum",
                 ));
             }
@@ -4663,7 +5124,7 @@ fn encode_messages(
         }
         Some(RequestReasoning::Effort(effort)) => {
             if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                return Err(AdapterError::new(
+                return Err(AdapterError::unsupported(
                     "reasoning effort has no exact Messages spelling",
                 ));
             }
@@ -4679,7 +5140,7 @@ fn encode_messages(
     }
 
     if thinking_on && (ir.temperature.is_some() || ir.top_p.is_some() || ir.top_k.is_some()) {
-        return Err(AdapterError::new("sampling cannot be represented"));
+        return Err(AdapterError::unsupported("sampling cannot be represented"));
     }
     set_number(&mut out, "temperature", &ir.temperature);
     set_number(&mut out, "top_p", &ir.top_p);
@@ -4690,11 +5151,13 @@ fn encode_messages(
         out.insert("stop_sequences".into(), json!(ir.stop));
     }
     if ir.seed.is_some() || ir.presence_penalty.is_some() || ir.frequency_penalty.is_some() {
-        return Err(AdapterError::new("sampling cannot be represented"));
+        return Err(AdapterError::unsupported("sampling cannot be represented"));
     }
     if let Some(format) = &ir.response_format {
         if format.kind != RequestFormatKind::Text {
-            return Err(AdapterError::new("response format cannot be represented"));
+            return Err(AdapterError::unsupported(
+                "response format cannot be represented",
+            ));
         }
     }
     out.insert("stream".into(), Value::Bool(ir.stream));
@@ -4714,7 +5177,7 @@ fn resolve_messages_max_tokens(
     if let Some(raw) = overrides.get_default("max_tokens") {
         return parse_optional_i64(raw).map(|value| value.unwrap_or(0));
     }
-    Err(AdapterError::new(
+    Err(AdapterError::missing_max_tokens(
         "Anthropic Messages requires an output token limit",
     ))
 }
@@ -4741,21 +5204,21 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
     let mut blocks = Vec::new();
     for part in &message.parts {
         match part {
-            RequestPart::Text { text, signature: _ } => {
+            RequestPart::Text { text, .. } => {
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
                 }
             }
             RequestPart::ToolResult(result) => {
                 if result.call_id.is_empty() {
-                    return Err(AdapterError::new("tool result has no call ID"));
+                    return Err(AdapterError::unsupported("tool result has no call ID"));
                 }
                 if result
                     .content
                     .iter()
                     .any(|part| !matches!(part, RequestPart::Text { .. }))
                 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::unsupported(
                         "tool result content cannot be represented",
                     ));
                 }
@@ -4777,32 +5240,36 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
             RequestPart::Image(image) => {
                 if message.role != RequestRole::User {
                     image.validate()?;
-                    return Err(AdapterError::new("image content cannot be represented")
-                        .unsupported_media());
+                    return Err(
+                        AdapterError::unsupported("image content cannot be represented")
+                            .unsupported_media(),
+                    );
                 }
                 blocks.push(anthropic_image_block(image)?);
             }
             RequestPart::Document(document) => {
                 if message.role != RequestRole::User {
                     document.validate()?;
-                    return Err(AdapterError::new("document content cannot be represented")
-                        .unsupported_media());
+                    return Err(AdapterError::unsupported(
+                        "document content cannot be represented",
+                    )
+                    .unsupported_media());
                 }
                 blocks.push(anthropic_document_block(document)?);
             }
             RequestPart::Audio(audio) => {
                 audio.validate()?;
-                return Err(
-                    AdapterError::new("audio content cannot be represented in Messages")
-                        .unsupported_media(),
-                );
+                return Err(AdapterError::unsupported(
+                    "audio content cannot be represented in Messages",
+                )
+                .unsupported_media());
             }
             RequestPart::Video(video) => {
                 video.validate()?;
-                return Err(
-                    AdapterError::new("video content cannot be represented in Messages")
-                        .unsupported_media(),
-                );
+                return Err(AdapterError::unsupported(
+                    "video content cannot be represented in Messages",
+                )
+                .unsupported_media());
             }
             RequestPart::ToolCall(call) => {
                 let args = object_args(call)?;
@@ -4828,9 +5295,13 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
                         "signature": thinking.signature,
                     }));
                 } else if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                    return Err(AdapterError::new("thinking signatures cannot be converted"));
+                    return Err(AdapterError::unsupported(
+                        "thinking signatures cannot be converted",
+                    ));
                 } else if !thinking.text.is_empty() {
-                    return Err(AdapterError::new("thinking history cannot be represented"));
+                    return Err(AdapterError::unsupported(
+                        "thinking history cannot be represented",
+                    ));
                 }
             }
         }
@@ -4842,7 +5313,9 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
 fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
     image.validate()?;
     if !image.detail.is_empty() {
-        return Err(AdapterError::new("image detail cannot be represented").unsupported_media());
+        return Err(
+            AdapterError::unsupported("image detail cannot be represented").unsupported_media(),
+        );
     }
     let mut source = Map::new();
     if !image.url.is_empty() {
@@ -4863,11 +5336,14 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
     document.validate()?;
     if !document.filename.is_empty() {
         return Err(
-            AdapterError::new("document filename cannot be represented").unsupported_media()
+            AdapterError::unsupported("document filename cannot be represented")
+                .unsupported_media(),
         );
     }
     if !document.detail.is_empty() {
-        return Err(AdapterError::new("document detail cannot be represented").unsupported_media());
+        return Err(
+            AdapterError::unsupported("document detail cannot be represented").unsupported_media(),
+        );
     }
     let mut source = Map::new();
     if !document.url.is_empty() {
@@ -4883,7 +5359,8 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
         source.insert("data".into(), Value::String(document.data.clone()));
     } else {
         return Err(
-            AdapterError::new("document media type cannot be represented").unsupported_media(),
+            AdapterError::unsupported("document media type cannot be represented")
+                .unsupported_media(),
         );
     }
     let mut block = Map::new();
@@ -4906,7 +5383,7 @@ fn object_args(call: &ToolCallPart) -> Result<Value, AdapterError> {
         if args.is_object() {
             return Ok(args.clone());
         }
-        return Err(AdapterError::new(
+        return Err(AdapterError::invalid(
             "tool call arguments must be one JSON object",
         ));
     }
@@ -4915,10 +5392,10 @@ fn object_args(call: &ToolCallPart) -> Result<Value, AdapterError> {
     }
     match strict_json_value(&call.args_text) {
         Ok(value @ Value::Object(_)) => Ok(value),
-        Err(StrictJsonError::DuplicateKey) => Err(AdapterError::new(
+        Err(StrictJsonError::DuplicateKey) => Err(AdapterError::invalid(
             "tool call arguments repeat an object key",
         )),
-        _ => Err(AdapterError::new(
+        _ => Err(AdapterError::invalid(
             "tool call arguments must be one JSON object",
         )),
     }
@@ -4964,7 +5441,9 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                         call.id = format!("call_{next_id}");
                     }
                     if names.insert(call.id.clone(), call.name.clone()).is_some() {
-                        return Err(AdapterError::new("tool call ID is duplicated"));
+                        return Err(AdapterError::invalid_tool_call_id(
+                            "tool call ID is duplicated",
+                        ));
                     }
                     next_id += 1;
                     open.push(call.id.clone());
@@ -4972,7 +5451,7 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                 RequestPart::ToolResult(result) => {
                     if result.call_id.is_empty() {
                         if result.name.is_empty() {
-                            return Err(AdapterError::new(
+                            return Err(AdapterError::invalid_tool_call_id(
                                 "tool result matches no earlier tool call",
                             ));
                         }
@@ -4980,7 +5459,9 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                             .iter()
                             .position(|id| names.get(id).is_some_and(|name| name == &result.name))
                             .ok_or_else(|| {
-                                AdapterError::new("tool result matches no earlier tool call")
+                                AdapterError::invalid_tool_call_id(
+                                    "tool result matches no earlier tool call",
+                                )
                             })?;
                         result.call_id = open.remove(found);
                         continue;
@@ -4989,15 +5470,19 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                         .iter()
                         .position(|id| id == &result.call_id)
                         .ok_or_else(|| {
-                            AdapterError::new("tool result matches no earlier tool call")
+                            AdapterError::invalid_tool_call_id(
+                                "tool result matches no earlier tool call",
+                            )
                         })?;
                     let call_name = names.get(&result.call_id).cloned().ok_or_else(|| {
-                        AdapterError::new("tool result matches no earlier tool call")
+                        AdapterError::invalid_tool_call_id(
+                            "tool result matches no earlier tool call",
+                        )
                     })?;
                     if result.name.is_empty() {
                         result.name = call_name;
                     } else if result.name != call_name {
-                        return Err(AdapterError::new(
+                        return Err(AdapterError::invalid_tool_call_id(
                             "tool result conflicts with its tool call",
                         ));
                     }
@@ -5072,7 +5557,7 @@ fn text_of(parts: &[RequestPart], separator: &str) -> String {
     let mut out = String::new();
     let mut first = true;
     for part in parts {
-        let RequestPart::Text { text, signature: _ } = part else {
+        let RequestPart::Text { text, .. } = part else {
             continue;
         };
         if !first {
@@ -5086,7 +5571,7 @@ fn text_of(parts: &[RequestPart], separator: &str) -> String {
 
 fn openapi_schema(raw: &Value) -> Result<Value, AdapterError> {
     if !raw.is_object() {
-        return Err(AdapterError::new("tool parameters must be an object"));
+        return Err(AdapterError::invalid("tool parameters must be an object"));
     }
     let mut value = raw.clone();
     lowercase_schema_types(&mut value);
@@ -5140,7 +5625,7 @@ fn normalize_effort(effort: &str) -> Result<String, AdapterError> {
         effort.as_str(),
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
     ) {
-        return Err(AdapterError::new("reasoning effort is not recognized"));
+        return Err(AdapterError::invalid("reasoning effort is not recognized"));
     }
     Ok(effort)
 }
@@ -5167,8 +5652,10 @@ fn json_from_raw(raw: &serde_json::value::RawValue, name: &str) -> Result<Value,
 
 fn parse_json_value(raw: &str, name: &str) -> Result<Value, AdapterError> {
     strict_json_value(raw).map_err(|error| match error {
-        StrictJsonError::DuplicateKey => AdapterError::new(format!("{name} repeats an object key")),
-        StrictJsonError::Invalid => AdapterError::new(format!("{name} is not valid JSON")),
+        StrictJsonError::DuplicateKey => {
+            AdapterError::invalid(format!("{name} repeats an object key"))
+        }
+        StrictJsonError::Invalid => AdapterError::invalid(format!("{name} is not valid JSON")),
     })
 }
 
@@ -5191,7 +5678,7 @@ fn optional_object(
 ) -> Result<Option<Value>, AdapterError> {
     match json_field(snapshot, name)? {
         Some(value) if value.is_object() => Ok(Some(value)),
-        Some(_) => Err(AdapterError::new(format!("{name} must be an object"))),
+        Some(_) => Err(AdapterError::invalid(format!("{name} must be an object"))),
         None => Ok(None),
     }
 }
@@ -5216,7 +5703,7 @@ fn present_bool(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<boo
         return Ok(None);
     };
     if raw_is_null(raw) {
-        return Err(AdapterError::new(format!("{name} cannot be null")));
+        return Err(AdapterError::unsupported(format!("{name} cannot be null")));
     }
     let value = json_from_raw(raw, name)?;
     Ok(Some(as_bool(&value, name)?))
@@ -5224,7 +5711,7 @@ fn present_bool(snapshot: &RequestSnapshot<'_>, name: &str) -> Result<Option<boo
 
 fn parse_optional_i64(raw: &str) -> Result<Option<i64>, AdapterError> {
     let value: Value = serde_json::from_str(raw)
-        .map_err(|_| AdapterError::new("body override is not valid JSON"))?;
+        .map_err(|_| AdapterError::invalid("body override is not valid JSON"))?;
     if value.is_null() {
         return Ok(None);
     }
@@ -5234,7 +5721,7 @@ fn parse_optional_i64(raw: &str) -> Result<Option<i64>, AdapterError> {
 fn as_object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>, AdapterError> {
     value
         .as_object()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be an object")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be an object")))
 }
 
 fn as_object_mut<'a>(
@@ -5243,7 +5730,7 @@ fn as_object_mut<'a>(
 ) -> Result<&'a mut Map<String, Value>, AdapterError> {
     value
         .as_object_mut()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be an object")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be an object")))
 }
 
 fn take_required_string(
@@ -5252,9 +5739,9 @@ fn take_required_string(
     what: &str,
 ) -> Result<String, AdapterError> {
     match object.remove(key) {
-        None | Some(Value::Null) => Err(AdapterError::new(format!("{what} is required"))),
+        None | Some(Value::Null) => Err(AdapterError::invalid(format!("{what} is required"))),
         Some(Value::String(value)) => Ok(value),
-        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+        Some(_) => Err(AdapterError::invalid(format!("{what} must be a string"))),
     }
 }
 
@@ -5265,7 +5752,7 @@ fn take_required_nonempty_string(
 ) -> Result<String, AdapterError> {
     let value = take_required_string(object, key, what)?;
     if value.is_empty() {
-        return Err(AdapterError::new(format!("{what} must not be empty")));
+        return Err(AdapterError::invalid(format!("{what} must not be empty")));
     }
     Ok(value)
 }
@@ -5277,12 +5764,12 @@ fn take_optional_string(
 ) -> Result<String, AdapterError> {
     match object.remove(key) {
         None => Ok(String::new()),
-        Some(Value::Null) => Err(AdapterError::new(format!("{what} cannot be null"))),
+        Some(Value::Null) => Err(AdapterError::unsupported(format!("{what} cannot be null"))),
         Some(Value::String(value)) if value.is_empty() => {
-            Err(AdapterError::new(format!("{what} must not be empty")))
+            Err(AdapterError::invalid(format!("{what} must not be empty")))
         }
         Some(Value::String(value)) => Ok(value),
-        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+        Some(_) => Err(AdapterError::invalid(format!("{what} must be a string"))),
     }
 }
 
@@ -5292,60 +5779,62 @@ fn take_optional_detail(
 ) -> Result<String, AdapterError> {
     match object.remove("detail") {
         None => Ok(String::new()),
-        Some(Value::Null) => Err(AdapterError::new(format!("{what} cannot be null"))),
+        Some(Value::Null) => Err(AdapterError::unsupported(format!("{what} cannot be null"))),
         Some(Value::String(value)) => {
             if !media::valid_image_detail(&value) {
-                return Err(AdapterError::new("image detail is not supported"));
+                return Err(AdapterError::unsupported("image detail is not supported"));
             }
             Ok(value)
         }
-        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+        Some(_) => Err(AdapterError::invalid(format!("{what} must be a string"))),
     }
 }
 
 fn take_document_detail(object: &mut Map<String, Value>) -> Result<String, AdapterError> {
     match object.remove("detail") {
         None => Ok(String::new()),
-        Some(Value::Null) => Err(AdapterError::new("document detail cannot be null")),
+        Some(Value::Null) => Err(AdapterError::unsupported("document detail cannot be null")),
         Some(Value::String(value)) => {
             if !media::valid_image_detail(&value) {
-                return Err(AdapterError::new("document detail is not supported"));
+                return Err(AdapterError::unsupported(
+                    "document detail is not supported",
+                ));
             }
             Ok(value)
         }
-        Some(_) => Err(AdapterError::new("document detail must be a string")),
+        Some(_) => Err(AdapterError::invalid("document detail must be a string")),
     }
 }
 
 fn as_array<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>, AdapterError> {
     value
         .as_array()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be an array")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be an array")))
 }
 
 fn as_str<'a>(value: &'a Value, what: &str) -> Result<&'a str, AdapterError> {
     value
         .as_str()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be a string")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be a string")))
 }
 
 fn as_bool(value: &Value, what: &str) -> Result<bool, AdapterError> {
     value
         .as_bool()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be a boolean")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be a boolean")))
 }
 
 fn as_i64(value: &Value, what: &str) -> Result<i64, AdapterError> {
     value
         .as_i64()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be an integer")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be an integer")))
 }
 
 fn as_number(value: &Value, what: &str) -> Result<Number, AdapterError> {
     value
         .as_number()
         .cloned()
-        .ok_or_else(|| AdapterError::new(format!("{what} must be a number")))
+        .ok_or_else(|| AdapterError::invalid(format!("{what} must be a number")))
 }
 
 fn member<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -5358,7 +5847,7 @@ fn required_str(
     what: &str,
 ) -> Result<String, AdapterError> {
     let value =
-        member(object, key).ok_or_else(|| AdapterError::new(format!("{what} is required")))?;
+        member(object, key).ok_or_else(|| AdapterError::invalid(format!("{what} is required")))?;
     Ok(as_str(value, what)?.to_string())
 }
 
@@ -5369,7 +5858,7 @@ fn optional_str(
 ) -> Result<String, AdapterError> {
     match member(object, key) {
         Some(value) if value.is_string() => Ok(as_str(value, what)?.to_string()),
-        Some(_) => Err(AdapterError::new(format!("{what} must be a string"))),
+        Some(_) => Err(AdapterError::invalid(format!("{what} must be a string"))),
         None => Ok(String::new()),
     }
 }
@@ -5394,6 +5883,10 @@ fn optional_member_i64(
         .transpose()
 }
 
+fn only_keys(object: &Map<String, Value>, allowed: &[&str]) -> bool {
+    object.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
 fn ensure_only(
     object: &Map<String, Value>,
     allowed: &[&str],
@@ -5401,7 +5894,7 @@ fn ensure_only(
 ) -> Result<(), AdapterError> {
     for key in object.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(AdapterError::new(format!(
+            return Err(AdapterError::unsupported(format!(
                 "{what} contains an unsupported field"
             )));
         }
@@ -5461,10 +5954,10 @@ fn finalize_body(
     {
         let map = value
             .as_object_mut()
-            .ok_or_else(|| AdapterError::new("encoded request must be a JSON object"))?;
+            .ok_or_else(|| AdapterError::invalid("encoded request must be a JSON object"))?;
         for (key, raw) in overrides.iter() {
             let value: Value = serde_json::from_str(raw)
-                .map_err(|_| AdapterError::new("body override is not valid JSON"))?;
+                .map_err(|_| AdapterError::invalid("body override is not valid JSON"))?;
             map.insert(key.to_string(), value);
         }
         for key in DEFAULT_FIELDS {
@@ -5475,7 +5968,7 @@ fn finalize_body(
                 continue;
             };
             let value: Value = serde_json::from_str(raw)
-                .map_err(|_| AdapterError::new("body default is not valid JSON"))?;
+                .map_err(|_| AdapterError::invalid("body default is not valid JSON"))?;
             map.insert((*key).to_string(), value);
         }
         if to == Protocol::Gemini {
@@ -5495,7 +5988,7 @@ fn finalize_body(
                             options.insert("include_usage".into(), Value::Bool(true));
                         }
                         Some(_) => {
-                            return Err(AdapterError::new(
+                            return Err(AdapterError::invalid(
                                 "stream_options must be an object for Chat",
                             ))
                         }
@@ -5519,9 +6012,9 @@ fn finalize_body(
                 let max_tokens = map
                     .get("max_tokens")
                     .and_then(Value::as_i64)
-                    .ok_or_else(|| AdapterError::new("max_tokens must be an integer"))?;
+                    .ok_or_else(|| AdapterError::invalid("max_tokens must be an integer"))?;
                 if max_tokens <= 0 {
-                    return Err(AdapterError::new(
+                    return Err(AdapterError::missing_max_tokens(
                         "Anthropic Messages requires a positive output token limit",
                     ));
                 }
@@ -5530,6 +6023,355 @@ fn finalize_body(
         }
     }
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot request operation
+//
+// The gateway wraps the decode -> adjust -> carry restore -> encode sequence in
+// one call so the request body is parsed exactly once and the target policy is
+// applied inside the codec. The caller owns admission, overlays and every
+// byte-level check before and after this operation.
+
+/// One admitted reasoning-carry record, projected by the caller. It contains no
+/// store, owner, issuer or endpoint authority: those were already verified by
+/// the caller, and this crate only restores the exact recorded material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarryRecord {
+    /// The replacement tool-call ID the client replayed.
+    pub replacement: String,
+    /// The upstream call ID that must be sent again.
+    pub original: String,
+    /// The upstream round that groups the record's calls.
+    pub round: String,
+    /// Zero-based tool-call position in its assistant turn.
+    pub before_call: usize,
+    /// Whether the upstream turn carried assistant text before this call.
+    pub has_text: bool,
+    /// The assistant text phase captured before this call. `None` applies no
+    /// phase; the caller's admitted record decides this, not the crate.
+    pub phase: Option<RequestPhase>,
+    /// Ordered sealed reasoning items for this call.
+    pub items: Vec<CarryItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarryItem {
+    pub id: String,
+    pub summary: String,
+    pub ciphertext: String,
+}
+
+/// Frozen facts of one request conversion.
+#[derive(Clone)]
+pub struct RequestOptions<'a> {
+    /// The effective wire model.
+    pub model: &'a str,
+    /// The stream mode frozen at admission.
+    pub stream: bool,
+    /// The body's own stream flag, as validated by [`RequestSnapshot::parse`].
+    pub body_stream: bool,
+    /// Output limit used only when the target requires one and the source has
+    /// none. `None` means no default was determined.
+    pub default_max_tokens: Option<i64>,
+    /// An exact account override; it replaces the source value.
+    pub max_tokens_override: Option<i64>,
+    /// The resolved thinking intent. `None` clears any source value.
+    pub intent: Option<RequestReasoning>,
+    /// Admit the official target's `max` reasoning level.
+    pub allow_max_effort: bool,
+    /// The caller always uses strict conversion here; a non-strict request is
+    /// rejected rather than silently dropping data.
+    pub strict: bool,
+    /// Assistant reasoning field on a Chat target. Empty means the target
+    /// cannot carry reasoning history, so strict conversion refuses it.
+    pub chat_reasoning_field: &'a str,
+    /// The admitted output bound when the caller checks it.
+    pub output_limit: Option<i64>,
+    /// The admitted decoded size bound for the serialized target body.
+    pub hard_cap: usize,
+    /// Restore material, used only when the caller froze a carry replay.
+    pub carry: &'a [CarryRecord],
+}
+
+/// Stable conversion outcomes the gateway maps onto its existing categories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestConversionError {
+    /// The target cannot represent the request. Only `detail` on a field-shaped
+    /// refusal is shown to the client; it always names a fixed known field.
+    UnsupportedFeature {
+        field_shaped: bool,
+        field: Option<String>,
+        detail: String,
+    },
+    InvalidToolCallId,
+    /// The effective output limit is absent, non-positive or over the bound.
+    MissingMaxTokens,
+    InvalidBody,
+    /// The serialized target body exceeds the admitted hard cap.
+    TooLarge,
+    /// A replayed record does not match the admitted call history.
+    CarryState,
+    /// The body's own stream flag disagrees with the frozen stream.
+    StreamChanged,
+}
+
+impl RequestConversionError {
+    fn from_adapter(error: AdapterError) -> Self {
+        match error.conversion() {
+            AdapterConversion::Unsupported => Self::UnsupportedFeature {
+                field_shaped: false,
+                field: None,
+                detail: String::new(),
+            },
+            AdapterConversion::UnsupportedField => Self::UnsupportedFeature {
+                field_shaped: true,
+                field: error.field().map(str::to_owned),
+                detail: error.detail().to_owned(),
+            },
+            AdapterConversion::InvalidToolCallId => Self::InvalidToolCallId,
+            AdapterConversion::MissingMaxTokens => Self::MissingMaxTokens,
+            AdapterConversion::Invalid => Self::InvalidBody,
+        }
+    }
+}
+
+/// One successful conversion. `dropped_hints` records the fixed observation
+/// the gateway's request log reports as `hint_field`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedRequest {
+    pub body: Vec<u8>,
+    pub dropped_hints: bool,
+}
+
+/// Decode, apply the frozen target policy, restore admitted carry material and
+/// encode one request. The returned bytes are compact JSON bounded by the
+/// caller's hard cap.
+pub fn convert_request(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Result<ConvertedRequest, RequestConversionError> {
+    if !options.strict || options.model.is_empty() {
+        return Err(RequestConversionError::InvalidBody);
+    }
+    let mut ir = decode_request_for_conversion(source, snapshot, options.stream)
+        .map_err(RequestConversionError::from_adapter)?;
+    // Every conversation source except Gemini carries its stream flag in the
+    // body, and the decoded request is compared against the frozen mode after
+    // the source shape is accepted. Gemini selects the mode in the path.
+    if source != Protocol::Gemini && options.body_stream != options.stream {
+        return Err(RequestConversionError::StreamChanged);
+    }
+    if let Some(override_max) = options.max_tokens_override {
+        ir.max_tokens = Some(override_max);
+    }
+    ir.reasoning = options.intent.clone();
+    restore_carry(&mut ir, options.carry)?;
+    if let Some(max) = ir.max_tokens {
+        if max < 1 || options.output_limit.is_some_and(|limit| max > limit) {
+            return Err(RequestConversionError::MissingMaxTokens);
+        }
+    }
+    let encode_options = EncodeOptions {
+        chat_reasoning_field: options.chat_reasoning_field,
+        allow_max_effort: options.allow_max_effort,
+        default_max_tokens: options.default_max_tokens,
+    };
+    let value = encode_request_value_with(
+        target,
+        &ir,
+        options.model,
+        &BodyOverrides::default(),
+        &encode_options,
+    )
+    .map_err(RequestConversionError::from_adapter)?;
+    Ok(ConvertedRequest {
+        body: serialize_bounded(&value, options.hard_cap)?,
+        dropped_hints: hint_dropped(target, &ir),
+    })
+}
+
+/// Restore one admitted reasoning history. The records are keyed by the
+/// replacement tool-call IDs the client replayed. Every record must match its
+/// exact call position and round; a missing or extra record fails the whole
+/// conversion, and the caller never receives a partial body.
+fn restore_carry(
+    ir: &mut RequestIr,
+    records: &[CarryRecord],
+) -> Result<(), RequestConversionError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut by_replacement: std::collections::BTreeMap<&str, &CarryRecord> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        by_replacement.insert(record.replacement.as_str(), record);
+    }
+    let mut restored = 0usize;
+    for message in &mut ir.messages {
+        let mut text_position: Option<usize> = None;
+        for part in &message.parts {
+            if let RequestPart::ToolCall(call) = part {
+                if let Some(record) = by_replacement.get(call.id.as_str()) {
+                    if record.has_text {
+                        text_position = Some(record.before_call);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<RequestPart> = Vec::with_capacity(message.parts.len());
+        let mut text: Vec<RequestPart> = Vec::new();
+        let mut round = String::new();
+        let mut position = 0usize;
+        for part in std::mem::take(&mut message.parts) {
+            match part {
+                RequestPart::Text {
+                    text: value,
+                    phase,
+                    signature,
+                } => {
+                    if message.role == RequestRole::Assistant {
+                        text.push(RequestPart::Text {
+                            text: value,
+                            phase,
+                            signature,
+                        });
+                        continue;
+                    }
+                    out.push(RequestPart::Text {
+                        text: value,
+                        phase,
+                        signature,
+                    });
+                }
+                RequestPart::ToolCall(mut call) => {
+                    if let Some(record) = by_replacement.get(call.id.as_str()) {
+                        if position != record.before_call
+                            || !round.is_empty() && round != record.round
+                        {
+                            return Err(RequestConversionError::CarryState);
+                        }
+                        round.clone_from(&record.round);
+                        for item in &record.items {
+                            out.push(RequestPart::Thinking(ThinkingPart {
+                                text: item.summary.clone(),
+                                id: item.id.clone(),
+                                signature: String::new(),
+                                opaque: item.ciphertext.clone(),
+                                origin: Some(Protocol::OpenAiResponses),
+                            }));
+                        }
+                        if record.has_text && Some(position) == text_position {
+                            for part in &mut text {
+                                if let RequestPart::Text { phase, .. } = part {
+                                    *phase = record.phase.clone();
+                                }
+                            }
+                        }
+                        call.id = record.original.clone();
+                        restored += 1;
+                        if text_position.is_none() || Some(position) == text_position {
+                            out.append(&mut text);
+                        }
+                        position += 1;
+                        out.push(RequestPart::ToolCall(call));
+                        continue;
+                    }
+                    if text_position.is_none() || Some(position) == text_position {
+                        out.append(&mut text);
+                    }
+                    position += 1;
+                    out.push(RequestPart::ToolCall(call));
+                }
+                RequestPart::ToolResult(mut result) => {
+                    if let Some(record) = by_replacement.get(result.call_id.as_str()) {
+                        result.call_id = record.original.clone();
+                    }
+                    out.push(RequestPart::ToolResult(result));
+                }
+                other => out.push(other),
+            }
+        }
+        out.append(&mut text);
+        message.parts = out;
+    }
+    if restored != records.len() {
+        return Err(RequestConversionError::CarryState);
+    }
+    Ok(())
+}
+
+/// Serialize one target value while charging every byte to the admitted bound.
+fn serialize_bounded(value: &Value, limit: usize) -> Result<Vec<u8>, RequestConversionError> {
+    struct Limited {
+        out: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.out.len().saturating_add(buf.len()) > self.limit {
+                self.exceeded = true;
+                return Err(std::io::Error::other(
+                    "converted request exceeds the admitted bound",
+                ));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Limited {
+        out: Vec::new(),
+        limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return if writer.exceeded {
+            Err(RequestConversionError::TooLarge)
+        } else {
+            Err(RequestConversionError::InvalidBody)
+        };
+    }
+    if writer.out.len() > limit {
+        return Err(RequestConversionError::TooLarge);
+    }
+    Ok(writer.out)
+}
+
+/// True when the target drops at least one OpenAI hint member. These are
+/// observational losses, not failures, even in strict mode.
+fn hint_dropped(target: Protocol, ir: &RequestIr) -> bool {
+    let any_hint = ir.verbosity.is_some()
+        || ir.prompt_cache_key.is_some()
+        || ir.safety_identifier.is_some()
+        || ir.user.is_some()
+        || ir.metadata.is_some()
+        || ir.service_tier.is_some()
+        || ir.store.is_some()
+        || ir.include_encrypted
+        || ir.client_metadata.is_some()
+        || ir.reasoning_summary.is_some();
+    match target {
+        Protocol::AnthropicMessages | Protocol::Gemini | Protocol::Ollama => any_hint,
+        Protocol::OpenAiChat => {
+            ir.reasoning_summary.is_some() || ir.include_encrypted || ir.client_metadata.is_some()
+        }
+        Protocol::OpenAiResponses => false,
+    }
+}
+
+fn decode_request_for_conversion(
+    from: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    stream: bool,
+) -> Result<RequestIr, AdapterError> {
+    decode_request_with(from, snapshot, stream, false)
 }
 
 #[cfg(test)]

@@ -432,47 +432,68 @@ impl StreamTranslator {
 /// Render a runtime-classified stream failure in the downstream protocol's SSE
 /// error envelope. `code` and `message` must already be the runtime's fixed,
 /// sanitized vocabulary; this function only shapes the wire.
+/// Rebuild one value with sorted object members so the pinned single-protocol
+/// error frames stay byte-identical after the request encoder opted into
+/// insertion order.
+fn sorted_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                out.insert(key.clone(), sorted_json(&map[key]));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn stream_error_frame(to: Protocol, code: &str, message: &str) -> Vec<u8> {
     match to {
         Protocol::OpenAiChat => {
-            let value = json!({
+            let value = sorted_json(&json!({
                 "error": {
                     "message": message,
                     "type": "api_error",
                     "param": null,
                     "code": code,
                 }
-            });
+            }));
             encode_event(None, &value.to_string())
         }
         Protocol::OpenAiResponses => {
-            let value = json!({
+            let value = sorted_json(&json!({
                 "type": "error",
                 "code": code,
                 "message": message,
                 "param": null,
-            });
+            }));
             encode_event(Some("error"), &value.to_string())
         }
         Protocol::AnthropicMessages => {
-            let value = json!({
+            let value = sorted_json(&json!({
                 "type": "error",
                 "error": {
                     "type": "api_error",
                     "message": message,
                     "code": code,
                 }
-            });
+            }));
             encode_event(Some("error"), &value.to_string())
         }
         Protocol::Gemini => {
-            let value = json!({
+            let value = sorted_json(&json!({
                 "error": {
                     "code": 500,
                     "message": message,
                     "status": "INTERNAL",
                 }
-            });
+            }));
             encode_event(None, &value.to_string())
         }
         Protocol::Ollama => {

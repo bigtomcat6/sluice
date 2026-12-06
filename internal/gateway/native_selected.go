@@ -115,54 +115,31 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	if err := checkSelectedSource(req, route, source, body, output != nil, preflight); err != nil {
 		return nil, upstream.ThinkingSendUnset, err
 	}
-	defaultMaxTokens := route.Limit.Output
-	if output != nil {
-		defaultMaxTokens = *output
-	}
-	if !checkOutputBound && defaultMaxTokens < 1 {
-		// The policy view has no account limit. A positive placeholder lets the
-		// encoder check target-required shape; it is never dispatched.
-		defaultMaxTokens = 1
-	}
-	options := protocol.RequestOptions{
-		Model:            route.UpstreamModel,
-		Stream:           req.Stream,
-		DefaultMaxTokens: defaultMaxTokens,
-		AllowMaxEffort:   upstream.IsOfficialTarget(route, target),
-		Strict:           true,
-	}
-	if upstream.IsMistralChat(route) {
-		// The final Chat preparation turns this text into a thinking block.
-		options.ChatReasoningField = "reasoning_content"
-	}
-	decoded, _, err := protocol.DecodeRequestWithin(source, body, options, req.bodyLimits().HardCapLimit())
-	if err != nil {
-		return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
-	}
-	if decoded.Stream != req.Stream {
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the effective stream mode changed")
-	}
-	if output != nil {
-		n := *output
-		decoded.MaxTokens = &n
-	}
-	decoded.Reasoning = intent
+	// The one Rust request operation owns decode, the effective max-token
+	// choice, the frozen thinking intent, the admitted carry restore and
+	// target encode. Everything before and after this call stays the same
+	// byte-level Go policy.
+	options := selectedConversationOptions(req, route, target, intent, checkOutputBound, output)
+	var carry []decisions.CarryRecord
 	if checkOutputBound || output != nil {
-		if err := req.Carry.restore(decoded); err != nil {
-			return nil, upstream.ThinkingSendUnset, err
-		}
+		carry = selectedCarryRecords(req.Carry)
 	}
-	if decoded.MaxTokens != nil && (*decoded.MaxTokens < 1 || checkOutputBound && *decoded.MaxTokens > route.Limit.Output) {
-		return nil, upstream.ThinkingSendUnset, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
-	}
-	out, losses, err := protocol.EncodeRequestWithin(target, decoded, options, req.bodyLimits().HardCapLimit())
+	converted, err := decisions.ConvertRequest(source, target, body, options, carry)
 	if err != nil {
-		return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
+		return nil, upstream.ThinkingSendUnset, selectedConversationError(err)
 	}
+	// The borrowed Rust wire body is used only by the synchronous validation
+	// below. The final append is the single Go ownership copy; Release runs
+	// after that copy is made.
+	defer converted.Release()
+	out := json.RawMessage(converted.Body)
 	if lossy != nil {
-		// Only the protocol package's fixed Loss labels are retained; the
-		// target encoder never records client keys or values here.
-		*lossy = append([]string(nil), losses...)
+		// Strict conversion only records the fixed hint observation. The
+		// target codec never records client keys or values here.
+		*lossy = nil
+		if converted.DroppedHints {
+			*lossy = []string{protocol.LossHintField}
+		}
 	}
 	if target == protocol.OpenAIChat {
 		// The converted body must consume the same saved Chat target policy as

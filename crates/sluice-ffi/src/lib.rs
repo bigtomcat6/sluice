@@ -23,10 +23,16 @@ use std::ptr;
 use std::slice;
 use std::sync::{Once, OnceLock};
 
+use serde::Deserialize;
 use sluice_decision::{
     limit_output, translate_error, translate_request, translate_response, Capabilities, CodecError,
     ErrorCode, Protocol, TargetRoute, Usage,
 };
+use sluice_protocol::cross_request::{
+    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestOptions, RequestPhase,
+};
+use sluice_protocol::snapshot::RequestSnapshot;
+use sluice_protocol::Protocol as ConversationProtocol;
 
 /// Incremented only for an incompatible C layout or semantic change.
 pub const ABI_VERSION: u32 = 1;
@@ -468,6 +474,406 @@ pub unsafe extern "C" fn sluice_decision_translate_error(
     })
 }
 
+/// The conversation request entry bounds the input body and the serialized
+/// output independently, each up to 512 MiB. It is not an aggregate and the
+/// decision ABI keeps its 32 MiB bound unchanged.
+pub const CONVERSATION_MAX_IO_BYTES: usize = 512 * 1024 * 1024;
+
+/// Options are a small fixed record. They are bounded independently from the
+/// request body and the carry metadata.
+const CONVERSATION_MAX_OPTIONS_BYTES: usize = 1024 * 1024;
+
+/// Carry metadata is bounded independently from the request body and output.
+/// It may use up to the conversation ceiling itself, but never charges that
+/// ceiling against the body or output.
+pub const CONVERSATION_MAX_CARRY_BYTES: usize = 512 * 1024 * 1024;
+
+/// Protocol ids are fixed short tokens. Each id is bounded on its own.
+const CONVERSATION_MAX_ID_BYTES: usize = 64;
+
+const CONVERSATION_CODE_NONE: u32 = 0;
+const CONVERSATION_CODE_UNSUPPORTED_FEATURE: u32 = 1;
+const CONVERSATION_CODE_INVALID_TOOL_CALL_ID: u32 = 2;
+const CONVERSATION_CODE_MISSING_MAX_TOKENS: u32 = 3;
+const CONVERSATION_CODE_INVALID_BODY: u32 = 4;
+const CONVERSATION_CODE_TOO_LARGE: u32 = 5;
+const CONVERSATION_CODE_CARRY_STATE: u32 = 6;
+const CONVERSATION_CODE_STREAM_CHANGED: u32 = 7;
+
+const CONVERSATION_FLAG_HINT_DROPPED: u32 = 1;
+const CONVERSATION_FLAG_UNSUPPORTED_FIELD: u32 = 2;
+
+/// One conversation conversion's result. On status 200 the body pair owns the
+/// encoded request. On a non-200 codec outcome the body pair owns an optional
+/// fixed diagnostic and the field pair owns an optional safe fixed field name.
+/// The caller copies what it needs and frees each non-null pair once.
+#[repr(C)]
+pub struct SluiceConversationOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub field: *mut u8,
+    pub field_len: usize,
+    pub status: u16,
+    pub code: u32,
+    pub flags: u32,
+}
+
+impl SluiceConversationOutput {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            field: ptr::null_mut(),
+            field_len: 0,
+            status: 0,
+            code: 0,
+            flags: 0,
+        }
+    }
+}
+
+fn set_conversation_body(out: &mut SluiceConversationOutput, body: Vec<u8>) {
+    if body.is_empty() {
+        return;
+    }
+    let boxed = body.into_boxed_slice();
+    out.len = boxed.len();
+    out.data = Box::into_raw(boxed) as *mut u8;
+}
+
+fn set_conversation_field(out: &mut SluiceConversationOutput, field: String) {
+    if field.is_empty() {
+        return;
+    }
+    let boxed = field.into_bytes().into_boxed_slice();
+    out.field_len = boxed.len();
+    out.field = Box::into_raw(boxed) as *mut u8;
+}
+
+fn guard_conversation<F>(out: *mut SluiceConversationOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceConversationOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable SluiceConversationOutput pointer.
+    unsafe { *out = SluiceConversationOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; discard any partially written pairs.
+            unsafe {
+                if !(*out).data.is_null() {
+                    let len = (*out).len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).data,
+                        len,
+                    )));
+                }
+                if !(*out).field.is_null() {
+                    let len = (*out).field_len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).field,
+                        len,
+                    )));
+                }
+                *out = SluiceConversationOutput::empty();
+            }
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+/// Validate every borrowed conversation range before any slice is created.
+/// Each part is held to its own documented bound; the parts are never summed.
+/// The body is additionally held to the caller's effective hard cap.
+fn check_conversation_parts(
+    lengths: [usize; 5],
+    addresses: [usize; 5],
+    hard_cap: usize,
+) -> Result<(), u32> {
+    for (index, &len) in lengths.iter().enumerate() {
+        if len != 0 && addresses[index] == 0 {
+            return Err(STATUS_INVALID_ARGUMENT);
+        }
+    }
+    if lengths[0] > CONVERSATION_MAX_ID_BYTES || lengths[1] > CONVERSATION_MAX_ID_BYTES {
+        return Err(STATUS_TOO_LARGE);
+    }
+    if lengths[2] > CONVERSATION_MAX_OPTIONS_BYTES {
+        return Err(STATUS_TOO_LARGE);
+    }
+    if lengths[3] > CONVERSATION_MAX_CARRY_BYTES {
+        return Err(STATUS_TOO_LARGE);
+    }
+    if lengths[4] > hard_cap || lengths[4] > CONVERSATION_MAX_IO_BYTES {
+        return Err(STATUS_TOO_LARGE);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionsJson {
+    model: String,
+    stream: bool,
+    #[serde(default)]
+    default_max_tokens: Option<i64>,
+    #[serde(default)]
+    max_tokens_override: Option<i64>,
+    #[serde(default)]
+    intent: Option<IntentJson>,
+    #[serde(default)]
+    allow_max_effort: bool,
+    #[serde(default)]
+    strict: bool,
+    #[serde(default)]
+    chat_reasoning_field: String,
+    #[serde(default)]
+    output_limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentJson {
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    budget_tokens: Option<i64>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhaseJson {
+    #[serde(default)]
+    set: bool,
+    #[serde(default)]
+    null: bool,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemJson {
+    id: String,
+    #[serde(default)]
+    summary: String,
+    ciphertext: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CarryJson {
+    replacement: String,
+    original: String,
+    round: String,
+    before_call: usize,
+    #[serde(default)]
+    has_text: bool,
+    #[serde(default)]
+    phase: Option<PhaseJson>,
+    items: Vec<ItemJson>,
+}
+
+fn conversation_error(out: &mut SluiceConversationOutput, error: RequestConversionError) -> u32 {
+    out.status = 400;
+    match error {
+        RequestConversionError::UnsupportedFeature {
+            field_shaped,
+            field,
+            detail,
+        } => {
+            out.code = CONVERSATION_CODE_UNSUPPORTED_FEATURE;
+            if field_shaped {
+                out.flags |= CONVERSATION_FLAG_UNSUPPORTED_FIELD;
+                if let Some(field) = field {
+                    set_conversation_field(out, field);
+                }
+                set_conversation_body(out, detail.into_bytes());
+            }
+        }
+        RequestConversionError::InvalidToolCallId => {
+            out.code = CONVERSATION_CODE_INVALID_TOOL_CALL_ID;
+        }
+        RequestConversionError::MissingMaxTokens => {
+            out.code = CONVERSATION_CODE_MISSING_MAX_TOKENS;
+        }
+        RequestConversionError::InvalidBody => {
+            out.code = CONVERSATION_CODE_INVALID_BODY;
+        }
+        RequestConversionError::TooLarge => {
+            out.code = CONVERSATION_CODE_TOO_LARGE;
+        }
+        RequestConversionError::CarryState => {
+            out.code = CONVERSATION_CODE_CARRY_STATE;
+        }
+        RequestConversionError::StreamChanged => {
+            out.code = CONVERSATION_CODE_STREAM_CHANGED;
+        }
+    }
+    STATUS_OK
+}
+
+/// Decode, adjust, restore and encode one conversation request in a single
+/// call. This symbol is additive: it does not change the decision ABI version,
+/// layout or bounds.
+///
+/// # Safety
+/// Every pointer/length pair must describe a readable range for this call, and
+/// `out` must be null or point to a writable [`SluiceConversationOutput`].
+#[no_mangle]
+pub unsafe extern "C" fn sluice_conversation_request_v1(
+    source_id: *const u8,
+    source_id_len: usize,
+    target_id: *const u8,
+    target_id_len: usize,
+    options_json: *const u8,
+    options_json_len: usize,
+    carry_json: *const u8,
+    carry_json_len: usize,
+    body: *const u8,
+    body_len: usize,
+    hard_cap: usize,
+    out: *mut SluiceConversationOutput,
+) -> u32 {
+    guard_conversation(out, |out| {
+        if hard_cap == 0 || hard_cap > CONVERSATION_MAX_IO_BYTES {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let addresses = [
+            source_id as usize,
+            target_id as usize,
+            options_json as usize,
+            carry_json as usize,
+            body as usize,
+        ];
+        let lengths = [
+            source_id_len,
+            target_id_len,
+            options_json_len,
+            carry_json_len,
+            body_len,
+        ];
+        if let Err(status) = check_conversation_parts(lengths, addresses, hard_cap) {
+            return status;
+        }
+        let (source, target, options_bytes, carry_bytes, body) = unsafe {
+            (
+                text(source_id as usize, source_id_len),
+                text(target_id as usize, target_id_len),
+                bytes(options_json as usize, options_json_len),
+                bytes(carry_json as usize, carry_json_len),
+                bytes(body as usize, body_len),
+            )
+        };
+        let (source, target) = match (source, target) {
+            (Ok(source), Ok(target)) => (source, target),
+            _ => return STATUS_INVALID_ARGUMENT,
+        };
+        let (source, target) = match (
+            ConversationProtocol::from_id(source),
+            ConversationProtocol::from_id(target),
+        ) {
+            (Some(source), Some(target)) => (source, target),
+            _ => return STATUS_INVALID_ARGUMENT,
+        };
+        let options: OptionsJson = match serde_json::from_slice(options_bytes) {
+            Ok(options) => options,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let carry: Vec<CarryJson> = if carry_bytes.is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_slice(carry_bytes) {
+                Ok(carry) => carry,
+                Err(_) => return STATUS_INVALID_ARGUMENT,
+            }
+        };
+        let (snapshot, parsed_stream) = match RequestSnapshot::parse(body, source) {
+            Ok((snapshot, _, parsed_stream)) => (snapshot, parsed_stream),
+            Err(_) => {
+                out.status = 400;
+                out.code = CONVERSATION_CODE_INVALID_BODY;
+                return STATUS_OK;
+            }
+        };
+        let intent = options.intent.as_ref().map(|intent| {
+            if intent.disabled {
+                sluice_protocol::cross_request::RequestReasoning::Disabled
+            } else if let Some(budget) = intent.budget_tokens {
+                sluice_protocol::cross_request::RequestReasoning::Budget(budget)
+            } else if let Some(effort) = &intent.effort {
+                sluice_protocol::cross_request::RequestReasoning::Effort(effort.clone())
+            } else {
+                sluice_protocol::cross_request::RequestReasoning::Adaptive
+            }
+        });
+        let mut carry_records = Vec::with_capacity(carry.len());
+        for record in &carry {
+            let phase = match &record.phase {
+                None => None,
+                Some(phase) if !phase.set => None,
+                Some(phase) if phase.null => Some(RequestPhase::Null),
+                Some(phase) => match &phase.value {
+                    Some(value) => Some(RequestPhase::Value(value.clone())),
+                    None => return STATUS_INVALID_ARGUMENT,
+                },
+            };
+            carry_records.push(CarryRecord {
+                replacement: record.replacement.clone(),
+                original: record.original.clone(),
+                round: record.round.clone(),
+                before_call: record.before_call,
+                has_text: record.has_text,
+                phase,
+                items: record
+                    .items
+                    .iter()
+                    .map(|item| CarryItem {
+                        id: item.id.clone(),
+                        summary: item.summary.clone(),
+                        ciphertext: item.ciphertext.clone(),
+                    })
+                    .collect(),
+            });
+        }
+        let request_options = RequestOptions {
+            model: &options.model,
+            stream: options.stream,
+            body_stream: parsed_stream,
+            default_max_tokens: options.default_max_tokens,
+            max_tokens_override: options.max_tokens_override,
+            intent,
+            allow_max_effort: options.allow_max_effort,
+            strict: options.strict,
+            chat_reasoning_field: &options.chat_reasoning_field,
+            output_limit: options.output_limit,
+            hard_cap,
+            carry: &carry_records,
+        };
+        match convert_request(source, target, &snapshot, &request_options) {
+            Ok(converted) => {
+                out.status = 200;
+                out.code = CONVERSATION_CODE_NONE;
+                if converted.dropped_hints {
+                    out.flags |= CONVERSATION_FLAG_HINT_DROPPED;
+                }
+                set_conversation_body(out, converted.body);
+                STATUS_OK
+            }
+            Err(error) => conversation_error(out, error),
+        }
+    })
+}
+
 #[cfg(feature = "alloc-counter")]
 mod alloc_counter {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -588,6 +994,157 @@ mod tests {
             )
         };
         assert_eq!(status, STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn conversation_parts_are_bounded_independently_not_summed() {
+        let addresses = [1usize; 5];
+        // Each part sits at its own bound even though the sum is far above the
+        // 512 MiB ceiling; no aggregate limit exists.
+        let lengths = [8, 12, CONVERSATION_MAX_OPTIONS_BYTES, 400 << 20, 400 << 20];
+        // SAFETY: addresses are dummy non-null values; the checker only reads
+        // the supplied lengths and never dereferences them.
+        let ok = check_conversation_parts(lengths, addresses, CONVERSATION_MAX_IO_BYTES);
+        assert_eq!(ok, Ok(()));
+        // SAFETY: same dummy ranges; each case exceeds exactly one bound.
+        let shared = |options: usize, carry: usize, body: usize, cap: usize| {
+            check_conversation_parts([8, 12, options, carry, body], addresses, cap)
+        };
+        assert_eq!(
+            shared(
+                CONVERSATION_MAX_OPTIONS_BYTES + 1,
+                1,
+                1,
+                CONVERSATION_MAX_IO_BYTES
+            ),
+            Err(STATUS_TOO_LARGE)
+        );
+        assert_eq!(
+            shared(
+                1,
+                CONVERSATION_MAX_CARRY_BYTES + 1,
+                1,
+                CONVERSATION_MAX_IO_BYTES
+            ),
+            Err(STATUS_TOO_LARGE)
+        );
+        assert_eq!(
+            shared(1, 1, 1, 0),
+            Err(STATUS_TOO_LARGE),
+            "the body is bounded by the effective hard cap"
+        );
+        assert_eq!(
+            shared(1, 1, CONVERSATION_MAX_IO_BYTES, CONVERSATION_MAX_IO_BYTES),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn conversation_rejects_null_output_and_invalid_bounds() {
+        let body = br#"{"model":"a","messages":[{"role":"user","content":"x"}]}"#;
+        let options = br#"{"model":"wire","stream":false,"strict":true,"chat_reasoning_field":""}"#;
+        let source = b"openai-chat";
+        let target = b"anthropic-messages";
+        let mut out = SluiceConversationOutput::empty();
+        // SAFETY: the test supplies a deliberately null output pointer.
+        let status = unsafe {
+            sluice_conversation_request_v1(
+                source.as_ptr(),
+                source.len(),
+                target.as_ptr(),
+                target.len(),
+                options.as_ptr(),
+                options.len(),
+                ptr::null(),
+                0,
+                body.as_ptr(),
+                body.len(),
+                1 << 20,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, STATUS_INVALID_ARGUMENT);
+        // SAFETY: valid inputs and a writable output struct.
+        let status = unsafe {
+            sluice_conversation_request_v1(
+                source.as_ptr(),
+                source.len(),
+                target.as_ptr(),
+                target.len(),
+                options.as_ptr(),
+                options.len(),
+                ptr::null(),
+                0,
+                body.as_ptr(),
+                body.len(),
+                CONVERSATION_MAX_IO_BYTES + 1,
+                &mut out,
+            )
+        };
+        assert_eq!(status, STATUS_INVALID_ARGUMENT);
+    }
+
+    #[cfg(feature = "alloc-counter")]
+    #[test]
+    fn released_conversation_output_leaves_no_live_allocation() {
+        let body = br#"{"model":"a","messages":[{"role":"user","content":"x"}]}"#;
+        let options = br#"{"model":"wire","stream":false,"strict":true,"chat_reasoning_field":""}"#;
+        let source = b"openai-chat";
+        let target = b"openai-responses";
+        let mut out = SluiceConversationOutput::empty();
+        for _ in 0..2 {
+            // SAFETY: all pointers are valid static byte arrays.
+            let status = unsafe {
+                sluice_conversation_request_v1(
+                    source.as_ptr(),
+                    source.len(),
+                    target.as_ptr(),
+                    target.len(),
+                    options.as_ptr(),
+                    options.len(),
+                    ptr::null(),
+                    0,
+                    body.as_ptr(),
+                    body.len(),
+                    1 << 20,
+                    &mut out,
+                )
+            };
+            assert_eq!(status, STATUS_OK);
+            assert_eq!(out.status, 200);
+            // SAFETY: `out` carries the exact boxed slice from the call above.
+            unsafe {
+                sluice_ffi_buffer_free(out.data, out.len);
+                sluice_ffi_buffer_free(out.field, out.field_len);
+            }
+            out = SluiceConversationOutput::empty();
+        }
+        let baseline = alloc_counter::sluice_ffi_alloc_current();
+        // SAFETY: same valid static inputs.
+        let status = unsafe {
+            sluice_conversation_request_v1(
+                source.as_ptr(),
+                source.len(),
+                target.as_ptr(),
+                target.len(),
+                options.as_ptr(),
+                options.len(),
+                ptr::null(),
+                0,
+                body.as_ptr(),
+                body.len(),
+                1 << 20,
+                &mut out,
+            )
+        };
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(out.status, 200);
+        // SAFETY: `out` carries the exact boxed slice from the call above.
+        unsafe {
+            sluice_ffi_buffer_free(out.data, out.len);
+            sluice_ffi_buffer_free(out.field, out.field_len);
+        }
+        assert_eq!(alloc_counter::sluice_ffi_alloc_current(), baseline);
     }
 
     #[test]
