@@ -6,10 +6,11 @@ import (
 )
 
 func TestProtocolIdentityClosedSet(t *testing.T) {
-	want := []ID{OpenAIChat, OpenAIResponses, AnthropicMessages, Gemini, Ollama, SystemOne}
+	want := []ID{OpenAIChat, OpenAIResponses, AnthropicMessages, Gemini, Ollama, SystemOne, OpenAIDecisions, GeminiDecisions, OpenRouterDecisions}
 	wantFamilies := []Family{
 		FamilyConversation, FamilyConversation, FamilyConversation,
 		FamilyConversation, FamilyConversation, FamilyDecision,
+		FamilyDecision, FamilyDecision, FamilyDecision,
 	}
 	all := All()
 	if len(all) != len(want) {
@@ -27,7 +28,7 @@ func TestProtocolIdentityClosedSet(t *testing.T) {
 			t.Fatalf("missing descriptor %q", id)
 		}
 	}
-	for _, name := range []string{"", "chat", "responses", "anthropic", "google", "OpenAI-Chat", " openai-chat", "gemini-code-assist", "codeassist", "systemone", "System-One", "SystemOne", "SYSTEM-ONE", " system-one", "system-one ", "private-input", " private-input"} {
+	for _, name := range []string{"", "chat", "responses", "anthropic", "google", "OpenAI-Chat", " openai-chat", "gemini-code-assist", "codeassist", "systemone", "System-One", "SystemOne", "SYSTEM-ONE", " system-one", "system-one ", "openai-decisions ", "OpenAI-Decisions", "gemini_decisions", "openrouterdecision", "private-input", " private-input"} {
 		if _, err := Parse(name); err == nil || (name != "" && strings.Contains(err.Error(), name)) {
 			t.Fatalf("unsafe parse rejection for %q: %v", name, err)
 		}

@@ -295,8 +295,8 @@ func TestAllocationThinkingSkipAdvancesCursorWithoutFacts(t *testing.T) {
 		state.Bindings[0].Member != (store.AllocationMember{Kind: "provider", ID: "a"}) {
 		t.Fatalf("initial binding = %+v", state.Bindings)
 	}
-	sel.allocation.setThinkingBlocked(map[string]*upstream.ThinkingUnsupportedError{
-		"b": {Field: "reasoning_effort"},
+	sel.allocation.setTargetRefusals(map[string]error{
+		"b": &upstream.ThinkingUnsupportedError{Field: "reasoning_effort"},
 	})
 	key := pick.Path[len(pick.Path)-1]
 	next, err := sel.NextAllocation(AllocationAdvance{Key: key, Cause: allocationAdvanceThinking})

@@ -80,7 +80,10 @@ type RequestSelection struct {
 	StartedAt                                  time.Time
 	Seq                                        uint64
 	Body                                       json.RawMessage
-	ThinkingRequirement                        upstream.ThinkingSendRequirement
+	// ClientBody is the original admitted client bytes. A cross-wire decision
+	// response uses it to correlate answers; it is never sent upstream.
+	ClientBody          json.RawMessage
+	ThinkingRequirement upstream.ThinkingSendRequirement
 	// ConversionLossy carries the fixed conversion loss labels (for example
 	// hint_field) of the frozen body for request-log diagnostics. It never
 	// carries a client key or value and is not persisted with completion rows.
@@ -1365,7 +1368,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 	// rejection, not a skip or a reason to choose another primary.
 	hot := ""
 	hotExpiresAtMS := int64(0)
-	if fixed == nil && !instance && request.Protocol != protocol.SystemOne {
+	if fixed == nil && !instance && !protocol.IsDecision(request.Protocol) {
 		hot, hotExpiresAtMS = r.hotProviderInfo(state, graph, route.ModelID)
 	}
 	frozen := instanceFrozen
@@ -1445,7 +1448,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 		// evidence learned after the request was admitted.
 		frozen.eligibility = eligibility
 	}
-	if request.Protocol != protocol.SystemOne {
+	if !protocol.IsDecision(request.Protocol) {
 		// Shrink affinity is frozen separately from hot. It is read only when
 		// the existing scan reaches this exact target and blocks on a real
 		// provider-concurrency reduction, so it never promotes or reorders.
@@ -1528,7 +1531,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 	// start point may be skipped before any real send.
 	r.runtime.logicalInflight.Add(1)
 	frozen.initialKey, frozen.initialOrder = key, credentialOrder
-	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
+	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ClientBody: append(json.RawMessage(nil), request.Body...), ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
 }
 
 // validateAdmissionFamilies checks the actual frozen start point and every

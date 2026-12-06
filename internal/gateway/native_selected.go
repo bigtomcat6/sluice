@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
 	"sluice/internal/configured"
+	"sluice/internal/decisions"
 	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
@@ -37,10 +39,11 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		if output != nil {
 			return nil, upstream.ThinkingSendUnset, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
 		}
-		if source != protocol.SystemOne || target != protocol.SystemOne {
-			return nil, upstream.ThinkingSendUnset, errf(CodeUnsupportedFeature, "the selected decision target is not supported")
+		if source == protocol.SystemOne && target == protocol.SystemOne {
+			body, err := validateSelectedSystemOne(req, route)
+			return body, upstream.ThinkingSendUnset, err
 		}
-		body, err := validateSelectedSystemOne(req, route)
+		body, err := validateSelectedDecision(req, route, source, target)
 		return body, upstream.ThinkingSendUnset, err
 	}
 	var body json.RawMessage
@@ -249,6 +252,125 @@ func validateSelectedSystemOne(req ValidatedRequest, route configured.Route) (js
 		return nil, errf(CodeInvalidRequest, "the selected request does not match the selected target")
 	}
 	return append(json.RawMessage(nil), body...), nil
+}
+
+// ValidateDecisionTarget checks whether the frozen transport can carry the
+// client's decision wire. Only native System One owns the /ai/run wrapper.
+func ValidateDecisionTarget(source protocol.ID, route configured.Route) error {
+	if route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare &&
+		source != protocol.SystemOne && protocol.IsDecision(source) {
+		return errf(CodeUnsupportedFeature, "a translated decision request cannot use this target's Cloudflare System One wrapper")
+	}
+	return nil
+}
+
+// validateSelectedDecision applies the frozen source overlays once and lets the
+// Rust codec translate or validate the exact target wire. Capabilities come
+// from the production default (none) plus only an exact test grant; a model
+// alias, host, header or body never authorizes media or box support.
+func validateSelectedDecision(req ValidatedRequest, route configured.Route, source, target protocol.ID) (json.RawMessage, error) {
+	if err := ValidateDecisionTarget(source, route); err != nil {
+		return nil, err
+	}
+	if req.Stream {
+		return nil, errf(CodeUnsupportedFeature, "decision protocols do not support streaming")
+	}
+	if route.Thinking != "" && route.Thinking != "follow" {
+		return nil, errf(CodeUnsupportedFeature, "configured thinking cannot be represented by a decision protocol")
+	}
+	limit := req.bodyLimits().HardCapLimit()
+	body, err := upstream.AssembleNativeBodyWithin(route, req.Body, limit)
+	if err != nil {
+		if refusal := sizeError(err); refusal != nil {
+			return nil, refusal
+		}
+		return nil, errf(CodeInvalidRequest, "the selected request could not be assembled")
+	}
+	if len(body) > 0 && !json.Valid(body) {
+		return nil, errf(CodeInvalidJSON, "body fails strict JSON validation")
+	}
+	translated, err := decisions.TranslateRequest(source, target, route.UpstreamModel, decisionCapabilities(route), body)
+	if err != nil {
+		return nil, decisionCodecError(err)
+	}
+	if int64(len(translated.Body)) > limit {
+		return nil, errf(CodeBodyTooLarge, "the selected request exceeds the size limit")
+	}
+	return append(json.RawMessage(nil), translated.Body...), nil
+}
+
+// DecisionCapabilities returns the exact route's test grant or the conservative
+// production profile. Production configuration has no grant surface.
+func DecisionCapabilities(route configured.Route) decisions.Capabilities {
+	return decisionCapabilities(route)
+}
+
+// DecisionDangerZone reports whether this final System One target body carries
+// one or more assets and the exact target independently holds the image grant.
+// A model name, alias, host, header or body value never grants it; production
+// has no grant at all.
+func DecisionDangerZone(route configured.Route, body []byte) bool {
+	if route.API != "system-one" || !decisionCapabilities(route).Images {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return false
+	}
+	_, ok := top["assets"]
+	return ok
+}
+
+// decisionCapabilities returns the exact route's test grant or the conservative
+// production profile. Production configuration has no grant surface.
+func decisionCapabilities(route configured.Route) decisions.Capabilities {
+	return decisions.CapabilitiesFor(decisions.Route{
+		EndpointID:    route.EndpointID,
+		ProviderID:    route.ProviderID,
+		UpstreamModel: route.UpstreamModel,
+		Protocol:      decisionProtocol(route.API),
+	})
+}
+
+func decisionProtocol(api string) protocol.ID {
+	if id, ok := configured.ProtocolForAPI(api); ok {
+		return id
+	}
+	return ""
+}
+
+// decisionSourceKey carries the admitted client protocol to the later candidate
+// preparation. It is a fixed internal value, never client text.
+type decisionSourceKey struct{}
+
+// WithDecisionSource marks one executed decision request.
+func WithDecisionSource(ctx context.Context, source protocol.ID) context.Context {
+	return context.WithValue(ctx, decisionSourceKey{}, source)
+}
+
+// DecisionSource reports the admitted client protocol when it is a decision.
+func DecisionSource(ctx context.Context) (protocol.ID, bool) {
+	source, ok := ctx.Value(decisionSourceKey{}).(protocol.ID)
+	return source, ok && protocol.IsDecision(source)
+}
+
+// decisionCodecError preserves the codec's stable categories and the 32 MiB
+// bound. A panic is a fixed local failure; no payload is echoed.
+func decisionCodecError(err error) error {
+	if errors.Is(err, decisions.ErrTooLarge) {
+		return errf(CodeBodyTooLarge, "the decision request exceeds the size limit")
+	}
+	if errors.Is(err, decisions.ErrPanic) {
+		return errf(CodeInvalidRequest, "the decision codec failed")
+	}
+	var codec *decisions.Error
+	if errors.As(err, &codec) {
+		switch codec.Code {
+		case "invalid_json", "invalid_body", "unsupported_feature":
+			return errf(codec.Code, "the selected request does not match the decision profile")
+		}
+	}
+	return errf(CodeInvalidRequest, "the selected request could not be converted")
 }
 
 // selectedChatAssemblyError preserves the legacy Chat assembly categories for

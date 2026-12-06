@@ -49,7 +49,12 @@ ln -sfn "$RUN/resource" "$RUN/node_modules/modelrouter-opencode-managed-switch"
 
 if [ -z "${MR_MANAGED_ROUTER_BIN:-}" ]; then
   MR_MANAGED_ROUTER_BIN="$RUN/router"
-  (cd "$REPO" && go build -o "$MR_MANAGED_ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper)
+  (
+    cd "$REPO"
+    export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=26.0
+    go run ./scripts/build-ffi --target "$(go env GOOS)/$(go env GOARCH)"
+    go build -o "$MR_MANAGED_ROUTER_BIN" ./tests/integration/strict_loop/routerwrapper
+  )
 fi
 
 python3 - "$REPO" "$RUN" "$S" <<'PY'

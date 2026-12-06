@@ -313,6 +313,11 @@ func EncodeError(id ID, status int, info ErrorInfo) []byte {
 	if id == SystemOne {
 		return systemOneError(info)
 	}
+	if id == OpenAIDecisions || id == GeminiDecisions || id == OpenRouterDecisions {
+		// Decision clients share one stable adapter envelope; no vendor text
+		// ever crosses into a client error.
+		return decisionError(info)
+	}
 	if c, ok := codecFor(id); ok {
 		return c.encodeError(status, info)
 	}

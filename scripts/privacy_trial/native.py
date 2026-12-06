@@ -262,9 +262,11 @@ class NativeAdapter:
                 raise Unsafe('native_toolchain_cache_link')
             shutil.copyfile(src, dst)
             os.chmod(dst, 0o600)
-        lock=tomllib.loads((SOURCE/'apps/gui/src-tauri/Cargo.lock').read_text())
-        packages={p['name']+'-'+p['version'] for p in lock['package'] if p.get('source')=='registry+https://github.com/rust-lang/crates.io-index'}
-        names={p['name'] for p in lock['package'] if p.get('source')=='registry+https://github.com/rust-lang/crates.io-index'}
+        locked = [p for path in ('apps/gui/src-tauri/Cargo.lock', 'Cargo.lock')
+                  for p in tomllib.loads((SOURCE / path).read_text())['package']
+                  if p.get('source') == 'registry+https://github.com/rust-lang/crates.io-index']
+        packages = {p['name'] + '-' + p['version'] for p in locked}
+        names = {p['name'] for p in locked}
         def index_path(name):
             if len(name)<=2:return str(len(name))+'/'+name
             if len(name)==3:return '3/'+name[0]+'/'+name
@@ -293,7 +295,19 @@ class NativeAdapter:
         env.update(CARGO_HOME=str(cargo_home), RUSTC=rustc,
                    CARGO_TARGET_DIR=str(o.root / 'cargo-target'))
         frontend = o.root / 'frontend'
-        self._build(('go', 'test', '-c', './internal/app', '-o', str(o.root / 'bin/native-core')), SOURCE, env)
+        machine = os.uname().machine
+        arch = {'arm64': 'arm64', 'x86_64': 'amd64'}.get(machine)
+        if arch is None:
+            raise Unsafe('native_toolchain_invalid')
+        pin = json.loads((SOURCE / 'scripts/release/toolchains.json').read_text())['rust']['version']
+        rust_arch = 'aarch64' if arch == 'arm64' else 'x86_64'
+        ffi_tools = toolchains / f'{pin}-{rust_arch}-apple-darwin/bin'
+        if any(not p.is_file() or p.resolve() != p for p in (ffi_tools/'cargo', ffi_tools/'rustc')):
+            raise Unsafe('native_installed_toolchain_required')
+        core_env = dict(env, GOOS='darwin', GOARCH=arch, MACOSX_DEPLOYMENT_TARGET='26.0')
+        self._build(('go', 'run', './scripts/build-ffi', '--target', f'darwin/{arch}',
+                     '--cargo', str(ffi_tools/'cargo'), '--rustc', str(ffi_tools/'rustc')), SOURCE, core_env)
+        self._build(('go', 'test', '-c', './internal/app', '-o', str(o.root / 'bin/native-core')), SOURCE, core_env)
         self._build(('bun', 'x', '--no-install', 'vite', 'build', '--outDir', str(frontend)), SOURCE / 'apps/gui', env)
         override = {'identifier': IDENTIFIER, 'build': {'frontendDist': str(frontend)},
                     'app': {'windows': [{'label': 'main', 'create': False, 'width': 1000,

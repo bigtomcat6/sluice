@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 mod error;
 mod json;
 mod model;
@@ -19,6 +20,7 @@ mod response;
 #[cfg(test)]
 mod property_tests;
 
+pub use budget::{limit_output, OutputBudget};
 pub use model::{
     Capabilities, CodecError, ErrorCode, Protocol, TargetRoute, TranslatedRequest,
     TranslatedResponse, UpstreamError, Usage,

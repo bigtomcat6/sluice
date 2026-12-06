@@ -201,6 +201,11 @@ func TestC1ControlClientsV3(t *testing.T) {
 func TestC1EmptyCoreStartup(t *testing.T) {
 	doc, _ := json.Marshal(credentials.EmptyRouter())
 	path, state := c1Files(t, string(doc))
+	routerPath := filepath.Join(state, "router.json")
+	before, err := os.ReadFile(routerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := platform.EnsureState(state); err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +272,22 @@ func TestC1EmptyCoreStartup(t *testing.T) {
 	s, err := control.DecodeSnapshot(raw, control.CoreBuild{Version: Version, Commit: Commit})
 	if resp.StatusCode != 200 || err != nil || len(s.Providers) != 0 || len(s.Endpoints) != 0 || s.APIVersion != 3 {
 		t.Fatalf("empty startup snapshot: %d %v", resp.StatusCode, err)
+	}
+	after, err := os.ReadFile(routerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeDoc, afterDoc map[string]json.RawMessage
+	if json.Unmarshal(before, &beforeDoc) != nil || json.Unmarshal(after, &afterDoc) != nil {
+		t.Fatal("router document is not JSON")
+	}
+	// Startup may add the key-protection envelope; routing content must not
+	// change for an accepted unchanged document.
+	delete(afterDoc, "key_protection")
+	normalizedBefore, _ := json.Marshal(beforeDoc)
+	normalizedAfter, _ := json.Marshal(afterDoc)
+	if !bytes.Equal(normalizedBefore, normalizedAfter) {
+		t.Fatalf("startup rewrote the unchanged legacy route document: %s", after)
 	}
 }
 

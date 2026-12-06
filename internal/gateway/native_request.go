@@ -38,12 +38,15 @@ func ValidateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 }
 
 func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limits requestbudget.Limits) (ValidatedRequest, error) {
-	if err := validateNativeDocument(raw, limits); err != nil {
-		return ValidatedRequest{}, err
-	}
 	id := rc.Protocol
 	if id == "" {
 		id = protocol.OpenAIChat
+	}
+	if id != protocol.SystemOne && protocol.IsDecision(id) {
+		return validateDecisionAdmission(id, raw, limits)
+	}
+	if err := validateNativeDocument(raw, limits); err != nil {
+		return ValidatedRequest{}, err
 	}
 	descriptor, ok := protocol.Lookup(id)
 	if !ok {
@@ -134,6 +137,40 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 		return ValidatedRequest{}, err
 	}
 	return newValidatedNative(id, model, stream, raw, turn, limits, top), nil
+}
+
+// validateDecisionAdmission accepts the decision-family envelope before a
+// target is chosen. It checks only the shared byte/Unicode bounds, extracts the
+// route model and freezes the non-stream mode; the Rust codec owns the complete
+// per-wire schema and duplicate-key validation when a candidate is assembled.
+// In particular, duplicate keys are not collapsed here so the codec can return
+// its own invalid_json outcome.
+func validateDecisionAdmission(id protocol.ID, raw []byte, limits requestbudget.Limits) (ValidatedRequest, error) {
+	if err := reserveInput(limits, raw); err != nil {
+		return ValidatedRequest{}, err
+	}
+	if !utf8.Valid(raw) || !jsonstrict.ValidUnicode(raw) {
+		return ValidatedRequest{}, errf(CodeInvalidJSON, "body is not valid UTF-8 JSON")
+	}
+	if err := jsonstrict.CheckNoDuplicateKeys(raw); err != nil {
+		// The decision codecs report duplicate keys as invalid_json, including
+		// escaped spellings of the same key. Keep that code instead of letting
+		// the shared conversation duplicate-field code win.
+		return ValidatedRequest{}, errf(CodeInvalidJSON, "body fails strict JSON validation")
+	}
+	top, err := decodeTopLevel(raw)
+	if err != nil {
+		var field *Error
+		if errors.As(err, &field) && (field.Code == CodeDuplicateField || field.Code == CodeInvalidJSON) {
+			return ValidatedRequest{}, errf(CodeInvalidJSON, "body fails strict JSON validation")
+		}
+		return ValidatedRequest{}, configuredError(err)
+	}
+	model, err := nativeRouteModel(top)
+	if err != nil {
+		return ValidatedRequest{}, err
+	}
+	return newValidatedNative(id, model, false, raw, "new_turn", limits, top), nil
 }
 
 // nativeSystemOneError maps the native profile's fixed categories onto the

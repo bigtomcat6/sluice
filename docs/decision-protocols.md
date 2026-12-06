@@ -288,6 +288,33 @@ complete exact JSON value. [The shared corpus document](protocol-conformance.md)
 defines that manifest schema, the exact numeric comparison and the preflight
 send accounting.
 
+## Core integration and rollback
+
+Core links the decision codecs through one cgo static library. The four IDs are
+the exact strings `system-one`, `openai-decisions`, `gemini-decisions` and
+`openrouter-decisions` in routing documents, inbound paths, control responses
+and CLI output. The inbound paths are `/v1/systemone`, `/v1/decisions`,
+`/v1beta/decisions` and `/api/alpha/decisions`. A configured base carries its
+own version segment: Core appends `/systemone`, `/decisions`, `/decisions` or
+`/alpha/decisions` respectively, so the standard bases are `…/v1`, `…/v1`,
+`…/v1beta` and `…/api`.
+
+Target capabilities are never inferred in production: no model alias, host,
+header or body field authorizes images, structured state or box questions. The
+only grants are exact test entries passed by the conformance harness. The
+same-wire System One path remains the existing native Go profile; every other
+decision pair, including the three new same-wire protocols, goes through
+`translate_request`, `translate_response` and `translate_error`.
+
+Opting in is explicit in Core/CLI code; there is no feature flag or automatic
+migration, and Core never adds an ID while reading an older document. An older
+GUI build does not know the three new IDs and will reject a document that names
+them; that is expected until the follow-up GUI task ships. Downgrading to a Core
+without this support requires removing those IDs with the new Core first, or
+restoring a pre-opt-in copy of the routing document. If a future protocol ID
+would need a routing-document version bump or a one-way migration, stop and ask
+before changing the document format.
+
 [system]: https://docs.typesafe.ai/api/system-one.md
 [openai-guide]: https://developers.openai.com/api/docs/guides/decisions.md
 [openai-api]: https://developers.openai.com/api/reference/resources/decisions/methods/create

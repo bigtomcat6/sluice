@@ -56,6 +56,21 @@ func DataResource(rawRequestURI string) (RequestContext, error) {
 			return bad()
 		}
 		return RequestContext{Resource: string(protocol.SystemOne), Protocol: protocol.SystemOne}, nil
+	case path == "/v1/decisions":
+		if hasQuery {
+			return bad()
+		}
+		return RequestContext{Resource: string(protocol.OpenAIDecisions), Protocol: protocol.OpenAIDecisions}, nil
+	case path == "/v1beta/decisions":
+		if hasQuery {
+			return bad()
+		}
+		return RequestContext{Resource: string(protocol.GeminiDecisions), Protocol: protocol.GeminiDecisions}, nil
+	case path == "/api/alpha/decisions":
+		if hasQuery {
+			return bad()
+		}
+		return RequestContext{Resource: string(protocol.OpenRouterDecisions), Protocol: protocol.OpenRouterDecisions}, nil
 	}
 	const geminiPrefix = "/v1beta/models/"
 	if strings.HasPrefix(path, geminiPrefix) {

@@ -109,13 +109,11 @@ type AllocationAdmission struct {
 	// snapshot set, shared by admission, capacity wait, commit and dispatch.
 	eligibility *EligibilityFence
 	images      frozenImages
-	// thinkingBlocked is the admission-time set of provider targets whose
-	// frozen route cannot express this request's thinking intent. It is
-	// immutable after construction and lets selection skip those targets
-	// before any credential, capacity or attempt work. thinkingFirst keeps the
-	// first refusal in frozen tree order for the all-blocked terminal.
-	thinkingBlocked map[string]*upstream.ThinkingUnsupportedError
-	thinkingFirst   *upstream.ThinkingUnsupportedError
+	// targetRefusals is immutable after construction and keeps refused targets
+	// out of credential, capacity and attempt work.
+	targetRefusals map[string]error
+	thinkingFirst  *upstream.ThinkingUnsupportedError
+	workersAIOnly  error // typed terminal when every permitted leaf needs that wrapper
 }
 
 type allocationContinuation struct {
@@ -377,10 +375,13 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 		eligibility:  r.NewEligibilityFence(request.Protocol),
 		images:       images,
 	}
-	admission.freezeThinkingTargets()
+	admission.freezeTargetRefusals()
 	admission.reason = admission.bindingReason()
 	if source == nil {
 		if err := admission.validateFrozenFamilies(""); err != nil {
+			return nil, err
+		}
+		if err := admission.workersAIOnly; err != nil {
 			return nil, err
 		}
 	}
@@ -412,6 +413,9 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 			}
 			admission.continuation = continuation
 			prepareErr = admission.validateFrozenFamilies(provider)
+			if prepareErr == nil {
+				prepareErr = admission.decisionTargetRefusal()
+			}
 		}
 	}
 	if prepareErr != nil {
@@ -586,7 +590,7 @@ func (r *Router) PrepareAllocationEntry(ctx context.Context, sel *RequestSelecti
 		eligibility: sel.Eligibility(),
 		images:      sel.failover.imageCapabilities,
 	}
-	admission.freezeThinkingTargets()
+	admission.freezeTargetRefusals()
 	facts.mu.Lock()
 	if facts.stateRef == nil {
 		facts.stateRef = sel.state
@@ -602,7 +606,7 @@ func (r *Router) PrepareAllocationEntry(ctx context.Context, sel *RequestSelecti
 	} else {
 		sel.allocation.refresh(tree, bindings, epochs, admission.publicModel, admission.tokens)
 	}
-	sel.allocation.setThinkingBlocked(admission.thinkingBlocked)
+	sel.allocation.setTargetRefusals(admission.targetRefusals)
 	if len(rows) != 0 {
 		provider := rows[len(rows)-1].Provider
 		sel.allocation.seedLegacyCursor(provider, sel.allocationSources, sel.failover.candidates, sel.AllocationOutsidePinKey(provider) != "")
@@ -912,14 +916,14 @@ func (r *Router) PrepareAllocationEntryAt(ctx context.Context, sel *RequestSelec
 		eligibility: sel.Eligibility(),
 		images:      sel.failover.imageCapabilities,
 	}
-	admission.freezeThinkingTargets()
+	admission.freezeTargetRefusals()
 	previousRun := run
 	preparedRun := newAllocationRun(tree, bindings, epochs, sel.Route.ModelID, estimateAdmissionTokens(sel.state, original.Body), nil, nil)
-	preparedRun.setThinkingBlocked(admission.thinkingBlocked)
+	preparedRun.setTargetRefusals(admission.targetRefusals)
 	if run == nil {
 		run = preparedRun
 	} else {
-		run.setThinkingBlocked(admission.thinkingBlocked)
+		run.setTargetRefusals(admission.targetRefusals)
 	}
 	var legacyPaths [][]string
 	if noCursor && !outsidePin {
@@ -2122,17 +2126,15 @@ func (images frozenImages) rememberAllocation(graph *configured.Graph, initial c
 	walk(tree.Items)
 }
 
-// freezeThinkingTargets records the exact frozen provider targets whose route
-// cannot express this request's thinking intent. The walk reads the already
-// frozen tree and request only: no credential is resolved, no capacity is
-// claimed and no store row is written. Only the typed refusal is retained so
-// selection can skip that target and an all-blocked route can name the first
-// refusing target without echoing any value.
-func (a *AllocationAdmission) freezeThinkingTargets() {
+// freezeTargetRefusals removes incompatible frozen leaves before credential
+// resolution, capacity selection, or bookkeeping for a candidate.
+func (a *AllocationAdmission) freezeTargetRefusals() {
 	if a == nil || a.view == nil || a.view.Graph() == nil {
 		return
 	}
-	a.thinkingBlocked = make(map[string]*upstream.ThinkingUnsupportedError)
+	a.targetRefusals = make(map[string]error)
+	var workersAIRefusal error
+	permitted, workersAIBlocked := 0, 0
 	seen := make(map[string]struct{})
 	var walk func(routepolicy.ExecutionNode)
 	walk = func(node routepolicy.ExecutionNode) {
@@ -2145,16 +2147,20 @@ func (a *AllocationAdmission) freezeThinkingTargets() {
 				return
 			}
 			seen[provider] = struct{}{}
-			if !a.nodeSupportsModel(node) {
+			route, err := a.view.Graph().Route(a.endpointID, provider)
+			if err != nil || route.ModelID != a.publicModel {
 				return
 			}
-			route, err := a.view.Graph().Route(a.endpointID, provider)
-			if err != nil {
+			permitted++
+			if refusal := gateway.ValidateDecisionTarget(a.request.Protocol, route); refusal != nil {
+				a.targetRefusals[provider] = refusal
+				workersAIRefusal = refusal
+				workersAIBlocked++
 				return
 			}
 			route = a.images.apply(route)
 			if refusal := a.router.allocationRouteThinkingRefusal(a.request, route, a.eligibility); refusal != nil {
-				a.thinkingBlocked[provider] = refusal
+				a.targetRefusals[provider] = refusal
 				if a.thinkingFirst == nil {
 					a.thinkingFirst = refusal
 				}
@@ -2168,6 +2174,22 @@ func (a *AllocationAdmission) freezeThinkingTargets() {
 	for _, item := range a.tree.Items {
 		walk(item)
 	}
+	if permitted == workersAIBlocked {
+		a.workersAIOnly = workersAIRefusal
+	}
+}
+
+func (a *AllocationAdmission) decisionTargetRefusal() error {
+	if a.continuation == nil {
+		return a.workersAIOnly
+	}
+	// A live continuation keeps its exact recorded route, even when that
+	// provider is absent from the active rules branch.
+	route, err := a.view.Graph().RouteModel(a.endpointID, a.continuation.provider, a.publicModel)
+	if err != nil {
+		return nil // The continuation gate already proved this route exists.
+	}
+	return gateway.ValidateDecisionTarget(a.request.Protocol, route)
 }
 
 func (r *Router) allocationRouteThinkingRefusal(request gateway.ValidatedRequest, route configured.Route, fences ...*EligibilityFence) *upstream.ThinkingUnsupportedError {
@@ -2231,7 +2253,7 @@ func (a *AllocationAdmission) AllTargetsThinkingBlocked() bool {
 				return
 			}
 			total++
-			if a.thinkingBlocked[node.Card.Provider] != nil {
+			if _, ok := a.targetRefusals[node.Card.Provider].(*upstream.ThinkingUnsupportedError); ok {
 				blocked++
 			}
 			return
@@ -2246,23 +2268,21 @@ func (a *AllocationAdmission) AllTargetsThinkingBlocked() bool {
 	return total > 0 && blocked == total
 }
 
-// memberThinkingBlocked reports whether every model-compatible leaf below node
-// has an admission-frozen thinking refusal. A bound allocation member in that
-// state may be skipped for this request; the durable binding is not rewritten
-// until another member actually commits.
-func (a *AllocationAdmission) memberThinkingBlocked(node routepolicy.ExecutionNode) bool {
-	if a == nil || a.thinkingFirst == nil {
+// memberPreSendBlocked reports whether every leaf below node was refused.
+// A new turn may propose another member without rewriting the binding early.
+func (a *AllocationAdmission) memberPreSendBlocked(node routepolicy.ExecutionNode) bool {
+	if a == nil || len(a.targetRefusals) == 0 {
 		return false
 	}
 	if node.Kind == routepolicy.ExecutionKindProvider {
 		if node.Card.Provider == "" || !a.nodeSupportsModel(node) {
 			return false
 		}
-		return a.thinkingBlocked[node.Card.Provider] != nil
+		return a.targetRefusals[node.Card.Provider] != nil
 	}
 	found := false
 	for _, child := range node.Children {
-		if !a.memberThinkingBlocked(child) {
+		if !a.memberPreSendBlocked(child) {
 			return false
 		}
 		found = true
@@ -2289,11 +2309,8 @@ type allocationRun struct {
 	children    map[string][]string
 	orders      map[string][]string
 	attempted   map[string]bool
-	// thinkingBlocked is the admission-frozen provider set whose exact target
-	// cannot express this request's thinking intent. The cursor never exposes
-	// such a leaf; unlike attempted, it is not a real send and consumes no
-	// attempt, health or capacity fact.
-	thinkingBlocked map[string]bool
+	// targetRefusals is the immutable admission-frozen set, not attempted sends.
+	targetRefusals map[string]error
 	// consumed records each source occurrence a no-send prefix skip already
 	// advanced past. A repeated EntryAt for the same occurrence is rejected
 	// even when nextLocked exhausted the frozen tree.
@@ -2503,23 +2520,13 @@ func (run *allocationRun) refresh(tree routepolicy.ExecutionTree, bindings map[s
 	run.seedOrdersLocked()
 }
 
-// setThinkingBlocked copies the admission-frozen refusal set into this
-// request-local cursor. It is memory only; no durable binding or skip row is
-// created for a target that was never sent.
-func (run *allocationRun) setThinkingBlocked(blocked map[string]*upstream.ThinkingUnsupportedError) {
+func (run *allocationRun) setTargetRefusals(refusals map[string]error) {
 	if run == nil {
 		return
 	}
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if len(blocked) == 0 {
-		run.thinkingBlocked = nil
-		return
-	}
-	run.thinkingBlocked = make(map[string]bool, len(blocked))
-	for provider := range blocked {
-		run.thinkingBlocked[provider] = true
-	}
+	run.targetRefusals = refusals
 }
 
 func (run *allocationRun) setEntry(actual store.AllocationPath, cursor []string) {
@@ -2606,20 +2613,17 @@ func (run *allocationRun) boundChildLocked(node routepolicy.ExecutionNode) strin
 	return ""
 }
 
-// memberThinkingBlockedLocked mirrors the admission-time bound-member test on
-// this request-local cursor. Only a member whose every model-compatible leaf
-// is in the admission-frozen refusal set is wholly blocked; an incompatible
-// leaf is not a thinking refusal.
-func (run *allocationRun) memberThinkingBlockedLocked(node routepolicy.ExecutionNode) bool {
+// memberPreSendBlockedLocked mirrors the admission-time bound-member test.
+func (run *allocationRun) memberPreSendBlockedLocked(node routepolicy.ExecutionNode) bool {
 	if node.Kind == routepolicy.ExecutionKindProvider {
 		if node.Card.Provider == "" {
 			return false
 		}
-		return run.thinkingBlocked[node.Card.Provider]
+		return run.targetRefusals[node.Card.Provider] != nil
 	}
 	found := false
 	for _, child := range node.Children {
-		if !run.memberThinkingBlockedLocked(child) {
+		if !run.memberPreSendBlockedLocked(child) {
 			return false
 		}
 		found = true
@@ -2644,7 +2648,7 @@ func (run *allocationRun) entryCoreLocked(path []string) (capacity.SelectNode, [
 	switch node.Kind {
 	case routepolicy.ExecutionKindProvider:
 		provider := node.Card.Provider
-		if provider == "" || run.attempted[provider] || run.thinkingBlocked[provider] {
+		if provider == "" || run.attempted[provider] || run.targetRefusals[provider] != nil {
 			return capacity.SelectNode{}, nil, false
 		}
 		return capacity.SelectNode{
@@ -2657,10 +2661,10 @@ func (run *allocationRun) entryCoreLocked(path []string) (capacity.SelectNode, [
 			if ok {
 				return capacity.SelectNode{Key: key, Kind: "bound", Children: []capacity.SelectNode{child}}, cursor, true
 			}
-			if boundNode, exists := run.index[bound]; !exists || !run.memberThinkingBlockedLocked(boundNode) {
+			if boundNode, exists := run.index[bound]; !exists || !run.memberPreSendBlockedLocked(boundNode) {
 				return capacity.SelectNode{}, nil, false
 			}
-			// The whole bound member refuses this request's thinking intent.
+			// The whole bound member refuses this request.
 			// Keep the durable binding but expose the other frozen members to
 			// the capacity selector; only a real commit changes the binding.
 		}
@@ -2859,7 +2863,7 @@ func (sel *RequestSelection) HasNextAllocation() bool {
 		cursor: slices.Clone(run.cursor), orders: maps.Clone(run.orders), attempted: maps.Clone(run.attempted),
 		tree: run.tree, index: run.index, paths: run.paths, children: run.children,
 		bindings: run.bindings, epochs: run.epochs, publicModel: run.publicModel, tokens: run.tokens,
-		thinkingBlocked: run.thinkingBlocked,
+		targetRefusals: run.targetRefusals,
 	}
 	step := AllocationAdvance{Key: run.cursor[len(run.cursor)-1], Cause: allocationAdvanceHTTP}
 	_, err := preview.advanceLocked(step, sel.allocationOutsidePin, started)
@@ -2966,10 +2970,9 @@ func (a *AllocationAdmission) CapacityTree(excluded []string) capacity.SelectNod
 			Want: &capacity.Want{Provider: continuation.provider, Model: a.publicModel, Tokens: a.tokens},
 		}
 	}
-	thinking := a.thinkingBlocked
 	children := make([]capacity.SelectNode, 0, len(a.tree.Items))
 	for _, item := range a.tree.Items {
-		if node, ok := a.selectNode(item, excludedSet, thinking); ok {
+		if node, ok := a.selectNode(item, excludedSet); ok {
 			children = append(children, node)
 		}
 	}
@@ -2983,13 +2986,13 @@ func (a *AllocationAdmission) CapacityTree(excluded []string) capacity.SelectNod
 	}
 }
 
-func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, excluded map[string]bool, thinking map[string]*upstream.ThinkingUnsupportedError) (capacity.SelectNode, bool) {
+func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, excluded map[string]bool) (capacity.SelectNode, bool) {
 	if excluded[node.Key] {
 		return capacity.SelectNode{}, false
 	}
 	switch node.Kind {
 	case routepolicy.ExecutionKindProvider:
-		if thinking[node.Card.Provider] != nil {
+		if a.targetRefusals[node.Card.Provider] != nil {
 			return capacity.SelectNode{}, false
 		}
 		return capacity.SelectNode{
@@ -2997,7 +3000,7 @@ func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, exclude
 			Want: &capacity.Want{Provider: node.Card.Provider, Model: a.publicModel, Tokens: a.tokens},
 		}, true
 	case routepolicy.KindFailover:
-		children := a.availableChildren(node, excluded, thinking)
+		children := a.availableChildren(node, excluded)
 		if len(children) == 0 {
 			return capacity.SelectNode{}, false
 		}
@@ -3006,7 +3009,7 @@ func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, exclude
 		if len(node.Children) != 1 {
 			return capacity.SelectNode{}, false
 		}
-		child, ok := a.selectNode(node.Children[0], excluded, thinking)
+		child, ok := a.selectNode(node.Children[0], excluded)
 		if !ok {
 			return capacity.SelectNode{}, false
 		}
@@ -3017,8 +3020,8 @@ func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, exclude
 			if !found {
 				return capacity.SelectNode{}, false
 			}
-			if !a.memberThinkingBlocked(child) {
-				selected, ok := a.selectNode(child, excluded, thinking)
+			if !a.memberPreSendBlocked(child) {
+				selected, ok := a.selectNode(child, excluded)
 				if !ok {
 					// The bound target itself is locally unavailable. Return a
 					// structurally invalid bound node so the engine refuses the whole
@@ -3027,11 +3030,11 @@ func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, exclude
 				}
 				return capacity.SelectNode{Key: node.Key, Kind: "bound", Children: []capacity.SelectNode{selected}}, true
 			}
-			// Every leaf of the bound member refuses this request's thinking
-			// intent. Selection may propose another frozen member; the durable
+			// Every leaf of the bound member refuses this request.
+			// Selection may propose another frozen member; the durable
 			// binding changes only if that member really commits.
 		}
-		children := a.availableChildren(node, excluded, thinking)
+		children := a.availableChildren(node, excluded)
 		if len(children) == 0 {
 			return capacity.SelectNode{}, false
 		}
@@ -3045,10 +3048,10 @@ func (a *AllocationAdmission) selectNode(node routepolicy.ExecutionNode, exclude
 	}
 }
 
-func (a *AllocationAdmission) availableChildren(node routepolicy.ExecutionNode, excluded map[string]bool, thinking map[string]*upstream.ThinkingUnsupportedError) []capacity.SelectNode {
+func (a *AllocationAdmission) availableChildren(node routepolicy.ExecutionNode, excluded map[string]bool) []capacity.SelectNode {
 	children := make([]capacity.SelectNode, 0, len(node.Children))
 	for _, child := range node.Children {
-		if selected, ok := a.selectNode(child, excluded, thinking); ok {
+		if selected, ok := a.selectNode(child, excluded); ok {
 			children = append(children, selected)
 		}
 	}
@@ -3661,7 +3664,7 @@ func (a *AllocationAdmission) resolvePick(pick capacity.Selection) (allocationPi
 				// existing row and only writes nodes that are actually missing.
 				rebind := a.late
 				if !rebind {
-					if boundChild, found := allocationChild(node, valid.Member); found && a.memberThinkingBlocked(boundChild) {
+					if boundChild, found := allocationChild(node, valid.Member); found && a.memberPreSendBlocked(boundChild) {
 						rebind = true
 					}
 				}
@@ -3824,7 +3827,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		return nil, "", sessionErr(CodeConfigConflict, "the frozen allocation target is unavailable")
 	}
 	route = a.images.apply(route)
-	if refusal := a.thinkingBlocked[chosen.provider]; refusal != nil {
+	if refusal := a.targetRefusals[chosen.provider]; refusal != nil {
 		// The admission pre-check already removed this target from selection.
 		// Returning the same typed refusal here keeps a manually supplied or
 		// stale pick from reading a credential or writing a binding.
@@ -3971,7 +3974,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		}
 	}
 	run := newAllocationRun(a.tree, a.bindings, a.epochs, a.publicModel, a.tokens, &commit.Path, cursor)
-	run.setThinkingBlocked(a.thinkingBlocked)
+	run.setTargetRefusals(a.targetRefusals)
 
 	next := RuntimeObservation{SessionHMAC: hash, EndpointID: endpoint}
 	state.mu.Lock()
@@ -4005,7 +4008,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 	ep, _ := graph.Endpoint(endpoint)
 	hot := ""
 	hotExpiresAtMS := int64(0)
-	if request.Protocol != protocol.SystemOne {
+	if !protocol.IsDecision(request.Protocol) {
 		hot, hotExpiresAtMS = r.hotProviderInfo(state, graph, route.ModelID)
 	}
 	frozen := freezeAttempts(request, route, plan, ep.Attempts, graph, hot, hotExpiresAtMS, a.images)
@@ -4021,7 +4024,7 @@ func (r *Router) CommitAllocation(ctx context.Context, a *AllocationAdmission, p
 		ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current,
 		SessionHMAC: hash, RequestID: requestID, TurnKind: request.TurnKind,
 		Decision: "new_session", StartedAt: receipt, Seq: seq,
-		Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: done, state: state, cell: cell,
+		Body: selected.Body, ClientBody: request.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: done, state: state, cell: cell,
 		allocationFacts: facts, allocationRules: allocationRuleIdentities(view, endpoint),
 		allocation: run, eligibility: a.eligibility,
 	}, key, nil
@@ -4084,7 +4087,7 @@ func (r *Router) commitAllocationEntry(ctx context.Context, a *AllocationAdmissi
 	if sel.allocation == nil {
 		sel.allocation = newAllocationRun(a.tree, a.bindings, a.epochs, a.publicModel, a.tokens, nil, nil)
 	}
-	sel.allocation.setThinkingBlocked(a.thinkingBlocked)
+	sel.allocation.setTargetRefusals(a.targetRefusals)
 	sel.allocation.setEntry(actual, cursor)
 	committed = true
 	confirmed, factsVersion, owner := a.facts.ownerSnapshot()

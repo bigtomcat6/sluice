@@ -12,6 +12,9 @@ import (
 
 	"sluice/internal/capacity"
 	"sluice/internal/configured"
+	"sluice/internal/credentials"
+	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
 )
@@ -125,6 +128,50 @@ func afternoon() time.Time {
 
 func evening(offset time.Duration) time.Time {
 	return time.Date(2026, 10, 7, 18, 0, 0, 0, time.UTC).Add(offset)
+}
+
+func TestAllocationCloudflareFixedContinuationDoesNotRebind(t *testing.T) {
+	ctx := context.Background()
+	in := allocationReviewInput()
+	for i := range in.Providers {
+		p := &in.Providers[i]
+		p.API, p.ReasoningField = "system-one", ""
+		if p.ID == "a" {
+			p.SystemOneUpstreamFormat = protocol.SystemOneUpstreamCloudflare
+		}
+	}
+	h := allocationHarnessFromInput(t, in)
+	hash := strings.Repeat("bc", 32)
+	request, err := gateway.ValidateNativeRequest(configured.RequestContext{Protocol: protocol.SystemOne},
+		[]byte(`{"model":"outside","state":"task","questions":{"q":{"type":"noul"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := h.r.PrepareAllocationRequest(ctx, "outside", hash, request, h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, _ := commitPrepared(t, h, a)
+	if sel.Route.ProviderID != "a" {
+		t.Fatalf("native binding selected %s, want a", sel.Route.ProviderID)
+	}
+	// Public decision handlers mark each request new_turn. Exercise the lower
+	// routing boundary with an explicitly captured continuation instead.
+	request.Protocol, request.TurnKind = protocol.OpenRouterDecisions, "continuation"
+	h.r.resolve = func(context.Context, credentials.Ref) (string, error) {
+		t.Error("fixed incompatible target reached credential resolution")
+		return "", errors.New("unexpected credential lookup")
+	}
+	a, err = h.r.PrepareAllocationRequest(ctx, "outside", hash, request, h.now)
+	var refusal *gateway.Error
+	if a != nil || !errors.As(err, &refusal) || refusal.Code != gateway.CodeUnsupportedFeature {
+		t.Fatalf("got admission=%v err=%v, want typed unsupported_feature on the bound target", a != nil, err)
+	}
+	state := stateBinding(t, h, hash, "outside")
+	if state.HeadRequestID == nil || *state.HeadRequestID != sel.RequestID || state.Continuation == nil ||
+		continuationProvider(t, h, "outside", *state.Continuation) != "a" {
+		t.Fatalf("fixed continuation changed: %+v", state)
+	}
 }
 
 func TestAllocationContinuationDayNight(t *testing.T) {

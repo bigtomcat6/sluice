@@ -100,6 +100,28 @@ func TestSystemOneExactEntry(t *testing.T) {
 	}
 }
 
+func TestDecisionExactEntries(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		id   protocol.ID
+	}{
+		{"/v1/systemone", protocol.SystemOne},
+		{"/v1/decisions", protocol.OpenAIDecisions},
+		{"/v1beta/decisions", protocol.GeminiDecisions},
+		{"/api/alpha/decisions", protocol.OpenRouterDecisions},
+	} {
+		got, err := DataResource(tc.path)
+		if err != nil || got.Resource != string(tc.id) || got.Protocol != tc.id || got.Stream {
+			t.Fatalf("%s: %+v %v", tc.path, got, err)
+		}
+	}
+	for _, uri := range []string{"/v1/Decision", "/v1/decisions/", "/v1beta/Decisions", "/api/alpha/decision", "/api/alpha/decisions?x=1", "/v1/decisions?x=1"} {
+		if got, err := DataResource(uri); err == nil || got != (RequestContext{}) {
+			t.Fatalf("%s accepted: %+v %v", uri, got, err)
+		}
+	}
+}
+
 func TestProtocolRawPathsGeminiRouteID(t *testing.T) {
 	for _, route := range []string{"a", "build-1_x", strings.Repeat("a", 32)} {
 		rc, err := DataResource("/v1beta/models/" + route + ":generateContent")

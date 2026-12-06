@@ -7,24 +7,26 @@ name: warm-go-cache
 #
 # The entries are purpose-scoped so each job restores only what it can use:
 #   go-mod-<sum>-<sha>          locked module downloads, shared by every Go job
+#   rust-ffi-<os>-1.94.0-<sum>  Cargo registry and the decision static-library build
 #   go-linux-test-<sum>-<sha>   Linux GOCACHE after building every package and
 #                               test binary that fast and integration compile
-#   go-darwin-build-<sum>-<sha> darwin/amd64 GOCACHE from the same cross-build
-#                               that verify.yml's cross-darwin job runs
+#
+# The Core links a Rust static library, so this writer also installs the pinned
+# Rust toolchain and builds the Linux archive before any Go build. A
+# CGO-disabled darwin cross-build no longer represents the default Core; the
+# darwin/amd64 check builds natively in verify.yml.
 #
 # Every key carries hashFiles('go.sum') before github.sha. The SHA suffix makes
 # the first lookup miss by design; restore-keys then select the newest main
 # entry for that exact dependency hash, and the save adds this commit's entry.
 # A go.sum change never falls back across dependency hashes, so readers get a
-# cold cache and rebuild normally. The Linux and darwin snapshots are separated
-# by clearing GOCACHE after the darwin save, so the Linux entry does not unpack
-# darwin objects and vice versa.
+# cold cache and rebuild normally.
 #
 # Go and Bun are not installed here beyond the pinned Go toolchain. The package
 # set is the main module's `./...`, which covers the default build tags and
 # packages used by fast/integration (internal, tests, apps, scripts and api);
 # the nested tools/hard-audit-v3-go module is not built by those entries.
-# Keep the toolchain pins and the cross-build command in sync with verify.yml:
+# Keep the toolchain pins and the Core build commands in sync with verify.yml:
 # a version or flag mismatch changes Go's build-cache keys and defeats the
 # reuse. The repository allowlist must admit actions/cache/restore and
 # actions/cache/save at the pinned commit below.
@@ -63,13 +65,6 @@ jobs:
           key: go-mod-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-mod-${{ hashFiles('go.sum') }}-
-      - name: Restore the darwin/amd64 Go build cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
-        with:
-          path: ~/.cache/go-build
-          key: go-darwin-build-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-darwin-build-${{ hashFiles('go.sum') }}-
       - name: Install pinned Go toolchain
         shell: bash
         env:
@@ -90,21 +85,33 @@ jobs:
             || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }
           printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
           "$go_bin" version
-      - name: Download the locked Go modules
-        run: go mod download
-      # The writer is also the first consumer of a previous snapshot. Cache
-      # hits keep this step fast; a miss is a normal cold build.
-      - name: Warm the darwin/amd64 build cache
-        run: CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./...
-      - name: Save the darwin/amd64 build cache
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.94.0 --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - name: Restore the Rust static-library cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/rust-lib/linux-amd64/cargo-target
+          key: rust-ffi-${{ runner.os }}-1.94.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - name: Build the decision static library
+        run: RUSTUP_TOOLCHAIN=1.94.0 go run ./scripts/build-ffi --target linux/amd64
+      - name: Save the Rust static-library cache
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
         with:
-          path: ~/.cache/go-build
-          key: go-darwin-build-${{ hashFiles('go.sum') }}-${{ github.sha }}
-      # Save first, then reset: this keeps the Linux snapshot free of darwin
-      # objects, so the Linux jobs do not unpack a cache they cannot use.
-      - name: Reset the Go build cache
-        run: go clean -cache
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/rust-lib/linux-amd64/cargo-target
+          key: rust-ffi-${{ runner.os }}-1.94.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - name: Download the locked Go modules
+        run: go mod download
       - name: Restore the Linux Go build cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0, verified official commit
         with:

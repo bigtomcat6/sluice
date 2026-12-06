@@ -236,7 +236,8 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
 
 | Change / check | Working directory | Command |
 | --- | --- | --- |
-| Focused Go package | repository root | `go test ./internal/<package> -count=1` |
+| Focused Go package | repository root | `go run ./scripts/build-ffi --target <host> && go test ./internal/<package> -count=1` (the Core has no pure-Go fallback, so build the Rust static library first) |
+| Linked decision ABI with test instrumentation | repository root | With pinned Rust 1.94.0: `go run ./scripts/build-ffi --target <host> --features alloc-counter && CGO_ENABLED=1 go test -race -count=1 -tags sluice_ffi_alloc_counter ./internal/decisions` (the default archive is not replaced) |
 | Core + pure TUI baseline | repository root | `go run ./scripts/verify fast` |
 | Offline Core integration | repository root | `go run ./scripts/verify integration` |
 | Concurrency / lifecycle | repository root | `go run ./scripts/verify race` (internal + anchored integration concurrency/lifecycle allowlist) |
@@ -304,4 +305,3 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
   watch timeout; the same workflow run waits for the trusted gates and promotes
   automatically, so install/upgrade acceptance and a second promotion dispatch
   are not required.
-

@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"sluice/internal/decisions"
 	"sluice/internal/jsonstrict"
 	"sluice/internal/privacy"
 	"sluice/internal/protocol"
@@ -98,6 +99,14 @@ type RelayOptions struct {
 	// ordinary System One wire; the only other supported value is the
 	// Cloudflare Workers AI platform envelope.
 	SystemOneUpstreamFormat string
+	// DecisionModel and DecisionCapabilities are the frozen target facts a
+	// cross-wire decision response needs for answer correlation and model
+	// mapping. ClientBody is the original admitted body, never the translated
+	// upstream body. They are unused by conversation relays and by the native
+	// System One-to-System One path.
+	DecisionModel        string
+	DecisionCapabilities decisions.Capabilities
+	ClientBody           []byte
 	// Provisional allows this stream to write its 200 header and buffer every
 	// non-semantic frame until the first semantic frame or completion. The
 	// dispatcher sets it only while another candidate and an attempt remain.
@@ -380,6 +389,9 @@ func relayWith(ctx context.Context, w http.ResponseWriter, resp *http.Response, 
 		abortCh:                 options.AbortBeforeSemantic,
 		sentBody:                options.SentBody,
 		systemOneUpstreamFormat: options.SystemOneUpstreamFormat,
+		decisionModel:           options.DecisionModel,
+		decisionCapabilities:    options.DecisionCapabilities,
+		clientBody:              append([]byte(nil), options.ClientBody...),
 	}
 	if err := run.bindProtocols(options); err != nil {
 		run.res.ErrorCode = CodeTransformFailed
@@ -456,6 +468,9 @@ type relayRun struct {
 	// ordinary System One wire; Cloudflare unwraps the platform result before
 	// ordinary answer validation.
 	systemOneUpstreamFormat string
+	decisionModel           string
+	decisionCapabilities    decisions.Capabilities
+	clientBody              []byte
 
 	res             RelayResult
 	pendingRecovery upstream.RecoveryEvidence
@@ -508,12 +523,11 @@ func (r *relayRun) bindProtocols(options RelayOptions) error {
 		return relayErrf(CodeTransformFailed, "relay protocol is not registered")
 	}
 	// Decision protocols never enter the conversation conversion path and have
-	// no stream representation. Their only supported relay is a raw
-	// System One-to-System One non-stream exchange; any other pairing or mode is
-	// a caller error rejected before a body byte is read.
+	// no stream representation. Any four-wire pairing is a complete non-stream
+	// JSON exchange; the same-wire System One pair keeps its native Go path.
 	decision := clientDescriptor.Family == protocol.FamilyDecision || upstreamDescriptor.Family == protocol.FamilyDecision
 	if decision {
-		if client != protocol.SystemOne || upstreamID != protocol.SystemOne {
+		if clientDescriptor.Family != protocol.FamilyDecision || upstreamDescriptor.Family != protocol.FamilyDecision {
 			return relayErrf(CodeTransformFailed, "conversation and decision protocols cannot be relayed")
 		}
 		if r.expectedStream {
@@ -578,7 +592,7 @@ func (r *relayRun) pendingAbortCode() string {
 // keepalive before the first body byte is read. It is a no-op for an attempt
 // that already inherits a provisional header.
 func (r *relayRun) startProvisional() bool {
-	if r.provisional == nil || !r.expectedStream || !provisionalClient(r.clientID) || r.native && r.clientID == protocol.SystemOne {
+	if r.provisional == nil || !r.expectedStream || !provisionalClient(r.clientID) || r.native && protocol.IsDecision(r.clientID) {
 		return false
 	}
 	// Thinking verification may still reject the response locally. The header
@@ -805,7 +819,7 @@ func (r *relayRun) execute() (result RelayResult, err error) {
 	// status text or a provider error envelope never becomes decision failure
 	// evidence. Conversation relays keep their existing restoration and error
 	// order.
-	if r.clientID == protocol.SystemOne && r.upstreamID == protocol.SystemOne && (r.restorer != nil || r.privacy != nil) {
+	if protocol.IsDecision(r.clientID) && protocol.IsDecision(r.upstreamID) && (r.restorer != nil || r.privacy != nil) {
 		return r.failPrivacy()
 	}
 
@@ -849,8 +863,11 @@ func (r *relayRun) execute() (result RelayResult, err error) {
 	}
 
 	if r.native {
-		if r.clientID == protocol.SystemOne || r.upstreamID == protocol.SystemOne {
+		if r.clientID == protocol.SystemOne && r.upstreamID == protocol.SystemOne {
 			return r.systemOneNonStream()
+		}
+		if protocol.IsDecision(r.clientID) && protocol.IsDecision(r.upstreamID) {
+			return r.decisionNonStream()
 		}
 		if r.expectedStream {
 			return r.nativeStream()

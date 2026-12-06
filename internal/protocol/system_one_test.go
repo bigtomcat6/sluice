@@ -22,8 +22,8 @@ const systemOneResponseFixture = `{"model":"synthetic-returned-model","answers":
 
 func TestSystemOneDescriptorContract(t *testing.T) {
 	all := All()
-	if len(all) != 6 {
-		t.Fatalf("protocol count = %d, want 6", len(all))
+	if len(all) != 9 {
+		t.Fatalf("protocol count = %d, want 9", len(all))
 	}
 	conversation, decision := 0, 0
 	for _, descriptor := range all {
@@ -36,7 +36,7 @@ func TestSystemOneDescriptorContract(t *testing.T) {
 			t.Fatalf("protocol %s has family %q", descriptor.ID, descriptor.Family)
 		}
 	}
-	if conversation != 5 || decision != 1 {
+	if conversation != 5 || decision != 4 {
 		t.Fatalf("families = %d conversation, %d decision", conversation, decision)
 	}
 

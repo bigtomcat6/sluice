@@ -202,6 +202,8 @@ func (d *Dispatcher) validateAdmitted(body []byte, limits requestbudget.Limits) 
 // prepareBody freezes one target's final body under the request's shared
 // reservation. An injected preparation seam keeps its own contract.
 func (d *Dispatcher) prepareBody(ctx context.Context, route configured.Route, body json.RawMessage, stream bool, key, sessionHMAC string) (upstream.PreparedRequest, error) {
+	var prepared upstream.PreparedRequest
+	var err error
 	// A Mistral Chat target needs its saved key kind before preparation can
 	// decide whether to add Vibe attribution. Ensure is bounded and always
 	// falls back to the exact unmodified body when the kind stays unknown.
@@ -209,16 +211,35 @@ func (d *Dispatcher) prepareBody(ctx context.Context, route configured.Route, bo
 		mistralkey.Ensure(ctx, key)
 	}
 	if d.prepare != nil {
-		return d.prepare(route, body, stream, key, sessionHMAC)
+		prepared, err = d.prepare(route, body, stream, key, sessionHMAC)
+	} else {
+		limits := requestbudget.LimitsFrom(ctx)
+		// A Mistral Chat target may rewrite history into thinking blocks; that
+		// bounded expansion is charged by the preparation itself, only if it
+		// actually happens.
+		if err := limits.ReserveConservative(requestbudget.AssemblyBound(int64(len(body)), gateway.RouteOverlayBytes(route))); err != nil {
+			return upstream.PreparedRequest{}, err
+		}
+		source, decision := gateway.DecisionSource(ctx)
+		target, _ := configured.ProtocolForAPI(route.API)
+		if decision && protocol.IsDecision(target) && !(source == protocol.SystemOne && target == protocol.SystemOne) {
+			// The selected body is the Rust codec's already-validated output;
+			// the second Go schema pass must not reinterpret it.
+			prepared, err = upstream.PrepareDecisionRequestWithLimits(route, body, stream, key, sessionHMAC, limits)
+		} else {
+			prepared, err = upstream.PrepareNativeRequestWithLimits(route, body, stream, key, sessionHMAC, limits)
+		}
 	}
-	limits := requestbudget.LimitsFrom(ctx)
-	// A Mistral Chat target may rewrite history into thinking blocks; that
-	// bounded expansion is charged by the preparation itself, only if it
-	// actually happens.
-	if err := limits.ReserveConservative(requestbudget.AssemblyBound(int64(len(body)), gateway.RouteOverlayBytes(route))); err != nil {
-		return upstream.PreparedRequest{}, err
+	if err != nil {
+		return prepared, err
 	}
-	return upstream.PrepareNativeRequestWithLimits(route, body, stream, key, sessionHMAC, limits)
+	if gateway.DecisionDangerZone(route, prepared.Body) {
+		if prepared.Header == nil {
+			prepared.Header = make(http.Header)
+		}
+		prepared.Header.Set("TypeSafe-Danger-Zone-Images", "true")
+	}
+	return prepared, nil
 }
 
 // RuntimeImageRefusals exposes the memory-only provider+model image refusals
@@ -235,6 +256,9 @@ func (d *Dispatcher) DispatchRequest(ctx context.Context, w http.ResponseWriter,
 	// First statement: every context derived below (failover attempts included)
 	// carries the client's User-Agent for the outbound transport to send.
 	ctx = outbound.WithClientUserAgent(ctx, header)
+	if protocol.IsDecision(rc.Protocol) {
+		ctx = gateway.WithDecisionSource(ctx, rc.Protocol)
+	}
 	// The detail-only failure guard receives the admitted protocol body and the
 	// authenticated inbound data credential. It never changes routing, relay
 	// behavior or a response.

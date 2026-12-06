@@ -130,10 +130,10 @@ func writeDataMethodNotAllowedFor(w http.ResponseWriter, id protocol.ID, allow s
 }
 
 // protocolRequestHeaders applies the fixed inbound version contract for
-// Messages and the unsupported capability boundary for System One. It runs
-// after authentication and before any body read.
+// Messages and the decision-family capability boundary. It runs after
+// authentication and before any body read.
 func protocolRequestHeaders(r *http.Request, id protocol.ID) (status int, code, message string) {
-	if id == protocol.SystemOne {
+	if protocol.IsDecision(id) {
 		for name, values := range r.Header {
 			lower := strings.ToLower(name)
 			if strings.HasPrefix(lower, "typesafe-danger-zone-") {

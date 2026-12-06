@@ -25,3 +25,7 @@ __pycache__/
 .release-local/
 *.xcarchive/
 apps/gui/macos/Sluice.xcodeproj/project.xcworkspace/xcuserdata/
+
+# Rust static library build output (scripts/build-ffi)
+/build/
+/internal/decisions/ffi_archive_*.h

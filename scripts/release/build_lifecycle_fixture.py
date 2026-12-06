@@ -59,6 +59,8 @@ def source_manifest():
 
 def go_build(output, tags, flags):
     env = dict(os.environ, CGO_ENABLED='1')
+    subprocess.run(['go', 'run', './scripts/build-ffi', '--target', 'darwin/arm64'],
+                   cwd=REPO, env=env, check=True)
     command = ['go', 'build', '-buildvcs=true', '-ldflags', flags, '-o', str(output)]
     if tags:
         command += ['-tags', tags]
