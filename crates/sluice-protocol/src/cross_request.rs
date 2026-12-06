@@ -14,6 +14,11 @@
 //! than reinterpreting it, matching the gateway's recorded loss. This module
 //! has no loss list, so the same unrepresentable cases return [`AdapterError`].
 
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use serde::de::{self, MapAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{json, Map, Number, Value};
 
 use crate::adapter::AdapterError;
@@ -329,20 +334,35 @@ pub fn decode_request(
         None
     };
     ensure_supported_top_level(from, snapshot)?;
-    match from {
+    let fast_validated = match from {
         Protocol::OpenAiChat => decode_chat(snapshot, &mut ir)?,
-        Protocol::OpenAiResponses => decode_responses(
-            snapshot,
-            &mut ir,
-            responses_input.expect("Responses admission parsed its input"),
-        )?,
-        Protocol::AnthropicMessages => decode_messages(snapshot, &mut ir)?,
-        Protocol::Gemini => decode_gemini(snapshot, &mut ir)?,
-        Protocol::Ollama => decode_ollama(snapshot, &mut ir)?,
-    }
+        Protocol::OpenAiResponses => {
+            decode_responses(
+                snapshot,
+                &mut ir,
+                responses_input.expect("Responses admission parsed its input"),
+            )?;
+            false
+        }
+        Protocol::AnthropicMessages => {
+            decode_messages(snapshot, &mut ir)?;
+            false
+        }
+        Protocol::Gemini => {
+            decode_gemini(snapshot, &mut ir)?;
+            false
+        }
+        Protocol::Ollama => {
+            decode_ollama(snapshot, &mut ir)?;
+            false
+        }
+    };
     // Every source form is normalized here. Chat rejects a result that names
-    // no earlier call, while the other protocols correlate by name/order.
-    assign_tool_call_ids(&mut ir.messages)?;
+    // no earlier call, while the other protocols correlate by name/order. The
+    // plain-message fast path has already assigned and validated every ID.
+    if !fast_validated {
+        assign_tool_call_ids(&mut ir.messages)?;
+    }
     Ok(ir)
 }
 
@@ -361,12 +381,509 @@ pub fn encode_request(
     model: &str,
     overrides: &BodyOverrides,
 ) -> Result<Vec<u8>, AdapterError> {
+    if to == Protocol::OpenAiResponses && overrides.is_empty() {
+        if let Some(encoded) = encode_responses_direct(ir, model) {
+            return Ok(encoded);
+        }
+    }
     let value = encode_request_value(to, ir, model, overrides)?;
     let hint = json_size_hint(&value);
     let mut out = Vec::with_capacity(hint.saturating_add(4096));
     serde_json::to_writer(&mut out, &value)
         .map_err(|_| AdapterError::new("converted request could not be encoded"))?;
     Ok(out)
+}
+
+/// Serialize a plain-text/tool Responses request without first building a
+/// `Value` object tree. Every object in that tree would allocate its own
+/// BTreeMap nodes, which dominate the conversion cost for an agent transcript.
+/// Returns `None` for media-bearing requests, every refusal, and every shape
+/// this focused writer does not cover, so the caller falls back to the general
+/// encoder. The general encoder is therefore authoritative for error text and
+/// error precedence.
+fn encode_responses_direct(ir: &RequestIr, model: &str) -> Option<Vec<u8>> {
+    if ir_has_media(ir) {
+        return None;
+    }
+    encode_responses_plain(ir, model).ok()
+}
+
+fn ir_has_media(ir: &RequestIr) -> bool {
+    fn has_media(parts: &[RequestPart]) -> bool {
+        parts.iter().any(|part| match part {
+            RequestPart::Image(_)
+            | RequestPart::Document(_)
+            | RequestPart::Audio(_)
+            | RequestPart::Video(_) => true,
+            RequestPart::ToolResult(result) => has_media(&result.content),
+            _ => false,
+        })
+    }
+    has_media(&ir.system) || ir.messages.iter().any(|message| has_media(&message.parts))
+}
+
+fn encode_responses_plain(ir: &RequestIr, model: &str) -> Result<Vec<u8>, AdapterError> {
+    refuse_foreign_signatures(ir, Protocol::OpenAiResponses)?;
+    if ir
+        .system
+        .iter()
+        .any(|part| !matches!(part, RequestPart::Text { .. }))
+    {
+        return Err(AdapterError::new("system content cannot be represented"));
+    }
+    if !ir.stop.is_empty() {
+        return Err(AdapterError::new("stop sequences cannot be represented"));
+    }
+    if ir.top_k.is_some()
+        || ir.seed.is_some()
+        || ir.presence_penalty.is_some()
+        || ir.frequency_penalty.is_some()
+    {
+        return Err(AdapterError::new("sampling cannot be represented"));
+    }
+
+    let mut out = Vec::with_capacity(responses_plain_size_hint(ir, model));
+    out.push(b'{');
+    let mut first = true;
+    write_direct_field(&mut out, &mut first, "model", |out| {
+        write_direct_str(out, model);
+        Ok(())
+    })?;
+    if !ir.system.is_empty() {
+        write_direct_field(&mut out, &mut first, "instructions", |out| {
+            write_direct_joined(out, &ir.system, "\n\n");
+            Ok(())
+        })?;
+    }
+    write_direct_field(&mut out, &mut first, "input", |out| {
+        out.push(b'[');
+        let mut first_item = true;
+        for message in &ir.messages {
+            match message.role {
+                RequestRole::User => direct_user_items(out, &mut first_item, &message.parts)?,
+                RequestRole::Assistant => {
+                    direct_assistant_items(out, &mut first_item, &message.parts)?
+                }
+            }
+        }
+        out.push(b']');
+        Ok(())
+    })?;
+    if !ir.tools.is_empty() {
+        write_direct_field(&mut out, &mut first, "tools", |out| {
+            out.push(b'[');
+            for (index, tool) in ir.tools.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"type\":\"function\",\"name\":");
+                write_direct_str(out, &tool.name);
+                if !tool.description.is_empty() {
+                    out.extend_from_slice(b",\"description\":");
+                    write_direct_str(out, &tool.description);
+                }
+                out.extend_from_slice(b",\"parameters\":");
+                write_direct_value(out, &tool.parameters)?;
+                if let Some(strict) = tool.strict {
+                    out.extend_from_slice(b",\"strict\":");
+                    out.extend_from_slice(if strict { b"true" } else { b"false" });
+                }
+                out.push(b'}');
+            }
+            out.push(b']');
+            Ok(())
+        })?;
+    }
+    if let Some(choice) = &ir.tool_choice {
+        write_direct_field(&mut out, &mut first, "tool_choice", |out| {
+            write_direct_value(out, &responses_tool_choice(choice))
+        })?;
+    }
+    if let Some(parallel) = ir.parallel_tool_calls {
+        write_direct_field(&mut out, &mut first, "parallel_tool_calls", |out| {
+            out.extend_from_slice(if parallel { b"true" } else { b"false" });
+            Ok(())
+        })?;
+    }
+    if let Some(max_tokens) = ir.max_tokens {
+        write_direct_field(&mut out, &mut first, "max_output_tokens", |out| {
+            out.extend_from_slice(max_tokens.to_string().as_bytes());
+            Ok(())
+        })?;
+    }
+    if let Some(number) = &ir.temperature {
+        write_direct_field(&mut out, &mut first, "temperature", |out| {
+            write_direct_value(out, &Value::Number(number.clone()))
+        })?;
+    }
+    if let Some(number) = &ir.top_p {
+        write_direct_field(&mut out, &mut first, "top_p", |out| {
+            write_direct_value(out, &Value::Number(number.clone()))
+        })?;
+    }
+    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
+        write_direct_field(&mut out, &mut first, "reasoning", |out| {
+            out.push(b'{');
+            let mut first_reasoning = true;
+            match &ir.reasoning {
+                Some(RequestReasoning::Disabled) => {
+                    write_direct_field(out, &mut first_reasoning, "effort", |out| {
+                        write_direct_str(out, "none");
+                        Ok(())
+                    })?;
+                }
+                Some(RequestReasoning::Effort(effort)) if effort == "none" => {
+                    write_direct_field(out, &mut first_reasoning, "effort", |out| {
+                        write_direct_str(out, "none");
+                        Ok(())
+                    })?;
+                }
+                Some(RequestReasoning::Budget(_)) => {
+                    return Err(AdapterError::new(
+                        "reasoning budget has no exact Responses spelling",
+                    ))
+                }
+                Some(RequestReasoning::Effort(effort)) => {
+                    if !matches!(
+                        effort.as_str(),
+                        "minimal" | "low" | "medium" | "high" | "xhigh"
+                    ) {
+                        return Err(AdapterError::new(
+                            "reasoning effort has no exact Responses spelling",
+                        ));
+                    }
+                    write_direct_field(out, &mut first_reasoning, "effort", |out| {
+                        write_direct_str(out, effort);
+                        Ok(())
+                    })?;
+                }
+                Some(RequestReasoning::Adaptive) => {
+                    return Err(AdapterError::new(
+                        "Responses cannot express thinking without a level",
+                    ))
+                }
+                None => {}
+            }
+            if let Some(summary) = &ir.reasoning_summary {
+                write_direct_field(out, &mut first_reasoning, "summary", |out| {
+                    write_direct_str(out, summary);
+                    Ok(())
+                })?;
+            }
+            out.push(b'}');
+            Ok(())
+        })?;
+    }
+    let mut text = Map::new();
+    if let Some(format) = &ir.response_format {
+        text.insert("format".into(), responses_format(format));
+    }
+    if let Some(verbosity) = &ir.verbosity {
+        text.insert("verbosity".into(), Value::String(verbosity.clone()));
+    }
+    if !text.is_empty() {
+        write_direct_field(&mut out, &mut first, "text", |out| {
+            write_direct_value(out, &Value::Object(text))
+        })?;
+    }
+    if let Some(key) = &ir.prompt_cache_key {
+        write_direct_field(&mut out, &mut first, "prompt_cache_key", |out| {
+            write_direct_str(out, key);
+            Ok(())
+        })?;
+    }
+    if let Some(value) = &ir.safety_identifier {
+        write_direct_field(&mut out, &mut first, "safety_identifier", |out| {
+            write_direct_str(out, value);
+            Ok(())
+        })?;
+    }
+    if let Some(value) = &ir.user {
+        write_direct_field(&mut out, &mut first, "user", |out| {
+            write_direct_str(out, value);
+            Ok(())
+        })?;
+    }
+    if let Some(value) = &ir.metadata {
+        write_direct_field(&mut out, &mut first, "metadata", |out| {
+            write_direct_value(out, value)
+        })?;
+    }
+    if let Some(value) = &ir.client_metadata {
+        write_direct_field(&mut out, &mut first, "client_metadata", |out| {
+            write_direct_value(out, value)
+        })?;
+    }
+    if let Some(value) = &ir.service_tier {
+        write_direct_field(&mut out, &mut first, "service_tier", |out| {
+            write_direct_str(out, value);
+            Ok(())
+        })?;
+    }
+    if ir.include_encrypted {
+        write_direct_field(&mut out, &mut first, "include", |out| {
+            out.extend_from_slice(b"[\"reasoning.encrypted_content\"]");
+            Ok(())
+        })?;
+    }
+    write_direct_field(&mut out, &mut first, "stream", |out| {
+        out.extend_from_slice(if ir.stream { b"true" } else { b"false" });
+        Ok(())
+    })?;
+    write_direct_field(&mut out, &mut first, "store", |out| {
+        out.extend_from_slice(if ir.store.unwrap_or(false) {
+            b"true"
+        } else {
+            b"false"
+        });
+        Ok(())
+    })?;
+    out.push(b'}');
+    Ok(out)
+}
+
+fn direct_user_items(
+    out: &mut Vec<u8>,
+    first_item: &mut bool,
+    parts: &[RequestPart],
+) -> Result<(), AdapterError> {
+    let mut open = false;
+    let mut first_part = true;
+    for part in parts {
+        match part {
+            RequestPart::Text { text, .. } => {
+                if !open {
+                    write_direct_item_sep(out, first_item);
+                    out.extend_from_slice(b"{\"type\":\"message\",\"role\":\"user\",\"content\":[");
+                    open = true;
+                    first_part = true;
+                }
+                if !first_part {
+                    out.push(b',');
+                }
+                first_part = false;
+                out.extend_from_slice(b"{\"type\":\"input_text\",\"text\":");
+                write_direct_str(out, text);
+                out.push(b'}');
+            }
+            RequestPart::ToolResult(result) => {
+                if result
+                    .content
+                    .iter()
+                    .any(|part| !matches!(part, RequestPart::Text { .. }))
+                {
+                    return Err(AdapterError::new(
+                        "tool result content cannot be represented",
+                    ));
+                }
+                if open {
+                    out.extend_from_slice(b"]}");
+                    open = false;
+                }
+                write_direct_item_sep(out, first_item);
+                out.extend_from_slice(b"{\"type\":\"function_call_output\",\"call_id\":");
+                write_direct_str(out, &result.call_id);
+                out.extend_from_slice(b",\"output\":");
+                write_direct_joined(out, &result.content, "\n");
+                out.push(b'}');
+            }
+            _ => return Err(AdapterError::new("user content cannot be represented")),
+        }
+    }
+    if open {
+        out.extend_from_slice(b"]}");
+    }
+    Ok(())
+}
+
+fn direct_assistant_items(
+    out: &mut Vec<u8>,
+    first_item: &mut bool,
+    parts: &[RequestPart],
+) -> Result<(), AdapterError> {
+    let mut open = false;
+    let mut first_part = true;
+    for part in parts {
+        match part {
+            RequestPart::Text { text, .. } => {
+                if !open {
+                    write_direct_item_sep(out, first_item);
+                    out.extend_from_slice(
+                        b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+                    );
+                    open = true;
+                    first_part = true;
+                }
+                if !first_part {
+                    out.push(b',');
+                }
+                first_part = false;
+                out.extend_from_slice(b"{\"type\":\"output_text\",\"text\":");
+                write_direct_str(out, text);
+                out.push(b'}');
+            }
+            RequestPart::Thinking(thinking) => {
+                if thinking.origin == Some(Protocol::OpenAiResponses) && !thinking.opaque.is_empty()
+                {
+                    if !thinking.signature.is_empty() {
+                        return Err(AdapterError::new("signed thinking cannot be converted"));
+                    }
+                    if open {
+                        out.extend_from_slice(b"]}");
+                        open = false;
+                    }
+                    write_direct_item_sep(out, first_item);
+                    out.extend_from_slice(b"{\"type\":\"reasoning\"");
+                    if !thinking.id.is_empty() {
+                        out.extend_from_slice(b",\"id\":");
+                        write_direct_str(out, &thinking.id);
+                    }
+                    out.extend_from_slice(b",\"summary\":[");
+                    if !thinking.text.is_empty() {
+                        out.extend_from_slice(b"{\"type\":\"summary_text\",\"text\":");
+                        write_direct_str(out, &thinking.text);
+                        out.push(b'}');
+                    }
+                    out.extend_from_slice(b"],\"encrypted_content\":");
+                    write_direct_str(out, &thinking.opaque);
+                    out.push(b'}');
+                    continue;
+                }
+                if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
+                    return Err(AdapterError::new("signed thinking cannot be converted"));
+                }
+                if !thinking.text.is_empty() {
+                    return Err(AdapterError::new("thinking history cannot be represented"));
+                }
+            }
+            RequestPart::ToolCall(call) => {
+                if open {
+                    out.extend_from_slice(b"]}");
+                    open = false;
+                }
+                write_direct_item_sep(out, first_item);
+                out.extend_from_slice(b"{\"type\":\"function_call\",\"call_id\":");
+                write_direct_str(out, &call.id);
+                out.extend_from_slice(b",\"name\":");
+                write_direct_str(out, &call.name);
+                out.extend_from_slice(b",\"arguments\":");
+                write_direct_str(out, &responses_argument_text(call));
+                out.push(b'}');
+            }
+            _ => return Err(AdapterError::new("assistant content cannot be represented")),
+        }
+    }
+    if open {
+        out.extend_from_slice(b"]}");
+    }
+    Ok(())
+}
+
+fn write_direct_item_sep(out: &mut Vec<u8>, first: &mut bool) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+}
+
+fn write_direct_field(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), AdapterError>,
+) -> Result<(), AdapterError> {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+    write(out)
+}
+
+fn write_direct_str(out: &mut Vec<u8>, text: &str) {
+    serde_json::to_writer(out, text).expect("JSON string serializes to a byte vector");
+}
+
+fn write_direct_joined(out: &mut Vec<u8>, parts: &[RequestPart], separator: &str) {
+    let mut texts = parts.iter().filter_map(|part| match part {
+        RequestPart::Text { text, signature: _ } => Some(text.as_str()),
+        _ => None,
+    });
+    if let (Some(only), None) = (texts.next(), texts.next()) {
+        write_direct_str(out, only);
+        return;
+    }
+    write_direct_str(out, &text_of(parts, separator));
+}
+
+fn write_direct_value(out: &mut Vec<u8>, value: &Value) -> Result<(), AdapterError> {
+    serde_json::to_writer(out, value)
+        .map_err(|_| AdapterError::new("converted request could not be encoded"))
+}
+
+fn direct_escaped_len(text: &str) -> usize {
+    let mut len = 2;
+    for byte in text.bytes() {
+        len += match byte {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn responses_plain_size_hint(ir: &RequestIr, model: &str) -> usize {
+    let mut hint = 4096 + direct_escaped_len(model);
+    for part in &ir.system {
+        if let RequestPart::Text { text, .. } = part {
+            hint += direct_escaped_len(text) + 2;
+        }
+    }
+    for message in &ir.messages {
+        hint += 48;
+        for part in &message.parts {
+            match part {
+                RequestPart::Text { text, .. } => hint += direct_escaped_len(text) + 40,
+                RequestPart::ToolCall(call) => {
+                    hint += direct_escaped_len(&call.id)
+                        + direct_escaped_len(&call.name)
+                        + direct_escaped_len(&call.args_text)
+                        + 96;
+                }
+                RequestPart::ToolResult(result) => {
+                    hint += direct_escaped_len(&result.call_id) + 96;
+                    for part in &result.content {
+                        if let RequestPart::Text { text, .. } = part {
+                            hint += direct_escaped_len(text) + 2;
+                        }
+                    }
+                }
+                RequestPart::Thinking(thinking) => {
+                    hint += direct_escaped_len(&thinking.text)
+                        + direct_escaped_len(&thinking.id)
+                        + direct_escaped_len(&thinking.opaque)
+                        + 96;
+                }
+                _ => {}
+            }
+        }
+    }
+    for tool in &ir.tools {
+        hint += direct_escaped_len(&tool.name)
+            + direct_escaped_len(&tool.description)
+            + json_size_hint(&tool.parameters)
+            + 64;
+    }
+    if let Some(value) = &ir.metadata {
+        hint += json_size_hint(value) + 32;
+    }
+    if let Some(value) = &ir.client_metadata {
+        hint += json_size_hint(value) + 32;
+    }
+    hint
 }
 
 /// Gemini can attach a signature to a visible text or function-call part.
@@ -862,7 +1379,7 @@ fn native_optional_wire_string<'a>(
 // ---------------------------------------------------------------------------
 // Decoding
 
-fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(), AdapterError> {
+fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<bool, AdapterError> {
     if let Some(options) = json_field(snapshot, "stream_options")? {
         let options = as_object(&options, "stream_options")?;
         ensure_only(options, &["include_usage"], "stream_options")?;
@@ -876,21 +1393,36 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
         }
     }
 
-    let raw_messages = json_field(snapshot, "messages")?
-        .ok_or_else(|| AdapterError::new("messages is required"))?;
-    let mut messages = match raw_messages {
-        Value::Array(messages) => messages,
-        _ => return Err(AdapterError::new("messages must be an array")),
+    // The common agent transcript is plain role/content/tool_calls JSON. Parse
+    // it with borrowed wire structs instead of building a complete `Value`
+    // object tree, which costs several BTreeMap nodes per message. Any shape
+    // outside this strict subset (media content, reasoning fields, duplicate
+    // keys, non-borrowable keys) falls through to the general decoder below.
+    let fast_validated = if let Some((system, messages)) = snapshot
+        .raw_field("messages")
+        .and_then(decode_chat_messages_fast)
+    {
+        ir.system = system;
+        ir.messages = messages;
+        true
+    } else {
+        let raw_messages = json_field(snapshot, "messages")?
+            .ok_or_else(|| AdapterError::new("messages is required"))?;
+        let mut messages = match raw_messages {
+            Value::Array(messages) => messages,
+            _ => return Err(AdapterError::new("messages must be an array")),
+        };
+        if messages.is_empty() {
+            return Err(AdapterError::new("messages must not be empty"));
+        }
+        normalize_chat_messages(&mut messages);
+        let mut calls = std::collections::BTreeMap::<String, String>::new();
+        let mut answered = std::collections::BTreeSet::<String>::new();
+        for mut raw in messages {
+            decode_chat_message(&mut raw, ir, &mut calls, &mut answered)?;
+        }
+        false
     };
-    if messages.is_empty() {
-        return Err(AdapterError::new("messages must not be empty"));
-    }
-    normalize_chat_messages(&mut messages);
-    let mut calls = std::collections::BTreeMap::<String, String>::new();
-    let mut answered = std::collections::BTreeSet::<String>::new();
-    for mut raw in messages {
-        decode_chat_message(&mut raw, ir, &mut calls, &mut answered)?;
-    }
 
     if let Some(raw) = json_field(snapshot, "tools")? {
         ir.tools = decode_chat_tools(&raw)?;
@@ -947,7 +1479,7 @@ fn decode_chat(snapshot: &RequestSnapshot<'_>, ir: &mut RequestIr) -> Result<(),
     ir.metadata = optional_object(snapshot, "metadata")?;
     ir.service_tier = optional_text(snapshot, "service_tier")?;
     ir.store = present_bool(snapshot, "store")?;
-    Ok(())
+    Ok(fast_validated)
 }
 
 fn decode_chat_message(
@@ -1071,6 +1603,293 @@ fn decode_chat_message(
         _ => return Err(AdapterError::new("message role is not recognized")),
     }
     Ok(())
+}
+
+/// Strict map-only shape of one plain Chat message. It covers the agent
+/// transcript the gateway sees most often: text or null content, function
+/// tool calls with string arguments, and tool results. Everything else uses
+/// the general `Value` decoder.
+///
+/// The `Deserialize` impls below deliberately call `deserialize_map`, so an
+/// array cannot stand in for a message, tool call or function object. They
+/// also reject unknown and repeated fields in the same walk; any refusal falls
+/// back to the general decoder, which owns the final error.
+struct FastChatMessage {
+    role: String,
+    content: Option<String>,
+    tool_calls: Option<Vec<FastChatCall>>,
+    tool_calls_present: bool,
+    tool_call_id: Option<String>,
+    tool_call_id_present: bool,
+}
+
+struct FastChatCall {
+    id: Option<String>,
+    kind: Option<String>,
+    function: FastChatFunction,
+}
+
+struct FastChatFunction {
+    name: String,
+    arguments: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for FastChatMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(FastChatMessageVisitor)
+    }
+}
+
+struct FastChatMessageVisitor;
+
+impl<'de> Visitor<'de> for FastChatMessageVisitor {
+    type Value = FastChatMessage;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a chat message object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut role = None;
+        let mut content = None;
+        let mut tool_calls = None;
+        let mut tool_call_id = None;
+        let mut seen = 0u8;
+        while let Some(key) = map.next_key::<&str>()? {
+            let bit = match key {
+                "role" => 1,
+                "content" => 2,
+                "tool_calls" => 4,
+                "tool_call_id" => 8,
+                _ => return Err(de::Error::custom("unsupported chat message field")),
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("duplicate chat message field"));
+            }
+            seen |= bit;
+            match key {
+                "role" => role = Some(map.next_value::<String>()?),
+                "content" => content = map.next_value::<Option<String>>()?,
+                "tool_calls" => tool_calls = map.next_value::<Option<Vec<FastChatCall>>>()?,
+                _ => tool_call_id = map.next_value::<Option<String>>()?,
+            }
+        }
+        Ok(FastChatMessage {
+            role: role.ok_or_else(|| de::Error::missing_field("role"))?,
+            content,
+            tool_calls,
+            tool_calls_present: seen & 4 != 0,
+            tool_call_id,
+            tool_call_id_present: seen & 8 != 0,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for FastChatCall {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(FastChatCallVisitor)
+    }
+}
+
+struct FastChatCallVisitor;
+
+impl<'de> Visitor<'de> for FastChatCallVisitor {
+    type Value = FastChatCall;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a function tool call object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut id = None;
+        let mut kind = None;
+        let mut function = None;
+        let mut seen = 0u8;
+        while let Some(key) = map.next_key::<&str>()? {
+            let bit = match key {
+                "id" => 1,
+                "type" => 2,
+                "function" => 4,
+                _ => return Err(de::Error::custom("unsupported tool call field")),
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("duplicate tool call field"));
+            }
+            seen |= bit;
+            match key {
+                "id" => id = map.next_value::<Option<String>>()?,
+                "type" => kind = map.next_value::<Option<String>>()?,
+                _ => function = Some(map.next_value::<FastChatFunction>()?),
+            }
+        }
+        Ok(FastChatCall {
+            id,
+            kind,
+            function: function.ok_or_else(|| de::Error::missing_field("function"))?,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for FastChatFunction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(FastChatFunctionVisitor)
+    }
+}
+
+struct FastChatFunctionVisitor;
+
+impl<'de> Visitor<'de> for FastChatFunctionVisitor {
+    type Value = FastChatFunction;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a tool call function object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut name = None;
+        let mut arguments = None;
+        let mut seen = 0u8;
+        while let Some(key) = map.next_key::<&str>()? {
+            let bit = match key {
+                "name" => 1,
+                "arguments" => 2,
+                _ => return Err(de::Error::custom("unsupported tool function field")),
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("duplicate tool function field"));
+            }
+            seen |= bit;
+            match key {
+                "name" => name = Some(map.next_value::<String>()?),
+                _ => arguments = map.next_value::<Option<String>>()?,
+            }
+        }
+        Ok(FastChatFunction {
+            name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+            arguments,
+        })
+    }
+}
+
+/// Decode the strict plain-message subset of a Chat `messages` array. Returns
+/// `None` for any shape the general decoder must handle, so the fast path can
+/// never change an error or a less common representation.
+fn decode_chat_messages_fast(raw: &str) -> Option<(Vec<RequestPart>, Vec<RequestMessage>)> {
+    // One deserializer for the whole array: a per-message `from_str` would
+    // allocate a fresh escape scratch buffer for every message and every
+    // escaped tool result.
+    let messages = serde_json::from_str::<Vec<FastChatMessage>>(raw).ok()?;
+    if messages.is_empty() {
+        return None;
+    }
+    let mut ir = RequestIr::default();
+    let mut calls = HashMap::<String, String>::new();
+    let mut answered = HashSet::<String>::new();
+    for message in messages {
+        match message.role.as_str() {
+            "system" | "developer" => {
+                if !ir.messages.is_empty()
+                    || message.tool_calls_present
+                    || message.tool_call_id_present
+                {
+                    return None;
+                }
+                ir.system.push(RequestPart::text(message.content?));
+            }
+            "user" => {
+                if message.tool_calls_present || message.tool_call_id_present {
+                    return None;
+                }
+                ir.messages.push(RequestMessage {
+                    role: RequestRole::User,
+                    parts: vec![RequestPart::text(message.content?)],
+                });
+            }
+            "assistant" => {
+                if message.tool_call_id_present {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                if let Some(content) = message.content {
+                    parts.push(RequestPart::text(content));
+                }
+                for call in message.tool_calls.unwrap_or_default() {
+                    let id = call.id.unwrap_or_default();
+                    if call
+                        .kind
+                        .as_deref()
+                        .is_some_and(|kind| !kind.is_empty() && kind != "function")
+                    {
+                        return None;
+                    }
+                    let name = call.function.name;
+                    if name.is_empty() || id.is_empty() {
+                        return None;
+                    }
+                    if calls.insert(id.clone(), name.clone()).is_some() {
+                        return None;
+                    }
+                    parts.push(RequestPart::ToolCall(ToolCallPart {
+                        id,
+                        name,
+                        args: None,
+                        args_text: call.function.arguments.unwrap_or_default(),
+                        signature: String::new(),
+                    }));
+                }
+                if !parts.is_empty() {
+                    ir.messages.push(RequestMessage {
+                        role: RequestRole::Assistant,
+                        parts,
+                    });
+                }
+            }
+            "tool" => {
+                if message.tool_calls_present {
+                    return None;
+                }
+                let call_id = message.tool_call_id?;
+                let name = calls.get(&call_id)?.clone();
+                if call_id.is_empty() || !answered.insert(call_id.clone()) {
+                    return None;
+                }
+                let content = message
+                    .content
+                    .map(|text| vec![RequestPart::text(text)])
+                    .unwrap_or_default();
+                append_tool_result(
+                    &mut ir,
+                    RequestPart::ToolResult(ToolResultPart {
+                        call_id,
+                        name,
+                        content,
+                        is_error: false,
+                        content_is_array: false,
+                    }),
+                );
+            }
+            _ => return None,
+        }
+    }
+    Some((ir.system, ir.messages))
 }
 
 fn decode_chat_content(raw: Value, allow_media: bool) -> Result<Vec<RequestPart>, AdapterError> {

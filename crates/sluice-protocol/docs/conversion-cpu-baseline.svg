@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="382" viewBox="0 0 760 382">
+<rect width="100%" height="100%" fill="#fbfaf7"/>
+<text x="24" y="32" font-family="ui-monospace,monospace" font-size="16" font-weight="700" fill="#1b1b1b">conversion_cost: CPU samples by top-of-stack category</text>
+<text x="24" y="50" font-family="ui-monospace,monospace" font-size="11" fill="#555">chat-&gt;responses request loop, release, macOS sample 3s; sanitized, self-contained</text>
+<rect x="250" y="74" width="420" height="22" fill="#356b8c"/>
+<text x="24" y="90" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">allocator/memory</text>
+<text x="676" y="90" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">844</text>
+<rect x="250" y="120" width="372" height="22" fill="#356b8c"/>
+<text x="24" y="136" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">serde_json scan/escape</text>
+<text x="628" y="136" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">749</text>
+<rect x="250" y="166" width="281" height="22" fill="#356b8c"/>
+<text x="24" y="182" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">other Rust/std</text>
+<text x="537" y="182" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">566</text>
+<rect x="250" y="212" width="147" height="22" fill="#356b8c"/>
+<text x="24" y="228" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">serde_json Value/BTreeMap</text>
+<text x="403" y="228" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">297</text>
+<rect x="250" y="258" width="12" height="22" fill="#356b8c"/>
+<text x="24" y="274" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">encode (Value path)</text>
+<text x="268" y="274" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">26</text>
+<rect x="250" y="304" width="12" height="22" fill="#356b8c"/>
+<text x="24" y="320" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">decode_request (Chat path)</text>
+<text x="268" y="320" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">25</text>
+<rect x="250" y="350" width="1" height="22" fill="#356b8c"/>
+<text x="24" y="366" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">encode_request (direct writer)</text>
+<text x="257" y="366" font-family="ui-monospace,monospace" font-size="12" fill="#1b1b1b">3</text>
+</svg>
