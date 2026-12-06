@@ -479,62 +479,48 @@ fn stream_response_wire(
         return wire;
     }
 
-    let mut decoder = SseDecoder::new_relay();
-    let events = decoder.feed_ordered(raw.as_bytes());
-    let tail = decoder.finish_framed_ordered();
-    let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
-    let mut clean_eof = true;
-    let mut saw_done = false;
-    for item in events.into_iter().chain(tail) {
-        let event = match item {
-            SseItem::Truncated => {
-                clean_eof = false;
+    let mut prefix = raw;
+    if upstream == Protocol::Gemini {
+        // SSE would ignore a bare marker as an unknown field. Stop there,
+        // without losing any valid framed records that preceded it.
+        let mut offset = 0;
+        for line in raw.split_inclusive(['\r', '\n']) {
+            if line.trim() == "[DONE]" {
+                prefix = &raw[..offset];
                 break;
             }
+            offset += line.len();
+        }
+    }
+    let mut decoder = SseDecoder::new_relay();
+    let events = decoder.feed_ordered(prefix.as_bytes());
+    let tail = decoder.finish_framed_ordered();
+    let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
+    for item in events.into_iter().chain(tail) {
+        let event = match item {
+            SseItem::Truncated => return wire,
             SseItem::LeadingBom => {
                 wire.failure = Some(Outcome::UpstreamProtocol);
-                clean_eof = false;
-                break;
+                return wire;
             }
             SseItem::Event(event) => event,
         };
         if let Some(outcome) = detect_stream_failure(upstream, &event) {
             wire.failure = Some(outcome);
-            clean_eof = false;
-            break;
+            return wire;
         }
-        saw_done |= event.data.trim() == "[DONE]";
-        match push_event(&mut translator, event) {
-            Ok((frames, terminal)) => {
-                for frame in frames {
-                    wire.bytes.extend_from_slice(&frame);
-                }
-                wire.terminal |= terminal;
-            }
-            Err(_) => {
-                wire.failure = Some(Outcome::UpstreamProtocol);
-                clean_eof = false;
-                break;
-            }
+        if push_event(&mut translator, &mut wire, event).is_err() {
+            wire.failure = Some(Outcome::UpstreamProtocol);
+            return wire;
         }
     }
-    // Gemini has no typed end marker. Its genuine terminal is the clean framed
-    // EOF after the finish reason, so replay that EOF exactly; a truncated or
-    // failed stream never reaches this marker.
-    if clean_eof && !saw_done && upstream == Protocol::Gemini {
-        let done = SseEvent {
-            event: None,
-            data: "[DONE]".to_owned(),
-        };
-        match push_event(&mut translator, done) {
-            Ok((frames, terminal)) => {
-                for frame in frames {
-                    wire.bytes.extend_from_slice(&frame);
-                }
-                wire.terminal |= terminal;
-            }
-            Err(_) => wire.failure = Some(Outcome::UpstreamProtocol),
-        }
+    // Only Gemini ends at EOF. Do not salvage an unfinished line or event.
+    if prefix.len() != raw.len()
+        || (upstream == Protocol::Gemini
+            && !decoder.has_unframed_tail()
+            && push_frame(&mut translator, &mut wire, ParsedFrame::CleanEof).is_err())
+    {
+        wire.failure = Some(Outcome::UpstreamProtocol);
     }
     wire
 }
@@ -753,34 +739,43 @@ fn detect_stream_failure(upstream: Protocol, event: &SseEvent) -> Option<Outcome
 
 fn push_event(
     translator: &mut StreamTranslator,
+    wire: &mut StreamWire,
     event: SseEvent,
-) -> Result<(Vec<Vec<u8>>, bool), String> {
+) -> Result<(), AdapterError> {
     let data = event.data.trim();
-    let mut frames = Vec::new();
-    let mut terminal = false;
     if data == "[DONE]" {
-        let step = translator
-            .push(ParsedFrame::Done)
-            .map_err(|error| error.to_string())?;
-        terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
-    } else {
-        let value: Value = serde_json::from_str(data)
-            .map_err(|error| format!("stream frame is not JSON: {error}"))?;
-        let step = translator
-            .push(ParsedFrame::Json {
-                event: event.event.as_deref(),
-                value: &value,
-            })
-            .map_err(|error| error.to_string())?;
-        terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+        return push_frame(translator, wire, ParsedFrame::Done);
     }
-    while let Some(step) = translator.drain().map_err(|error| error.to_string())? {
+    let value: Value =
+        serde_json::from_str(data).map_err(|_| AdapterError::new("stream frame is not JSON"))?;
+    push_frame(
+        translator,
+        wire,
+        ParsedFrame::Json {
+            event: event.event.as_deref(),
+            value: &value,
+        },
+    )
+}
+
+fn push_frame(
+    translator: &mut StreamTranslator,
+    wire: &mut StreamWire,
+    frame: ParsedFrame<'_>,
+) -> Result<(), AdapterError> {
+    let mut bytes = Vec::new();
+    let mut terminal = false;
+    let mut next = Some(translator.push(frame)?);
+    while let Some(step) = next {
         terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+        for frame in step.into_frames() {
+            bytes.extend_from_slice(&frame);
+        }
+        next = translator.drain()?;
     }
-    Ok((frames, terminal))
+    wire.bytes.extend(bytes);
+    wire.terminal |= terminal;
+    Ok(())
 }
 
 struct StreamErrorSurface {
@@ -1997,6 +1992,79 @@ mod wire_tests {
         let rejected = stream_response_wire(native, native, "ignored", &with_bom);
         assert!(!rejected.terminal && rejected.failure.is_some());
         assert!(rejected.bytes.is_empty());
+    }
+
+    const GEMINI_FINISH: &str = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},",
+        "\"finishReason\":\"STOP\"}]}\r\n\r\n",
+    );
+    const GEMINI_USAGE: &str =
+        "data: {\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}";
+
+    #[test]
+    fn gemini_replay_requires_a_framed_eof_after_finish() {
+        let replay =
+            |raw: &str| stream_response_wire(Protocol::Gemini, Protocol::OpenAiChat, "model", raw);
+        let clean = format!("{GEMINI_FINISH}{GEMINI_USAGE}\r\r");
+        let wire = replay(&clean);
+        assert!(wire.terminal && wire.failure.is_none());
+        assert_eq!(
+            stream_view(Protocol::OpenAiChat, &wire.bytes)
+                .usage
+                .get("input"),
+            Some(&11)
+        );
+
+        for (label, raw) in [
+            ("partial line", format!("{GEMINI_FINISH}{GEMINI_USAGE}")),
+            (
+                "unclosed event",
+                format!("{GEMINI_FINISH}{GEMINI_USAGE}\r\n"),
+            ),
+            (
+                "empty unclosed data field",
+                format!("{GEMINI_FINISH}data:\n"),
+            ),
+            ("invalid JSON", format!("{GEMINI_FINISH}data: {{\n\n")),
+            ("leading BOM", format!("\u{feff}{clean}")),
+            (
+                "truncated line",
+                format!(
+                    "{GEMINI_FINISH}data: {}\n\n",
+                    "x".repeat(sluice_protocol::sse::MAX_SSE_LINE_BYTES)
+                ),
+            ),
+        ] {
+            let wire = replay(&raw);
+            let view = stream_view(Protocol::OpenAiChat, &wire.bytes);
+            assert!(
+                !wire.terminal && !view.terminal,
+                "{label} emitted a terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_replay_rejects_source_done_markers() {
+        for marker in ["data: [DONE]\n\n", "[DONE]\n\n"] {
+            let raw = format!("{GEMINI_FINISH}{marker}{GEMINI_USAGE}\n\n");
+            let wire = stream_response_wire(Protocol::Gemini, Protocol::OpenAiChat, "model", &raw);
+            assert!(!wire.terminal, "{marker:?} emitted a terminal");
+            assert_eq!(wire.failure, Some(Outcome::UpstreamProtocol));
+            let view = stream_view(Protocol::OpenAiChat, &wire.bytes);
+            assert_eq!(view.text, "answer");
+            assert!(
+                !view.terminal,
+                "the committed prefix must not end in [DONE]"
+            );
+        }
+
+        let chat = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let wire = stream_response_wire(Protocol::OpenAiChat, Protocol::OpenAiChat, "model", chat);
+        assert!(wire.terminal && wire.failure.is_none());
     }
 
     #[test]

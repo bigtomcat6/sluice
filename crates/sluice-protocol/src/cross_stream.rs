@@ -217,14 +217,17 @@ impl Retained {
     }
 }
 
-/// One runtime-decoded source frame. The runtime has already removed SSE
-/// framing, parsed the JSON exactly once, and normalized `[DONE]` into `Done`.
+/// One runtime-decoded source frame or end of stream. The runtime has already
+/// removed SSE framing and parsed the JSON exactly once.
 pub enum ParsedFrame<'a> {
     Json {
         event: Option<&'a str>,
         value: &'a Value,
     },
+    /// The source sent a `[DONE]` marker.
     Done,
+    /// The source reached EOF without a partial line or unclosed event.
+    CleanEof,
 }
 
 /// Output of one target-encoder operation. `semantic` is true only when the
@@ -368,6 +371,12 @@ impl StreamTranslator {
         let (events, source_terminal) = match frame {
             ParsedFrame::Json { event, value } => self.decoder.decode(event, value),
             ParsedFrame::Done => self.decoder.done().map(|events| (events, true)),
+            ParsedFrame::CleanEof => match &mut self.decoder {
+                Decoder::Gemini(d) => d.finish_at_eof().map(|()| (Vec::new(), true)),
+                _ => Err(AdapterError::new(
+                    "the source protocol requires an explicit terminal",
+                )),
+            },
         }
         .inspect_err(|_| {
             // A failed stream must not keep waiting payload reserved until the
@@ -650,7 +659,7 @@ impl Decoder {
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
                 "the source protocol ends with a typed terminal event, not an end marker",
             )),
-            Decoder::Gemini(d) => d.done(),
+            Decoder::Gemini(_) => Err(AdapterError::new("gemini does not use a [DONE] marker")),
             Decoder::Ollama(d) => d.done(),
         }
     }
@@ -2355,13 +2364,13 @@ impl GeminiDecoder {
     /// Gemini has no typed end marker: a clean framed EOF after the finish
     /// reason (or a prompt block) is the genuine terminal. An EOF without one
     /// is a truncated stream and never a success.
-    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+    fn finish_at_eof(&self) -> Result<(), AdapterError> {
         if !self.started || !self.finished {
             return Err(AdapterError::new(
                 "gemini source stream ended without a finish reason",
             ));
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn block(&mut self) -> BlockId {
@@ -5128,12 +5137,10 @@ mod tests {
         let mut frames = Vec::new();
         let mut semantic = false;
         let mut terminal = false;
-        let mut saw_done = false;
         for event in events {
             let data = event.data.trim();
             if data == "[DONE]" {
                 let step = translator.push(ParsedFrame::Done)?;
-                saw_done = true;
                 semantic |= step.semantic;
                 terminal |= step.terminal;
                 frames.extend(step.frames);
@@ -5153,8 +5160,8 @@ mod tests {
         }
         // Gemini's genuine terminal is the clean framed EOF after its finish
         // reason, not the frame that carried the reason.
-        if from == Protocol::Gemini && !saw_done {
-            let step = translator.push(ParsedFrame::Done)?;
+        if from == Protocol::Gemini {
+            let step = translator.push(ParsedFrame::CleanEof)?;
             semantic |= step.semantic;
             terminal |= step.terminal;
             frames.extend(step.frames);
@@ -7771,10 +7778,10 @@ mod tests {
                 }
             }
             // Gemini has no typed end marker: its genuine terminal is the
-            // clean framed EOF after the finish reason. The decoder's done()
-            // accepts that EOF and the encoder emits the terminal.
+            // clean framed EOF after the finish reason.
             if from == Protocol::Gemini {
-                push(ParsedFrame::Done).expect("gemini clean EOF translation");
+                assert!(!decoder.has_unframed_tail());
+                push(ParsedFrame::CleanEof).expect("gemini clean EOF translation");
             }
         }
         (frames, semantic, terminal)
@@ -7909,7 +7916,7 @@ mod tests {
             "a usage-only observation must not fake the terminal"
         );
         let step = translator
-            .push(ParsedFrame::Done)
+            .push(ParsedFrame::CleanEof)
             .expect("clean EOF terminates");
         semantic |= step.semantic;
         terminal |= step.terminal;
@@ -7937,7 +7944,7 @@ mod tests {
             .expect("a prompt block is a legal frame");
         assert!(!step.terminal);
         let step = translator
-            .push(ParsedFrame::Done)
+            .push(ParsedFrame::CleanEof)
             .expect("clean EOF terminates");
         assert!(step.terminal);
         let mut frames = step.frames;
@@ -7960,8 +7967,8 @@ mod tests {
             .expect("the valid prefix is delivered");
         while translator.drain().expect("drain").is_some() {}
         let error = translator
-            .push(ParsedFrame::Done)
-            .expect_err("an unframed end is not a successful completion");
+            .push(ParsedFrame::CleanEof)
+            .expect_err("EOF without a finish is not a successful completion");
         assert!(error.to_string().contains("finish reason"), "{error}");
     }
 
