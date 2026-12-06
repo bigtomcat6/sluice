@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { MAX_AMD_DAILY_PTS, PROTOCOLS, PROTOCOL_META, amdDailyPtsActive, isProtocol, type ConfigDocument, type ConfigProvider, type ThinkingStyle } from "../control/config-client";
+import { DECISION_PROTOCOL_CATALOG_NOTE, DECISION_PROTOCOL_PRIVACY_NOTE, decisionProtocolDescription } from "../models/decision-protocols";
 import LimitsEditor from "./LimitsEditor.vue";
 import { routingExtensions } from "../control/routing-extensions";
 
 const props = defineProps<{ provider: ConfigProvider; document: ConfigDocument; existing: boolean; custom: boolean }>();
 const protocolNote = ref("");
 const protocolInfo = computed(() => PROTOCOL_META[props.provider.protocol]);
+const decisionDescription = computed(() => decisionProtocolDescription(props.provider.protocol));
 const staleChatFields = computed(() => props.provider.protocol !== "openai-chat" && (props.provider.thinking_style !== undefined || props.provider.openrouter_quantizations !== undefined));
 function chooseProtocol(event: Event) {
   const select = event.target as HTMLSelectElement, next = select.value;
@@ -18,6 +20,7 @@ function chooseProtocol(event: Event) {
     return;
   }
   props.provider.protocol = next;
+  if (next !== "system-one") delete props.provider.system_one_upstream_format;
   protocolNote.value = "";
 }
 function setBillingKind(value: string) {
@@ -71,6 +74,7 @@ function setAmdLimit(event: Event) {
       <label>ID<input v-model="provider.id" name="id" :disabled="existing" maxlength="64" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
       <label>缓存保留时间（秒）<input v-model.number="provider.cache_ttl_seconds" name="cache_ttl_seconds" type="number" min="0" max="86400" step="1"></label>
       <p v-if="provider.protocol === 'system-one'">缓存保留时间仍随配置保存；System One 不提供 conversation continuation，该值不用于续接请求。</p>
+      <p v-else-if="decisionDescription">缓存保留时间仍随配置保存；该 decision 协议不提供 conversation continuation，该值不用于续接请求。</p>
       <p v-else>0–86400 的整数，默认 300。续请求距离上一次请求超过这个时间，就不再留在这个提供商上；0 表示立即跟随。</p>
       <div class="provider-limits" data-provider-limits>
         <LimitsEditor v-model="provider.limits" title="限额" />
@@ -104,6 +108,11 @@ function setAmdLimit(event: Event) {
         <p class="supporting">Session header 可选；不带 header 时每个请求使用独立身份，并占用共享 binding 配额（上限 10000、保留 14 天），不提供聊天 continuation。header 和 nonce 不是新的鉴权方式。</p>
         <p class="supporting">System One 不接受 Chat 生成参数或非 follow 思考参数；草稿不会被自动清除，保存会被 Core 拒绝。已有 Chat 专属参数可先用上方按钮显式清理，不会自动修改路由、模型或地址。模型目录不支持 System One，不会发起探测，也不会填入默认模型。</p>
         <p class="supporting">旧 Core 即使报告 router_version 6 也不一定支持该协议；PUT 被拒绝时不会乐观生效，成功保存也要等匹配的 revision / snapshot 才显示已生效。</p>
+      </template>
+      <template v-else-if="decisionDescription">
+        <p class="supporting" data-decision-note>{{ decisionDescription }}</p>
+        <p class="supporting" data-decision-privacy>{{ DECISION_PROTOCOL_PRIVACY_NOTE }}</p>
+        <p class="supporting" data-decision-catalog>{{ DECISION_PROTOCOL_CATALOG_NOTE }}</p>
       </template>
     </div>
   </details>

@@ -41,7 +41,7 @@ export const MAX_INSTANCE_LIMIT = Number.MAX_SAFE_INTEGER;
 // 1..1,000,000.
 export const MAX_AMD_DAILY_PTS = 1_000_000;
 export const DEFAULT_MAX_CONCURRENT_REQUESTS = 32, MAX_CONCURRENT_REQUESTS = 128;
-export const PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"] as const;
+export const PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"] as const;
 export type Protocol = (typeof PROTOCOLS)[number];
 export type ProtocolFamily = "conversation" | "decision";
 export const PROTOCOL_META: Record<Protocol, { label: string; base: string; path: string; family: ProtocolFamily; streaming: boolean }> = {
@@ -51,6 +51,9 @@ export const PROTOCOL_META: Record<Protocol, { label: string; base: string; path
   gemini: { label: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta", path: "/models/{wire}:generateContent", family: "conversation", streaming: true },
   ollama: { label: "Ollama", base: "http://127.0.0.1:11434", path: "/api/chat", family: "conversation", streaming: true },
   "system-one": { label: "System One", base: "https://api.typesafe.ai/v1", path: "/systemone", family: "decision", streaming: false },
+  "openai-decisions": { label: "OpenAI Decisions", base: "https://api.openai.com/v1", path: "/decisions", family: "decision", streaming: false },
+  "gemini-decisions": { label: "Gemini Decisions", base: "https://generativelanguage.googleapis.com/v1beta", path: "/decisions", family: "decision", streaming: false },
+  "openrouter-decisions": { label: "OpenRouter Decisions", base: "https://openrouter.ai/api", path: "/alpha/decisions", family: "decision", streaming: false },
 };
 export const isProtocol = (v: unknown): v is Protocol => typeof v === "string" && PROTOCOLS.includes(v as Protocol);
 // clear_price is PUT-only UI intent: it explicitly restores catalog pricing.

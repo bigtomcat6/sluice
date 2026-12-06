@@ -58,6 +58,9 @@ function contractWire(): any {
       conversationProvider("gemini", "gemini", "https://gemini.example.invalid/v1beta"),
       conversationProvider("ollama", "ollama", "http://127.0.0.1:11434"),
       systemOneProvider(),
+      conversationProvider("openai-decisions", "openai-decisions", "https://api.openai.com/v1"),
+      conversationProvider("gemini-decisions", "gemini-decisions", "https://generativelanguage.googleapis.com/v1beta"),
+      conversationProvider("openrouter-decisions", "openrouter-decisions", "https://openrouter.ai/api"),
     ],
     links: [{ id: "build", models: ["small"], model: "small", route: [{ group: "mix" }], attempts: 2 }],
     schedules: [],
@@ -159,8 +162,11 @@ it("keeps a System One provider selectable as a target pin and route-list card",
   expect(q("[data-target-now]")!.textContent).toContain("置顶");
 });
 
-it("roundtrips all six protocols and mixed-family allocation metadata through the production config codec", () => {
-  expect([...PROTOCOLS]).toEqual(["openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"]);
+it("roundtrips all nine protocols and mixed-family allocation metadata through the production config codec", () => {
+  expect([...PROTOCOLS]).toEqual([
+    "openai-chat", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one",
+    "openai-decisions", "gemini-decisions", "openrouter-decisions",
+  ]);
   const raw = contractWire();
   const document = decodeConfig(raw);
   expect(document.providers.map(provider => provider.protocol)).toEqual([...PROTOCOLS]);

@@ -43,7 +43,7 @@ export interface ModelConfig {
   upstream: string
 }
 
-export type ProviderAPI = "openai-compatible" | "openai-responses" | "anthropic-messages" | "gemini" | "ollama" | "system-one"
+export type ProviderAPI = "openai-compatible" | "openai-responses" | "anthropic-messages" | "gemini" | "ollama" | "system-one" | "openai-decisions" | "gemini-decisions" | "openrouter-decisions"
 
 export interface ProviderConfig {
   api: ProviderAPI

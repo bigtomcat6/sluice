@@ -31,6 +31,7 @@ it("groups known presets into the approved subscription and metered sections", (
   expect(sections[1]!.tiles.map(tile => tile.key)).toEqual(["deepseek", "zai", "openrouter"]);
   expect(sections[2]!.tiles.map(tile => tile.key)).toEqual([
     "protocol:openai-chat", "protocol:openai-responses", "protocol:anthropic-messages", "protocol:gemini", "protocol:ollama", "protocol:system-one",
+    "protocol:openai-decisions", "protocol:gemini-decisions", "protocol:openrouter-decisions",
   ]);
   expect(sections[0]!.tiles.find(tile => tile.key === "clinepass")).toMatchObject({ preset: null, base_url: "https://api.cline.bot/api/v1", custom: false });
   expect(sections[0]!.tiles.find(tile => tile.key === "opendesign")!.base_url).toBe("https://amr-link.open-design.ai/v1");

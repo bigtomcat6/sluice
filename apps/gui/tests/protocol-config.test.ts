@@ -31,6 +31,23 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 
+  it.each([
+    ["openai-decisions", "https://api.openai.com/v1", "/decisions"],
+    ["gemini-decisions", "https://generativelanguage.googleapis.com/v1beta", "/decisions"],
+    ["openrouter-decisions", "https://openrouter.ai/api", "/alpha/decisions"],
+  ] as const)("accepts %s as a non-stream decision protocol at its exact base and path", (protocol, base, path) => {
+    const raw = configFixture();
+    const provider = raw.providers[1] as Record<string, unknown>;
+    provider.protocol = protocol;
+    provider.base_url = base;
+    const decoded = decodeConfig(raw);
+    expect(PROTOCOL_META[protocol]).toMatchObject({ base, path, family: "decision", streaming: false });
+    expect(configIssues(decoded)).toEqual([]);
+    const put = buildConfigPut(decoded, decoded);
+    expect(put.providers[1]).toMatchObject({ protocol, base_url: base, preset: null });
+    expect(put.providers[1]).not.toHaveProperty("system_one_upstream_format");
+  });
+
   it("accepts system-one as a native non-stream decision protocol with reference-only examples", () => {
     expect(PROTOCOL_META["system-one"]).toMatchObject({
       label: "System One",
@@ -83,6 +100,16 @@ describe("protocol config version gate", () => {
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
     provider.protocol = "system-one";
     provider.system_one_upstream_format = "some-other-envelope";
+    expect(() => decodeConfig(raw)).toThrow("配置数据无效");
+  });
+
+  it.each(["openai-decisions", "gemini-decisions", "openrouter-decisions"] as const)("rejects the System One envelope selector on %s", protocol => {
+    const raw = configFixture();
+    Object.assign(raw.providers[1], {
+      protocol,
+      base_url: PROTOCOL_META[protocol].base,
+      system_one_upstream_format: "cloudflare-workers-ai",
+    });
     expect(() => decodeConfig(raw)).toThrow("配置数据无效");
   });
 

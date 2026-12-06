@@ -361,7 +361,7 @@ it("only normalizes selected models and specs in a System One import", () => {
   expect(put.models.find(model => model.id === "imported")).toMatchObject({ context_limit: 64000, output_limit: 64000 });
 });
 
-it("normalizes a reused decision model and its input-cap spec on import", async () => {
+it("normalizes a reused decision model and its input-cap spec on import", () => {
   const raw: any = systemOneRaw();
   raw.models.push({ id: "decision-model-preview", context_limit: 64000, output_limit: 8000, thinking_levels: ["follow", "off"], thinking_known: false });
   const base = decodeConfig(raw);
@@ -370,23 +370,7 @@ it("normalizes a reused decision model and its input-cap spec on import", async 
     name: null, context_limit: 64000, output_limit: 8000, declared_capabilities: { tools: true, vision: null, reasoning: null },
     source_metadata: {}, list_price: null,
   };
-  const fetch = async () => new Response(JSON.stringify({
-    provider: "sys", config_revision: base.revision, status: "loaded", updated_at: "2026-12-02T00:00:00Z",
-    items: [item], next_cursor: null, total: 1, truncated: false, list_source: "provider",
-    reference_provider: null, reference_updated_at: null, reference_version: null, reference_providers: [],
-  }));
-  const wrapper = mount(ModelImportDrawer, {
-    props: { base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "", fetch },
-  });
-  wrappers.push(wrapper);
-  await flushPromises();
-  await wrapper.get('[data-model-row="vendor/decision"]').trigger("click");
-  await wrapper.get('article input[type="checkbox"]').setValue(true);
-  await wrapper.get('[data-fill="context-reference"]').trigger("click");
-  await wrapper.get('[data-limit="input"]').setValue("32000");
-  await wrapper.get("[data-import-id]").setValue("decision-model-preview");
-  await wrapper.get("form").trigger("submit");
-  const saved = wrapper.emitted("save")![0]![0] as ConfigDocument;
+  const saved = importDocument(base, "sys", [{ item, id: "decision-model-preview", context: 64000, output: 8000, input: 32000 }]);
   expect(saved.models.find(model => model.id === "decision-model-preview")).toMatchObject({ context_limit: 64000, output_limit: 64000 });
   expect(saved.providers[0]!.models[0]!.spec).toMatchObject({ context_limit: 64000, output_limit: 64000, input_limit: 32000 });
   const put = buildConfigPut(base, saved);
@@ -423,36 +407,46 @@ it("keeps the Chat ModelForm output editor and validation hint", () => {
   expect(wrapper.find("[data-system-one-output]").exists()).toBe(false);
 });
 
-it("ModelImportDrawer hides output for a System One account and saves output_limit as context", async () => {
+it("ModelImportDrawer blocks a System One account before any catalog request", async () => {
   const base = systemOneDocument();
-  const item = {
-    upstream_id: "decision-model-preview", suggested_id: "decision-model-preview", importable: true, conflict: false, ambiguous: false,
-    name: null, context_limit: 64000, output_limit: 8000, declared_capabilities: { tools: null, vision: null, reasoning: null },
-    source_metadata: {}, list_price: null,
-  };
-  const fetch = async () => new Response(JSON.stringify({
-    provider: "sys", config_revision: base.revision, status: "loaded", updated_at: "2026-12-02T00:00:00Z",
-    items: [item], next_cursor: null, total: 1, truncated: false, list_source: "provider",
-    reference_provider: null, reference_updated_at: null, reference_version: null, reference_providers: [],
-  }));
+  const calls: string[] = [];
   const wrapper = mount(ModelImportDrawer, {
-    props: { base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "", fetch },
+    props: {
+      base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "",
+      fetch: async (url: string) => { calls.push(url); return new Response("{}", { status: 500 }); },
+    },
   });
   wrappers.push(wrapper);
   await flushPromises();
-  await wrapper.get('[data-model-row="decision-model-preview"]').trigger("click");
-  await wrapper.get('article input[type="checkbox"]').setValue(true);
+  expect(calls).toEqual([]);
+  expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
+  expect(wrapper.get("fieldset").attributes("disabled")).toBeDefined();
+  expect(wrapper.find('[data-model-row="decision-model-preview"]').exists()).toBe(false);
+});
+
+it("ModelImportDrawer rejects a new decision protocol before any catalog request", async () => {
+  const raw: any = configFixture();
+  raw.providers = [{
+    protocol: "openai-decisions", id: "decision", name: "OpenAI Decisions", preset: null, base_url: "https://api.openai.com/v1",
+    cache_ttl_seconds: 300, auth: { type: "api", has_key: true, key_hint: "abcd" }, models: [{ model: "small" }],
+  }];
+  raw.links[0]!.models = ["small"];
+  raw.links[0]!.model = "small";
+  raw.links[0]!.route = [{ provider: "decision" }];
+  const base = decodeConfig(raw);
+  const calls: string[] = [];
+  const wrapper = mount(ModelImportDrawer, {
+    props: {
+      base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "",
+      fetch: async (url: string) => { calls.push(url); return new Response("{}", { status: 500 }); },
+    },
+  });
+  wrappers.push(wrapper);
   await flushPromises();
-  expect(wrapper.find('[data-limit="output"]').exists()).toBe(false);
-  expect(wrapper.get("[data-system-one-output]").text()).toContain("决策模型没有输出上限");
-  await wrapper.get('[data-fill="context-reference"]').trigger("click");
-  expect(wrapper.find('[data-fill="output-reference"]').exists()).toBe(false);
-  await wrapper.get("form").trigger("submit");
-  expect(wrapper.emitted("save")).toHaveLength(1);
-  const saved = wrapper.emitted("save")![0]![0] as ConfigDocument;
-  expect(saved.models.find(model => model.id === "decision-model-preview")).toMatchObject({ context_limit: 64000, output_limit: 64000 });
-  const put = buildConfigPut(base, saved);
-  expect(put.models.find(model => model.id === "decision-model-preview")).toMatchObject({ context_limit: 64000, output_limit: 64000 });
+  expect(calls).toEqual([]);
+  expect(wrapper.get("[data-decision-catalog]").text()).toContain("不支持模型目录");
+  expect(wrapper.get("[data-decision-catalog]").text()).toContain("本地 models.dev");
+  expect(wrapper.get("form").text()).toContain("手动");
 });
 
 it("rejects saving an unreplaced WorkspaceId placeholder before any save event", async () => {
@@ -468,34 +462,4 @@ it("rejects saving an unreplaced WorkspaceId placeholder before any save event",
   expect(wrapper.text()).toContain("<WorkspaceId>");
   expect(configIssues(base).join()).toContain("<WorkspaceId>");
   expect(() => buildConfigPut(base, base)).toThrow("配置数据无效");
-});
-
-it("ModelImportDrawer never describes a System One selection", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const base = systemOneDocument();
-  const calls: string[] = [];
-  const item = {
-    upstream_id: "decision-model-preview", suggested_id: "decision-model-preview", importable: true, conflict: false, ambiguous: false,
-    name: null, context_limit: null, output_limit: null, declared_capabilities: { tools: null, vision: null, reasoning: null },
-    source_metadata: {}, list_price: null,
-  };
-  const wrapper = mount(ModelImportDrawer, {
-    props: {
-      base, identity: `epoch/${base.revision}`, busy: false, available: true, message: "",
-      fetch: async (url: string) => {
-        calls.push(url);
-        return new Response(JSON.stringify({ provider: "sys", config_revision: base.revision, status: "loaded", updated_at: "2026-12-02T00:00:00Z", items: [item], next_cursor: null, total: 1, truncated: false, list_source: "provider", reference_provider: null, reference_updated_at: null, reference_version: null, reference_providers: [] }));
-      },
-    },
-  });
-  wrappers.push(wrapper);
-  await flushPromises();
-  await wrapper.get('[data-model-row="decision-model-preview"]').trigger("click");
-  await wrapper.get('article input[type="checkbox"]').setValue(true);
-  await vi.advanceTimersByTimeAsync(400);
-  await flushPromises();
-  expect(calls.some(url => url.includes("/models/describe"))).toBe(false);
-  expect(wrapper.get<HTMLInputElement>('[data-limit="context"]').element.value).toBe("128000");
-  expect(wrapper.find('[data-limit="output"]').exists()).toBe(false);
-  vi.useRealTimers();
 });

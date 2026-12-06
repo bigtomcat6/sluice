@@ -7,6 +7,7 @@ import {
   resolveDefaultLimits, type CatalogItem, type LimitSource,
 } from "../control/model-catalog-client";
 import { validBaseURL, validID, type ConfigDocument, type ConfigModel, type ConfigProvider, type ConfigProviderModel, type RouterLimits } from "../control/config-client";
+import { DECISION_PROTOCOL_CATALOG_NOTE, DECISION_PROTOCOL_PRIVACY_NOTE, decisionProtocolDescription, isDecisionProtocol } from "../models/decision-protocols";
 import { sanitize } from "../control/display";
 import { CONTROL_URL } from "../transport/tauri-fetch";
 import { exactTokens, shortTokens } from "../models/display";
@@ -64,6 +65,8 @@ const passwordMissing = "先填 key 再读取模型列表。";
 const unsupported = "当前 Core 版本不支持保存前读取。可以先保存，之后在编辑里读取模型。";
 const savedProvider = computed(() => props.existing ? props.base.providers.find(provider => provider.id === props.provider.id) : undefined);
 const systemOne = computed(() => props.provider.protocol === "system-one");
+const decision = computed(() => isDecisionProtocol(props.provider.protocol));
+const decisionDescription = computed(() => decisionProtocolDescription(props.provider.protocol));
 const systemOneVendorKey = ref("");
 const systemOneVendor = computed(() => systemOne.value ? SYSTEM_ONE_VENDORS.find(vendor => vendor.key === systemOneVendorKey.value) : undefined);
 function chooseSystemOneVendor(event: Event) {
@@ -463,10 +466,11 @@ function previewInput() {
 }
 function failureText(error: unknown, preview = true): string {
   if (error instanceof HttpError) {
+    if (error.status === 404 && error.code === "catalog_unsupported" && decision.value) return DECISION_PROTOCOL_CATALOG_NOTE;
     if (error.status === 404 || error.status === 405) return preview ? unsupported : "该提供商不支持模型目录读取。";
     if (!preview && error.status === 409 && error.code === "config_changed") return "Core 配置已变化，请重新打开编辑页后再读取模型列表。";
     if (error.status === 503 && error.code === "credential_unavailable") return "Core 读不到这个凭据";
-    if (error.status === 400 && error.code === "unsupported_protocol") return "该协议不支持模型目录";
+    if (error.status === 400 && error.code === "unsupported_protocol") return decision.value ? DECISION_PROTOCOL_CATALOG_NOTE : "该协议不支持模型目录";
     return error.detail ? `读取模型列表失败：${sanitize(error.detail).slice(0, 200)}` : "读取模型列表失败";
   }
   // An old native bridge rejects the new route before Core sees it with one of
@@ -532,7 +536,7 @@ async function readCatalog(signal: AbortSignal, signature: string, providerId: s
   return { items, truncated: true };
 }
 async function readModels() {
-  if (systemOne.value || reading.value) return;
+  if (decision.value || reading.value) return;
   readError.value = ""; manualError.value = ""; truncated.value = false;
   const saved = savedProvider.value;
   if (props.existing && connectionUnchanged()) {
@@ -591,9 +595,14 @@ onUnmounted(cancelRead);
 <template>
   <section class="provider-setup-models" aria-label="模型">
     <div class="setup-models-heading"><h3>模型</h3><span class="setup-muted" data-model-selected-count>已选 {{ selectedRows.length }} 个</span></div>
-    <p v-if="!systemOne" class="supporting">读取服务商的模型目录再勾选要添加的模型。不读也能保存，之后在详情里添加。</p>
+    <p v-if="!decision" class="supporting">读取服务商的模型目录再勾选要添加的模型。不读也能保存，之后在详情里添加。</p>
     <p v-if="systemOne" class="setup-model-note" data-system-one-models>System One 不支持模型目录</p>
     <p v-if="systemOne" class="supporting" data-system-one-output-note>{{ SYSTEM_ONE_OUTPUT_NOTE }}</p>
+    <template v-if="decisionDescription">
+      <p class="setup-model-note" data-decision-models>{{ DECISION_PROTOCOL_CATALOG_NOTE }}</p>
+      <p class="supporting" data-decision-note>{{ decisionDescription }}</p>
+      <p class="supporting" data-decision-privacy>{{ DECISION_PROTOCOL_PRIVACY_NOTE }}</p>
+    </template>
     <div v-if="systemOne && !existing" class="setup-system-one" data-system-one-vendors>
       <label>厂商快捷填入
         <select :value="systemOneVendorKey" name="system-one-vendor" data-system-one-vendor @change="chooseSystemOneVendor">
@@ -614,7 +623,7 @@ onUnmounted(cancelRead);
         </div>
       </template>
     </div>
-    <template v-if="!systemOne">
+    <template v-if="!decision">
       <div v-if="!loaded" class="setup-model-empty" data-model-empty>
         <p>填好 key 后，从服务商读取可用模型来勾选。不读也能保存，之后在详情里添加。</p>
         <button type="button" data-read-models :disabled="reading" @click="readModels">{{ reading ? "正在读取…" : "读取模型列表" }}</button>
@@ -644,7 +653,7 @@ onUnmounted(cancelRead);
           <label class="setup-bulk-field">输出<input inputmode="numeric" v-model="batchOutput" data-bulk-output></label>
           <button type="button" data-bulk-apply @click="applyBatch">应用</button>
         </template>
-        <button v-if="!systemOne" type="button" data-read-models :disabled="reading" @click="readModels">{{ reading ? "正在读取…" : "重新读取模型列表" }}</button>
+        <button v-if="!decision" type="button" data-read-models :disabled="reading" @click="readModels">{{ reading ? "正在读取…" : "重新读取模型列表" }}</button>
       </template>
       <template #row="{ row }">
         <div v-if="rowOf(row)" class="setup-model-main" :class="{ selected: rowOf(row)!.selected }">

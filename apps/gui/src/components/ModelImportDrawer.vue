@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,onUnmounted,ref,toRef,watch} from 'vue';
 import type {ConfigDocument,Credential,ConfigProvider} from '../control/config-client';
-import {validBaseURL} from '../control/config-client';
+import {PROTOCOL_META,validBaseURL} from '../control/config-client';
 import {acquiredLimits,availableImportID,buildImportDraft,catalogLimits,describeModels,importDocument,parseLimitInput,prefillLimitSources,resolveDefaultLimits,type AcquiredLimit,type CatalogItem,type CatalogItemComparison,type DescribeResponse,type ImportSelection} from '../control/model-catalog-client';
 import {providerDisplayGroups,type ProviderDisplayGroup} from '../models/provider-groups';
 import {displayModelName,exactTokens,shortTokens,splitId} from '../models/display';
@@ -9,6 +9,7 @@ import {useModelCatalog} from '../composables/useModelCatalog';
 import type {FetchLike} from '../control/api/client';
 import {sanitize} from '../control/display';
 import {SYSTEM_ONE_OUTPUT_NOTE} from '../models/system-one';
+import {DECISION_PROTOCOL_CATALOG_NOTE,isDecisionProtocol} from '../models/decision-protocols';
 import {CONTROL_URL} from '../transport/tauri-fetch';
 import BrandLogo from './BrandLogo.vue';
 import ModelPicker,{type PickerGroup,type PickerRow} from './ModelPicker.vue';
@@ -22,7 +23,10 @@ const entries=ref<Record<string,Entry>>(Object.create(null)),localError=ref(''),
 const groups=computed(()=>providerDisplayGroups(props.base.providers,props.base.presets));
 const groupKey=ref(groups.value[0]?.key??''),accountID=ref(groups.value[0]?.providers[0]?.id??'');
 const provider=ref(accountID.value),referenceChoice=ref('');
-const flow=useModelCatalog(provider,toRef(props,'identity'),props.fetch,computed(()=>referenceChoice.value||null));
+const currentProvider=computed(()=>props.base.providers.find(item=>item.id===provider.value)??null);
+const decision=computed(()=>!!currentProvider.value&&isDecisionProtocol(currentProvider.value.protocol));
+const catalogNote=computed(()=>systemOne.value?'System One 不支持模型目录；请关闭后手动添加模型并填写上下文上限（输出上限按 System One 规则等于上下文）。':DECISION_PROTOCOL_CATALOG_NOTE);
+const flow=useModelCatalog(provider,toRef(props,'identity'),props.fetch,computed(()=>referenceChoice.value||null),()=>!decision.value);
 const {items,cursor,updatedAt,status,error,refreshError,busy:reading,listSource,referenceProvider,referenceUpdatedAt,referenceVersion,referenceProviders,scopeRevision}=flow;
 const group=computed(()=>groups.value.find(item=>item.key===groupKey.value)??groups.value[0]??null);
 const account=computed(()=>group.value?.providers.find(item=>item.id===accountID.value)??group.value?.providers[0]??null);
@@ -34,12 +38,12 @@ const systemOne=computed(()=>account.value?.protocol==='system-one');
 const entry=computed(()=>selectedItem.value?entries.value['$'+selectedItem.value.upstream_id]:undefined);
 const selection=computed(()=>Object.values(entries.value).filter(item=>item.selected));
 const stale=computed(()=>!props.identity.endsWith('/'+props.base.revision));
-const blocked=computed(()=>props.busy||!props.available||stale.value);
+const blocked=computed(()=>decision.value||props.busy||!props.available||stale.value);
 const canApply=computed(()=>{if(blocked.value||reading.value||!selection.value.length||!account.value)return false;try{buildImportDraft(props.base,account.value.id,selection.value);return true}catch{return false}});
 // Display only: a "Vendor: " prefix matching the row logo is hidden; the stored name is unchanged.
 const shownName=(item:CatalogItem)=>displayModelName(sanitize(item.name||item.upstream_id),item.suggested_id);
 const pickerGroups=computed<PickerGroup[]>(()=>account.value?[{key:account.value.id,name:sanitize(account.value.name||account.value.id),rows:items.value.map(item=>({id:item.upstream_id,name:shownName(item),logoId:item.suggested_id,logoName:shownName(item)}))}]:[]);
-const emptyText=(text:string)=>text.trim()?`没有匹配「${text}」的模型。`:reading.value?'正在读取模型列表…':account.value?(referenceIsList.value?'参考目录没有可用模型；可在右上角 ⋯ 更新 models.dev 参考。':referenceProviders.value.length?'该账号没有已缓存的模型；点右上角刷新获取。':'该账号没有已缓存的模型；可在右上角 ⋯ 更新 models.dev 参考。'):'没有可用的已保存 AI 服务账号。';
+const emptyText=(text:string)=>text.trim()?`没有匹配「${text}」的模型。`:decision.value?(systemOne.value?'System One 不支持模型目录；请关闭后手动添加模型。':'该 decision 协议不支持模型目录；请关闭后手动添加模型。'):reading.value?'正在读取模型列表…':account.value?(referenceIsList.value?'参考目录没有可用模型；可在右上角 ⋯ 更新 models.dev 参考。':referenceProviders.value.length?'该账号没有已缓存的模型；点右上角刷新获取。':'该账号没有已缓存的模型；可在右上角 ⋯ 更新 models.dev 参考。'):'没有可用的已保存 AI 服务账号。';
 const showId=(row:PickerRow)=>(row.name??'').toLowerCase()!==row.id.toLowerCase();
 
 let describeEpoch=0;
@@ -295,6 +299,7 @@ const notice=computed(()=>[stale.value?'配置已变化，请关闭后重新打�
      <p v-if="!groups.length" class="supporting">没有已保存的 AI 服务。</p>
     </nav>
     <div class="import-main">
+     <p v-if="decision" class="acq-line warning acq-banner" data-decision-catalog role="alert">{{catalogNote}}</p>
      <p v-if="refreshError" class="acq-line warning acq-banner" data-provider-refresh-error role="alert">{{refreshError}}</p>
      <p v-if="referenceIsList" class="acq-line warning acq-banner" data-reference-unverified role="status">参考目录；当前账号可用性未验证。可显式勾选导入，但能力、上限与账号权限需自行确认。<template v-if="listSource==='opendesign-plugin'"> OpenDesign 运行时 Key 与控制 Key 不同，目录不验证凭据。</template></p>
      <ModelPicker v-model:query="query" class="acq-picker" :groups="pickerGroups" :group-heads="false" :selected="selected" :rail="false" :hover-detail="false" :disabled="blocked" :empty-text="emptyText" placeholder="选择一个模型查看详情" search-placeholder="搜索名称或 ID" @select="selected=$event">

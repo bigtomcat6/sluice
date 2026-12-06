@@ -1,5 +1,5 @@
 import {authHeaders,HttpError,readSnapshotJSON,type FetchSnapshotOptions,type HttpResponse} from './api/client';
-import {buildConfigPut,isProtocol,normalizeSystemOneProviderOutputs,resolveCapabilities,validBaseURL,validID,type ConfigDocument,type ConfigPut,type Credential,type Protocol} from './config-client';
+import {buildConfigPut,isProtocol,normalizeSystemOneProviderOutputs,PROTOCOL_META,resolveCapabilities,validBaseURL,validID,type ConfigDocument,type ConfigPut,type Credential,type Protocol} from './config-client';
 export interface FieldSource {source:'provider'|'catalog'|'user';fetched_at:string;status:'fresh'|'stale'}
 export interface CatalogItemComparison {status:'different'|'same'|'unknown';official_provider:string|null;official_id:string|null;differing_fields:string[];reference_source:'models.dev'}
 export interface CatalogItemDetails {source:'provider';context_window:number|null;max_input_tokens:number|null;max_output_tokens:number|null;input_modalities:string[]|null;output_modalities:string[]|null;tools:boolean|null;vision:boolean|null;reasoning:boolean|null;comparison:CatalogItemComparison}
@@ -333,7 +333,7 @@ export interface PreviewInput { protocol:Protocol; preset:string|null; base_url?
 export interface PreviewPage { status:'loaded'; items:CatalogItem[]; total:number; truncated:boolean; output_defaulted?:boolean }
 function previewBody(input:PreviewInput):string {
  if(!isProtocol(input.protocol))throw new Error('invalid_request');
- if(input.protocol==='system-one')throw new HttpError(400,'unsupported_protocol','unsupported_protocol');
+ if(PROTOCOL_META[input.protocol].family==='decision')throw new HttpError(400,'unsupported_protocol','unsupported_protocol');
  const base=input.base_url;
  if(input.preset!==null&&input.preset!==undefined){
   if(!validID(input.preset)||input.protocol!=='openai-chat'||base!==undefined)throw new Error('invalid_request');

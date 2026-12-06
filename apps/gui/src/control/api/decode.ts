@@ -18,7 +18,7 @@ export class CompatibilityError extends DecodeError {
 export class ApiVersionError extends CompatibilityError { constructor() { super("api_version_incompatible"); this.name = "ApiVersionError" } }
 export const SUPPORTED_API_MAJOR = 3
 const SLUG = /^[a-z0-9][a-z0-9._-]{0,63}$/
-const PROVIDER_APIS = ["openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one"] as const
+const PROVIDER_APIS = ["openai-compatible", "openai-responses", "anthropic-messages", "gemini", "ollama", "system-one", "openai-decisions", "gemini-decisions", "openrouter-decisions"] as const
 const HASH = /^[0-9a-f]{64}$/
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/
 const encoder = new TextEncoder()

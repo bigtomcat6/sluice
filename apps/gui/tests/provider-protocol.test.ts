@@ -82,6 +82,53 @@ it("selecting System One keeps the whole draft local and shows its native non-st
   x.wrapper.unmount();
 });
 
+it("shows each new decision protocol's own non-stream, decision-only and pre-send usage notes", async () => {
+  const protocols = ["openai-decisions", "gemini-decisions", "openrouter-decisions"] as const;
+  for (const protocol of protocols) {
+    const document = documentWith(custom({ protocol, base_url: PROTOCOL_META[protocol].base }));
+    const x = mountProviderSetup(document, { providerId: "p" });
+    await flushPromises();
+    const text = x.wrapper.text();
+    expect(text).toContain(PROTOCOL_META[protocol].label);
+    expect(text).toContain(PROTOCOL_META[protocol].base);
+    expect(text).toContain(PROTOCOL_META[protocol].path);
+    expect(text).toContain("非流式");
+    expect(text).toContain("只能和其他决策协议互转");
+    expect(text).toContain("unsupported_feature");
+    expect(text).toContain("零发送");
+    expect(text).toContain("docs/decision-protocols.md");
+    expect(text).toContain("privacy_blocked");
+    expect(text).toContain("本机或局域网");
+    expect(x.wrapper.find("[data-system-one-note]").exists()).toBe(false);
+    expect(text).not.toContain("Session header 可选");
+    expect(text).not.toContain("binding 配额");
+    // Decision protocols have no model directory, but their output limit is
+    // not the System One context convention and the field stays available.
+    expect(x.wrapper.find("[data-read-models]").exists()).toBe(false);
+    expect(x.wrapper.find("[data-decision-models]").exists()).toBe(true);
+    x.wrapper.unmount();
+  }
+});
+
+it("provider details show a new decision protocol without the System One-only note", async () => {
+  const raw = configFixture();
+  (raw.providers[1] as { protocol: string }).protocol = "openai-decisions";
+  raw.providers[1]!.base_url = "https://api.openai.com/v1";
+  const w = mount(Providers, { props: { document: decodeConfig(raw), snapshot: fixture(), connected: true, disabled: false } });
+  await w.get('[data-provider-select="b"]').trigger("click");
+  const detail = w.get('[data-provider-detail]');
+  expect(detail.find("[data-system-one-detail]").exists()).toBe(false);
+  const note = detail.get("[data-decision-detail]");
+  expect(note.text()).toContain("OpenAI Decisions");
+  expect(note.text()).toContain("非流式");
+  expect(note.text()).toContain("只能和其他决策协议互转");
+  expect(note.text()).toContain("unsupported_feature");
+  expect(note.text()).toContain("docs/decision-protocols.md");
+  expect(note.text()).toContain("privacy_blocked");
+  expect(note.text()).toContain("本机或局域网");
+  w.unmount();
+});
+
 it("System One blocks stale Chat-only fields until the explicit clear action", async () => {
   const document = documentWith(custom({ thinking_style: "deepseek", openrouter_quantizations: ["fp16"] }));
   const x = mountProviderSetup(document, { providerId: "p", password: "PRIVATE_TRANSIENT" });
