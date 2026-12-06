@@ -179,11 +179,23 @@ func TestProtocolCoreRejections(t *testing.T) {
 	})
 
 	t.Run("reasoning_signatures", func(t *testing.T) {
-		t.Run("cross_protocol_rejected", func(t *testing.T) {
+		t.Run("cross_protocol_signature_dropped", func(t *testing.T) {
+			// A previous turn's foreign signature cannot be replayed to this
+			// candidate, so it is dropped and the request proceeds.
 			f := newProtocolCore(t, protocol.AnthropicMessages, protocol.OpenAIChat)
+			setJSONReply(t, f, protocolUpstreamResponse(protocol.OpenAIChat, false, false))
 			before := len(f.Upstream.Sends())
 			status, _, raw := f.SendClient(t, protocol.AnthropicMessages, false, protocolSessionID, messagesSignedHistoryBody(t))
-			requireRejectedBeforeSend(t, status, raw, before, len(f.Upstream.Sends()), "SIGNED_SENTINEL")
+			if status != http.StatusOK {
+				t.Fatalf("cross-protocol signed history status=%d body=%s", status, raw)
+			}
+			sends := f.Upstream.Sends()
+			if len(sends) != before+1 {
+				t.Fatalf("cross-protocol signed history sends=%d", len(sends)-before)
+			}
+			if bytes.Contains(sends[before].Body, []byte("SIGNED_SENTINEL")) {
+				t.Fatalf("foreign signature was forwarded: %s", sends[before].Body)
+			}
 		})
 		t.Run("same_protocol_preserved", func(t *testing.T) {
 			f := newProtocolCore(t, protocol.AnthropicMessages, protocol.AnthropicMessages)

@@ -325,7 +325,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 	if facts != nil {
-		facts.recordConversionLosses(selected.Lossy)
+		facts.recordAttemptConversionLosses(selected.Lossy)
 		facts.recordUpstreamProtocol(string(upstreamProtocol))
 	}
 	resp, err := d.roundTrip.RoundTrip(req)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -449,7 +450,7 @@ func TestEvaluateCandidateReuseBoundedRetention(t *testing.T) {
 	if len(third.Body) > 0 && &first.Body[0] == &third.Body[0] {
 		t.Fatal("bounded cache retained the first body")
 	}
-	if !cache.hasBody || !bodyKeyEqual(cache.bodyKey, makeBodyKey(routes[2], budget)) {
+	if !cache.hasBody || !bodyKeyEqual(cache.bodyKey, makeBodyKey(req, routes[2], budget)) {
 		t.Fatal("cache did not retain the most recent body")
 	}
 	if cache.analysis(req) != cache.analysis(req) {
@@ -488,14 +489,20 @@ func TestEvaluateCandidateReuseSlotIdentityNotSharedForTypedRefusal(t *testing.T
 	firstEval, firstErr := EvaluateCandidateReuse(cache, req, first, budget)
 	legacyFirst, legacyFirstErr := evaluateCandidate(req, first, budget)
 	assertSameCandidateEvaluation(t, first, legacyFirst, legacyFirstErr, firstEval, firstErr)
-	if firstErr == nil || !strings.Contains(firstErr.Error(), "sealed reasoning issuer") {
-		t.Fatalf("first slot did not keep its target refusal: %v", firstErr)
+	if firstErr != nil {
+		t.Fatalf("first slot refused the replay: %v", firstErr)
+	}
+	if bytes.Contains(firstEval.Body, []byte("rs_origin")) || !slices.Contains(firstEval.Lossy, protocol.LossThinkingSignature) {
+		t.Fatalf("first slot kept sealed history or lost its record: %s %v", firstEval.Body, firstEval.Lossy)
 	}
 	secondEval, secondErr := EvaluateCandidateReuse(cache, req, second, budget)
 	legacySecond, legacySecondErr := evaluateCandidate(req, second, budget)
 	assertSameCandidateEvaluation(t, second, legacySecond, legacySecondErr, secondEval, secondErr)
-	if secondErr == nil || !strings.Contains(secondErr.Error(), "sealed reasoning issuer") {
-		t.Fatalf("second slot did not keep its target refusal: %v", secondErr)
+	if secondErr != nil {
+		t.Fatalf("second slot refused the replay: %v", secondErr)
+	}
+	if bytes.Contains(secondEval.Body, []byte("rs_origin")) || !slices.Contains(secondEval.Lossy, protocol.LossThinkingSignature) {
+		t.Fatalf("second slot kept sealed history or lost its record: %s %v", secondEval.Body, secondEval.Lossy)
 	}
 }
 
@@ -533,15 +540,16 @@ func TestEvaluateCandidateReuseSkipsReplayCache(t *testing.T) {
 	legacyOther, legacyOtherErr := legacyEvaluateCandidate(replayReq, other, budget)
 	cachedOther, cachedOtherErr := EvaluateCandidateReuse(cache, replayReq, other, budget)
 	assertSameCandidateEvaluation(t, other, legacyOther, legacyOtherErr, cachedOther, cachedOtherErr)
-	if legacyOtherErr == nil {
-		t.Fatal("alternate issuer did not refuse the replay")
+	if legacyOtherErr != nil || cachedOtherErr != nil {
+		t.Fatalf("alternate issuer refused the replay: legacy=%v cached=%v", legacyOtherErr, cachedOtherErr)
 	}
-	var legacyThinking, cachedThinking *upstream.ThinkingUnsupportedError
-	if !errors.As(legacyOtherErr, &legacyThinking) || !errors.As(cachedOtherErr, &cachedThinking) {
-		t.Fatalf("replay refusal is not typed: legacy=%v cached=%v", legacyOtherErr, cachedOtherErr)
+	for _, evaluation := range []CandidateEvaluation{legacyOther, cachedOther} {
+		if bytes.Contains(evaluation.Body, []byte("rs_origin")) || bytes.Contains(evaluation.Body, []byte(strings.Repeat("s", 4096))) {
+			t.Fatalf("alternate issuer received sealed history: %s", evaluation.Body)
+		}
 	}
-	if !reflect.DeepEqual(legacyThinking, cachedThinking) || legacyThinking.Target.Protocol != string(protocol.OpenAIResponses) || legacyThinking.Target.UpstreamModel != other.UpstreamModel {
-		t.Fatalf("replay issuer target differs: legacy=%+v cached=%+v", legacyThinking, cachedThinking)
+	if !slices.Contains(cachedOther.Lossy, protocol.LossThinkingSignature) {
+		t.Fatalf("alternate issuer did not record the sealed loss: %v", cachedOther.Lossy)
 	}
 }
 

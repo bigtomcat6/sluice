@@ -168,6 +168,11 @@ type FailureObservation struct {
 	// memory-only evidence for a later in-memory decision, never a value or
 	// message, and it keeps the ordinary Failure classification unchanged.
 	UnknownField UnknownFieldSignal
+	// InvalidEncryptedContent marks the exact OpenAI 400 error code for sealed
+	// reasoning that the selected target could not decrypt. It is a
+	// request-history mismatch, not endpoint illness. Like the other signals it
+	// never changes Failure or fallback eligibility by itself.
+	InvalidEncryptedContent bool
 }
 
 // failureRule is the test-only injection seam for finite, provider-scoped
@@ -270,16 +275,46 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (
 	upstreamMessage, _ := upstreamErrorMessage(top)
 	failure := classifier.classify(EnvelopeHTTP, status, top, envelope, envelopeOK)
 	return FailureObservation{
-		Failure:          failure,
-		RawUsage:         cloneRawMessage(top["usage"]),
-		ContextOverflow:  classifier.contextOverflow(status, failure, code, upstreamMessage, explicitBodySize),
-		RateLimitSignal:  rateLimit429Signal(status, top, envelope, envelopeOK),
-		QuotaSignal:      quota429Signal(status, top, envelope, envelopeOK) && !isVetoClass(failure.Class),
-		ImageRefusalVeto: imageRefusalVeto(top, envelope, failure.Class),
-		UnknownField:     unknownFieldSignal(status, top),
+		Failure:                 failure,
+		RawUsage:                cloneRawMessage(top["usage"]),
+		ContextOverflow:         classifier.contextOverflow(status, failure, code, upstreamMessage, explicitBodySize),
+		RateLimitSignal:         rateLimit429Signal(status, top, envelope, envelopeOK),
+		QuotaSignal:             quota429Signal(status, top, envelope, envelopeOK) && !isVetoClass(failure.Class),
+		ImageRefusalVeto:        imageRefusalVeto(top, envelope, failure.Class),
+		UnknownField:            unknownFieldSignal(status, top),
+		InvalidEncryptedContent: invalidEncryptedContent(status, top, envelope, envelopeOK),
 		InsufficientCredits: classifier.commandCode &&
 			commandCodeInsufficientCredits(status, failure, top, envelope, envelopeOK),
 	}, upstreamMessage, nil
+}
+
+// invalidEncryptedContent reports the exact OpenAI 400 error code for a sealed
+// reasoning item the selected target could not decrypt. The code must be a
+// string in the recognized error object or at the top level. Any other status,
+// code spelling or malformed unit proves nothing.
+func invalidEncryptedContent(status int, top, envelope map[string]json.RawMessage, envelopeOK bool) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	if envelopeOK && rawString(envelope["code"]) == "invalid_encrypted_content" {
+		return true
+	}
+	return top != nil && rawString(top["code"]) == "invalid_encrypted_content"
+}
+
+// InvalidEncryptedContent reports the same finite 400 mismatch from one
+// complete bounded error body. It is the dispatcher's pre-commit retry gate;
+// it classifies no failure and retains no body or message.
+func InvalidEncryptedContent(status int, unit []byte) bool {
+	if status != http.StatusBadRequest || len(unit) == 0 || len(unit) > maxFailureObservationBytes {
+		return false
+	}
+	top, legacy := strictFailureObject(unit)
+	if top == nil || legacy {
+		return false
+	}
+	envelope, envelopeOK := failureErrorObject(top)
+	return invalidEncryptedContent(status, top, envelope, envelopeOK)
 }
 
 func imageRefusalVeto(top, envelope map[string]json.RawMessage, class FailureClass) bool {

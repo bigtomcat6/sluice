@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -60,7 +61,7 @@ func TestReasoningCarryDispatchOwnershipAndDecryptRefusal(t *testing.T) {
 	const opaque = "SYNTH_OPAQUE_synthetic-prompt_FROM_OFFICIAL"
 	const original = "call_SYNTH_ORIGINAL"
 	transport := &task6Transport{}
-	d, _ := thinkingLegacyDispatcher(t, 2, []thinkingTarget{{id: "official", baseURL: appOfficialBase, upstream: "gpt-5.2", protocol: protocol.OpenAIResponses}, {id: "alternate", baseURL: "https://alternate.invalid/v1", upstream: "alternative"}}, transport)
+	d, _ := thinkingLegacyDispatcher(t, 2, []thinkingTarget{{id: "official", baseURL: appOfficialBase, upstream: "gpt-5.2", protocol: protocol.OpenAIResponses}}, transport)
 	_, _ = privacyFixture(t, d, true, "")
 	state := filepath.Join(t.TempDir(), "state")
 	if err := platform.EnsurePrivateDir(state); err != nil {
@@ -170,50 +171,66 @@ func TestReasoningCarryUnavailableZeroSendsButExplicitNoneUnchanged(t *testing.T
 	}
 }
 
-// TestReasoningCarryFailoverReplayNeverSwitchesTarget proves a replay that gets
-// a real fallback-eligible rejection on its issuing target never drops sealed
-// history to reach the alternate candidate: exactly one replay send, no second
-// attempt row, and no failed attempt recorded against the alternate.
-func TestReasoningCarryFailoverReplayNeverSwitchesTarget(t *testing.T) {
+// TestReasoningCarryFailoverReplayDropsSealedForAlternate proves a replay that
+// gets a real fallback-eligible rejection on its issuing target still switches:
+// the alternate receives no ciphertext or original call ID, records the loss,
+// and the request succeeds.
+func TestReasoningCarryFailoverReplayDropsSealedForAlternate(t *testing.T) {
 	const opaque = "SYNTH_FAILOVER_OPAQUE"
 	const original = "call_SYNTH_FAILOVER"
+	var alternateBody string
+	var logs bytes.Buffer
 	transport := &task6Transport{onRequest: func(req *http.Request) (*http.Response, error) {
-		if req.URL.Host != "api.openai.com" {
-			t.Fatalf("replay reached a non-issuing target: %v", req.URL)
-		}
 		raw, err := io.ReadAll(req.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(raw), opaque) {
-			return hotResponse(200, `{"id":"resp_failover","model":"gpt-5.2","status":"completed","output":[{"type":"reasoning","id":"rs_failover","summary":[],"encrypted_content":"`+opaque+`"},{"type":"function_call","id":"fc_failover","call_id":"`+original+`","name":"look","arguments":"{}","status":"completed"}]}`), nil
+		switch req.URL.Host {
+		case testOfficialHost:
+			if !strings.Contains(string(raw), opaque) {
+				return hotResponse(200, `{"id":"resp_failover","model":"gpt-5.2","status":"completed","output":[{"type":"reasoning","id":"rs_failover","summary":[],"encrypted_content":"`+opaque+`"},{"type":"function_call","id":"fc_failover","call_id":"`+original+`","name":"look","arguments":"{}","status":"completed"}]}`), nil
+			}
+			return hotResponse(http.StatusServiceUnavailable, `{"error":{"message":"could not decrypt `+opaque+`"}}`), nil
+		case "alternate.invalid":
+			alternateBody = string(raw)
+			return hotResponse(200, hotOK), nil
+		default:
+			t.Fatalf("replay reached an unexpected target: %v", req.URL)
+			return nil, nil
 		}
-		return hotResponse(http.StatusServiceUnavailable, `{"error":{"message":"could not decrypt `+opaque+`"}}`), nil
 	}}
 	d, st := thinkingLegacyDispatcher(t, 2, []thinkingTarget{
 		{id: "official", baseURL: appOfficialBase, upstream: "gpt-5.2", protocol: protocol.OpenAIResponses},
 		{id: "alternate", baseURL: "https://alternate.invalid/v1", upstream: "alternative"},
 	}, transport)
 	d.reasoningCarry = testReasoningCarryStore(t)
+	d.logger = newRequestLogger(&logs)
 	w, err := thinkingDispatch(d, "failover-carry", `{"model":"build","stream":false,"reasoning_effort":"high","messages":[{"role":"user","content":"synthetic"}]}`)
 	if err != nil || w.Code != 200 || transport.calls.Load() != 1 {
 		t.Fatalf("first turn: status=%d sends=%d err=%v", w.Code, transport.calls.Load(), err)
 	}
 	id := carryTestClientID(t, w.Body.String())
 	waitCompletionIdle(t, d.queue)
-	w, err = thinkingDispatch(d, "failover-carry", carryTestHistory(`{"role":"user","content":"synthetic"}`, id))
-	if err == nil || w.Code != http.StatusBadGateway || transport.calls.Load() != 2 {
-		t.Fatalf("replay switched targets: status=%d sends=%d err=%v", w.Code, transport.calls.Load(), err)
+	history := fmt.Sprintf(`{"model":"build","stream":false,"messages":[{"role":"user","content":"synthetic"},{"role":"assistant","content":null,"tool_calls":[{"id":%q,"type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"ok"}]}`, id, id)
+	w, err = thinkingDispatch(d, "failover-carry", history)
+	if err != nil || w.Code != 200 || transport.calls.Load() != 3 {
+		t.Fatalf("replay did not switch cleanly: status=%d sends=%d err=%v body=%s logs=%s", w.Code, transport.calls.Load(), err, alternateBody, logs.String())
+	}
+	if strings.Contains(alternateBody, opaque) || strings.Contains(alternateBody, original) {
+		t.Fatalf("alternate received sealed history: %s", alternateBody)
+	}
+	if !strings.Contains(logs.String(), `"conversion_losses":["thinking_signature"]`) {
+		t.Fatalf("request log did not record the sealed loss: %s", logs.String())
 	}
 	waitCompletionIdle(t, d.queue)
 	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 2))
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	if row.Request.AttemptCount != 1 || len(row.Attempts) != 1 || row.Attempts[0].Provider != "official" {
+	if row.Request.AttemptCount != 2 || len(row.Attempts) != 2 || row.Attempts[0].Provider != "official" || row.Attempts[1].Provider != "alternate" {
 		t.Fatalf("replay attempts = %+v %+v", row.Request, row.Attempts)
 	}
-	for _, secret := range []string{opaque, original, id} {
+	for _, secret := range []string{opaque, original} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("terminal body leaked carry material %q: %s", secret, w.Body.String())
 		}

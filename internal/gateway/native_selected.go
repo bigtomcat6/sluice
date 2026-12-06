@@ -148,8 +148,13 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	}
 	decoded.Reasoning = intent
 	if checkOutputBound || output != nil {
-		if err := req.Carry.restore(decoded); err != nil {
+		var restoreLosses []string
+		restoreLosses, err = req.Carry.restore(decoded, route)
+		if err != nil {
 			return nil, upstream.ThinkingSendUnset, err
+		}
+		if lossy != nil {
+			*lossy = mergeLosses(*lossy, restoreLosses)
 		}
 	}
 	if decoded.MaxTokens != nil && (*decoded.MaxTokens < 1 || checkOutputBound && *decoded.MaxTokens > route.Limit.Output) {
@@ -161,8 +166,9 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	}
 	if lossy != nil {
 		// Only the protocol package's fixed Loss labels are retained; the
-		// target encoder never records client keys or values here.
-		*lossy = append([]string(nil), losses...)
+		// target encoder never records client keys or values here. Restored
+		// history losses are unioned with the conversion findings.
+		*lossy = mergeLosses(*lossy, losses)
 	}
 	if target == protocol.OpenAIChat {
 		// The converted body must consume the same saved Chat target policy as

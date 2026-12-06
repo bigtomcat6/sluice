@@ -146,9 +146,12 @@ batch; the inbound tool envelope is not a vendor-native Chat shape.
 | `request-same-openai-chat-tool-image` | [OpenAI vision][openai-vision]; [Chat create][openai-chat] tool message; Sluice Chat compatibility normalization |
 | `request-same-openai-responses-image-inline` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
 | `request-same-openai-responses-image-url` | [OpenAI vision][openai-vision]; [Responses create][openai-responses] |
+| `request-cross-anthropic-messages-to-openai-chat-thinking-history` | [Anthropic thinking][anthropic-thinking] signed block; [Chat create][openai-chat] |
 | `request-cross-gemini-to-ollama-thinking-history` | [Gemini thinking][gemini-thinking]; [Ollama thinking][ollama-thinking] |
 | `request-cross-openai-chat-to-ollama-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-responses-to-anthropic-messages-reasoning-history` | [OpenAI reasoning][openai-reasoning] `encrypted_content`; [Anthropic thinking][anthropic-thinking] |
 | `request-cross-openai-responses-to-ollama-reasoning-history` | [OpenAI reasoning][openai-reasoning] summary items; [Ollama thinking][ollama-thinking] |
+| `request-cross-openai-responses-to-openai-chat-reasoning-history` | [OpenAI reasoning][openai-reasoning] `encrypted_content`; [Chat create][openai-chat] |
 | `request-same-anthropic-messages-redacted-thinking-history` | [Anthropic thinking][anthropic-thinking] `redacted_thinking` |
 | `request-same-anthropic-messages-signed-thinking-history` | [Anthropic thinking][anthropic-thinking] signed `thinking` block |
 | `request-same-gemini-signed-thinking-history` | [Gemini thinking][gemini-thinking]; [Gemini thought signatures][gemini-signatures] |
@@ -156,23 +159,19 @@ batch; the inbound tool envelope is not a vendor-native Chat shape.
 | `request-same-openai-chat-reasoning-history` | [DeepSeek thinking mode][deepseek-thinking] `reasoning_content`; [Chat create][openai-chat] |
 | `request-same-openai-responses-reasoning-history` | [OpenAI reasoning][openai-reasoning] `encrypted_content`; [Responses create][openai-responses] |
 
-The fixture set does not include
-`request-cross-anthropic-messages-to-ollama-thinking-history`: Anthropic
-requires the original thinking `signature` to be passed back unchanged, while
-the Go encoder refuses any signed thinking block that leaves Messages
-(`thinking signatures cannot be converted`). An unsigned fixture would satisfy
-Go but not the vendor, so that discrepancy stays unwritten until Go and the
-vendor agree.
-
-Within this protocol-only corpus, cross-protocol reasoning history is
-representable only on an Ollama target; strict conversion refuses to drop it on
-the other four targets, and those refusals happen locally before an upstream
-send. Default routing has one route-specific exception outside the corpus: an
-exact Mistral Chat route carries assistant history thinking as
+Cross-protocol historical reasoning follows the request-loss rule: a target
+keeps the thinking text or summary where its wire has a field for it (for
+example Ollama's `thinking`), and drops a signature or sealed payload issued by
+another protocol, reporting `thinking_signature`; text the target cannot carry
+is also reported as `thinking`. These drops are allowed in strict conversion
+because only the previous turn's reasoning continuity is lost, not the
+conversation. Other signed content, such as a Gemini tool-call signature, is
+still refused. Default routing has one route-specific exception outside the
+corpus: an exact Mistral Chat route carries assistant history thinking as
 `reasoning_content`, which its Chat preparation turns into a thinking block.
-Format 1 cannot assert a local zero-send refusal: a request fixture requires a
-successful upstream wire and an error fixture requires a post-send upstream
-status. `response-same-openai-responses-encrypted-usage` asserts the answer
+Format 1 cannot assert a loss label: a request fixture asserts only the
+upstream wire, so Go tests cover the `Lossy` labels and the same-origin cases.
+`response-same-openai-responses-encrypted-usage` asserts the answer
 text, completion state and usage from a response that also carries an encrypted
 reasoning item, but format 1 has no field for asserting that response reasoning
 item, its text or encrypted content, or streamed reasoning deltas.

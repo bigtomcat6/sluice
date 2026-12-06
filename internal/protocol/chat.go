@@ -793,6 +793,7 @@ func decodeChatResponseFormat(raw json.RawMessage) (*ResponseFormat, error) {
 }
 
 func (chatCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error) {
+	dropForeignRequestThinking(req, OpenAIChat, ctx.losses)
 	if err := ensureRequestSignatures(OpenAIChat, req); err != nil {
 		return nil, err
 	}
@@ -1078,9 +1079,9 @@ func chatAssistantMessage(parts []Part, reasoningField string, l *losses) (*orde
 		case PartText:
 			text = append(text, p)
 		case PartThinking:
-			if p.Signature != "" || p.Opaque != "" {
-				return nil, unsupportedf("thinking signatures cannot be converted")
-			}
+			// Non-native signatures and sealed payloads were dropped before the
+			// signature guard. Chat keeps the text only when the route names a
+			// reasoning field for it.
 			if p.Text != "" {
 				thinking = append(thinking, Part{Kind: PartText, Text: p.Text})
 			}
@@ -1092,9 +1093,9 @@ func chatAssistantMessage(parts []Part, reasoningField string, l *losses) (*orde
 	}
 	if len(thinking) > 0 {
 		if reasoningField == "" {
-			if err := l.add(LossThinking); err != nil {
-				return nil, err
-			}
+			// Historical thinking text has no Chat member on an ordinary route.
+			// It is a recorded loss, never a strict conversion failure.
+			l.note(LossThinking)
 		} else {
 			msg.set(reasoningField, textOf(thinking, "\n\n"))
 		}

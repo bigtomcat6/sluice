@@ -58,7 +58,7 @@ func TestReviewFixAllocationOrdinaryAttemptEpochGate(t *testing.T) {
 	if rows != 0 {
 		t.Fatalf("revoked ordinary attempt wrote %d attempt rows", rows)
 	}
-	if h.r.attemptSendAllowed(sel, pick.Want.Provider) || h.r.AttemptTargetAllowed(sel, pick.Want.Provider) {
+	if h.r.AttemptSendAllowed(sel, pick.Want.Provider) || h.r.AttemptTargetAllowed(sel, pick.Want.Provider) {
 		t.Fatalf("shared pre-send gate still accepted the revoked allocation path: path=%+v target=%v", sel.AllocationPath(), h.r.AttemptTargetAllowed(sel, pick.Want.Provider))
 	}
 }

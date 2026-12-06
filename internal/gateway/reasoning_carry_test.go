@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"sluice/internal/catalog/thinking"
 	"sluice/internal/configured"
 	"sluice/internal/platform"
 	"sluice/internal/protocol"
@@ -52,7 +54,11 @@ func TestReasoningCarrySelectedTargetAndExplicitChainChange(t *testing.T) {
 		name string
 		edit func(*configured.Route)
 	}{
-		{"fall back to Chat", func(r *configured.Route) { r.ProviderID = "other"; r.API = "openai-compatible" }},
+		{"fall back to Chat", func(r *configured.Route) {
+			r.ProviderID = "other"
+			r.API = "openai-compatible"
+			r.BaseURL = "https://alternate.invalid/v1"
+		}},
 		{"model remap", func(r *configured.Route) { r.UpstreamModel = "gpt-5.4" }},
 		{"provider remap", func(r *configured.Route) { r.ProviderID = "other" }},
 		{"address remap", func(r *configured.Route) { r.BaseURL = "https://alternate.invalid/v1" }},
@@ -60,8 +66,15 @@ func TestReasoningCarrySelectedTargetAndExplicitChainChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := route
 			tc.edit(&r)
-			if got, err := ValidateSelectedRequestResult(req, r); err == nil || len(got.Body) != 0 {
-				t.Fatal("same-chain alternate has a sendable body")
+			got, err := ValidateSelectedRequestResult(req, r)
+			if err != nil {
+				t.Fatalf("foreign target refused the replay: %v", err)
+			}
+			if strings.Contains(string(got.Body), "rs_origin") || strings.Contains(string(got.Body), "call_original") || strings.Contains(string(got.Body), "synthetic-ciphertext") {
+				t.Fatalf("foreign target received sealed history: %s", got.Body)
+			}
+			if !slices.Contains(got.Lossy, protocol.LossThinkingSignature) {
+				t.Fatalf("foreign target did not record the sealed loss: %v", got.Lossy)
 			}
 		})
 	}
@@ -84,6 +97,70 @@ func TestReasoningCarrySelectedTargetAndExplicitChainChange(t *testing.T) {
 	got, err := ValidateSelectedRequestResult(newReq, other)
 	if err != nil || strings.Contains(string(got.Body), "call_original") || strings.Contains(string(got.Body), "rs_origin") || strings.Count(string(got.Body), id) != 2 {
 		t.Fatal("explicit route change must preserve both replacement IDs and omit all old sealed material", err)
+	}
+}
+
+func TestReasoningCarryRestoresOnlyMatchingIssuerRecords(t *testing.T) {
+	routeA := configured.Route{EndpointID: "link", ProviderID: "account-a", API: "openai-responses", BaseURL: thinking.OpenAIResponsesBaseURL, ModelID: "gpt-5.2", UpstreamModel: "gpt-5.2"}
+	routeB := routeA
+	routeB.ProviderID = "account-b"
+	c := &ReasoningCarryRequest{endpoint: "link", records: map[string]reasoningcarry.Record{
+		"repl-a": {Endpoint: "link", Round: "round", BeforeCall: 0, Issuer: carryIssuer(routeA), Items: []reasoningcarry.Item{{ID: "rs-a", Ciphertext: "sealed-a", Summary: "thought-a"}}},
+		"repl-b": {Endpoint: "link", Round: "round", BeforeCall: 1, Issuer: carryIssuer(routeB), Items: []reasoningcarry.Item{{ID: "rs-b", Ciphertext: "sealed-b", Summary: "thought-b"}}},
+	}}
+	req := &protocol.Request{Messages: []protocol.Message{{
+		Role: protocol.RoleAssistant,
+		Parts: []protocol.Part{
+			{Kind: protocol.PartToolCall, ID: "repl-a", Name: "first"},
+			{Kind: protocol.PartToolCall, ID: "repl-b", Name: "second"},
+		},
+	}}}
+	losses, err := c.restore(req, routeB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(losses) != 1 || losses[0] != protocol.LossThinkingSignature {
+		t.Fatalf("losses = %v", losses)
+	}
+	var restored []protocol.Part
+	for _, part := range req.Messages[0].Parts {
+		if part.Kind == protocol.PartThinking {
+			restored = append(restored, part)
+		}
+	}
+	if len(restored) != 2 || restored[0].ID != "rs-a" || restored[0].Opaque != "" || restored[1].ID != "rs-b" || restored[1].Opaque != "sealed-b" {
+		t.Fatalf("restored parts = %+v", restored)
+	}
+}
+
+func TestReasoningCarryRawAlternateRecordsSummaryLoss(t *testing.T) {
+	store := testCarryStore(t)
+	issuer := configured.Route{EndpointID: "issuer-link", ProviderID: "issuer", API: "openai-responses", BaseURL: thinking.OpenAIResponsesBaseURL, ModelID: "gpt-5.2", UpstreamModel: "gpt-5.2", Limit: configured.Limit{Output: 16, Context: 100}}
+	id, err := reasoningcarry.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(reasoningcarry.Record{Version: 1, Replacement: id, Original: "call_original", Chain: "case:issuer-link", Endpoint: "issuer-link", Model: "issuer-link", Round: "r", Issuer: carryIssuer(issuer), Items: []reasoningcarry.Item{{ID: "rs_origin", Ciphertext: "sealed", Summary: "private thought"}}}); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"model":"issuer-link","messages":[{"role":"user","content":"u"},{"role":"assistant","content":null,"tool_calls":[{"id":%q,"type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"ok"}]}`, id, id)
+	req, err := ValidateRequest([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AdmitReasoningCarry(&req, store, issuer.EndpointID, func(string) (string, error) { return "case:issuer-link", nil }); err != nil {
+		t.Fatal(err)
+	}
+	alternate := configured.Route{EndpointID: "issuer-link", ProviderID: "other", API: "openai-compatible", BaseURL: "https://alternate.invalid/v1", ModelID: "gpt-5.2", UpstreamModel: "gpt-5.2", Limit: configured.Limit{Output: 16, Context: 100}}
+	selected, err := ValidateSelectedRequestResult(req, alternate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(selected.Lossy, protocol.LossThinkingSignature) || !slices.Contains(selected.Lossy, protocol.LossThinking) {
+		t.Fatalf("raw alternate losses = %v", selected.Lossy)
+	}
+	if strings.Contains(string(selected.Body), "private thought") || strings.Contains(string(selected.Body), "call_original") {
+		t.Fatalf("raw alternate leaked sealed material: %s", selected.Body)
 	}
 }
 
