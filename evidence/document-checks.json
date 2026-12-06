@@ -389,7 +389,7 @@
       "detail": "syntax only; not application execution or type-checking"
     },
     {
-      "check": "syntax:json:docs/protocol-conformance.md:265",
+      "check": "syntax:json:docs/protocol-conformance.md:267",
       "status": "PASS",
       "detail": "syntax only; not application execution or type-checking"
     },
