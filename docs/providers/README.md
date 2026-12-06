@@ -4,8 +4,6 @@ These notes come from the parked provider hot-update effort (2026-10-31 to
 2026-11-04, branch `feat/magpie-compatibility-corpus`). They are reference
 material for adapting individual providers, not a statement of support.
 
-- `readiness/`: one note per entry of the 78-entry source capability inventory
-  (`sluice provider capabilities`), compiled from Magpie source and public docs.
 - `contracts/`: draft offline protocol notes written for the parked worker
   design. Links to its P3/P5/P6 specs point at the parked branch.
 

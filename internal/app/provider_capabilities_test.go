@@ -110,8 +110,8 @@ func TestProviderCapabilitiesCLITextAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(want.Entries) != 78 {
-		t.Fatalf("inventory entries = %d, want 78", len(want.Entries))
+	if len(want.Entries) != 21 {
+		t.Fatalf("inventory entries = %d, want 21", len(want.Entries))
 	}
 
 	code, stdout, stderr := runCapabilityCLI(t, capabilityOfflineDeps(t), capabilityCLIArgs(configPath, stateDir)...)
