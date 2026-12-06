@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -162,26 +161,6 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 		}
 	})
 
-	t.Run("fixtures and documented cases are traceable", func(t *testing.T) {
-		root := filepath.Join("..", "..")
-		fixtures := loadFixtureCategories(t, filepath.Join(root, "tests", "compatibility", "chat_cases"))
-		evidencePath := filepath.Join(root, "docs", "evidence", "2026-10-27-chat-compatibility.md")
-		raw, err := os.ReadFile(evidencePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		doc := string(raw)
-		if !strings.Contains(doc, "FINAL A") {
-			t.Fatal("evidence does not declare the final A status")
-		}
-		if strings.Contains(doc, "兼容 corpus 尚未创建") {
-			t.Fatal("evidence still contains the stale Task 0 corpus-absent claim")
-		}
-		rows := parseEvidenceRows(t, doc)
-		if err := validateEvidenceRows(fixtures, rows); err != nil {
-			t.Fatal(err)
-		}
-	})
 }
 
 // TestRaceIntegrationStepPinsAnchoredAllowlist pins the default race entry's
@@ -334,43 +313,6 @@ func validateEvidenceRow(id string, row evidenceRow) error {
 	return nil
 }
 
-func loadFixtureCategories(t *testing.T, dir string) map[string]string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixtures := make(map[string]string)
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var envelope struct {
-			ID       string `json:"id"`
-			Category string `json:"category"`
-		}
-		if err := json.Unmarshal(raw, &envelope); err != nil {
-			t.Fatalf("%s: %v", entry.Name(), err)
-		}
-		if envelope.ID == "" {
-			t.Fatalf("%s: empty id", entry.Name())
-		}
-		if _, duplicate := fixtures[envelope.ID]; duplicate {
-			t.Fatalf("%s: duplicate fixture id %q", entry.Name(), envelope.ID)
-		}
-		fixtures[envelope.ID] = envelope.Category
-	}
-	if len(fixtures) == 0 {
-		t.Fatal("no compatibility fixtures found")
-	}
-	return fixtures
-}
-
 type evidenceRow struct {
 	category string
 	source   string
@@ -380,48 +322,6 @@ type evidenceRow struct {
 // parseEvidenceRows reads only the per-case table rows, whose first cell is a
 // backticked case id and whose next three cells are category, source/reference
 // and current result.
-func parseEvidenceRows(t *testing.T, doc string) map[string]evidenceRow {
-	t.Helper()
-	rows := make(map[string]evidenceRow)
-	for _, line := range strings.Split(doc, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "| `") {
-			continue
-		}
-		cells := strings.Split(strings.Trim(line, "|"), "|")
-		if len(cells) != 4 {
-			// Classification/limits tables also start with a backticked first
-			// cell but do not have a backticked category second cell.
-			if len(cells) > 1 && strings.HasPrefix(strings.TrimSpace(cells[1]), "`") {
-				t.Fatalf("evidence row %q has %d cells, want 4", line, len(cells))
-			}
-			continue
-		}
-		if !strings.HasPrefix(strings.TrimSpace(cells[1]), "`") {
-			continue
-		}
-		id := strings.Trim(strings.TrimSpace(cells[0]), "`")
-		row := evidenceRow{
-			category: strings.Trim(strings.TrimSpace(cells[1]), "`"),
-			source:   strings.TrimSpace(cells[2]),
-			result:   strings.TrimSpace(cells[3]),
-		}
-		if id == "" {
-			t.Fatalf("evidence row %q has an empty case id", line)
-		}
-		if !compatibilityCategories[row.category] {
-			t.Fatalf("evidence case %q has invalid category %q", id, row.category)
-		}
-		if _, duplicate := rows[id]; duplicate {
-			t.Fatalf("evidence case %q is listed more than once", id)
-		}
-		rows[id] = row
-	}
-	if len(rows) == 0 {
-		t.Fatal("no per-case evidence rows found")
-	}
-	return rows
-}
 
 func TestDealShardsCoversEveryNameOnce(t *testing.T) {
 	names := []string{"TestC", "TestA", "FuzzB", "TestB", "ExampleA", "TestD", "TestE"}

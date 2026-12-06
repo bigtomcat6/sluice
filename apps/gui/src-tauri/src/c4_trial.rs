@@ -10,7 +10,17 @@ use std::{
 };
 
 const IDENTIFIER: &str = "local.modelrouter.gui.c3-runtime";
-const LAB: &str = "/Users/example/Git/How/How/Sluice/router-lab";
+
+fn lab() -> PathBuf {
+    std::env::var_os("SLUICE_GUI_TRIAL_LAB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let base = std::env::temp_dir();
+            fs::canonicalize(&base)
+                .unwrap_or(base)
+                .join("sluice-gui-trial-lab")
+        })
+}
 const CONFIG: &str = "schema_version = 4\n[server]\ndata_addr = \"127.0.0.1:18917\"\ncontrol_addr = \"127.0.0.1:18918\"\n";
 
 pub fn window_config(
@@ -167,7 +177,7 @@ impl Guard {
 
     // The acceptance probe reuses, never substitutes for, this trial guard.
     pub fn acceptance_root(&self) -> Result<&Path, Code> {
-        if Self::checked(&self.root, Path::new(LAB))?.identity != self.identity {
+        if Self::checked(&self.root, &lab())?.identity != self.identity {
             return Err(Code::SettingsInvalid);
         }
         Ok(&self.root)
@@ -307,7 +317,7 @@ pub fn prepare(
     let Some(root) = std::env::var_os("GUI_C4_TRIAL_ROOT") else {
         return Ok(None);
     };
-    let guard = Guard::checked(Path::new(&root), Path::new(LAB))?;
+    let guard = Guard::checked(Path::new(&root), &lab())?;
     let env_home = std::env::var_os("HOME").ok_or(Code::SettingsInvalid)?;
     if !guard.native(
         &app.config().identifier,

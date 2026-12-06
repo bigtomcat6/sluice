@@ -10,9 +10,7 @@ the `gemini` native-login entry, or a Chat↔Google conversion contract.
 
 ## Authority, provenance and research limits
 
-Child of P6 spec (`docs/superpowers/specs/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`)
-and P6 plan (`docs/superpowers/plans/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`), subject
-to P3 (`docs/superpowers/specs/2026-10-31-provider-p3-worker.md`, parked branch `feat/magpie-compatibility-corpus`).
+Child of P6 spec and P6 plan (research-only identifiers), subject to P3 worker.
 [google readiness](../readiness/google.md) describes a **different** C1 preset:
 `/v1beta/openai/chat/completions` with Bearer authentication. It is not replaced
 or promoted here. [Chat](openai-chat-offline-v1.md) and

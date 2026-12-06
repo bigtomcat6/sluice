@@ -116,7 +116,6 @@ def _baseline_files() -> Dict[str, object]:
             'package platform\nconst AppDirNameDarwin = "ModelRouter"\n'
             'const GUISettingsDirName = "local.modelrouter.gui"\n'
         ),
-        "docs/evidence/note.md": "model-router-gui ModelRouter model-router\n",
         "internal/app/rename_migration.go": (
             "package app\n"
             'import "model-router/internal/platform"\n'
@@ -193,10 +192,6 @@ class RenameTests(unittest.TestCase):
         self.assertIn('const legacyCommand = "model-router/cmd/model-router"', migration)
         self.assertIn('const gui = "sluice-gui"', migration)
         self.assertIn('"-X sluice/internal/app.Version=x"', migration)
-        self.assertEqual(
-            (root / "docs/evidence/note.md").read_text(),
-            "model-router-gui ModelRouter model-router\n",
-        )
 
         # Tracked binary and node_modules bytes do not move.
         self.assertEqual((root / "assets/icon.png").read_bytes(),

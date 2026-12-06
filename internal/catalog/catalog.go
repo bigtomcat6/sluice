@@ -37,9 +37,8 @@ type Template struct {
 // whose evidence is recorded inline; none of it is read from a real user file or
 // a live provider. Callers only ever receive deep copies.
 //
-// Evidence: docs/superpowers/specs/2026-10-12-provider-accounts-design.md §3.1
-// (IDs, names, base URLs, wire models, per-provider limits; DeepSeek is 1M/384K
-// per the corrected §3.1 table) and §13.6/§13.7 (freeze, OpenRouter unverified).
+// IDs, names, base URLs, wire models and per-provider limits are frozen here;
+// DeepSeek is 1M/384K. OpenRouter remains unverified.
 var builtinTemplates = []Template{
 	{
 		ID:        "opencode-go",

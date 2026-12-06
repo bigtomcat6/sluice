@@ -7,11 +7,8 @@ not `claude`, Bedrock, Vertex or third-party Messages hosts.
 
 ## 1. Authority and bounded source evidence
 
-Child of P6 spec (`docs/superpowers/specs/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`)
-and P6 plan (`docs/superpowers/plans/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`), obeying
-P3 F3 (`docs/superpowers/specs/2026-10-31-provider-p3-worker.md`, parked branch `feat/magpie-compatibility-corpus`).
-The original 78 ledger (`docs/superpowers/specs/2026-10-31-provider-source-readiness.md`, parked branch `feat/magpie-compatibility-corpus`)
-and [INDEX](../readiness/INDEX.md) remain unchanged historical/global accounting.
+P6 spec and plan (research-only identifiers), obeying P3 F3 worker.
+The [INDEX](../readiness/INDEX.md) remains unchanged historical/global accounting.
 This scoped advance is not “one fully ready ID”. No new ingress, Core permission,
 crypto, proxy or transport capability is authorized.
 

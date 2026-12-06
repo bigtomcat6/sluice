@@ -15,10 +15,12 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
-LAB = Path('/Users/example/Git/How/How/Sluice/router-lab')
+LAB = (Path(os.environ['SLUICE_GUI_TRIAL_LAB']) if 'SLUICE_GUI_TRIAL_LAB' in os.environ
+       else Path(tempfile.gettempdir()).resolve() / 'sluice-gui-trial-lab')
 HERE = Path(__file__).absolute().parent
 SOURCE_RECORD = 'source-checkout'
 IDENTIFIER = 'local.modelrouter.gui.c3-runtime'
@@ -72,6 +74,13 @@ def private_meta(meta, directory):
         raise Unsafe('directory-required')
     if directory is False and (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1):
         raise Unsafe('file-required')
+
+
+def require_lab(path):
+    try:
+        private(path, True)
+    except FileNotFoundError as e:
+        raise Unsafe('prepare-private-lab') from e
 
 
 def same_file(before, after):
@@ -166,7 +175,7 @@ def check_run(root, lab=LAB, nonce=None):
 
 
 def create_run(lab, nonce):
-    clean(lab)
+    require_lab(lab)
     if not re.fullmatch('[a-f0-9]{32}', nonce):
         raise Unsafe('nonce-invalid')
     root = lab / ('c3-runtime.c4_trial_' + nonce)
@@ -224,15 +233,17 @@ def remove_tree(owned, tree):
 
 @contextlib.contextmanager
 def exclusive(path):
-    clean(path)
+    require_lab(path.parent)
+    with parent_handle(path) as parent:
+        private_meta(os.fstat(parent), True)
+        try:
+            fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            created = True
+        except FileExistsError:
+            fd = os.open(path.name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
+            created = False
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        created = True
-    except FileExistsError:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
-        created = False
-    try:
-        private(path, False)
+        same_file(os.fstat(fd), private(path, False))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
@@ -251,6 +262,7 @@ def exclusive(path):
 
 @contextlib.contextmanager
 def inherited_lock(fd):
+    require_lab(LOCK.parent)
     private(LOCK, False)
     if os.fstat(fd).st_ino != LOCK.lstat().st_ino or os.fstat(fd).st_dev != LOCK.lstat().st_dev:
         raise Unsafe('lock-substituted')
@@ -613,6 +625,7 @@ def supervise(real_home, lock_fd, acceptance=None):
                 raise Unsafe('offline-build-tool-missing')
             tools = {name: str(path) for name, path in available.items()}
             build_env = build_environment(env, real_home, tools)
+            env['SLUICE_GUI_TRIAL_LAB'] = str(LAB)
             def run_build(name, argv, cwd):
                 child = children.spawn(name, argv, {**build_env, 'VITE_C4_TRIAL': '1'}, log, cwd)
                 wait_for(lambda: child.poll() is not None, children, stopping, 600, name)
@@ -742,6 +755,7 @@ def active():
 
 
 def stop_trial():
+    require_lab(LAB)
     deadline = time.monotonic() + 90
     while not ACTIVE.exists() and not ACTIVE.is_symlink():
         # No active manifest during the tiny lock acquisition window is NOT success.
@@ -806,12 +820,14 @@ def start_trial(acceptance=None):
         if ACTIVE.exists() or ACTIVE.is_symlink():
             raise Unsafe('active-or-stale-run-use-stop')
         ports_free()
+        clean(LAB)
         real_home = Path.home()
         guardian = subprocess.Popen([sys.executable, '-B', str(HERE / 'trial.py'), '_supervise', str(real_home), str(fd), acceptance or 'manual'],
                                 stdin=subprocess.PIPE, start_new_session=True,
                                 pass_fds=(fd,),
                                  env={'HOME': str(real_home), 'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                       'PYTHONDONTWRITEBYTECODE': '1', 'LANG': 'en_US.UTF-8',
+                                      'SLUICE_GUI_TRIAL_LAB': str(LAB),
                                       **{name: os.environ[name] for name in BUILD_PATHS if name in os.environ}})
     assert guardian.stdin is not None
     pipe = guardian.stdin
@@ -858,7 +874,11 @@ def main():
         return 0
     except (Unsafe, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as e:
         # Never print arbitrary exception bodies (they may contain runtime inputs).
-        print(f'C4 refused/failed category={type(e).__name__}', file=sys.stderr, flush=True)
+        if isinstance(e, Unsafe) and e.args == ('prepare-private-lab',):
+            print('C4 refused: prepare an owner-only lab directory (0700) before running; see the trial README.',
+                  file=sys.stderr, flush=True)
+        else:
+            print(f'C4 refused/failed category={type(e).__name__}', file=sys.stderr, flush=True)
         return 1
 
 

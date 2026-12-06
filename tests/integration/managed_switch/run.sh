@@ -9,7 +9,7 @@ set -eu
 umask 077
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$BASE/../../.." && pwd -P)
-SOURCE_ROOT=${MODELROUTER_OPENCODE_SOURCE_ROOT:-$HOME/Git/How/How/ModelRouter/.sources}
+SOURCE_ROOT=${MODELROUTER_OPENCODE_SOURCE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/sluice/opencode-sources}
 S=${OPENCODE_FIXED_SOURCE:-$SOURCE_ROOT/opencode-v2.4.2}
 P=${OPENCODE_PROBE_ROOT:-$SOURCE_ROOT/opencode-probe-v2.4.2}
 PARENT=${MR_MANAGED_TMP:-/private/var/folders/lx/sc42h4m17l905svhlfzj8p380000gn/T/opencode}

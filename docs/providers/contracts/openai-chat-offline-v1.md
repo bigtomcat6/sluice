@@ -7,9 +7,7 @@ Azure or another “compatible” vendor. [Readiness](../readiness/openai.md).
 
 ## Authority and evidence
 
-Child of P6 spec (`docs/superpowers/specs/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`)
-and P6 plan (`docs/superpowers/plans/2026-10-31-provider-p6-adapters.md`, parked branch `feat/magpie-compatibility-corpus`), subject
-to P3 F3 (`docs/superpowers/specs/2026-10-31-provider-p3-worker.md`, parked branch `feat/magpie-compatibility-corpus`). No new
+Child of P6 spec and P6 plan (research-only identifiers), subject to P3 F3 worker. No new
 gateway client protocol, permission, crypto, transport or credential interface.
 [INDEX](../readiness/INDEX.md) is the earlier partial pass, unchanged; this does
 not make a full ID ready or alter any of the 1326 P1 capability cells.

@@ -1,6 +1,6 @@
 # OpenDesign 订阅额度与钱包查询研究
 
-调研日期：2026-10-27（Australia/Sydney）。对象为 open-design.ai 的 OpenDesign Cloud / Vela，非同名设计项目。本报告研究额度读取，包含源码调研、无凭据探测，以及用户随后授权使用 OpenCode auth.json 中 opendesign 单项凭据的只读认证测试。未实现 OpenDesign 产品接入；后续经用户明确批准，已完成一次官方设备授权和控制面只读实测（见第11节）。未调用模型、未支付、未修改 OpenCode 凭据。
+调研日期：2026-10-27。对象为 open-design.ai 的 OpenDesign Cloud / Vela，非同名设计项目。本报告研究额度读取，包含源码调研、无凭据探测，以及用户随后授权使用 OpenCode auth.json 中 opendesign 单项凭据的只读认证测试。未实现 OpenDesign 产品接入；后续经用户明确批准，已完成一次官方设备授权和控制面只读实测（见第11节）。未调用模型、未支付、未修改 OpenCode 凭据。
 
 ## 1. 结论
 
@@ -198,7 +198,7 @@ Windows 为 LOCALAPPDATA/Programs/Open Design/resources/open-design/bin/vela.exe
 
 #8674 作者也报告服务器环境的 bot protection；与 DSH 个人机器成功报告并存。请求网络出口、地区、客户端环境可能影响结果，本次没有证据把它归为全局禁用，也没有验证任何绕过方式。无明确服务约定的限流数值；客户端应缓存、合并刷新、对429退避，并保留更新时间与失败原因。
 
-本次先用 Python/网页工具尝试，遇到网络/本地 CA 链错误；随后改用 macOS 系统 curl，保留默认 TLS 校验、不跟随重定向且不带任何凭据，实际取得如下结果。完整有界响应见 [公开探测记录](evidence/2026-10-27-quota-public-probes.json)。
+本次先用 Python/网页工具尝试，遇到网络/本地 CA 链错误；随后改用 macOS 系统 curl，保留默认 TLS 校验、不跟随重定向且不带任何凭据，实际取得如下结果。完整有界响应未收录在本仓库。
 
 | 只读地址 | 本次 HTTP 状态 | 可证明范围 |
 | --- | --- | --- |
@@ -225,7 +225,7 @@ Windows 为 LOCALAPPDATA/Programs/Open Design/resources/open-design/bin/vela.exe
 
 ## 10. 用户现有 OpenCode API Key 的认证实测
 
-2026-10-27 20:26 Australia/Sydney，按用户明确授权，只选择 OpenCode
+2026-10-27，按用户明确授权，只选择 OpenCode
 `auth.json` 的 `opendesign` 条目。该条目为 `type: api`，仅含 type/key，
 属于推理 Key；没有发现该条目内存在控制 Key。没有读取其他提供商凭据值到
 输出，没有使用其他提供商做真实认证测试。
@@ -253,7 +253,7 @@ Git源文件。未创建新登录会话、未修改 auth.json、模型生成请�
 
 ## 11. 官方设备授权与控制面路径复现成功
 
-2026-10-27 20:43 Australia/Sydney，在用户明确批准创建设备授权并在官方页面
+2026-10-27，在用户明确批准创建设备授权并在官方页面
 完成批准后，按社区实现的顺序复现。没有安装第三方插件或 CLI，没有使用浏览器
 Cookie，也没有改写 OpenCode auth.json。
 

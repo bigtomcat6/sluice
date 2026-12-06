@@ -667,6 +667,16 @@ python3 -B -m unittest discover -s <workspace>/sluice-gui/apps/gui/scripts/c4_tr
 - `ports_free` 只用 bind/listen 判断占用，拒绝未知监听而不先连接它、不杀它。Core wrapper 允许严格私有的 `state/logs/core.log[.1–.3]`，其他目录/链接/权限检查不放宽。
 - wrapper 提供的显式私有 Cargo/Go/Bun 缓存路径通过白名单传给离线构建，不透传 provider/auth/proxy 环境。`CARGO_TARGET_DIR` 生效后，从该目录的 `debug/sluice-gui` 复制本轮 GUI。runtime HOME/XDG/TMP 仍由每轮 guard 限定，autostart 仅用 fake。
 
+经授权运行前，先准备一个当前用户独占的 `0700` lab 目录。建议用新建的目录，且 `start` 和 `stop` 使用同一个路径：
+
+```sh
+lab_dir=$(mktemp -d) || exit 1
+SLUICE_GUI_TRIAL_LAB=$(cd "$lab_dir" && pwd -P) || exit 1
+export SLUICE_GUI_TRIAL_LAB
+```
+
+覆盖值必须是绝对路径，目录及其祖先不能是符号链接。未设置覆盖值时，预先准备 canonical 系统临时目录下的 `sluice-gui-trial-lab`（同样必须是自有私有目录）。工具不会创建 lab 目录；目录不存在时会在打开锁之前拒绝运行。
+
 当前环境的**未来**源码入口（工作目录为 sluice-gui 仓库根；未在本次执行）：
 
 ```sh
@@ -676,7 +686,7 @@ python3 -B -m unittest discover -s <workspace>/sluice-gui/apps/gui/scripts/c4_tr
 /bin/sh /var/folders/lx/sc42h4m17l905svhlfzj8p380000gn/T/opencode/router-lab/c8/run python3 -B apps/gui/scripts/c4_trial/trial.py stop
 ```
 
-注意：现有 native guard 的 `LAB` 仍是仓库旁历史 router-lab（不在真实用户状态目录中），会在该处创建独占 nonce run；这两个命令不是把输出根自动移到临时 c8。若本轮授权只允许临时根，**不要执行**，先由 controller 明确该根的受控准备/guard 适配；不要临时绕过 native 路径检查。当前源码离线验证不需要任何 start/部署/注册步骤。
+注意：native guard 的 `LAB` 默认取系统临时目录的 canonical 路径（macOS 下形如 `/private/var/folders/.../T/sluice-gui-trial-lab`，非符号链接 `/tmp`），也可由 `SLUICE_GUI_TRIAL_LAB` 覆盖。`start` 把校验过的所选根转发给 guardian、GUI、原生预检和需要校验该根的运行子进程；路径本身仍由 native guard 复核，不放宽边界。它会在该处创建独占 nonce run。若本轮授权只允许临时根，先由 controller 明确该根的受控准备/guard 适配；不要临时绕过 native 路径检查。当前源码离线验证不需要任何 start/部署/注册步骤。
 
 原生待验：外部停止后 GUI 保留；GUI 启动/重启后 PID 与 owned 来源变化；原生 640×600 窄/短窗的三圆点与贴底入口；菜单栏/窗口的非零新在途确认；OpenCode 私有目录逐字节备份/唯一块改动；quit 时取消/迟到 preview 不复活；fake autostart 失败及不同读回值的实际 checkbox；WK 焦点/Tab/Shift-Tab/Escape；不触碰真实 OpenCode/auth/用户 Core。下文旧版本 PASS 不证明这些 C8 项目。
 
@@ -744,8 +754,7 @@ accessed; charges are zero. C8 full acceptance remains controller-owned.
 
 本目录的试验工具不走真实 manager。真实 manager 下的停止、启动、重启由
 `scripts/release/live_core_upgrade.py` 的 `core_controls` 模式验收，入口和构建方法见
-[NATIVE_UPGRADE.md](../../../../scripts/release/NATIVE_UPGRADE.md)，逐 step 结果见
-[生命周期证据](../../../../docs/evidence/independent-core-lifecycle/README.md)。
+[NATIVE_UPGRADE.md](../../../../scripts/release/NATIVE_UPGRADE.md)。
 
 - 覆盖：卡片和菜单栏的停止、启动、重启，确认框按下确认后的结果。
 - NOT_RUN：物理键鼠、确认框按下取消、正式签名 App。

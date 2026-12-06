@@ -1,38 +1,17 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-09-20T13:44:48.371738+00:00",
-  "scope": "Documentation syntax, links, identifiers, contract markers, and independent example arithmetic; NOT product correctness.",
+  "mode": "full",
+  "scope": "Documentation syntax and links of the surviving tracked docs; NOT product correctness.",
   "status": "PASS",
-  "checks_total": 59,
-  "checks_passed": 59,
+  "checks_total": 423,
+  "checks_passed": 423,
   "checks_failed": 0,
   "example_counts": {
-    "go": 15,
-    "json": 3,
-    "toml": 3
+    "json": 48,
+    "toml": 1
   },
   "gofmt_available": true,
   "gofmt_scope": "syntax parse only; no type-checking, compilation, or product tests",
-  "main_document_stats": {
-    "docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md": {
-      "bytes": 53348,
-      "characters": 37188,
-      "lines": 691,
-      "sha256": "e8b9650cf578c19356e39ac8f78a90b3425961c99763ec86026f198f904b3651"
-    },
-    "docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md": {
-      "bytes": 56788,
-      "characters": 33487,
-      "lines": 734,
-      "sha256": "56374ce41ba6732cada2a3c1bc1ba90e0f2d8eddda0c3e8550c71a6f17ad8e11"
-    },
-    "docs/superpowers/specs/2026-09-20-llm-router-mvp-scope.md": {
-      "bytes": 19221,
-      "characters": 9340,
-      "lines": 212,
-      "sha256": "ab87a1c6e8623858931eced8db0d9011b4b54713c3a5e003abfff7d8a8d20d91"
-    }
-  },
   "checks": [
     {
       "check": "required_artifacts",
@@ -40,6 +19,47 @@
       "detail": {
         "missing": []
       }
+    },
+    {
+      "check": "tracked_markdown",
+      "status": "PASS",
+      "detail": {
+        "files": 124
+      }
+    },
+    {
+      "check": "utf8:AGENTS.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:AGENTS.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:AGENTS.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:LESSONS.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:LESSONS.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:LESSONS.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
     },
     {
       "check": "utf8:README.md",
@@ -50,11 +70,2053 @@
       "check": "fences:README.md",
       "status": "PASS",
       "detail": {
-        "balanced_blocks": 2
+        "balanced_blocks": 12
       }
     },
     {
       "check": "local_links:README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:README.md:396",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:README.md:409",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:README.md:449",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:README.md:548",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:README.md:854",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:THIRD_PARTY_NOTICES.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:THIRD_PARTY_NOTICES.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 4
+      }
+    },
+    {
+      "check": "local_links:THIRD_PARTY_NOTICES.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:api/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:api/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:api/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:apps/gui/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 10
+      }
+    },
+    {
+      "check": "local_links:apps/gui/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:apps/gui/README.md:438",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:apps/gui/scripts/c4_trial/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/scripts/c4_trial/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 11
+      }
+    },
+    {
+      "check": "local_links:apps/gui/scripts/c4_trial/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:apps/gui/src-tauri/icons/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/src-tauri/icons/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 1
+      }
+    },
+    {
+      "check": "local_links:apps/gui/src-tauri/icons/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:apps/gui/src-tauri/resources/opencode-managed-switch/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/src-tauri/resources/opencode-managed-switch/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 7
+      }
+    },
+    {
+      "check": "local_links:apps/gui/src-tauri/resources/opencode-managed-switch/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:apps/gui/src-tauri/resources/opencode-managed-switch/README.md:42",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:apps/gui/src-tauri/resources/opencode-managed-switch/README.md:78",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:apps/gui/src-tauri/resources/opencode-managed-switch/README.md:95",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:apps/gui/src-tauri/resources/opencode-managed-switch/README.md:147",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:apps/gui/src/assets/brands/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/src/assets/brands/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:apps/gui/src/assets/brands/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:apps/gui/tests/fixtures/managed-native/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:apps/gui/tests/fixtures/managed-native/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:apps/gui/tests/fixtures/managed-native/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/decision-protocols.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/decision-protocols.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/decision-protocols.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/live-opencode-tests.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/live-opencode-tests.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 6
+      }
+    },
+    {
+      "check": "local_links:docs/live-opencode-tests.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/macos-release.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/macos-release.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 3
+      }
+    },
+    {
+      "check": "local_links:docs/macos-release.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/opencode-strict-selection.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/opencode-strict-selection.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 3
+      }
+    },
+    {
+      "check": "local_links:docs/opencode-strict-selection.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/opencode.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/opencode.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 1
+      }
+    },
+    {
+      "check": "local_links:docs/opencode.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/opendesign-quota-research.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/opendesign-quota-research.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 6
+      }
+    },
+    {
+      "check": "local_links:docs/opendesign-quota-research.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/protocol-conformance.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/protocol-conformance.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 2
+      }
+    },
+    {
+      "check": "local_links:docs/protocol-conformance.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/protocol-conformance.md:49",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/protocol-conformance.md:265",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/contracts/anthropic-messages-offline-v1.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/contracts/anthropic-messages-offline-v1.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 12
+      }
+    },
+    {
+      "check": "local_links:docs/providers/contracts/anthropic-messages-offline-v1.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:238",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:285",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:291",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:302",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:308",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/anthropic-messages-offline-v1.md:373",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/contracts/codex-native-offline-v1.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/contracts/codex-native-offline-v1.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 17
+      }
+    },
+    {
+      "check": "local_links:docs/providers/contracts/codex-native-offline-v1.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:335",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:339",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:363",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:369",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:431",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:463",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:499",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/codex-native-offline-v1.md:510",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/contracts/google-generative-offline-v1.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/contracts/google-generative-offline-v1.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 15
+      }
+    },
+    {
+      "check": "local_links:docs/providers/contracts/google-generative-offline-v1.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:273",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:311",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:317",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:325",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:331",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:360",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/google-generative-offline-v1.md:399",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/contracts/openai-chat-offline-v1.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/contracts/openai-chat-offline-v1.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 9
+      }
+    },
+    {
+      "check": "local_links:docs/providers/contracts/openai-chat-offline-v1.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:164",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:170",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:176",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:204",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:210",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:216",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-chat-offline-v1.md:224",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/contracts/openai-responses-offline-v1.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/contracts/openai-responses-offline-v1.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 11
+      }
+    },
+    {
+      "check": "local_links:docs/providers/contracts/openai-responses-offline-v1.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:320",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:328",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:371",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:419",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:425",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/providers/contracts/openai-responses-offline-v1.md:447",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/providers/openkodo.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/openkodo.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/openkodo.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/openscale.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/openscale.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/openscale.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/ratecloud.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/ratecloud.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/ratecloud.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/302ai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/302ai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/302ai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/INDEX.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/INDEX.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/INDEX.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/aihubmix.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/aihubmix.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/aihubmix.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/anthropic.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/anthropic.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/anthropic.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/antigravity.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/antigravity.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/antigravity.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/apikeyfan.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/apikeyfan.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/apikeyfan.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/azure.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/azure.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/azure.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/baidu-qianfan.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/baidu-qianfan.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/baidu-qianfan.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/bailian-decision.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/bailian-decision.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/bailian-decision.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/bailian-token-plan.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/bailian-token-plan.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/bailian-token-plan.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/bedrock-mantle.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/bedrock-mantle.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/bedrock-mantle.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/bedrock.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/bedrock.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/bedrock.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/chatgpt-api.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/chatgpt-api.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/chatgpt-api.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/cherryin.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/cherryin.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/cherryin.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/claude.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/claude.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/claude.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/clinepass.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/clinepass.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/clinepass.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/cloudflare-jev.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/cloudflare-jev.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/cloudflare-jev.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/codex.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/codex.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/codex.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/commandcode-plan.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/commandcode-plan.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/commandcode-plan.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/commandcode.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/commandcode.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/commandcode.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/copilot.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/copilot.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/copilot.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/corecode.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/corecode.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/corecode.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/cursor.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/cursor.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/cursor.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/deepseek.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/deepseek.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/deepseek.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/devin.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/devin.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/devin.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/factory.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/factory.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/factory.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/fastai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/fastai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/fastai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/fireworks.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/fireworks.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/fireworks.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/gemini.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/gemini.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/gemini.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/google-vertex.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/google-vertex.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/google-vertex.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/google.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/google.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/google.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/grok.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/grok.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/grok.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/groq.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/groq.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/groq.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/huaweicloud.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/huaweicloud.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/huaweicloud.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/kilo.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/kilo.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/kilo.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/kimi-code-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/kimi-code-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/kimi-code-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/kimi-code.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/kimi-code.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/kimi-code.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/kimi.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/kimi.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/kimi.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/kiro.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/kiro.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/kiro.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/mimo-app.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/mimo-app.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/mimo-app.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/minimax-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/minimax-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/minimax-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/minimax.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/minimax.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/minimax.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/mistral.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/mistral.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/mistral.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/modelscope.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/modelscope.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/modelscope.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/moonshot-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/moonshot-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/moonshot-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/moonshot.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/moonshot.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/moonshot.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/nous.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/nous.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/nous.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/nvidia.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/nvidia.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/nvidia.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/ollama-cloud.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/ollama-cloud.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/ollama-cloud.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/openai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/openai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/openai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/opencode-go.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/opencode-go.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/opencode-go.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/opencode-zen.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/opencode-zen.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/opencode-zen.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/openrouter.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/openrouter.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/openrouter.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/pipellm.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/pipellm.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/pipellm.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qoder-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qoder-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qoder-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qoder.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qoder.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qoder.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qwen-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qwen-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qwen-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qwen-decision.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qwen-decision.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qwen-decision.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qwen-token-plan.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qwen-token-plan.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qwen-token-plan.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/qwen.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/qwen.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/qwen.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/sidrune.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/sidrune.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/sidrune.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/siliconflow.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/siliconflow.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/siliconflow.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/stepfun-cn.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/stepfun-cn.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/stepfun-cn.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/stepfun.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/stepfun.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/stepfun.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/tencent-cloud.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/tencent-cloud.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/tencent-cloud.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/together.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/together.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/together.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/typesafe.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/typesafe.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/typesafe.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/vercel-jev.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/vercel-jev.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/vercel-jev.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/volcengine.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/volcengine.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/volcengine.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/wandapi.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/wandapi.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/wandapi.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/workbuddy-ai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/workbuddy-ai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/workbuddy-ai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/workbuddy.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/workbuddy.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/workbuddy.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/xai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/xai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/xai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/xiaomi.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/xiaomi.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/xiaomi.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/yylx.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/yylx.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/yylx.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/zai.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/zai.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/zai.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/zcode.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/zcode.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/zcode.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/zed.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/zed.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/zed.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/providers/readiness/zhipu.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/providers/readiness/zhipu.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/providers/readiness/zhipu.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/quickstart.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/quickstart.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 21
+      }
+    },
+    {
+      "check": "local_links:docs/quickstart.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:toml:docs/quickstart.md:108",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "syntax:json:docs/quickstart.md:439",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:docs/release-matrix.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/release-matrix.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:docs/release-matrix.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:docs/release-notes.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:docs/release-notes.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 1
+      }
+    },
+    {
+      "check": "local_links:docs/release-notes.md",
       "status": "PASS",
       "detail": "all relative link targets exist within bundle"
     },
@@ -76,417 +2138,252 @@
       "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "utf8:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md",
+      "check": "utf8:docs/routing-extensions.md",
       "status": "PASS",
       "detail": "nonempty UTF-8; no replacement characters"
     },
     {
-      "check": "fences:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md",
+      "check": "fences:docs/routing-extensions.md",
       "status": "PASS",
       "detail": {
-        "balanced_blocks": 19
+        "balanced_blocks": 0
       }
     },
     {
-      "check": "local_links:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md",
+      "check": "local_links:docs/routing-extensions.md",
       "status": "PASS",
       "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:114",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:141",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:167",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:197",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:229",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:267",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:295",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:330",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:364",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:390",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:418",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:450",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:533",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:570",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:go:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:608",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:json:docs/superpowers/plans/2026-09-20-llm-router-mvp-implementation-plan.md:632",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "utf8:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md",
+      "check": "utf8:docs/subscription-quotas.md",
       "status": "PASS",
       "detail": "nonempty UTF-8; no replacement characters"
     },
     {
-      "check": "fences:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md",
+      "check": "fences:docs/subscription-quotas.md",
       "status": "PASS",
       "detail": {
-        "balanced_blocks": 9
+        "balanced_blocks": 0
       }
     },
     {
-      "check": "local_links:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md",
+      "check": "local_links:docs/subscription-quotas.md",
       "status": "PASS",
       "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "syntax:toml:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md:133",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:toml:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md:174",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:toml:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md:203",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:json:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md:335",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "syntax:json:docs/superpowers/specs/2026-09-20-llm-router-architecture-design.md:515",
-      "status": "PASS",
-      "detail": "syntax only; not application execution or type-checking"
-    },
-    {
-      "check": "utf8:docs/superpowers/specs/2026-09-20-llm-router-mvp-scope.md",
+      "check": "utf8:scripts/privacy_trial/README.md",
       "status": "PASS",
       "detail": "nonempty UTF-8; no replacement characters"
     },
     {
-      "check": "fences:docs/superpowers/specs/2026-09-20-llm-router-mvp-scope.md",
+      "check": "fences:scripts/privacy_trial/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 3
+      }
+    },
+    {
+      "check": "local_links:scripts/privacy_trial/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:scripts/release/NATIVE_UPGRADE.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:scripts/release/NATIVE_UPGRADE.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 3
+      }
+    },
+    {
+      "check": "local_links:scripts/release/NATIVE_UPGRADE.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "syntax:json:scripts/release/NATIVE_UPGRADE.md:25",
+      "status": "PASS",
+      "detail": "syntax only; not application execution or type-checking"
+    },
+    {
+      "check": "utf8:scripts/rename/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:scripts/rename/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 2
+      }
+    },
+    {
+      "check": "local_links:scripts/rename/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:testdata/conformance/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:testdata/conformance/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:testdata/conformance/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:tests/fixtures/wire/openai-responses/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tests/fixtures/wire/openai-responses/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:tests/fixtures/wire/openai-responses/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:tests/fixtures/wire/opencode-v2/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tests/fixtures/wire/opencode-v2/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 0
+      }
+    },
+    {
+      "check": "local_links:tests/fixtures/wire/opencode-v2/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:tests/integration/managed_switch/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tests/integration/managed_switch/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 4
+      }
+    },
+    {
+      "check": "local_links:tests/integration/managed_switch/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:tests/integration/managed_switch/tart_probe/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tests/integration/managed_switch/tart_probe/README.md",
+      "status": "PASS",
+      "detail": {
+        "balanced_blocks": 2
+      }
+    },
+    {
+      "check": "local_links:tests/integration/managed_switch/tart_probe/README.md",
+      "status": "PASS",
+      "detail": "all relative link targets exist within bundle"
+    },
+    {
+      "check": "utf8:tests/integration/nonfork_bridge/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tests/integration/nonfork_bridge/README.md",
       "status": "PASS",
       "detail": {
         "balanced_blocks": 1
       }
     },
     {
-      "check": "local_links:docs/superpowers/specs/2026-09-20-llm-router-mvp-scope.md",
+      "check": "local_links:tests/integration/nonfork_bridge/README.md",
       "status": "PASS",
       "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "requirements_22_unique",
+      "check": "utf8:tests/integration/strict_loop/README.md",
       "status": "PASS",
-      "detail": [
-        "R01",
-        "R02",
-        "R03",
-        "R04",
-        "R05",
-        "R06",
-        "R07",
-        "R08",
-        "R09",
-        "R10",
-        "R11",
-        "R12",
-        "R13",
-        "R14",
-        "R15",
-        "R16",
-        "R17",
-        "R18",
-        "R19",
-        "R20",
-        "R21",
-        "R22"
-      ]
+      "detail": "nonempty UTF-8; no replacement characters"
     },
     {
-      "check": "acceptance_30_unique",
-      "status": "PASS",
-      "detail": [
-        "AC01",
-        "AC02",
-        "AC03",
-        "AC04",
-        "AC05",
-        "AC06",
-        "AC07",
-        "AC08",
-        "AC09",
-        "AC10",
-        "AC11",
-        "AC12",
-        "AC13",
-        "AC14",
-        "AC15",
-        "AC16",
-        "AC17",
-        "AC18",
-        "AC19",
-        "AC20",
-        "AC21",
-        "AC22",
-        "AC23",
-        "AC24",
-        "AC25",
-        "AC26",
-        "AC27",
-        "AC28",
-        "AC29",
-        "AC30"
-      ]
-    },
-    {
-      "check": "tasks_18_unique",
-      "status": "PASS",
-      "detail": [
-        "T01",
-        "T02",
-        "T03",
-        "T04",
-        "T05",
-        "T06",
-        "T07",
-        "T08",
-        "T09",
-        "T10",
-        "T11",
-        "T12",
-        "T13",
-        "T14",
-        "T15",
-        "T16",
-        "T17",
-        "T18"
-      ]
-    },
-    {
-      "check": "traceability_closed",
+      "check": "fences:tests/integration/strict_loop/README.md",
       "status": "PASS",
       "detail": {
-        "rows": 22,
-        "covered_tasks": 18,
-        "covered_acceptance": 30,
-        "invalid_rows": []
+        "balanced_blocks": 1
       }
     },
     {
-      "check": "known_requirements_references",
+      "check": "local_links:tests/integration/strict_loop/README.md",
       "status": "PASS",
-      "detail": []
+      "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "known_acceptance_references",
+      "check": "utf8:tools/hard-audit-v2/README.md",
       "status": "PASS",
-      "detail": []
+      "detail": "nonempty UTF-8; no replacement characters"
     },
     {
-      "check": "known_tasks_references",
-      "status": "PASS",
-      "detail": []
-    },
-    {
-      "check": "source_registry_14_closed",
+      "check": "fences:tools/hard-audit-v2/README.md",
       "status": "PASS",
       "detail": {
-        "registered": 14,
-        "unresolved": []
+        "balanced_blocks": 1
       }
     },
     {
-      "check": "no_open_placeholders_in_main_docs",
+      "check": "local_links:tools/hard-audit-v2/README.md",
       "status": "PASS",
-      "detail": []
+      "detail": "all relative link targets exist within bundle"
     },
     {
-      "check": "implementation_remains_unexecuted",
+      "check": "utf8:tools/hard-audit-v3-go/README.md",
+      "status": "PASS",
+      "detail": "nonempty UTF-8; no replacement characters"
+    },
+    {
+      "check": "fences:tools/hard-audit-v3-go/README.md",
       "status": "PASS",
       "detail": {
-        "checked_steps": 0,
-        "unchecked_steps": 100
+        "balanced_blocks": 1
       }
     },
     {
-      "check": "contract_marker:no_tui_database_access",
+      "check": "local_links:tools/hard-audit-v3-go/README.md",
       "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:one_virtual_model",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:two_targets",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:zero_automatic_retries",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:read_only_settings",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:no_dto_revision_alias",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:credential_source_field_consistent",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "contract_marker:degraded_admission_contract",
-      "status": "PASS",
-      "detail": "marker consistency only; human semantic review remains required"
-    },
-    {
-      "check": "calendar_document_example_oracle",
-      "status": "PASS",
-      "detail": [
-        {
-          "at": "2026-09-21T00:59:59Z",
-          "expected": "OffPeak",
-          "actual": "OffPeak"
-        },
-        {
-          "at": "2026-09-21T01:00:00Z",
-          "expected": "Peak",
-          "actual": "Peak"
-        },
-        {
-          "at": "2026-09-21T04:00:00Z",
-          "expected": "OffPeak",
-          "actual": "OffPeak"
-        },
-        {
-          "at": "2026-09-21T06:00:00Z",
-          "expected": "Peak",
-          "actual": "Peak"
-        },
-        {
-          "at": "2026-09-21T10:00:00Z",
-          "expected": "OffPeak",
-          "actual": "OffPeak"
-        },
-        {
-          "at": "2026-09-26T02:00:00Z",
-          "expected": "OffPeak",
-          "actual": "OffPeak"
-        }
-      ]
-    },
-    {
-      "check": "snapshot_complete_empty_state",
-      "status": "PASS",
-      "detail": {
-        "keys": [
-          "api_version",
-          "config_revision",
-          "counts",
-          "data_state",
-          "generated_at",
-          "recent_requests",
-          "sequence",
-          "server_epoch",
-          "sessions",
-          "settings",
-          "status",
-          "truncated",
-          "usage_today_utc"
-        ],
-        "configured_targets": 2
-      }
-    },
-    {
-      "check": "snapshot_calendar_consistency",
-      "status": "PASS",
-      "detail": {
-        "current_band": "off_peak",
-        "next_boundary": "2026-09-21T01:00:00+00:00"
-      }
-    },
-    {
-      "check": "cost_document_example_oracle",
-      "status": "PASS",
-      "detail": {
-        "P": 1000,
-        "C": 900,
-        "O": 100,
-        "exact_nanodollars": "77700",
-        "actual_product_test": false
-      }
+      "detail": "all relative link targets exist within bundle"
     }
   ],
   "not_run": [
     "Go product implementation and tests",
     "TUI runtime or TypeScript type-check",
-    "actual OpenCode integration",
     "provider authentication or paid calls",
     "macOS/Linux/Windows product verification",
     "independent reviewer"
