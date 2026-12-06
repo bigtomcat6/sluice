@@ -3,14 +3,13 @@
 **DRAFT / READY_FOR_OFFLINE (scoped upstream Chat codec); independent review pending.**
 Not implemented, not approved, not a supported capability or full source-entry
 claim. Conformance and live: **NOT_RUN**. Only `openai`, not codex, chatgpt-api,
-Azure or another “compatible” vendor. [Readiness](../readiness/openai.md).
+Azure or another “compatible” vendor.
 
 ## Authority and evidence
 
 Child of P6 spec and P6 plan (research-only identifiers), subject to P3 F3 worker. No new
 gateway client protocol, permission, crypto, transport or credential interface.
-[INDEX](../readiness/INDEX.md) is the earlier partial pass, unchanged; this does
-not make a full ID ready or alter any of the 1326 P1 capability cells.
+This does not make a full ID ready or alter any P1 capability cells.
 
 Observed 2026-11-01 local. Read-only public GitHub API resolved openai-python
 `main` to **0dcd904bc2fed26c737d9740bca5f6b0ecc4cb7f** (S); subsequent raw GETs

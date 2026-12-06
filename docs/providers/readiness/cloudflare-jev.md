@@ -1,7 +1,0 @@
-# cloudflare-jev — draft-notimplemented
-
-Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common constraints](INDEX.md), P599–604, M decide.go/decide_wire.go (links in [typesafe](typesafe.md)); MIT, copied notices none.
-- Exact Jev candidate POST `https://api.cloudflare.com/client/v4/accounts/<saved-account>/ai/run`, body `{"model":"<saved-model>","input":{"state":...,"questions":...}}`; removes inner model. Response is `result` envelope, then System One answers. Do not assume bare TypeSafe JSON response.
-- Clef variant instead POST same path plus `/<model>` and body retains model with `@cf/cloudflare/` prefix stripped. Candidate selection must choose one documented mode; not auto-switch after refusal.
-- Golden proposed **model=typesafe/jev** (decide.go CloudflareJev constant), question target choice a/b in input, result.answers.target.choice=a. Follow-up gateway postDecide→p.Sign(Chat) trace establishes source Bearer API token; exact token scope/account authorization and effort score mapping remain P6.5 research. Source can discover account if absent: **do not auto-enumerate accounts**; save authorized account. No default query.
-- No decision streaming/tools/state proposed; strict candidate/effort validation, same consent/size/deadline limits as typesafe, no retry. HTTP1/error/usage/metadata/quota/pricing unverified. Official `https://developers.cloudflare.com/ai/models/typesafe/jev/` and issue checks NOT_RUN.

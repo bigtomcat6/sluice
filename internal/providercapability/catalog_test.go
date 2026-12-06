@@ -471,9 +471,9 @@ func TestDecodeRejectsMalformedCapabilityCatalog(t *testing.T) {
 
 func TestDecodeRejectsInvalidCapabilityIdentityAndStatus(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
-		t.Run("302ai id", func(t *testing.T) {
-			if _, err := Decode(entryField("id", "302ai")(t)); err != nil {
-				t.Fatalf("302ai id rejected: %v", err)
+		t.Run("numeric-leading id", func(t *testing.T) {
+			if _, err := Decode(entryField("id", "0day")(t)); err != nil {
+				t.Fatalf("numeric-leading id rejected: %v", err)
 			}
 		})
 		t.Run("all groups", func(t *testing.T) {
@@ -550,8 +550,8 @@ func TestDecodeRejectsInvalidCapabilityIdentityAndStatus(t *testing.T) {
 			{"9 related ids", func(t *testing.T) []byte { return catalogJSONWithRelatedIDs(t, 9) }},
 			{"invalid group", entryField("group", "local")},
 			{"empty group", entryField("group", "")},
-			{"path-like id", entryField("id", "../302ai")},
-			{"slash id", entryField("id", "302ai/models")},
+			{"path-like id", entryField("id", "../0day")},
+			{"slash id", entryField("id", "0day/models")},
 			{"uppercase id", entryField("id", "Synthetic")},
 			{"leading hyphen id", entryField("id", "-synthetic")},
 			{"underscore id", entryField("id", "synthetic_id")},
@@ -612,12 +612,12 @@ var testInventoryGroups = []string{
 }
 
 var testInventoryCounts = map[string]int{
-	"api_vendor":           32,
-	"relay":                16,
-	"native_auth":          6,
+	"api_vendor":           10,
+	"relay":                5,
+	"native_auth":          0,
 	"decision_only":        5,
-	"partner_snapshot":     6,
-	"retired_subscription": 13,
+	"partner_snapshot":     0,
+	"retired_subscription": 1,
 }
 
 func loadExpectedInventory(t *testing.T) map[string][]string {
@@ -675,8 +675,8 @@ func TestLoadCanonicalInventory(t *testing.T) {
 	if catalog.SourceRevision != "fbeed7e7f" {
 		t.Fatalf("SourceRevision = %q, want fbeed7e7f", catalog.SourceRevision)
 	}
-	if len(catalog.Entries) != 78 {
-		t.Fatalf("len(Entries) = %d, want 78", len(catalog.Entries))
+	if len(catalog.Entries) != 21 {
+		t.Fatalf("len(Entries) = %d, want 21", len(catalog.Entries))
 	}
 
 	seen := make(map[string]struct{}, len(catalog.Entries))
@@ -750,8 +750,6 @@ func TestLoadDoesNotClaimAdaptersImplemented(t *testing.T) {
 		right, rightGroup string
 	}{
 		{"commandcode", "relay", "commandcode-plan", "retired_subscription"},
-		{"xiaomi", "api_vendor", "mimo-app", "retired_subscription"},
-		{"xai", "api_vendor", "grok", "retired_subscription"},
 	}
 	for _, pair := range distinctPairs {
 		left := catalogEntryByID(t, catalog, pair.left)
@@ -765,64 +763,24 @@ func TestLoadDoesNotClaimAdaptersImplemented(t *testing.T) {
 	}
 }
 
-func TestLoadPartnerReferencesDoNotMergeIdentity(t *testing.T) {
-	catalog := loadCatalog(t)
-	kimi := catalogEntryByID(t, catalog, "kimi")
-	if kimi.Group != "partner_snapshot" {
-		t.Fatalf("kimi group = %q, want partner_snapshot", kimi.Group)
-	}
-	wantRelated := []string{"moonshot", "moonshot-cn", "kimi-code", "kimi-code-cn"}
-	if !reflect.DeepEqual(kimi.RelatedIDs, wantRelated) {
-		t.Fatalf("kimi related_ids = %#v, want %#v", kimi.RelatedIDs, wantRelated)
-	}
-	for _, id := range wantRelated {
-		related := catalogEntryByID(t, catalog, id)
-		if related.Group != "api_vendor" {
-			t.Fatalf("%q group = %q, want api_vendor", id, related.Group)
-		}
-		if len(related.RelatedIDs) != 0 {
-			t.Fatalf("related entry %q has related_ids %#v, want none", id, related.RelatedIDs)
-		}
-	}
-	for _, entry := range catalog.Entries {
-		if entry.ID != "kimi" && len(entry.RelatedIDs) != 0 {
-			t.Fatalf("only kimi may reference related ids; %q has %#v", entry.ID, entry.RelatedIDs)
-		}
-	}
-}
-
 func TestLoadReturnsIndependentValues(t *testing.T) {
 	first := loadCatalog(t)
-	if len(first.Entries) != 78 {
-		t.Fatalf("len(Entries) = %d, want 78", len(first.Entries))
+	if len(first.Entries) != 21 {
+		t.Fatalf("len(Entries) = %d, want 21", len(first.Entries))
 	}
 	originalID := first.Entries[0].ID
 	originalName := first.Entries[0].Name
 	originalRefresh := first.Entries[0].Capabilities["refresh"]
-	kimiAt := -1
-	for i, entry := range first.Entries {
-		if entry.ID == "kimi" {
-			kimiAt = i
-			break
-		}
-	}
-	if kimiAt < 0 {
-		t.Fatal("catalog is missing kimi")
-	}
-	if len(first.Entries[kimiAt].RelatedIDs) == 0 {
-		t.Fatal("catalog kimi has no related ids")
-	}
 
 	first.Entries[0].ID = "mutated"
 	first.Entries[0].Name = "Mutated"
 	first.Entries[0].Capabilities["refresh"] = Capability{Status: "supported", Evidence: "mutated"}
 	delete(first.Entries[0].Capabilities, "availability")
-	first.Entries[kimiAt].RelatedIDs[0] = "mutated"
 	first.Entries = first.Entries[:1]
 
 	second := loadCatalog(t)
-	if len(second.Entries) != 78 {
-		t.Fatalf("second Load len(Entries) = %d, want 78", len(second.Entries))
+	if len(second.Entries) != 21 {
+		t.Fatalf("second Load len(Entries) = %d, want 21", len(second.Entries))
 	}
 	if second.Entries[0].ID != originalID {
 		t.Fatalf("second Load Entries[0].ID = %q, want %q", second.Entries[0].ID, originalID)
@@ -835,9 +793,5 @@ func TestLoadReturnsIndependentValues(t *testing.T) {
 	}
 	if len(second.Entries[0].Capabilities) != len(testCapabilityKeys) {
 		t.Fatalf("second Load has %d capabilities, want %d", len(second.Entries[0].Capabilities), len(testCapabilityKeys))
-	}
-	secondKimi := catalogEntryByID(t, second, "kimi")
-	if secondKimi.RelatedIDs[0] != "moonshot" {
-		t.Fatalf("second Load kimi related_ids[0] = %q, want moonshot", secondKimi.RelatedIDs[0])
 	}
 }

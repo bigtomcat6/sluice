@@ -580,7 +580,7 @@ does not qualify this source, its state schema, or a newly built package.
   `router.json` offline, without opening the database or contacting upstreams.
   `provider list` lists presets, not saved providers. `provider capabilities
   [--json]` prints the strictly validated, embedded **source capability
-  inventory** offline; it is not a list of runnable providers. All 78 source
+  inventory** offline; it is not a list of runnable providers. All 21 source
   entries are `unverified`, so the output does not claim that any capability has
   been accepted or that an upstream is currently available. This command reads
   no configuration, state, credential, database, control API or network resource.

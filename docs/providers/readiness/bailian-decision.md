@@ -1,7 +1,0 @@
-# bailian-decision — draft-notimplemented
-
-Status INTERNAL_RESEARCH_REQUIRED; live NOT_RUN. [Common constraints](INDEX.md); P605–618, M decide.go/decide_wire.go (links in [typesafe](typesafe.md)); MIT, copied notices none.
-- System One POST `https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone`, separate saved Singapore `<WorkspaceId>.ap-southeast-1.maas.aliyuncs.com`; personal token-plan origin `https://token-plan.cn-beijing.maas.aliyuncs.com` same path. Workspace is authorized identity, not an arbitrary URL template.
-- Exact source model `decision-model-preview`; JSON model/state/questions and answers choice/score, not Chat. Follow-up gateway postDecide→p.Sign(Chat) trace uses H Bearer key, no default query; workspace/token-plan key authority remains independently scoped. Source says ordinary `/models` does not list decision model; static model evidence not discovery.
-- Golden model=decision-model-preview, question target choice a/b, answers.target.choice=a. Per-plan key/auth header, score→candidate-specific allowed effort, error/usage and HTTP1 still require P6.5 research. Do not share Qwen-platform key or infer token-plan eligibility.
-- One call, no retry, no streaming/tools; same consent/32/8/32KiB/64KiB/8KiB/5s limits, no portable conversation state proposed. Official `https://help.aliyun.com/zh/model-studio/decision-model-preview` and issue checks NOT_RUN; quota/prices/limits unverified.
