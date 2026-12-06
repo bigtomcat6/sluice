@@ -10,6 +10,7 @@ pub mod cross_request;
 pub mod cross_response;
 pub mod cross_stream;
 pub mod error_map;
+pub mod media;
 pub mod observer;
 pub mod protocol;
 pub mod responses_relay;

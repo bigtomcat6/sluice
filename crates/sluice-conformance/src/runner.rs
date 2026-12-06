@@ -22,8 +22,8 @@ use crate::setup::{self, Setup};
 /// pair-level cases now replay as preflight refusals instead.
 pub const EXPECTED_DECISION_CASES: usize = 72;
 pub const EXPECTED_CONVERSATION_CASES: usize = 185;
-pub const EXPECTED_CONVERSATION_EXECUTED: usize = 91;
-pub const EXPECTED_CONVERSATION_SKIPPED: usize = 94;
+pub const EXPECTED_CONVERSATION_EXECUTED: usize = 123;
+pub const EXPECTED_CONVERSATION_SKIPPED: usize = 62;
 
 pub struct Loaded {
     pub entries: Vec<Entry>,
