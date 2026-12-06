@@ -254,15 +254,23 @@ func validateSelectedSystemOne(req ValidatedRequest, route configured.Route) (js
 	return append(json.RawMessage(nil), body...), nil
 }
 
+// ValidateDecisionTarget checks whether the frozen transport can carry the
+// client's decision wire. Only native System One owns the /ai/run wrapper.
+func ValidateDecisionTarget(source protocol.ID, route configured.Route) error {
+	if route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare &&
+		source != protocol.SystemOne && protocol.IsDecision(source) {
+		return errf(CodeUnsupportedFeature, "a translated decision request cannot use this target's Cloudflare System One wrapper")
+	}
+	return nil
+}
+
 // validateSelectedDecision applies the frozen source overlays once and lets the
 // Rust codec translate or validate the exact target wire. Capabilities come
 // from the production default (none) plus only an exact test grant; a model
 // alias, host, header or body never authorizes media or box support.
 func validateSelectedDecision(req ValidatedRequest, route configured.Route, source, target protocol.ID) (json.RawMessage, error) {
-	if target == protocol.SystemOne && route.SystemOneUpstreamFormat == protocol.SystemOneUpstreamCloudflare {
-		// The native System One path owns the /ai/run wrapper. A translated
-		// body has no verified wrapper form, so reject the frozen target here.
-		return nil, errf(CodeUnsupportedFeature, "a translated decision request cannot use this target's Cloudflare System One wrapper")
+	if err := ValidateDecisionTarget(source, route); err != nil {
+		return nil, err
 	}
 	if req.Stream {
 		return nil, errf(CodeUnsupportedFeature, "decision protocols do not support streaming")
