@@ -20,7 +20,7 @@ use crate::setup::{self, Setup};
 /// Five OpenAI-ingress request cases became unreachable when their upstream
 /// schemas could not express the required OpenAI usage counters; the three
 /// pair-level cases now replay as preflight refusals instead.
-pub const EXPECTED_DECISION_CASES: usize = 70;
+pub const EXPECTED_DECISION_CASES: usize = 72;
 pub const EXPECTED_CONVERSATION_CASES: usize = 185;
 pub const EXPECTED_CONVERSATION_EXECUTED: usize = 91;
 pub const EXPECTED_CONVERSATION_SKIPPED: usize = 94;

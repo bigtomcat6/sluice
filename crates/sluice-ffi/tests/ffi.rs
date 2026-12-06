@@ -115,7 +115,7 @@ fn a_codec_error_carries_the_diagnostic_in_the_data_pair() {
     let diagnostic = take(&mut out);
     assert_eq!(
         String::from_utf8(diagnostic).unwrap(),
-        "question \"team\" field \"choices\" must have 2-255 entries (got 1)"
+        "question 1 field \"choices\" must have 2-255 entries (got 1)"
     );
 }
 

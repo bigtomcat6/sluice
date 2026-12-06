@@ -3,7 +3,7 @@
 use crate::error::gemini_prompt_feedback;
 use crate::json::{number_text, JsonDoc, Node, NodeKind, Out};
 use crate::model::{CodecError, Protocol, TargetRoute, TranslatedResponse, Usage};
-use crate::request::{question_subject, ChoiceValue, QuestionKind};
+use crate::request::{subject, ChoiceValue, QuestionKind};
 
 #[derive(Debug, Clone)]
 struct ExpectedQuestion {
@@ -723,19 +723,15 @@ fn validate_correlation(
     // questions actually sent: native OpenAI keeps the ingress order, while a
     // map ingress is emitted as a byte-sorted question array.
     if upstream == Protocol::OpenAiDecisions {
-        let mut order: Vec<&str> = expected
-            .iter()
-            .map(|question| question.name.as_str())
-            .collect();
+        let mut order: Vec<_> = expected.iter().enumerate().collect();
         if client != Protocol::OpenAiDecisions {
-            order.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            order.sort_by(|(_, left), (_, right)| left.name.as_bytes().cmp(right.name.as_bytes()));
         }
-        for (position, (name, _)) in answers.iter().enumerate() {
-            if order.get(position) != Some(&name.as_str()) {
-                let expected_name = order.get(position).copied();
+        for ((index, question), (name, _)) in order.into_iter().zip(answers) {
+            if question.name != *name {
                 return Err(CodecError::upstream_failed().explain(format!(
-                    "upstream answer order differs from the sent question order at position {position} ({})",
-                    question_subject(expected_name)
+                    "upstream answer order differs from the sent order for {}",
+                    subject(Some(index + 1))
                 )));
             }
         }
@@ -747,9 +743,10 @@ fn validate_correlation(
                 .explain("upstream answers contain a duplicate question name"));
         }
         seen.push(name.clone());
-        let expectation = expected
+        let (index, expectation) = expected
             .iter()
-            .find(|question| &question.name == name)
+            .enumerate()
+            .find(|(_, question)| &question.name == name)
             .ok_or_else(|| {
                 CodecError::upstream_failed()
                     .explain("upstream answers contain a question name that was not asked")
@@ -760,7 +757,7 @@ fn validate_correlation(
                 if expectation.kind != QuestionKind::Binary {
                     return Err(CodecError::upstream_failed().explain(format!(
                         "{} answer type does not match the sent question",
-                        question_subject(Some(&expectation.name))
+                        subject(Some(index + 1))
                     )));
                 }
             }
@@ -772,13 +769,13 @@ fn validate_correlation(
                 if expectation.kind != QuestionKind::Choice {
                     return Err(CodecError::upstream_failed().explain(format!(
                         "{} answer type does not match the sent question",
-                        question_subject(Some(&expectation.name))
+                        subject(Some(index + 1))
                     )));
                 }
                 if !expectation.choices.contains(choice) {
                     return Err(CodecError::upstream_failed().explain(format!(
                         "{} field \"choice\" is not one of the sent option IDs",
-                        question_subject(Some(&expectation.name))
+                        subject(Some(index + 1))
                     )));
                 }
                 if let Some(probabilities) = probabilities {
@@ -1614,17 +1611,12 @@ fn emit_usage(
             let output = usage
                 .output_tokens
                 .ok_or_else(|| missing_usage(client, "total_output_tokens"))?;
-            // A documented value constraint is more specific than a missing
-            // later counter, so report it first.
             if output != 0 {
                 return Err(CodecError::upstream_failed().explain(
                     "upstream usage field \"total_output_tokens\" is nonzero, but the gemini-decisions response schema documents zero output tokens",
                 ));
             }
-            let total = usage
-                .total_tokens
-                .ok_or_else(|| missing_usage(client, "total_tokens"))?;
-            Ok(Some(Out::Object(vec![
+            let mut members = vec![
                 (
                     "total_input_tokens".to_owned(),
                     Out::Number(input.to_string()),
@@ -1633,8 +1625,13 @@ fn emit_usage(
                     "total_output_tokens".to_owned(),
                     Out::Number(output.to_string()),
                 ),
-                ("total_tokens".to_owned(), Out::Number(total.to_string())),
-            ])))
+            ];
+            // Gemini's total is optional. A zero output count does not prove
+            // that the total equals input: internal token counts may be unknown.
+            if let Some(total) = usage.total_tokens {
+                members.push(("total_tokens".to_owned(), Out::Number(total.to_string())));
+            }
+            Ok(Some(Out::Object(members)))
         }
         Protocol::OpenAiDecisions => {
             let input = usage
@@ -1991,6 +1988,7 @@ mod tests {
         );
 
         let gemini_client = br#"{"model":"build","input":"evidence","questions":{"check":{"type":"noul","instructions":"Check it"}}}"#;
+        let upstream = br#"{"model":"jev-latest","answers":{"check":{"type":"noul","noul":0.5}},"usage":{"input_tokens":2}}"#;
         let error = translate_response(
             Protocol::SystemOne,
             upstream,
@@ -2001,7 +1999,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.diagnostic.as_deref(),
-            Some("upstream response is missing required usage field \"total_tokens\" for gemini-decisions")
+            Some("upstream response is missing required usage field \"total_output_tokens\" for gemini-decisions")
         );
     }
 

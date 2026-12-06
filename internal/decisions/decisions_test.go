@@ -68,7 +68,7 @@ func TestTranslateRequestCarriesThePublicDiagnostic(t *testing.T) {
 	if codec.Status != 400 || codec.Code != "unsupported_feature" {
 		t.Fatalf("error = %+v", codec)
 	}
-	want := `question "team" field "choices" must have 2-255 entries (got 1)`
+	want := `question 1 field "choices" must have 2-255 entries (got 1)`
 	if codec.Detail != want {
 		t.Fatalf("detail = %q want %q", codec.Detail, want)
 	}

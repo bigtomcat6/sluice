@@ -201,7 +201,7 @@ func runDecisionError(t *testing.T, c *conformanceErrorCase) {
 func TestDecisionCapabilityGrantIsRequiredAndTargetScoped(t *testing.T) {
 	var imageCase *conformanceRequestCase
 	for _, c := range loadConformanceReplayCases(t) {
-		if c.request != nil && c.id == "request-decision-gemini-decisions-to-openai-decisions-inline-png" {
+		if c.request != nil && c.id == "request-decision-gemini-decisions-to-system-one-inline-png" {
 			imageCase = c.request
 			break
 		}

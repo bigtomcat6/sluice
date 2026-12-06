@@ -372,7 +372,7 @@ func decisionCodecError(err error) error {
 				message = "the selected request does not match the decision profile"
 			}
 			// The diagnostic is fixed public context from the codec (question
-			// name, field, limit); it never contains a request value or vendor
+			// ordinal, field, limit); it never contains a request value or vendor
 			// text. It becomes the client message in the inbound envelope.
 			return &Error{Code: codec.Code, Detail: message, reason: reasonDecisionConversion, clientMessage: message}
 		}

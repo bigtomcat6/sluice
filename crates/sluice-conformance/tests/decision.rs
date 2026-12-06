@@ -100,6 +100,7 @@ fn decision_setup_grants_only_the_documented_fixtures() {
     let expected: std::collections::BTreeSet<&str> = [
         // Inline image targets: the image media capability is explicit.
         "request-decision-gemini-decisions-to-openai-decisions-inline-png",
+        "request-decision-gemini-decisions-to-system-one-inline-png",
         // TypeSafe/OpenRouter structured instructions and criteria.
         "request-decision-openrouter-decisions-to-system-one-binary-criteria",
         "request-decision-system-one-to-openrouter-decisions-binary-criteria",

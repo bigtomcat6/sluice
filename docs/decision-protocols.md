@@ -196,6 +196,8 @@ clamp, renormalize, pick a new winner, or turn an absent field into zero.
   adaptation when one is present on another wire. Gemini cannot advertise a
   nonzero output counter (its documented Decisions usage example reports
   `total_output_tokens: 0`); fail adaptation rather than replace it with zero.
+  With a reported zero output count, an unreported Gemini `total_tokens` is
+  omitted because that field is optional.
 
   An OpenAI Decisions client result requires `input_tokens`, `output_tokens`,
   `total_tokens`, `input_tokens_details.cached_tokens`,
@@ -204,7 +206,9 @@ clamp, renormalize, pick a new winner, or turn an absent field into zero.
   upstream response schema cannot express one of those members is rejected at
   request preflight, before any credential, capacity, attempt or send: `400`
   `unsupported_feature`, zero sends, with a diagnostic that names every
-  unexpressible member. The rejected inbound ← upstream combinations are:
+  unexpressible member. Allocation excludes incompatible leaves before
+  credential lookup or capacity selection, leaving compatible siblings eligible.
+  The rejected inbound ← upstream combinations are:
 
   | Client | Upstream | Members the upstream schema cannot express |
   | --- | --- | --- |
@@ -265,10 +269,10 @@ individual refusal with no client representation, is `400` (`content_blocked`),
 never a valid answer batch.
 
 Every local refusal may carry a public diagnostic in the client error message.
-It names the client's question (only when the name is already a valid
-cross-wire name), the fixed field vocabulary and the exact limit or constraint,
-for example `question "team" field "choices" must have 2-255 entries (got 1)`.
-It never repeats a request value, an invalid or oversized client key, an
+It uses a one-based question ordinal in the order parsed by the codec, the
+fixed field vocabulary and the exact limit or constraint, for example
+`question 1 field "choices" must have 2-255 entries (got 1)`.
+It never repeats a request value, a client or configured question name, an
 upstream answer name, vendor text, credentials or payload bytes. The codec
 exposes it as `CodecError.diagnostic`; the FFI returns it in the existing
 `SluiceOutput.data`/`len` pair on a non-200 outcome (the struct layout and ABI

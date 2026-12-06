@@ -1,0 +1,38 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-system-one-to-gemini-decisions-zero-output",
+  "description": "A real zero output count can be translated to Gemini; omit the unreported total rather than adding the other counters.",
+  "upstream": "system-one",
+  "client": "gemini-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "The item arrived damaged.",
+    "questions": {
+      "damaged": {
+        "type": "noul",
+        "instructions": "Does the customer report a damaged item?"
+      }
+    }
+  },
+  "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"damaged\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "answers": {
+        "damaged": {
+          "type": "noul",
+          "noul": 0.95,
+          "confidence": 0.95
+        }
+      },
+      "usage": {
+        "total_input_tokens": 42,
+        "total_output_tokens": 0
+      }
+    }
+  }
+}

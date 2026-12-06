@@ -766,14 +766,8 @@ fn randomized_binary_response_numbers_are_preserved() {
                     &binary_client_body(client),
                     &target,
                 );
-                let must_succeed = match client {
-                    Protocol::OpenAiDecisions => upstream == Protocol::OpenAiDecisions,
-                    Protocol::GeminiDecisions => matches!(
-                        upstream,
-                        Protocol::GeminiDecisions | Protocol::OpenAiDecisions
-                    ),
-                    Protocol::SystemOne | Protocol::OpenRouterDecisions => true,
-                };
+                let must_succeed =
+                    client != Protocol::OpenAiDecisions || upstream == Protocol::OpenAiDecisions;
                 match result {
                     Ok(translated) => {
                         assert!(
@@ -787,6 +781,14 @@ fn randomized_binary_response_numbers_are_preserved() {
                         );
                         if client == Protocol::GeminiDecisions {
                             let doc = parse(&translated.body);
+                            assert_eq!(
+                                get(doc.root(), "usage").contains("total_tokens"),
+                                matches!(
+                                    upstream,
+                                    Protocol::GeminiDecisions | Protocol::OpenAiDecisions
+                                ),
+                                "Gemini total must be present only when reported by {upstream:?}"
+                            );
                             let answer = get(get(doc.root(), "answers"), "check");
                             let confidence: f64 = get(answer, "confidence")
                                 .as_str()

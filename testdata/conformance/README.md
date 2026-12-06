@@ -33,6 +33,7 @@ documented fields and is not presented as a verbatim vendor response.
 | `request-decision-gemini-decisions-to-openai-decisions-text` | [Gemini create][gemini-create]; [OpenAI create][openai-api] |
 | `request-decision-gemini-decisions-to-openrouter-decisions-binary-criteria` | [Gemini create][gemini-create] `true_description`/`false_description`; [OpenRouter schema][or-schema] `criteria` |
 | `request-decision-gemini-decisions-to-openrouter-decisions-text` | [Gemini create][gemini-create]; [OpenRouter schema][or-schema] |
+| `request-decision-gemini-decisions-to-system-one-inline-png` | [Gemini create][gemini-create] image input; [TypeSafe OpenAPI][system] assets and image opt-in |
 | `request-decision-gemini-decisions-to-system-one-text` | [Gemini create][gemini-create]; [TypeSafe OpenAPI][system] |
 | `request-decision-openrouter-decisions-to-gemini-decisions-binary-criteria` | [OpenRouter schema][or-schema] `criteria`; [Gemini create][gemini-create] `true_description`/`false_description` |
 | `request-decision-openrouter-decisions-to-gemini-decisions-text` | [OpenRouter schema][or-schema]; [Gemini create][gemini-create] |
@@ -67,6 +68,7 @@ documented fields and is not presented as a verbatim vendor response.
 | `response-decision-same-openai-decisions-predicate` | [OpenAI create][openai-api] |
 | `response-decision-same-openrouter-decisions-mixed` | [OpenRouter schema][or-schema] |
 | `response-decision-same-system-one-choice` | [TypeSafe OpenAPI][system] choice example |
+| `response-decision-system-one-to-gemini-decisions-zero-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output and optional total |
 | `response-decision-system-one-to-openrouter-decisions-box` | [TypeSafe OpenAPI][system] box example; [OpenRouter schema][or-schema] |
 | `response-decision-system-one-to-openrouter-decisions-choice` | [TypeSafe OpenAPI][system] choice example; [OpenRouter schema][or-schema] |
 
