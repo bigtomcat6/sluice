@@ -72,6 +72,7 @@ function projection(): ConfigProjection {
     router_models: [],
     router_declared: [],
     router_disabled: [],
+    route_protocols: [],
     router_ready: true,
     warnings: [],
     undo_id: null,

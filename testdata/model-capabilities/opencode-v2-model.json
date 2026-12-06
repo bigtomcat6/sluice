@@ -1,5 +1,6 @@
 {
   "name": "build",
+  "package": "@opencode/ai/providers/openai-compatible",
   "limit": {
     "context": 500,
     "output": 100

@@ -17,24 +17,38 @@ offline, leaves configuration/state untouched, and emits a literal absolute
 | Version | Provider map | Runtime field | Connection field |
 | --- | --- | --- | --- |
 | v1 | `provider.sluice` | `npm: "@ai-sdk/openai-compatible"` | `options` |
-| v2 | `providers.sluice` | `package: "@opencode/ai/providers/openai-compatible/responses"` | `settings` |
+| v2 | `providers.sluice` | provider `package` plus a per-model `package` for each route | `settings` |
 
 Both fragments expose each configured route as `sluice/<route>` with the
 same conservative per-field context/output minima and route order. The URL is
 `http://<Core data address>/v1`; requests use `model: "<route>"`. V1 sends
-OpenAI-compatible Chat Completions. V2 defaults to the OpenAI Responses runtime,
-including text, client function tools and SSE streaming. The v2 fragment also
-sets `settings.include: []`: OpenCode's Responses runtime otherwise requests
-`reasoning.encrypted_content`. It also declares provider
-`compatibility.supportsPromptCacheKey: false`: OpenCode 2.4.x otherwise sends
-the session affinity as `prompt_cache_key`
-(`packages/core/src/session/model-request.ts`). Core now accepts both as
-OpenAI hint fields (see the root README protocol section), so these are
-compatibility choices retained by the current writer until the OpenCode
-integration change restores the cache and encrypted-reasoning hints. Both
-settings are provider-level, so they apply to every model in the generated
-entry. Existing explicit values for either setting are preserved by the GUI
-writer instead of overwritten.
+OpenAI-compatible Chat Completions. V2 writes one provider-level `package` and
+then one model-level `package` per route, derived from that route's first
+target: `openai-responses` keeps the Responses runtime, and every other
+currently supported upstream protocol falls back to Chat. OpenCode applies the
+model package over the provider package, so `sluice/<route>` keeps one provider
+while each route uses its own wire protocol. The provider package remains the
+fallback for models without a model-level package, including files written
+before per-route packages existed.
+
+Only Chat and Responses are offered. OpenCode's Messages package always carries
+an `anthropic-beta` header that the Core boundary rejects, and Gemini is not yet
+verified for this path, so neither is surfaced as a per-route choice. The GUI's
+OpenCode settings page can change one route between Chat and Responses; it
+writes only `providers.sluice.models.<route>.package`, leaves every Agent model
+reference (`sluice/<route>`) untouched, and removes the model package when the
+chosen value equals the provider-level package so the provider fallback wins
+again.
+
+The v2 fragment writes neither `settings.include` nor
+`compatibility.supportsPromptCacheKey`. The earlier workaround neutralized two
+standard Responses fields (`include: ["reasoning.encrypted_content"]` and the
+session's `prompt_cache_key`); the Responses path now supports those hint fields,
+so a fresh integration keeps OpenCode's defaults and prompt caching. This
+requires a Core that carries the Responses acceptance work; until then a v2
+Responses route needs the matching Core build. Explicit existing values for
+either member are user-owned: the GUI writer and the append-only route path
+preserve them byte-for-byte and never add or remove them.
 
 The builder's assistant text replay is accepted: a prior assistant message may
 carry the stateless `id` and `status: "completed"` fields that OpenCode 2.4.x
@@ -50,11 +64,11 @@ generated provider settings and Core's model update (configured provider ID and
 merged provider compatibility) applied, including the session `promptCacheKey`
 and the builder's assistant replay. They are not hand-reduced requests;
 `tests/integration/opencode_v2_builder_test.go` decodes them with the real codec.
-Since Task A accepts `include` and `prompt_cache_key` as hints, the same builder
-output without the compatibility setting also decodes; the fragment keeps the
-conservative settings until the integration change. The fixture baseline remains
-the 2.2.5 builder; separately, the host integration harness boots the real 2.4.2
-source and `managed-provider.mjs` uses the 2.4.2 Responses route.
+The capture predates the removal of the cache workaround, so its Settings column
+is historical; the test asserts the current fragment omits that workaround. The
+fixture baseline remains the 2.2.5 builder; separately, the host integration
+harness boots the real 2.4.2 source and `managed-provider.mjs` uses the 2.4.2
+Responses route.
 
 The client protocol is independent of each upstream provider's configured
 protocol. A Responses request from OpenCode can route to a Chat upstream (or
@@ -64,10 +78,12 @@ provider-side conversation state or cache endpoints.
 
 An existing v2 `sluice` (or legacy `local-router`) entry that explicitly
 uses the Chat package (`@opencode/ai/providers/openai-compatible`) is still
-recognized. Preview and sync preserve that package instead of silently
-replacing it with Responses.
-New v2 output, and entries without an explicit supported runtime, default to
-Responses. V1 output is unchanged.
+recognized. Preview and sync preserve that provider package instead of
+silently replacing it with Responses. Per-route model packages are also
+preserved independently: the settings page can keep a route on Chat or
+Responses while the provider-level package stays as the user wrote it, and an
+existing route without a model package keeps inheriting the provider package.
+V1 output is unchanged.
 
 The Responses surface remains stateless by default: a converted request without
 an explicit `store` sends `store: false`. The stateless hint `store` is copied
@@ -214,8 +230,9 @@ custom file is reported as a file match, not proof that OpenCode loaded it.
 ## V2 model editor (separate current GUI page)
 
 The current development source also has a separate **OpenCode 配置** page. It
-edits root, `small_model` and every Agent model selection; it is not another
-provider-fragment generator. A target must be explicitly selected by opening an
+edits root, `small_model`, every Agent model selection, and the per-route
+Chat/Responses runtime; it is not another provider-fragment generator. A target
+must be explicitly selected by opening an
 existing `.json`/`.jsonc` file, by choosing a new location, or by explicitly
 choosing **use default file**. The explicit choice is stored in the GUI's
 private settings and read automatically on restart; a startup/default check or
@@ -253,6 +270,19 @@ requires previewing again, and a canceled chooser retains the draft.
   unrelated field added after the save, and other untouched bytes/comments, are
   preserved by a later valid undo. Empty containers created solely by the
   original edit are pruned only when no comment or unrelated content remains.
+  Restoring a removed leaf never recreates a provider or route that was deleted
+  after the save; that is treated as drift and refused.
+- A **路由协议** section lists the canonical `sluice` routes declared in the
+  file and shows their effective Chat/Responses runtime. Each select changes
+  only that route's `package` through the same preview/undo flow. Selecting the
+  provider-level package removes the model override and restores inheritance;
+  an explicit package this editor does not recognize is shown as unknown and is
+  read-only instead of being replaced by the provider fallback. Model keys that
+  are not route slugs are omitted rather than failing the whole projection. The
+  section never rewrites an Agent model reference, so switching a route keeps
+  `sluice/<route>` valid everywhere. A full provider sync seeds a protocol only
+  on a route it introduces; an existing route without a package keeps
+  inheriting the provider-level package, including after an intentional reset.
 - Each row chooses an OpenCode model or a Router route. OpenCode models are the
   non-Router provider models and variants declared in the file, and free text is
   also accepted; account, endpoint, availability and OAuth state are not
