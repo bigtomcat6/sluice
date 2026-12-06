@@ -188,5 +188,8 @@ export function groupProtocolSummary(
 
 export function protocolBadgeTitle(name: string, protocol: ConversationProtocol, routeProtocol: RouteProtocol): string {
   const actual = protocolLabel(protocol);
-  return `${name} 只收 ${actual}。轮到这里时，Sluice 把 ${routeProtocolLabel(routeProtocol)} 请求转成 ${actual} 发出。上一轮的加密推理内容会丢掉，摘要文字保留。`;
+  const reasoning = protocol === "ollama"
+    ? "上一轮的加密推理会丢掉，推理文字保留。"
+    : "上一轮的推理内容不会带过去，对话照常继续。";
+  return `${name} 只收 ${actual}。轮到这里时，Sluice 把 ${routeProtocolLabel(routeProtocol)} 请求转成 ${actual} 发出。${reasoning}`;
 }

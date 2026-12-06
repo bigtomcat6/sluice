@@ -41,7 +41,13 @@ describe("route protocol candidate policy", () => {
       provider: "relay-b", model: "big", protocol: "openai-chat", supported: false,
     });
     expect(protocolBadgeTitle("中转 B", "openai-chat", "responses")).toBe(
-      "中转 B 只收 Chat。轮到这里时，Sluice 把 Responses 请求转成 Chat 发出。上一轮的加密推理内容会丢掉，摘要文字保留。",
+      "中转 B 只收 Chat。轮到这里时，Sluice 把 Responses 请求转成 Chat 发出。上一轮的推理内容不会带过去，对话照常继续。",
+    );
+  });
+
+  it("says the encrypted reasoning is lost when the destination is Ollama", () => {
+    expect(protocolBadgeTitle("本地模型", "ollama", "chat")).toBe(
+      "本地模型 只收 Ollama。轮到这里时，Sluice 把 Chat 请求转成 Ollama 发出。上一轮的加密推理会丢掉，推理文字保留。",
     );
   });
 

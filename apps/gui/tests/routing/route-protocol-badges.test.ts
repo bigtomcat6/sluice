@@ -60,7 +60,7 @@ describe("route protocol badges in the target list", () => {
     expect(head).toContain("来自 opencode 配置");
     expect(w.get('[data-list-row="relay-b"] [data-protocol-badge]').text()).toBe("Chat");
     expect(w.get('[data-list-row="relay-b"] [data-protocol-badge]').attributes("title")).toBe(
-      "relay-b 只收 Chat。轮到这里时，Sluice 把 Responses 请求转成 Chat 发出。上一轮的加密推理内容会丢掉，摘要文字保留。",
+      "relay-b 只收 Chat。轮到这里时，Sluice 把 Responses 请求转成 Chat 发出。上一轮的推理内容不会带过去，对话照常继续。",
     );
     expect(w.get('[data-list-row="relay-messages"] [data-protocol-badge]').text()).toBe("Messages");
     expect(w.find('[data-list-row="relay-r"] [data-protocol-badge]').exists()).toBe(false);
