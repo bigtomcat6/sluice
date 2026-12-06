@@ -367,7 +367,14 @@ func decisionCodecError(err error) error {
 	if errors.As(err, &codec) {
 		switch codec.Code {
 		case "invalid_json", "invalid_body", "unsupported_feature":
-			return errf(codec.Code, "the selected request does not match the decision profile")
+			message := codec.Detail
+			if message == "" {
+				message = "the selected request does not match the decision profile"
+			}
+			// The diagnostic is fixed public context from the codec (question
+			// name, field, limit); it never contains a request value or vendor
+			// text. It becomes the client message in the inbound envelope.
+			return &Error{Code: codec.Code, Detail: message, reason: reasonDecisionConversion, clientMessage: message}
 		}
 	}
 	return errf(CodeInvalidRequest, "the selected request could not be converted")

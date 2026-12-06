@@ -196,25 +196,45 @@ clamp, renormalize, pick a new winner, or turn an absent field into zero.
   adaptation when one is present on another wire. Gemini cannot advertise a
   nonzero output counter (its documented Decisions usage example reports
   `total_output_tokens: 0`); fail adaptation rather than replace it with zero.
-  In particular, mapping a minimal TypeSafe/OpenRouter reply to the complete
-  OpenAI result can fail even though its answers alone are convertible.
+
+  An OpenAI Decisions client result requires `input_tokens`, `output_tokens`,
+  `total_tokens`, `input_tokens_details.cached_tokens`,
+  `input_tokens_details.cache_write_tokens` and
+  `output_tokens_details.reasoning_tokens`. A cross-wire pair whose selected
+  upstream response schema cannot express one of those members is rejected at
+  request preflight, before any credential, capacity, attempt or send: `400`
+  `unsupported_feature`, zero sends, with a diagnostic that names every
+  unexpressible member. The rejected inbound ← upstream combinations are:
+
+  | Client | Upstream | Members the upstream schema cannot express |
+  | --- | --- | --- |
+  | `openai-decisions` | `system-one` | `total_tokens`, cached, cache-write, reasoning |
+  | `openai-decisions` | `gemini-decisions` | cache-write |
+  | `openai-decisions` | `openrouter-decisions` | `total_tokens`, cache-write, reasoning |
+
+  These are schema facts, not properties of one reply. A transient omission on
+  a wire that can express the member remains a response-time `502`
+  `upstream_failed` naming the missing field; it never becomes a permanent
+  combination block. The same-wire OpenAI reply is copied unchanged, so an
+  upstream omission stays visible as that upstream's own result.
 
 ## Directed pair matrix
 
-Rows are client ingress → upstream. Each row first transforms the request;
-then the upstream answer travels in the reverse direction. Every row needs
-request preflight and a response representability check. The common subset is
-shared text and named predicate/noul, string choice and plain score; this is
-not a guarantee of identical model judgments or fully translatable usage.
+Rows are client ingress → upstream. A row first applies request preflight,
+then a response representability check on the upstream answer. A row marked as
+rejected at preflight never sends; its response column is empty by design. The
+common subset is shared text and named predicate/noul, string choice and plain
+score; this is not a guarantee of identical model judgments or fully
+translatable usage.
 
 | Ingress → upstream | Request | Response and notable refusal boundary |
 | --- | --- | --- |
 | System One → OpenAI | `state` → `input`, map → array with names sorted by UTF-8 bytes, `noul` → `predicate`; reject binary criteria or box | array → map, drop unsupported usage counters; refusal has no System One answer form |
 | System One → Gemini | `state` → `input`, keyed questions; text-only instructions, map textual binary guidance to `true_description`/`false_description`, no box | map → map, map usage names, check pinned serving model; Gemini safety is request-level |
 | System One → OpenRouter | keep keyed request; structured guidance/box only with explicit compatible target capability | keep keyed answers; map usage, check mandatory System One fields; refusal is unrepresentable |
-| OpenAI → System One | `input` → `state`, array → map; reject native history/cache/safety metadata | map → ordered array, score legend → labeled entries; require OpenAI usage fields |
-| OpenAI → Gemini | `input` → `input`, array → map; reject history, typed JSON, question media and native cache controls | map → ordered array; Gemini safety is request-level; require OpenAI usage fields |
-| OpenAI → OpenRouter | `input` → `state`, array → map; reject native history, controls and boolean choices | map → ordered array, including named refusal; require OpenAI usage fields |
+| OpenAI → System One | Request mapping is defined, but the pair is rejected at preflight: the System One response schema cannot express the total, cached, cache-write and reasoning counters required by the OpenAI result | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
+| OpenAI → Gemini | Request mapping is defined, but the pair is rejected at preflight: the Gemini response schema cannot express the OpenAI cache-write counter | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
+| OpenAI → OpenRouter | Request mapping is defined, but the pair is rejected at preflight: the OpenRouter response schema cannot express the total, cache-write and reasoning counters | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
 | Gemini → System One | `input` → `state`, keyed questions; map `true_description`/`false_description` to textual `criteria.true`/`.false`; reject Gemini-only media/options or unsupported rubric width | map → map; validate Gemini probability range and confidence semantics; use Gemini usage names |
 | Gemini → OpenAI | `input` → `input`, map → sorted array; only supported portable evidence/modality; reject binary guidance (predicate has no criteria) | array → map; reject any individual refusal; map only equivalent usage counters |
 | Gemini → OpenRouter | `input` → `state`, keyed questions; map `true_description`/`false_description` to textual `criteria.true`/`.false`; media only with explicit matching capability | map → map; reject per-question refusal; validate Gemini range/confidence and required fields |
@@ -242,7 +262,20 @@ sends, with a stable `invalid_body`, `invalid_json`, or `unsupported_feature`
 code as applicable. A malformed/unrepresentable upstream success is a
 sanitized `502` (`upstream_failed`). A documented safety block, or an
 individual refusal with no client representation, is `400` (`content_blocked`),
-never a valid answer batch. Cross-wire upstream rejections use `upstream_failed`
+never a valid answer batch.
+
+Every local refusal may carry a public diagnostic in the client error message.
+It names the client's question (only when the name is already a valid
+cross-wire name), the fixed field vocabulary and the exact limit or constraint,
+for example `question "team" field "choices" must have 2-255 entries (got 1)`.
+It never repeats a request value, an invalid or oversized client key, an
+upstream answer name, vendor text, credentials or payload bytes. The codec
+exposes it as `CodecError.diagnostic`; the FFI returns it in the existing
+`SluiceOutput.data`/`len` pair on a non-200 outcome (the struct layout and ABI
+version are unchanged), and Core renders it in the inbound protocol's error
+envelope. A response-time usage omission names the missing documented field,
+for example `upstream response is missing required usage field
+"total_tokens" for openai-decisions`. Cross-wire upstream rejections use `upstream_failed`
 with the eligible HTTP status; native System One retains its local mapping
 (422 → `upstream_rejected`, as its runtime tests record). Record an actual
 upstream rejection's status independently of any body; preserve allowed HTTP
@@ -256,9 +289,11 @@ client.
 Use [the shared corpus](protocol-conformance.md) and the adjacent
 [decision source index](../testdata/conformance/README.md). The common fixture
 header and layout are unchanged. Use format 1 for requests and ordinary HTTP
-errors, including new protocol IDs while Go defers them. `stream: false` is a
-fixture property, not a field to inject into the vendor body. Exact-ID Go
-skips record missing replay support, not passing vendor or conversion tests.
+errors, including new protocol IDs while Go defers them. A format-1 decision
+response error may add `expect.error_message` to assert the exact public
+diagnostic. `stream: false` is a fixture property, not a field to inject into
+the vendor body. Exact-ID Go skips record missing replay support, not passing
+vendor or conversion tests.
 
 Format 2 is restricted to two non-streaming assertions:
 
@@ -271,10 +306,12 @@ Format 2 is restricted to two non-streaming assertions:
 - **`kind: error`, preflight:** retain `upstream`, `client`, `upstream_model`,
   `stream: false`, and `client_body`, omit `upstream_status` and
   `upstream_body`; require `expect.status`, `expect.error_code`, and
-  `expect.upstream_sends: 0`. The harness must observe no upstream send, not
-  simulate one with status 0. `client_body` is a JSON object, or a JSON string
-  whose decoded bytes are the raw request body when testing ill-formed or
-  duplicate-key JSON. The string itself must not be sent as a JSON value.
+  `expect.upstream_sends: 0`. An optional `expect.error_message` asserts the
+  exact public diagnostic rendered in the client envelope. The harness must
+  observe no upstream send, not simulate one with status 0. `client_body` is a
+  JSON object, or a JSON string whose decoded bytes are the raw request body
+  when testing ill-formed or duplicate-key JSON. The string itself must not be
+  sent as a JSON value.
 
 A format-2 runner must strictly validate the case shape and reject unknown
 fields. Keep new fields out of format 1; defer cases by exact ID until a

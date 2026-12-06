@@ -58,6 +58,22 @@ func isDecisionError(err error, target **Error) bool {
 	return ok
 }
 
+func TestTranslateRequestCarriesThePublicDiagnostic(t *testing.T) {
+	body := []byte(`{"model":"build","state":"x","questions":{"team":{"type":"choice","instructions":"?","criteria":{"only":"One"}}}}`)
+	_, err := TranslateRequest(protocol.SystemOne, protocol.OpenAIDecisions, "gpt-6-luna", Capabilities{}, body)
+	var codec *Error
+	if !isDecisionError(err, &codec) {
+		t.Fatalf("error = %v", err)
+	}
+	if codec.Status != 400 || codec.Code != "unsupported_feature" {
+		t.Fatalf("error = %+v", codec)
+	}
+	want := `question "team" field "choices" must have 2-255 entries (got 1)`
+	if codec.Detail != want {
+		t.Fatalf("detail = %q want %q", codec.Detail, want)
+	}
+}
+
 func TestTranslateErrorKeepsTheRealStatus(t *testing.T) {
 	classified, err := TranslateError(protocol.OpenRouterDecisions, protocol.SystemOne, 429, []byte(`{"error":{"code":429,"message":"Rate limit exceeded"}}`))
 	if err != nil {

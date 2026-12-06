@@ -74,6 +74,52 @@ fn translates_a_request_and_releases_the_body() {
 }
 
 #[test]
+fn a_codec_error_carries_the_diagnostic_in_the_data_pair() {
+    let source = b"system-one";
+    let target = b"openai-decisions";
+    let model = b"gpt-6-luna";
+    let body = br#"{"model":"build","state":"x","questions":{"team":{"type":"choice","instructions":"?","criteria":{"only":"One"}}}}"#;
+    let mut out = SluiceOutput {
+        data: ptr::null_mut(),
+        len: 0,
+        status: 0,
+        code: 0,
+        upstream_status: 0,
+        flags: 0,
+        usage_present: 0,
+        input_tokens: -1,
+        output_tokens: -1,
+        total_tokens: -1,
+        cached_tokens: -1,
+        cache_write_tokens: -1,
+        reasoning_tokens: -1,
+    };
+    // SAFETY: every pointer refers to a live byte slice for this call.
+    let status = unsafe {
+        sluice_decision_translate_request(
+            source.as_ptr(),
+            source.len(),
+            target.as_ptr(),
+            target.len(),
+            model.as_ptr(),
+            model.len(),
+            body.as_ptr(),
+            body.len(),
+            0,
+            &mut out,
+        )
+    };
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.status, 400);
+    assert_eq!(out.code, 3);
+    let diagnostic = take(&mut out);
+    assert_eq!(
+        String::from_utf8(diagnostic).unwrap(),
+        "question \"team\" field \"choices\" must have 2-255 entries (got 1)"
+    );
+}
+
+#[test]
 fn a_gemini_safety_rejection_is_content_blocked() {
     let upstream = b"gemini-decisions";
     let client = b"system-one";

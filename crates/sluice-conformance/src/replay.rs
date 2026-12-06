@@ -199,7 +199,7 @@ fn replay_error(case: &crate::fixture::ErrorCase, grants: &Grants) -> Vec<String
             if case.expect.upstream_sends != Some(0) {
                 failures.push("format 2 preflight case must declare upstream_sends: 0".to_owned());
             }
-            compare_codec_error(&case.expect, *error, &mut failures);
+            compare_codec_error(&case.expect, error.clone(), &mut failures);
         }
         (2, Ok(_)) => {
             failures.push(
@@ -264,6 +264,15 @@ fn replay_error(case: &crate::fixture::ErrorCase, grants: &Grants) -> Vec<String
 
 fn compare_codec_error(expect: &ErrorExpect, error: CodecError, failures: &mut Vec<String>) {
     compare_upstream_error(expect, error.status, error.code.as_str(), failures);
+    if let Some(wanted) = expect.error_message.as_deref() {
+        match error.diagnostic.as_deref() {
+            Some(actual) if actual == wanted => {}
+            Some(actual) => {
+                failures.push(format!("error diagnostic {actual:?} != {wanted:?}"));
+            }
+            None => failures.push(format!("missing error diagnostic {wanted:?}")),
+        }
+    }
 }
 
 fn compare_upstream_error(

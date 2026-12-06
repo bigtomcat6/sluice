@@ -64,13 +64,19 @@ type Result struct {
 }
 
 // Error is one stable codec outcome. Status is the client HTTP status and Code
-// is the documented adapter code; neither carries upstream bytes.
+// is the documented adapter code. Detail is optional public context naming the
+// question, field and limit or constraint; neither it nor any other member ever
+// carries upstream bytes or request values.
 type Error struct {
 	Status int
 	Code   string
+	Detail string
 }
 
 func (e *Error) Error() string {
+	if e.Detail != "" {
+		return "decision " + e.Code + ": " + e.Detail
+	}
 	return "decision " + e.Code
 }
 
@@ -198,7 +204,16 @@ func classify(transport C.uint32_t, out *C.SluiceOutput, result *Result) (Result
 	if !ok || code == "" {
 		return Result{}, ErrInvalidArgument
 	}
-	return *result, &Error{Status: int(out.status), Code: code}
+	detail := ""
+	if out.len > 0 {
+		if out.data == nil {
+			return Result{}, ErrInvalidArgument
+		}
+		// An error outcome reuses the body pair for an optional UTF-8
+		// diagnostic. Copy it before release; it is never a response body.
+		detail = string(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
+	}
+	return *result, &Error{Status: int(out.status), Code: code, Detail: detail}
 }
 
 func counter(value C.int64_t) *int64 {

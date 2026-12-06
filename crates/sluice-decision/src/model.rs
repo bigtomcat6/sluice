@@ -65,12 +65,18 @@ impl ErrorCode {
     }
 }
 
-/// A local rejection or a representability failure. The message is deliberately
-/// absent: callers expose a stable code and never vendor or request text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A local rejection or a representability failure.
+///
+/// `diagnostic` is optional public context for the client: a fixed-vocabulary
+/// sentence naming the question, field and limit or constraint at fault. It
+/// never carries a request value, an upstream body, a credential or vendor
+/// text. A caller may render it as the client error message; a nil diagnostic
+/// keeps the existing stable code-only surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecError {
     pub status: u16,
     pub code: ErrorCode,
+    pub diagnostic: Option<String>,
 }
 
 impl CodecError {
@@ -78,6 +84,7 @@ impl CodecError {
         Self {
             status: 400,
             code: ErrorCode::InvalidJson,
+            diagnostic: None,
         }
     }
 
@@ -85,6 +92,7 @@ impl CodecError {
         Self {
             status: 400,
             code: ErrorCode::InvalidBody,
+            diagnostic: None,
         }
     }
 
@@ -92,6 +100,7 @@ impl CodecError {
         Self {
             status: 400,
             code: ErrorCode::UnsupportedFeature,
+            diagnostic: None,
         }
     }
 
@@ -99,6 +108,7 @@ impl CodecError {
         Self {
             status: 502,
             code: ErrorCode::UpstreamFailed,
+            diagnostic: None,
         }
     }
 
@@ -106,7 +116,15 @@ impl CodecError {
         Self {
             status: 400,
             code: ErrorCode::ContentBlocked,
+            diagnostic: None,
         }
+    }
+
+    /// Attach one public diagnostic sentence. Call sites pass fixed package
+    /// text, limit numbers and (at most) a safe client question name.
+    pub(crate) fn explain(mut self, message: impl Into<String>) -> Self {
+        self.diagnostic = Some(message.into());
+        self
     }
 }
 

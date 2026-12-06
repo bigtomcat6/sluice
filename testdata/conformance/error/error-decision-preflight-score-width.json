@@ -33,6 +33,7 @@
   "expect": {
     "status": 400,
     "error_code": "unsupported_feature",
-    "upstream_sends": 0
+    "upstream_sends": 0,
+    "error_message": "question \"severity\" field \"criteria\" must have 1-10 entries (got 11)"
   }
 }

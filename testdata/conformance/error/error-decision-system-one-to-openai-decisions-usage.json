@@ -1,8 +1,8 @@
 {
-  "format": 1,
+  "format": 2,
   "kind": "error",
   "id": "error-decision-system-one-to-openai-decisions-usage",
-  "description": "The documented upstream success lacks required OpenAI accounting; fail closed instead of filling unsupported usage counters with zero.",
+  "description": "Preflight: the System One response schema cannot express the OpenAI total, cached, cache-write and reasoning counters, so reject before any send.",
   "upstream": "system-one",
   "client": "openai-decisions",
   "upstream_model": "jev-latest",
@@ -32,10 +32,10 @@
       }
     ]
   },
-  "upstream_status": 200,
-  "upstream_body": "{\"model\":\"jev-latest\",\"answers\":{\"tone\":{\"type\":\"choice\",\"choice\":\"calm\",\"confidence\":0.7,\"probabilities\":{\"angry\":0.15,\"calm\":0.8,\"excited\":0.05}}},\"usage\":{\"input_tokens\":120,\"output_tokens\":12}}",
   "expect": {
-    "status": 502,
-    "error_code": "upstream_failed"
+    "status": 400,
+    "error_code": "unsupported_feature",
+    "upstream_sends": 0,
+    "error_message": "openai-decisions requires response usage fields the selected system-one response cannot express: total_tokens, input_tokens_details.cached_tokens, input_tokens_details.cache_write_tokens, output_tokens_details.reasoning_tokens; the request was rejected before any upstream send"
   }
 }
