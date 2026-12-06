@@ -81,7 +81,7 @@ func parseExactConformanceJSON(raw []byte) (exactJSONValue, error) {
 	if err != nil {
 		return exactJSONValue{}, err
 	}
-	if err := parser.expectEOF(); err != nil {
+	if err := conformanceTrailing(decoder); err != nil {
 		return exactJSONValue{}, err
 	}
 	return value, nil
@@ -102,7 +102,7 @@ func (p *exactJSONParser) parseValue(depth int) (exactJSONValue, error) {
 	}
 	token, err := p.decoder.Token()
 	if err != nil {
-		return exactJSONValue{}, err
+		return exactJSONValue{}, errConformanceMalformedJSON
 	}
 	switch value := token.(type) {
 	case nil:
@@ -138,7 +138,7 @@ func (p *exactJSONParser) parseArray(depth int) (exactJSONValue, error) {
 		out.array = append(out.array, item)
 	}
 	if _, err := p.decoder.Token(); err != nil {
-		return exactJSONValue{}, err
+		return exactJSONValue{}, errConformanceMalformedJSON
 	}
 	return out, nil
 }
@@ -148,7 +148,7 @@ func (p *exactJSONParser) parseObject(depth int) (exactJSONValue, error) {
 	for p.decoder.More() {
 		token, err := p.decoder.Token()
 		if err != nil {
-			return exactJSONValue{}, err
+			return exactJSONValue{}, errConformanceMalformedJSON
 		}
 		key, ok := token.(string)
 		if !ok {
@@ -164,13 +164,9 @@ func (p *exactJSONParser) parseObject(depth int) (exactJSONValue, error) {
 		out.object[key] = value
 	}
 	if _, err := p.decoder.Token(); err != nil {
-		return exactJSONValue{}, err
+		return exactJSONValue{}, errConformanceMalformedJSON
 	}
 	return out, nil
-}
-
-func (p *exactJSONParser) expectEOF() error {
-	return conformanceTrailing(p.decoder)
 }
 
 func parseExactJSONNumber(raw string) (exactNumber, error) {

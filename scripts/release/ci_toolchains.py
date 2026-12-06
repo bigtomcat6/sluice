@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from textwrap import dedent
 
 from .contract import ReleaseError
 
@@ -28,15 +29,11 @@ PIN_KEYS = ('GO_ARCHIVE', 'GO_ARCHIVE_SHA256', 'GO_VERSION')
 ARCHIVE_RE = re.compile(r'^go(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\.'
                         r'(?P<os>linux|darwin)-(?P<arch>amd64|arm64)\.tar\.gz$')
 GO_MOD_RE = re.compile(r'^go\s+(?P<version>[0-9]+\.[0-9]+)(?:\.[0-9]+)?\s*$', re.M)
-JOB_RE = re.compile(r'^  (?P<job>[A-Za-z0-9_-]+):\s*$')
 ENV_RE = re.compile(r'^[ \t]+(?P<key>GO_ARCHIVE|GO_ARCHIVE_SHA256|GO_VERSION):\s*'
                     r'(?P<value>\S+)\s*$')
-ENV_ANCHOR_RE = re.compile(r'^\s*env:\s*&(?P<anchor>[A-Za-z0-9_-]+)\s*$')
-ENV_ALIAS_RE = re.compile(r'^\s*env:\s*\*(?P<anchor>[A-Za-z0-9_-]+)\s*$')
-RUN_ANCHOR_RE = re.compile(r'^\s*run:\s*&(?P<anchor>[A-Za-z0-9_-]+)\s*(?:[|>].*)?$')
-RUN_ALIAS_RE = re.compile(r'^\s*run:\s*\*(?P<anchor>[A-Za-z0-9_-]+)\s*$')
-INSTALLER_RE = re.compile(r'\$\{?GO_ARCHIVE\}?')
+ANCHOR_RE = re.compile(r'&([A-Za-z0-9_-]+)(?:\s+\|)?')
 MINIMUM_JOB = 'go_minimum'
+MINIMUM_GO = '1.25'
 
 # The known hosted-CI entry points. A pin in any other workflow or job is a
 # setup error, not a harmless extra download. The platform is the architecture
@@ -49,6 +46,38 @@ EXPECTED_JOBS = {
     ('warm-go-cache.yml', 'warm-go'): ('linux-amd64', False),
     ('nightly.yml', 'race'): ('linux-amd64', False),
 }
+RUNNERS = {'linux-amd64': 'ubuntu-24.04', 'darwin-amd64': 'macos-15-intel'}
+
+
+def _installer_script(platform, nightly):
+    # Check the whole literal block, not just mentions of the pin variables:
+    # an echo, comment or skipped command does not install and verify Go.
+    checksum = 'sha256sum' if platform == 'linux-amd64' else 'shasum -a 256'
+    lines = ['set -euo pipefail']
+    if nightly:
+        lines.append(r'''fail() { printf '::error::%s\n' "$*" >&2; exit 1; }''')
+    lines.extend([
+        'archive="$RUNNER_TEMP/$GO_ARCHIVE"',
+        'curl -fsSL --retry 3 -o "$archive" "https://go.dev/dl/$GO_ARCHIVE"',
+        r'''printf '%s  %s\n' "$GO_ARCHIVE_SHA256" "$archive" | ''' + checksum + ' -c -',
+    ])
+    if nightly:
+        lines[-2] += ' \\\n  || fail "cannot download $GO_ARCHIVE"'
+        lines[-1] += ' \\\n  || fail "$GO_ARCHIVE does not match the pinned SHA-256"'
+    lines.extend([
+        'tar -C "$RUNNER_TEMP" -xzf "$archive"',
+        'rm -f -- "$archive"',
+        'go_bin="$RUNNER_TEMP/go/bin/go"',
+        '[ "$("$go_bin" env GOVERSION)" = "$GO_VERSION" ] \\',
+        '  || fail "unpacked Go is not $GO_VERSION"' if nightly else
+        r'''  || { printf '::error::unpacked Go is not %s\n' "$GO_VERSION"; exit 1; }''',
+        '[ "$("$go_bin" env GOTOOLCHAIN)" = local ] \\',
+        '  || fail "GOTOOLCHAIN is not local"' if nightly else
+        r'''  || { printf '::error::GOTOOLCHAIN is not local\n'; exit 1; }''',
+        r'''printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"''',
+        '"$go_bin" version',
+    ])
+    return '\n'.join(lines)
 
 
 def _fail(message):
@@ -56,132 +85,116 @@ def _fail(message):
     raise ReleaseError('ci_go_pin_mismatch')
 
 
-def _workflow_pins(path: Path):
-    """Return explicit or anchor-aliased GO_* triplets with their job ID.
+def _blocks(lines, indent):
+    """Split the repository's block-style YAML at one indentation level."""
+    start = None
+    for i, (_, line) in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if len(line) - len(line.lstrip(' ')) == indent:
+            if start is not None:
+                number, head = lines[start]
+                yield number, head, lines[start + 1:i]
+            start = i
+    if start is not None:
+        number, head = lines[start]
+        yield number, head, lines[start + 1:]
 
-    The workflows keep these three values adjacent. Any partial or unpaired
-    pin is an error rather than silently ignored, so a malformed edit cannot
-    escape the guard. A job may reuse the pinned installer through YAML anchors
-    (`env: &go-toolchain` / `run: *install-go`); those aliases count as a pin
-    and installer in the reusing job.
+
+def _workflow_pins(path: Path):
+    """Read only the fixed job/step, env and literal run forms we use.
+
+    This is a drift guard, not a general YAML or shell parser. A Go install
+    must be one actual bash step using its own pin or the enclosing job's pin.
+    Anchor reuse is local to the workflow and does not move an env into scope.
     """
     workflow = path.name
-    pins = []
-    jobs = {}
-    anchors = {}
-    env_aliases = []
-    run_aliases = []
-    pending = None
-    active_anchor = None
-    run_anchor = None
-    run_anchor_indent = None
-    job = None
-    in_jobs = False
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if line == 'jobs:':
-            if pending is not None:
-                _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-            in_jobs = True
-            job = None
-            active_anchor = None
-            run_anchor = None
+    lines = list(enumerate(path.read_text().splitlines(), 1))
+    pins, jobs, handled = [], {}, set()
+    env_anchors, run_anchors = {}, {}
+
+    def resolve(value, anchors, number):
+        name = value[1:]
+        if name not in anchors:
+            _fail('%s:%d: alias %s has no matching anchor' % (path, number, value))
+        return anchors[name]
+
+    def env_pin(value, body, indent, job, number):
+        values = {}
+        if value.startswith('*'):
+            values = resolve(value, env_anchors, number)
+        else:
+            anchor = ANCHOR_RE.fullmatch(value)
+            if not value or anchor:
+                for n, line, _ in _blocks(body, indent):
+                    match = ENV_RE.fullmatch(line.rstrip())
+                    if not match:
+                        continue
+                    key, pin_value = match.group('key', 'value')
+                    if key in values:
+                        _fail('%s:%d: duplicate %s in Go pin' % (path, n, key))
+                    values[key] = pin_value
+                    handled.add(n)
+            if anchor:
+                env_anchors[anchor[1]] = values
+        if not values:
+            return False
+        if set(values) != set(PIN_KEYS):
+            _fail('%s:%d: incomplete Go pin' % (path, number))
+        pins.append({'path': str(path), 'line': number, 'workflow': workflow, 'job': job,
+                     'archive': values['GO_ARCHIVE'], 'go_archive_sha256': values['GO_ARCHIVE_SHA256'],
+                     'go_version': values['GO_VERSION']})
+        return True
+
+    def run_script(value, body, number):
+        if value.startswith('*'):
+            return resolve(value, run_anchors, number)
+        anchor = ANCHOR_RE.fullmatch(value)
+        if value != '|' and not (anchor and value.endswith(' |')):
+            return None
+        script = dedent('\n'.join(line for _, line in body if not line.strip()
+                                  or line.startswith('         '))).strip('\n')
+        if anchor:
+            run_anchors[anchor[1]] = script
+        return script
+
+    for _, top, body in _blocks(lines, 0):
+        if top.rstrip() != 'jobs:':
             continue
-        if in_jobs and line and not line.startswith(' '):
-            if pending is not None:
-                _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-            in_jobs = False
-            job = None
-            active_anchor = None
-            run_anchor = None
-            continue
-        if not in_jobs:
-            if ENV_RE.match(line):
-                _fail('%s:%d: Go pin outside a job' % (path, number))
-            continue
-        job_match = JOB_RE.match(line)
-        if job_match:
-            if pending is not None:
-                _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-            job = job_match.group('job')
-            jobs.setdefault((workflow, job), {'pins': [], 'installer': False})
-            active_anchor = None
-            run_anchor = None
-            continue
-        if job is None:
-            if ENV_RE.match(line):
-                _fail('%s:%d: Go pin outside a job' % (path, number))
-            continue
-        indent = len(line) - len(line.lstrip(' '))
-        if run_anchor is not None and line.strip() and indent <= run_anchor_indent:
-            run_anchor = None
-        run_match = RUN_ANCHOR_RE.match(line)
-        if run_match:
-            run_anchor = run_match.group('anchor')
-            run_anchor_indent = indent
-            anchors.setdefault(run_anchor, {'installer': False})
-        elif run_anchor is not None and indent > run_anchor_indent and INSTALLER_RE.search(line):
-            anchors[run_anchor]['installer'] = True
-            jobs[(workflow, job)]['installer'] = True
-        run_alias = RUN_ALIAS_RE.match(line)
-        if run_alias:
-            run_aliases.append((workflow, job, number, run_alias.group('anchor')))
-        env_anchor = ENV_ANCHOR_RE.match(line)
-        if env_anchor:
-            if pending is not None:
-                _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-            active_anchor = env_anchor.group('anchor')
-            anchors.setdefault(active_anchor, {'pin': None, 'installer': False})
-            continue
-        env_alias = ENV_ALIAS_RE.match(line)
-        if env_alias:
-            if pending is not None:
-                _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-            env_aliases.append((workflow, job, number, env_alias.group('anchor')))
-            active_anchor = None
-            continue
-        env_match = ENV_RE.match(line)
-        if not env_match:
-            if INSTALLER_RE.search(line):
-                jobs[(workflow, job)]['installer'] = True
-            continue
-        key, value = env_match.group('key'), env_match.group('value')
-        if key == 'GO_ARCHIVE':
-            if pending is not None:
-                _fail('%s:%d: GO_ARCHIVE without a complete preceding pin' % (path, number))
-            pending = {'path': str(path), 'line': number, 'workflow': workflow,
-                       'job': job, 'archive': value, 'anchor': active_anchor}
-            continue
-        if pending is None:
-            _fail('%s:%d: %s outside a GO_ARCHIVE pin' % (path, number, key))
-        pending[key.lower()] = value
-        if all(name in pending for name in ('archive', 'go_archive_sha256', 'go_version')):
-            if active_anchor is not None:
-                anchors[active_anchor]['pin'] = pending
-            pins.append(pending)
-            jobs[(workflow, job)]['pins'].append(pending)
-            pending = None
-            active_anchor = None
-    if pending is not None:
-        _fail('%s:%d: incomplete Go pin' % (pending['path'], pending['line']))
-    for workflow, job, number, name in env_aliases:
-        anchor = anchors.get(name)
-        if anchor is None:
-            _fail('%s:%d: env alias *%s has no anchor' % (path, number, name))
-        if anchor.get('pin') is None:
-            # Legitimate non-Go aliases (for example the Bun toolchain) are
-            # not part of this guard. Expected Go jobs still fail if they end
-            # up with no pin.
-            continue
-        pin = dict(anchor['pin'])
-        pin.update({'line': number, 'workflow': workflow, 'job': job, 'anchor': name})
-        pins.append(pin)
-        jobs[(workflow, job)]['pins'].append(pin)
-    for workflow, job, number, name in run_aliases:
-        anchor = anchors.get(name)
-        if anchor is None:
-            _fail('%s:%d: run alias *%s has no anchor' % (path, number, name))
-        if anchor.get('installer'):
-            jobs[(workflow, job)]['installer'] = True
+        for _, header, job_body in _blocks(body, 2):
+            job = header.strip().removesuffix(':')
+            job_pinned, runners, steps = False, [], []
+            for number, prop, prop_body in _blocks(job_body, 4):
+                key, _, value = prop.strip().partition(':')
+                value = value.strip()
+                if key == 'env':
+                    job_pinned = env_pin(value, prop_body, 6, job, number)
+                elif key == 'runs-on':
+                    runners.append(value)
+                elif key == 'steps' and not value:
+                    for step_number, head, step_body in _blocks(prop_body, 6):
+                        if not head.startswith('      - '):
+                            continue
+                        settings, step_pinned = {}, False
+                        step_body = [(step_number, '        ' + head[8:])] + step_body
+                        for n, setting, setting_body in _blocks(step_body, 8):
+                            name, _, val = setting.strip().partition(':')
+                            val = val.strip()
+                            if name in settings:
+                                _fail('%s:%d: duplicate step field %s' % (path, n, name))
+                            if name == 'env':
+                                step_pinned = env_pin(val, setting_body, 10, job, n)
+                            if name == 'run':
+                                val = run_script(val, setting_body, n)
+                            settings[name] = val
+                        steps.append((settings, step_pinned))
+            key = (workflow, job)
+            if key in jobs:
+                _fail('%s: duplicate job %s' % (path, job))
+            jobs[key] = (runners, job_pinned, steps)
+    for number, line in lines:
+        if number not in handled and ENV_RE.match(line):
+            _fail('%s:%d: Go pin outside a job or step env' % (path, number))
     return pins, jobs
 
 
@@ -252,14 +265,22 @@ def _expected(pins, jobs, spec):
         if pin['go_archive_sha256'] != expected['sha256']:
             _fail('%s:%d: SHA-256 for %s does not match the release pin'
                   % (pin['path'], pin['line'], archive))
-    for key in EXPECTED_JOBS:
-        job = jobs.get(key)
-        if job is None or len(job['pins']) == 0:
+    for key, (platform, _) in EXPECTED_JOBS.items():
+        count = sum((pin['workflow'], pin['job']) == key for pin in pins)
+        if count == 0:
             _fail('missing hosted-CI Go pin in %s/%s' % key)
-        if len(job['pins']) != 1:
+        if count != 1:
             _fail('%s/%s has %d Go pins, expected exactly one'
-                  % (key[0], key[1], len(job['pins'])))
-        if not job['installer']:
+                  % (key[0], key[1], count))
+        runners, job_pinned, steps = jobs[key]
+        runner = RUNNERS[platform]
+        if runners != [runner]:
+            _fail('%s/%s must run on %s (%s)' % (*key, runner, platform))
+        script = _installer_script(platform, key == ('nightly.yml', 'race'))
+        installers = [step for step, pinned in steps if (job_pinned or pinned)
+                      and step.get('run') == script and step.get('shell') == 'bash'
+                      and not {'if', 'continue-on-error', 'uses'}.intersection(step)]
+        if len(installers) != 1:
             _fail('%s/%s does not install its pinned Go toolchain' % key)
 
 
@@ -280,6 +301,8 @@ def validate(repo: Path):
     if not minimum.startswith(match.group('version') + '.'):
         _fail('ci_go.minimum is %s but go.mod requires %s'
               % (minimum, match.group('version')))
+    if match.group('version') != MINIMUM_GO:
+        _fail('the %s exception is only for Go %s' % (MINIMUM_JOB, MINIMUM_GO))
     pins = []
     jobs = {}
     for path in sorted((repo/'.github/workflows').glob('*.yml')):

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import unittest
 
@@ -13,13 +14,6 @@ SPEC = json.loads((ROOT / 'scripts/release/toolchains.json').read_text())
 LINUX = SPEC['ci_go']['linux-amd64']
 DARWIN = SPEC['ci_go']['darwin-amd64']
 MINIMUM = SPEC['ci_go']['minimum']
-RELEASE_VERSION = SPEC['go']['version']
-
-
-def pin(archive, sha, version):
-    return ('      GO_ARCHIVE: %s\n'
-            '      GO_ARCHIVE_SHA256: %s\n'
-            '      GO_VERSION: %s\n') % (archive, sha, version)
 
 
 class CiToolchainsTests(unittest.TestCase):
@@ -28,71 +22,9 @@ class CiToolchainsTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         (root / 'scripts/release').mkdir(parents=True)
-        (root / '.github/workflows').mkdir(parents=True)
-        (root / 'scripts/release/toolchains.json').write_text(json.dumps(SPEC))
-        (root / 'go.mod').write_text('module sluice\n\ngo 1.25.0\n')
-        # verify.yml uses a shared anchor for the primary Linux installer so
-        # integration can reuse it exactly. The guard must accept that alias.
-        (root / '.github/workflows/verify.yml').write_text(
-            'name: verify\n'
-            'jobs:\n'
-            '  fast:\n'
-            '    runs-on: ubuntu-24.04\n'
-            '    steps:\n'
-            '      - name: Install pinned Go toolchain\n'
-            '        env: &go-toolchain\n'
-            + pin(LINUX['archive'], LINUX['sha256'], 'go' + LINUX['version'])
-            + '        run: &install-go |\n'
-            + '          set -euo pipefail\n'
-            + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n'
-            + '  integration:\n'
-            '    runs-on: ubuntu-24.04\n'
-            '    steps:\n'
-            '      - name: Install pinned Go toolchain\n'
-            '        env: *go-toolchain\n'
-            '        run: *install-go\n'
-            + '  go_minimum:\n'
-            '    runs-on: ubuntu-24.04\n'
-            '    steps:\n'
-            '      - name: Install pinned minimum Go toolchain\n'
-            '        env:\n'
-            + pin(MINIMUM['archive'], MINIMUM['sha256'], 'go' + MINIMUM['version'])
-            + '        run: |\n'
-            + '          set -euo pipefail\n'
-            + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n'
-            + '  darwin_amd64:\n'
-            '    runs-on: macos-15-intel\n'
-            '    steps:\n'
-            '      - name: Install pinned Go toolchain\n'
-            '        env:\n'
-            + pin(DARWIN['archive'], DARWIN['sha256'], 'go' + DARWIN['version'])
-            + '        run: |\n'
-            + '          set -euo pipefail\n'
-            + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n')
-        (root / '.github/workflows/warm-go-cache.yml').write_text(
-            'name: warm-go-cache\n'
-            'jobs:\n'
-            '  warm-go:\n'
-            '    runs-on: ubuntu-24.04\n'
-            '    steps:\n'
-            '      - name: Install pinned Go toolchain\n'
-            '        env:\n'
-            + pin(LINUX['archive'], LINUX['sha256'], 'go' + LINUX['version'])
-            + '        run: |\n'
-            + '          set -euo pipefail\n'
-            + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n')
-        (root / '.github/workflows/nightly.yml').write_text(
-            'name: nightly\n'
-            'jobs:\n'
-            '  race:\n'
-            '    runs-on: ubuntu-24.04\n'
-            '    env:\n'
-            + pin(LINUX['archive'], LINUX['sha256'], 'go' + LINUX['version'])
-            + '    steps:\n'
-            + '      - name: Install pinned Go toolchain\n'
-            + '        run: |\n'
-            + '          set -euo pipefail\n'
-            + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n')
+        shutil.copyfile(ROOT / 'scripts/release/toolchains.json', root / 'scripts/release/toolchains.json')
+        shutil.copyfile(ROOT / 'go.mod', root / 'go.mod')
+        shutil.copytree(ROOT / '.github/workflows', root / '.github/workflows')
         return root
 
     def assert_rejected(self, root, code='ci_go_pin_mismatch'):
@@ -101,11 +33,44 @@ class CiToolchainsTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, code)
 
     def test_real_repository_matches_the_release_manifest(self):
-        validate(ROOT)
+        self.assertEqual(len(validate(ROOT)), 6)
 
-    def test_correct_fixture_passes(self):
-        # fast, integration, go_minimum, darwin_amd64, warm-go, nightly race
-        self.assertEqual(len(validate(self.fixture())), 6)
+    def test_real_workflow_rejects_noninstalling_steps(self):
+        for old, new in (
+            ('        run: *install-go\n', '        run: |\n          echo "$GO_ARCHIVE"\n'),
+            ('          tar -C "$RUNNER_TEMP" -xzf "$archive"\n', '          echo "$GO_ARCHIVE"\n'),
+            ('        env: *go-toolchain\n        run: *install-go\n',
+             '        env: *go-toolchain\n        run: echo "$GO_ARCHIVE"\n'
+             '      - name: Run installer without pinned environment\n'
+             '        shell: bash\n        run: *install-go\n'),
+        ):
+            with self.subTest(replaced=old):
+                root = self.fixture()
+                path = root / '.github/workflows/verify.yml'
+                text = path.read_text()
+                self.assertIn(old, text)
+                path.write_text(text.replace(old, new, 1))
+                self.assert_rejected(root)
+
+    def test_real_workflows_reject_wrong_runner_os_or_arch(self):
+        for path, old, new in (
+            ('nightly.yml', 'ubuntu-24.04', 'macos-26'),
+            ('nightly.yml', 'ubuntu-24.04', 'ubuntu-24.04-arm'),
+            ('verify.yml', 'macos-15-intel', 'macos-26'),
+        ):
+            with self.subTest(workflow=path, runner=new):
+                root = self.fixture()
+                workflow = root / '.github/workflows' / path
+                text = workflow.read_text()
+                if path == 'nightly.yml':
+                    start = text.index('  race:\n')
+                else:
+                    start = text.index('  darwin_amd64:\n')
+                runner = '    runs-on: ' + old + '\n'
+                self.assertIn(runner, text[start:])
+                workflow.write_text(text[:start] + text[start:].replace(
+                    runner, '    runs-on: ' + new + '\n', 1))
+                self.assert_rejected(root)
 
     def test_release_only_version_drift_is_rejected(self):
         """Mutating only spec.go.version while keeping ci_go aligned must fail.
@@ -211,16 +176,9 @@ class CiToolchainsTests(unittest.TestCase):
         """Adding a second go_minimum-style pin anywhere must fail."""
         root = self.fixture()
         path = root / '.github/workflows/verify.yml'
-        path.write_text(path.read_text() +
-                        '\n  go_minimum_copy:\n'
-                        '    runs-on: ubuntu-24.04\n'
-                        '    steps:\n'
-                        '      - name: Install pinned minimum Go toolchain\n'
-                        '        env:\n'
-                        + pin(MINIMUM['archive'], MINIMUM['sha256'], 'go' + MINIMUM['version'])
-                        + '        run: |\n'
-                        + '          set -euo pipefail\n'
-                        + '          archive="$RUNNER_TEMP/$GO_ARCHIVE"\n')
+        text = path.read_text()
+        job = text[text.index('  go_minimum:\n'):text.index('  darwin_amd64:\n')]
+        path.write_text(text + '\n' + job.replace('  go_minimum:\n', '  go_minimum_copy:\n', 1))
         self.assert_rejected(root)
 
     def test_sha_drift_is_rejected(self):
@@ -253,6 +211,15 @@ class CiToolchainsTests(unittest.TestCase):
 
     def test_minimum_check_must_follow_go_mod(self):
         root = self.fixture()
+        (root / 'go.mod').write_text('module sluice\n\ngo 1.26.0\n')
+        self.assert_rejected(root)
+
+    def test_minimum_exception_cannot_drift_with_go_mod(self):
+        root = self.fixture()
+        version = MINIMUM['version']
+        for name in ('scripts/release/toolchains.json', '.github/workflows/verify.yml'):
+            path = root / name
+            path.write_text(path.read_text().replace(version, '1.26.0'))
         (root / 'go.mod').write_text('module sluice\n\ngo 1.26.0\n')
         self.assert_rejected(root)
 

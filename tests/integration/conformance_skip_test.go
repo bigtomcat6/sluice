@@ -363,6 +363,31 @@ func TestConformanceStrictLoaderOwnsTypeDiagnostics(t *testing.T) {
 	}
 }
 
+func TestFormatOneLoaderReportsFirstTypeErrorInKeyOrder(t *testing.T) {
+	const id = "request-multiple-bad-types"
+	raw := `{"format":1,"kind":"request","id":"request-multiple-bad-types",
+		"description":"multiple wrong types","upstream_model":123,"stream":"false"}`
+	for range 32 {
+		requireStrictConformanceFailure(t, "request", id, raw, "stream: must be a JSON boolean")
+	}
+}
+
+func TestFormatOneLoaderOwnsEmbeddedSSEJSONDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ data, want string }{
+		{`{"type":`, "malformed JSON"},
+		{`{"type":1}`, "data.type must be a JSON string"},
+		{`{"type":"response.created"} {}`, "trailing data"},
+	} {
+		const id = "response-bad-sse-json"
+		fixture := fmt.Sprintf(`{"format":1,"kind":"response","id":%q,
+			"description":"invalid SSE data","upstream_model":"fixture-model","stream":true,
+			"upstream":"openai-responses","client":"openai-responses","client_body":{},
+			"upstream_body":%q}`, id, "event: response.created\ndata: "+tc.data+"\n\n")
+		requireStrictConformanceFailure(t, "response", id, fixture,
+			"upstream_body is not strict SSE: event \"response.created\": "+tc.want)
+	}
+}
+
 func TestConformanceInventoryRejectsInvalidCommonMetadata(t *testing.T) {
 	header := func(format int, kind, id, description string) string {
 		return fmt.Sprintf(`{"format":%d,"kind":%q,"id":%q,"description":%q}`, format, kind, id, description)
