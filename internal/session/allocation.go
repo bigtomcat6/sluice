@@ -113,7 +113,7 @@ type AllocationAdmission struct {
 	// out of credential, capacity and attempt work.
 	targetRefusals map[string]error
 	thinkingFirst  *upstream.ThinkingUnsupportedError
-	workersAIOnly  error // typed terminal when every permitted leaf needs that wrapper
+	decisionOnly   error // typed terminal when every permitted leaf refuses the decision wire
 }
 
 type allocationContinuation struct {
@@ -377,13 +377,18 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 	}
 	admission.freezeTargetRefusals()
 	admission.reason = admission.bindingReason()
+	var boundDecisionRefusal error
 	if source == nil {
 		if err := admission.validateFrozenFamilies(""); err != nil {
 			return nil, err
 		}
-		if err := admission.workersAIOnly; err != nil {
+		if err := admission.decisionOnly; err != nil {
 			return nil, err
 		}
+	} else if route, err := graph.RouteModel(endpoint, source.binding.ProviderID, admission.publicModel); err == nil {
+		// The live binding can be outside the active tree. Probe it before the
+		// ownership check below; no codec work belongs under the session lock.
+		boundDecisionRefusal = allocationDecisionTargetRefusal(request, route)
 	}
 	facts := newAllocationFacts(endpoint, hash, id)
 	facts.reason = admission.reason
@@ -414,7 +419,10 @@ func (r *Router) prepareAllocationOnce(ctx context.Context, endpoint, hash strin
 			admission.continuation = continuation
 			prepareErr = admission.validateFrozenFamilies(provider)
 			if prepareErr == nil {
-				prepareErr = admission.decisionTargetRefusal()
+				prepareErr = admission.decisionOnly
+				if continuation != nil {
+					prepareErr = boundDecisionRefusal
+				}
 			}
 		}
 	}
@@ -1566,7 +1574,7 @@ func (r *Router) allocationStartsAtExecutionForRequestLocked(graph *configured.G
 	if !hasPin {
 		blocked = func(provider string) bool {
 			route, err := graph.Route(endpoint, provider)
-			return err == nil && r.allocationRouteThinkingRefusal(request, route) != nil
+			return err == nil && (allocationDecisionUsageBlocked(request, route) || r.allocationRouteThinkingRefusal(request, route) != nil)
 		}
 	}
 	inside, ok := allocationFirstEntryOccurrence(tree.Items, false, blocked)
@@ -2133,8 +2141,8 @@ func (a *AllocationAdmission) freezeTargetRefusals() {
 		return
 	}
 	a.targetRefusals = make(map[string]error)
-	var workersAIRefusal error
-	permitted, workersAIBlocked := 0, 0
+	var decisionRefusal error
+	permitted, decisionBlocked := 0, 0
 	seen := make(map[string]struct{})
 	var walk func(routepolicy.ExecutionNode)
 	walk = func(node routepolicy.ExecutionNode) {
@@ -2152,10 +2160,12 @@ func (a *AllocationAdmission) freezeTargetRefusals() {
 				return
 			}
 			permitted++
-			if refusal := gateway.ValidateDecisionTarget(a.request.Protocol, route); refusal != nil {
+			if refusal := allocationDecisionTargetRefusal(a.request, route); refusal != nil {
 				a.targetRefusals[provider] = refusal
-				workersAIRefusal = refusal
-				workersAIBlocked++
+				if decisionRefusal == nil {
+					decisionRefusal = refusal
+				}
+				decisionBlocked++
 				return
 			}
 			route = a.images.apply(route)
@@ -2174,22 +2184,32 @@ func (a *AllocationAdmission) freezeTargetRefusals() {
 	for _, item := range a.tree.Items {
 		walk(item)
 	}
-	if permitted == workersAIBlocked {
-		a.workersAIOnly = workersAIRefusal
+	if permitted == decisionBlocked {
+		a.decisionOnly = decisionRefusal
 	}
 }
 
-func (a *AllocationAdmission) decisionTargetRefusal() error {
-	if a.continuation == nil {
-		return a.workersAIOnly
+func allocationDecisionUsageBlocked(request gateway.ValidatedRequest, route configured.Route) bool {
+	if request.Protocol != protocol.OpenAIDecisions {
+		return false
 	}
-	// A live continuation keeps its exact recorded route, even when that
-	// provider is absent from the active rules branch.
-	route, err := a.view.Graph().RouteModel(a.endpointID, a.continuation.provider, a.publicModel)
-	if err != nil {
-		return nil // The continuation gate already proved this route exists.
+	target := route.EffectiveProtocol(request.Protocol, false)
+	return protocol.IsDecision(target) && target != protocol.OpenAIDecisions
+}
+
+func allocationDecisionTargetRefusal(request gateway.ValidatedRequest, route configured.Route) error {
+	if err := gateway.ValidateDecisionTarget(request.Protocol, route); err != nil {
+		return err
 	}
-	return gateway.ValidateDecisionTarget(a.request.Protocol, route)
+	if !allocationDecisionUsageBlocked(request, route) {
+		return nil
+	}
+	// All foreign Decision schemas lack a required OpenAI usage counter.
+	// Reuse the normal codec preflight for the precise safe error (and source
+	// validation precedence), without holding a send representation for this leaf.
+	request.Limits.Hold = nil
+	_, err := gateway.ValidateSelectedRequest(request, route)
+	return err
 }
 
 func (r *Router) allocationRouteThinkingRefusal(request gateway.ValidatedRequest, route configured.Route, fences ...*EligibilityFence) *upstream.ThinkingUnsupportedError {
@@ -2945,10 +2965,10 @@ func (run *allocationRun) advanceLocked(step AllocationAdvance, outsidePin bool,
 
 // CapacityTree builds the pure capacity-selection tree from the frozen
 // execution tree. Excluded keys are this instant's health/credential source
-// keys. A target whose request cannot express the effective thinking intent is
-// already absent: that skip is an admission fact and consumes no health state.
+// keys. A target with a frozen pre-send refusal is already absent: that skip
+// is an admission fact and consumes no health state.
 // A valid durable member binding becomes a bound single-target node, unless the
-// whole bound member is thinking-blocked for this request; then the other
+// whole bound member is blocked for this request; then the other
 // frozen members may be selected and the old binding stays until a new member
 // actually commits. A live continuation is one exact recorded entry, not a
 // re-evaluated rules branch.

@@ -44,6 +44,15 @@ func TestLinkedPanicIsSilentAndTheNextCallReleasesOutput(t *testing.T) {
 	if current := ffiTestLiveBytes(); current != 0 {
 		t.Fatalf("live Rust bytes after output release = %d, want zero", current)
 	}
+	// An error outcome reuses the same data/len pair for its diagnostic; the
+	// Go wrapper must copy and release it exactly like a success body.
+	rejected := []byte(`{"model":"build","state":"x","questions":{"team":{"type":"choice","instructions":"?","criteria":{"only":"One"}}}}`)
+	if _, err := TranslateRequest(protocol.SystemOne, protocol.OpenAIDecisions, "gpt-6-luna", Capabilities{}, rejected); err == nil {
+		t.Fatal("one-option choice was accepted")
+	}
+	if current := ffiTestLiveBytes(); current != 0 {
+		t.Fatalf("live Rust bytes after diagnostic release = %d, want zero", current)
+	}
 }
 
 func TestOversizedFFIOutputIsRejectedBeforeCopy(t *testing.T) {

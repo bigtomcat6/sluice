@@ -4,10 +4,7 @@
     "request-decision-gemini-decisions-to-openai-decisions-inline-png": {
       "images": true
     },
-    "request-decision-openai-decisions-to-gemini-decisions-inline-png": {
-      "images": true
-    },
-    "request-decision-openai-decisions-to-system-one-inline-png": {
+    "request-decision-gemini-decisions-to-system-one-inline-png": {
       "images": true
     },
     "request-decision-openrouter-decisions-to-system-one-binary-criteria": {

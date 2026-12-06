@@ -151,6 +151,9 @@ type conformanceErrorExpect struct {
 	TerminalAbsent      bool     `json:"terminal_absent,omitempty"`
 	// UpstreamSends is present only on format-2 decision preflight cases.
 	UpstreamSends *int `json:"upstream_sends,omitempty"`
+	// ErrorMessage is the exact public diagnostic in a format-2 decision
+	// preflight refusal.
+	ErrorMessage *string `json:"error_message,omitempty"`
 }
 
 // TestProtocolConformanceFixtures replays every versioned fixture through the
@@ -389,6 +392,7 @@ func validateExactFormatTwoFixture(t conformanceTestFatal, c *conformanceCase) {
 		"upstream_model": {exactJSONString}, "stream": {exactJSONBool}, "expect": {exactJSONObject},
 	}
 	expectFields := map[string][]exactJSONKind{"status": {exactJSONNumber}}
+	optionalExpect := map[string]bool{}
 	if c.kind == "response" {
 		fields["client_body"] = []exactJSONKind{exactJSONObject, exactJSONArray}
 		fields["upstream_body"] = []exactJSONKind{exactJSONString}
@@ -398,12 +402,14 @@ func validateExactFormatTwoFixture(t conformanceTestFatal, c *conformanceCase) {
 		fields["client_body"] = []exactJSONKind{exactJSONObject, exactJSONString}
 		expectFields["error_code"] = []exactJSONKind{exactJSONString}
 		expectFields["upstream_sends"] = []exactJSONKind{exactJSONNumber}
+		expectFields["error_message"] = []exactJSONKind{exactJSONString}
+		optionalExpect["error_message"] = true
 	}
-	validateFormatTwoFields(t, c.path, "", root.object, fields)
-	validateFormatTwoFields(t, c.path, "expect.", expect.object, expectFields)
+	validateFormatTwoFields(t, c.path, "", root.object, fields, nil)
+	validateFormatTwoFields(t, c.path, "expect.", expect.object, expectFields, optionalExpect)
 }
 
-func validateFormatTwoFields(t conformanceTestFatal, path, prefix string, object map[string]exactJSONValue, fields map[string][]exactJSONKind) {
+func validateFormatTwoFields(t conformanceTestFatal, path, prefix string, object map[string]exactJSONValue, fields map[string][]exactJSONKind, optional map[string]bool) {
 	t.Helper()
 	for name := range object {
 		if _, ok := fields[name]; !ok {
@@ -413,6 +419,9 @@ func validateFormatTwoFields(t conformanceTestFatal, path, prefix string, object
 	for name, kinds := range fields {
 		value, ok := object[name]
 		if !ok {
+			if optional[name] {
+				continue
+			}
 			t.Fatalf("conformance fixture %s: format 2 requires %s%s", path, prefix, name)
 		}
 		if !slices.Contains(kinds, value.kind) {
@@ -899,6 +908,9 @@ func validateConformanceError(t conformanceTestFatal, path string, c conformance
 		if upFamily != protocol.FamilyDecision || c.Stream || c.Expect.UpstreamSends == nil || *c.Expect.UpstreamSends != 0 ||
 			strings.TrimSpace(c.Expect.ErrorCode) == "" {
 			t.Fatalf("conformance fixture %s: format 2 preflight requires one non-stream decision refusal and upstream_sends: 0", path)
+		}
+		if c.Expect.ErrorMessage != nil && strings.TrimSpace(*c.Expect.ErrorMessage) == "" {
+			t.Fatalf("conformance fixture %s: expect.error_message must not be blank", path)
 		}
 	} else {
 		if c.UpstreamBody == "" {

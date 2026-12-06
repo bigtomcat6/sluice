@@ -49,8 +49,11 @@ const CAPABILITIES_MASK: u32 = CAP_IMAGES | CAP_STRUCTURED | CAP_BOXES | CAP_EXA
 
 const FLAG_DANGER_ZONE_IMAGES: u32 = 1;
 
-/// One call's result. `data`/`len` own the returned body until the caller frees
-/// it; `status` and `code` describe the client-visible codec outcome.
+/// One call's result. `status` and `code` describe the client-visible codec
+/// outcome. On a successful outcome `data`/`len` own the returned body; on an
+/// error outcome they own an optional UTF-8 diagnostic sentence (question,
+/// field and limit or constraint, never a request value or vendor text).
+/// Either way the caller copies what it needs and frees the pair once.
 #[repr(C)]
 pub struct SluiceOutput {
     pub data: *mut u8,
@@ -100,8 +103,19 @@ fn error_code(code: ErrorCode) -> u32 {
 }
 
 fn set_codec_error(out: &mut SluiceOutput, error: CodecError) {
-    out.status = error.status;
-    out.code = error_code(error.code);
+    let CodecError {
+        status,
+        code,
+        diagnostic,
+    } = error;
+    out.status = status;
+    out.code = error_code(code);
+    // Reuse the existing data/len pair instead of growing the C struct. An old
+    // caller already frees this pair unconditionally and ignores it on an error,
+    // so the layout and ABI version stay compatible.
+    if let Some(diagnostic) = diagnostic {
+        set_body(out, diagnostic.into_bytes());
+    }
 }
 
 fn counter(value: Option<u64>) -> i64 {

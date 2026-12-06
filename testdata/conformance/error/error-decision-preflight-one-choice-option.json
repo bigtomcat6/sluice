@@ -23,6 +23,7 @@
   "expect": {
     "status": 400,
     "error_code": "unsupported_feature",
-    "upstream_sends": 0
+    "upstream_sends": 0,
+    "error_message": "question 1 field \"choices\" must have 2-255 entries (got 1)"
   }
 }

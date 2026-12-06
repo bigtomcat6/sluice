@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -153,6 +154,76 @@ func TestAllocationCloudflareDecisionEligibility(t *testing.T) {
 			}
 			if tc.allCloudflare && countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records`) != 0 {
 				t.Error("saturated incompatible pool created an admission or capacity-wait record")
+			}
+		})
+	}
+}
+
+func TestAllocationDecisionUsageEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		second     protocol.ID
+		saturated  bool
+		wantStatus int
+		wantSends  int
+	}{
+		{"all_incompatible", protocol.OpenRouterDecisions, false, http.StatusBadRequest, 0},
+		{"all_incompatible_at_capacity", protocol.GeminiDecisions, true, http.StatusBadRequest, 0},
+		{"compatible_sibling", protocol.OpenAIDecisions, false, http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := allocationAppDocument([]routepolicy.Card{{Group: "pool"}}, allocationSequentialAB(), 1)
+			allocationMainProviderProtocol(&doc, "a", protocol.SystemOne)
+			allocationMainProviderProtocol(&doc, "b", tc.second)
+			var capture atomic.Bool
+			var incompatibleReads atomic.Int64
+			f := newAllocationAppFixture(t, doc, 25*time.Millisecond, allocationRealClock, func(s *seams) {
+				s.resolveCredential = func(_ context.Context, ref credentials.Ref) (string, error) {
+					if capture.Load() && (ref.ProviderID == "a" || ref.ProviderID == "b" && tc.wantSends == 0) {
+						incompatibleReads.Add(1)
+						if !tc.saturated {
+							return "", errors.New("missing synthetic credential")
+						}
+					}
+					return "KEY_" + ref.ProviderID, nil
+				}
+			})
+			if tc.saturated {
+				for _, id := range []string{"a", "b"} {
+					f.limitConcurrency(id, 1)
+					held := f.occupy("occupied-"+id, id, 1)
+					t.Cleanup(func() { held.Finish(capacity.Finish{}) })
+				}
+			}
+			f.transport.set(func(*http.Request) (*http.Response, error) {
+				return hotResponse(200, `{"model":"b-up","answers":[{"type":"predicate","name":"q","probability":1}],"usage":{"input_tokens":2,"output_tokens":0,"total_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`), nil
+			})
+			body := json.RawMessage(`{"model":"build","input":"decide","questions":[{"type":"predicate","name":"q","instructions":"?"}]}`)
+			capture.Store(true)
+			w, err := decisionClientDispatch(f.d, protocol.OpenAIDecisions, body)
+			if w.Code != tc.wantStatus || (err == nil) != (tc.wantStatus == http.StatusOK) {
+				t.Errorf("status=%d body=%s err=%v, want %d", w.Code, w.Body.String(), err, tc.wantStatus)
+			}
+			if tc.wantSends == 0 && (decisionClientErrorCode(w.Body.Bytes()) != "unsupported_feature" ||
+				!strings.Contains(w.Body.String(), "input_tokens_details.cache_write_tokens") ||
+				!strings.Contains(w.Body.String(), "rejected before any upstream send")) {
+				t.Errorf("missing schema preflight reason: %s", w.Body.String())
+			}
+			if reads := incompatibleReads.Load(); reads != 0 {
+				t.Errorf("resolved an incompatible credential %d times", reads)
+			}
+			if a, b := f.transport.count("a.invalid"), f.transport.count("b.invalid"); a != 0 || b != tc.wantSends {
+				t.Errorf("incompatible/second sends=%d/%d, want 0/%d", a, b, tc.wantSends)
+			}
+			waitCompletionIdle(t, f.d.queue)
+			if got := allocationMainAttemptRows(t, f); got != tc.wantSends {
+				t.Errorf("attempt rows=%d want %d", got, tc.wantSends)
+			}
+			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM allocation_bindings`); got != tc.wantSends {
+				t.Errorf("allocation bindings=%d want %d", got, tc.wantSends)
+			}
+			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records`); got != tc.wantSends {
+				t.Errorf("request records=%d want %d", got, tc.wantSends)
 			}
 		})
 	}

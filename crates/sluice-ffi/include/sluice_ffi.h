@@ -32,6 +32,9 @@ extern "C" {
 #define SLUICE_FFI_CAP_BOXES 4u
 #define SLUICE_FFI_CAP_EXACT_MODEL 8u
 
+/* On status 200 data/len own the translated body. On a non-200 codec outcome
+ * they own an optional UTF-8 diagnostic sentence naming the question, field and
+ * limit or constraint. The caller copies and frees the pair in either case. */
 typedef struct SluiceOutput {
     uint8_t *data;
     size_t len;

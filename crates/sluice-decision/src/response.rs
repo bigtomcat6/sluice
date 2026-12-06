@@ -3,7 +3,7 @@
 use crate::error::gemini_prompt_feedback;
 use crate::json::{number_text, JsonDoc, Node, NodeKind, Out};
 use crate::model::{CodecError, Protocol, TargetRoute, TranslatedResponse, Usage};
-use crate::request::{ChoiceValue, QuestionKind};
+use crate::request::{subject, ChoiceValue, QuestionKind};
 
 #[derive(Debug, Clone)]
 struct ExpectedQuestion {
@@ -713,40 +713,52 @@ fn validate_correlation(
     answers: &[(String, AnswerValue)],
 ) -> Result<(), CodecError> {
     if answers.len() != expected.len() {
-        return Err(CodecError::upstream_failed());
+        return Err(CodecError::upstream_failed().explain(format!(
+            "upstream returned {} answers for {} sent questions",
+            answers.len(),
+            expected.len()
+        )));
     }
     // OpenAI answers are an ordered array. Its order is the order of the
     // questions actually sent: native OpenAI keeps the ingress order, while a
     // map ingress is emitted as a byte-sorted question array.
     if upstream == Protocol::OpenAiDecisions {
-        let mut order: Vec<&str> = expected
-            .iter()
-            .map(|question| question.name.as_str())
-            .collect();
+        let mut order: Vec<_> = expected.iter().enumerate().collect();
         if client != Protocol::OpenAiDecisions {
-            order.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            order.sort_by(|(_, left), (_, right)| left.name.as_bytes().cmp(right.name.as_bytes()));
         }
-        for (position, (name, _)) in answers.iter().enumerate() {
-            if order.get(position) != Some(&name.as_str()) {
-                return Err(CodecError::upstream_failed());
+        for ((index, question), (name, _)) in order.into_iter().zip(answers) {
+            if question.name != *name {
+                return Err(CodecError::upstream_failed().explain(format!(
+                    "upstream answer order differs from the sent order for {}",
+                    subject(Some(index + 1))
+                )));
             }
         }
     }
     let mut seen = Vec::with_capacity(answers.len());
     for (name, answer) in answers {
         if seen.contains(name) {
-            return Err(CodecError::upstream_failed());
+            return Err(CodecError::upstream_failed()
+                .explain("upstream answers contain a duplicate question name"));
         }
         seen.push(name.clone());
-        let expectation = expected
+        let (index, expectation) = expected
             .iter()
-            .find(|question| &question.name == name)
-            .ok_or_else(CodecError::upstream_failed)?;
+            .enumerate()
+            .find(|(_, question)| &question.name == name)
+            .ok_or_else(|| {
+                CodecError::upstream_failed()
+                    .explain("upstream answers contain a question name that was not asked")
+            })?;
         match answer {
             AnswerValue::Refusal => {}
             AnswerValue::Binary { .. } => {
                 if expectation.kind != QuestionKind::Binary {
-                    return Err(CodecError::upstream_failed());
+                    return Err(CodecError::upstream_failed().explain(format!(
+                        "{} answer type does not match the sent question",
+                        subject(Some(index + 1))
+                    )));
                 }
             }
             AnswerValue::Choice {
@@ -755,10 +767,16 @@ fn validate_correlation(
                 ..
             } => {
                 if expectation.kind != QuestionKind::Choice {
-                    return Err(CodecError::upstream_failed());
+                    return Err(CodecError::upstream_failed().explain(format!(
+                        "{} answer type does not match the sent question",
+                        subject(Some(index + 1))
+                    )));
                 }
                 if !expectation.choices.contains(choice) {
-                    return Err(CodecError::upstream_failed());
+                    return Err(CodecError::upstream_failed().explain(format!(
+                        "{} field \"choice\" is not one of the sent option IDs",
+                        subject(Some(index + 1))
+                    )));
                 }
                 if let Some(probabilities) = probabilities {
                     validate_choice_distribution(&expectation.choices, probabilities)?;
@@ -1440,7 +1458,9 @@ fn legend_out(legend: &[(u64, String)]) -> Out<'static> {
 }
 
 fn parse_usage(doc: &JsonDoc<'_>, protocol: Protocol, usage: &Node) -> Result<Usage, CodecError> {
-    let usage = usage.as_object().ok_or_else(CodecError::upstream_failed)?;
+    let usage = usage.as_object().ok_or_else(|| {
+        CodecError::upstream_failed().explain("upstream field \"usage\" must be a JSON object")
+    })?;
     let get = |key: &str| {
         usage
             .iter()
@@ -1534,6 +1554,13 @@ fn optional_usage(usage: &Usage) -> Option<Usage> {
     }
 }
 
+fn missing_usage(client: Protocol, field: &'static str) -> CodecError {
+    CodecError::upstream_failed().explain(format!(
+        "upstream response is missing required usage field \"{field}\" for {}",
+        client.id()
+    ))
+}
+
 fn emit_usage(
     upstream: Protocol,
     client: Protocol,
@@ -1578,15 +1605,18 @@ fn emit_usage(
             }
         }
         Protocol::GeminiDecisions => {
-            let input = usage.input_tokens.ok_or_else(CodecError::upstream_failed)?;
+            let input = usage
+                .input_tokens
+                .ok_or_else(|| missing_usage(client, "total_input_tokens"))?;
             let output = usage
                 .output_tokens
-                .ok_or_else(CodecError::upstream_failed)?;
-            let total = usage.total_tokens.ok_or_else(CodecError::upstream_failed)?;
+                .ok_or_else(|| missing_usage(client, "total_output_tokens"))?;
             if output != 0 {
-                return Err(CodecError::upstream_failed());
+                return Err(CodecError::upstream_failed().explain(
+                    "upstream usage field \"total_output_tokens\" is nonzero, but the gemini-decisions response schema documents zero output tokens",
+                ));
             }
-            Ok(Some(Out::Object(vec![
+            let mut members = vec![
                 (
                     "total_input_tokens".to_owned(),
                     Out::Number(input.to_string()),
@@ -1595,24 +1625,33 @@ fn emit_usage(
                     "total_output_tokens".to_owned(),
                     Out::Number(output.to_string()),
                 ),
-                ("total_tokens".to_owned(), Out::Number(total.to_string())),
-            ])))
+            ];
+            // Gemini's total is optional. A zero output count does not prove
+            // that the total equals input: internal token counts may be unknown.
+            if let Some(total) = usage.total_tokens {
+                members.push(("total_tokens".to_owned(), Out::Number(total.to_string())));
+            }
+            Ok(Some(Out::Object(members)))
         }
         Protocol::OpenAiDecisions => {
-            let input = usage.input_tokens.ok_or_else(CodecError::upstream_failed)?;
+            let input = usage
+                .input_tokens
+                .ok_or_else(|| missing_usage(client, "input_tokens"))?;
             let output = usage
                 .output_tokens
-                .ok_or_else(CodecError::upstream_failed)?;
-            let total = usage.total_tokens.ok_or_else(CodecError::upstream_failed)?;
+                .ok_or_else(|| missing_usage(client, "output_tokens"))?;
+            let total = usage
+                .total_tokens
+                .ok_or_else(|| missing_usage(client, "total_tokens"))?;
             let cached = usage
                 .cached_tokens
-                .ok_or_else(CodecError::upstream_failed)?;
+                .ok_or_else(|| missing_usage(client, "input_tokens_details.cached_tokens"))?;
             let cache_write = usage
                 .cache_write_tokens
-                .ok_or_else(CodecError::upstream_failed)?;
+                .ok_or_else(|| missing_usage(client, "input_tokens_details.cache_write_tokens"))?;
             let reasoning = usage
                 .reasoning_tokens
-                .ok_or_else(CodecError::upstream_failed)?;
+                .ok_or_else(|| missing_usage(client, "output_tokens_details.reasoning_tokens"))?;
             let _ = upstream;
             Ok(Some(Out::Object(vec![
                 ("input_tokens".to_owned(), Out::Number(input.to_string())),
@@ -1643,7 +1682,7 @@ fn emit_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Capabilities;
+    use crate::model::{Capabilities, ErrorCode};
 
     fn target<'a>(
         protocol: Protocol,
@@ -1924,5 +1963,77 @@ mod tests {
         assert_eq!(parse_index("0").unwrap(), 0);
         assert!(parse_index("00").is_err());
         assert!(parse_index("-1").is_err());
+    }
+
+    #[test]
+    fn a_transient_usage_omission_names_the_missing_field() {
+        let client = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}]}"#;
+        let upstream =
+            br#"{"model":"jev-latest","answers":{"check":{"type":"noul","noul":0.5}},"usage":{"input_tokens":2,"output_tokens":0}}"#;
+        let error = translate_response(
+            Protocol::SystemOne,
+            upstream,
+            Protocol::OpenAiDecisions,
+            client,
+            &TargetRoute::new(Protocol::SystemOne, "jev-latest"),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 502);
+        assert_eq!(error.code, ErrorCode::UpstreamFailed);
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some(
+                "upstream response is missing required usage field \"total_tokens\" for openai-decisions"
+            )
+        );
+
+        let gemini_client = br#"{"model":"build","input":"evidence","questions":{"check":{"type":"noul","instructions":"Check it"}}}"#;
+        let upstream = br#"{"model":"jev-latest","answers":{"check":{"type":"noul","noul":0.5}},"usage":{"input_tokens":2}}"#;
+        let error = translate_response(
+            Protocol::SystemOne,
+            upstream,
+            Protocol::GeminiDecisions,
+            gemini_client,
+            &TargetRoute::new(Protocol::SystemOne, "jev-latest"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some("upstream response is missing required usage field \"total_output_tokens\" for gemini-decisions")
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unknown_answer_is_described_without_echoing_upstream_text() {
+        let client = br#"{"model":"build","state":"evidence","questions":{"zulu":{"type":"noul"},"alpha":{"type":"noul"}}}"#;
+        let missing = br#"{"model":"jev-latest","answers":{"zulu":{"type":"noul","noul":0.5}}}"#;
+        let error = translate_response(
+            Protocol::SystemOne,
+            missing,
+            Protocol::SystemOne,
+            client,
+            &TargetRoute::new(Protocol::SystemOne, "jev-latest"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some("upstream returned 1 answers for 2 sent questions")
+        );
+
+        let unknown = br#"{"model":"jev-latest","answers":{"zulu":{"type":"noul","noul":0.5},"upstream-only":{"type":"noul","noul":0.5}}}"#;
+        let error = translate_response(
+            Protocol::SystemOne,
+            unknown,
+            Protocol::SystemOne,
+            client,
+            &TargetRoute::new(Protocol::SystemOne, "jev-latest"),
+        )
+        .unwrap_err();
+        let diagnostic = error.diagnostic.unwrap_or_default();
+        assert_eq!(
+            diagnostic,
+            "upstream answers contain a question name that was not asked"
+        );
+        assert!(!diagnostic.contains("upstream-only"));
     }
 }

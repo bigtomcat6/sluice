@@ -1,6 +1,6 @@
 //! Request translation between the four decision wires.
 
-use crate::json::{JsonDoc, Node, NodeKind, Out};
+use crate::json::{JsonDoc, JsonError, Node, NodeKind, Out};
 use crate::model::{CodecError, Protocol, TargetRoute, TranslatedRequest};
 
 const OPENAI_REQUEST_FIELDS: &[&str] = &[
@@ -11,6 +11,45 @@ const OPENAI_REQUEST_FIELDS: &[&str] = &[
     "prompt_cache_options",
     "safety_identifier",
 ];
+
+/// Response usage members the OpenAI Decisions create reference marks required.
+/// A cross-wire reply to this client can only exist when the selected upstream
+/// response schema can express every one of them; a missing member may never be
+/// guessed, derived from other counters, or filled with zero.
+fn openai_usage_gaps(upstream: Protocol) -> &'static [&'static str] {
+    match upstream {
+        Protocol::OpenAiDecisions => &[],
+        Protocol::SystemOne => &[
+            "total_tokens",
+            "input_tokens_details.cached_tokens",
+            "input_tokens_details.cache_write_tokens",
+            "output_tokens_details.reasoning_tokens",
+        ],
+        // Gemini exposes input, output, total, cached and thought counters. Its
+        // documented response has no cache-write counter.
+        Protocol::GeminiDecisions => &["input_tokens_details.cache_write_tokens"],
+        Protocol::OpenRouterDecisions => &[
+            "total_tokens",
+            "input_tokens_details.cache_write_tokens",
+            "output_tokens_details.reasoning_tokens",
+        ],
+    }
+}
+
+fn reject_incompatible_openai_usage(source: Protocol, target: Protocol) -> Result<(), CodecError> {
+    if source != Protocol::OpenAiDecisions {
+        return Ok(());
+    }
+    let gaps = openai_usage_gaps(target);
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    Err(CodecError::unsupported().explain(format!(
+        "openai-decisions requires response usage fields the selected {} response cannot express: {}; the request was rejected before any upstream send",
+        target.id(),
+        gaps.join(", ")
+    )))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuestionKind {
@@ -66,6 +105,9 @@ impl ImageFormat {
 
 #[derive(Debug, Clone)]
 struct Question {
+    /// One-based source ordinal, used for diagnostics. Never a client or
+    /// configured label, so an overlay cannot leak private text this way.
+    ordinal: usize,
     name: String,
     kind: QuestionKind,
     instructions: Option<Instructions>,
@@ -129,21 +171,33 @@ pub(crate) fn translate_request(
     if target.model.is_empty() {
         return Err(CodecError::invalid_body());
     }
-    let doc = JsonDoc::parse(body).map_err(|_| CodecError::invalid_json())?;
+    let doc = JsonDoc::parse(body).map_err(|error| match error {
+        JsonError::DuplicateKey => {
+            CodecError::invalid_json().explain("request contains a duplicate JSON key")
+        }
+        JsonError::Invalid => CodecError::invalid_json().explain("request body is not valid JSON"),
+    })?;
     let root = expect_object(doc.root())?;
     // Decisions are one complete JSON document; no wire accepts a stream
     // control, including native OpenAI `stream_options`.
     if root.contains("stream") || root.contains("stream_options") {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported().explain(
+            "request field \"stream\" is not accepted by a decision protocol; one request is one complete JSON result",
+        ));
     }
     let model = required_string(root, "model")?;
     if model.is_empty() {
-        return Err(CodecError::invalid_body());
+        return Err(CodecError::invalid_body().explain("request field \"model\" must not be empty"));
     }
     if source == target.protocol {
         return same_wire_request(&doc, root, target);
     }
     let parsed = parse_portable(source, &doc, root)?;
+    // A schema-level usage incompatibility is a property of the pair, not of a
+    // particular upstream reply. Reject it before any credential, capacity,
+    // attempt row or send; a transient omission on a capable wire stays a
+    // response-time failure instead of becoming a permanent combination block.
+    reject_incompatible_openai_usage(source, target.protocol)?;
     emit_request(parsed, target)
 }
 
@@ -183,28 +237,28 @@ fn validate_same_wire_shape(target: &TargetRoute<'_>, root: &Node) -> Result<(),
         Protocol::OpenAiDecisions => {
             reject_unknown(root, OPENAI_REQUEST_FIELDS)?;
             if root.get("input").is_none() {
-                return Err(CodecError::invalid_body());
+                return Err(missing_field("input"));
             }
             let questions = root
                 .get("questions")
                 .and_then(Node::as_array)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| missing_field("questions"))?;
             if questions.is_empty() || questions.len() > 400 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(None, "questions", "1-400", questions.len()));
             }
             Ok(())
         }
         Protocol::GeminiDecisions => {
             reject_unknown(root, &["model", "input", "questions"])?;
             if root.get("input").is_none() {
-                return Err(CodecError::invalid_body());
+                return Err(missing_field("input"));
             }
             let questions = root
                 .get("questions")
                 .and_then(Node::as_object)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| missing_field("questions"))?;
             if questions.is_empty() {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(None, "questions", "at least 1", 0));
             }
             Ok(())
         }
@@ -233,41 +287,55 @@ fn validate_native_map(
     allowed: &[&str],
 ) -> Result<(), CodecError> {
     reject_unknown(root, allowed)?;
-    let state = root.get("state").ok_or_else(CodecError::invalid_body)?;
+    let state = root.get("state").ok_or_else(|| missing_field("state"))?;
     if !matches!(
         state.kind(),
         NodeKind::String(_) | NodeKind::Object(_) | NodeKind::Array(_)
     ) {
-        return Err(CodecError::invalid_body());
+        return Err(CodecError::invalid_body()
+            .explain("request field \"state\" must be a JSON string, object or array"));
     }
     if root.contains("assets") && !target.capabilities.images {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported()
+            .explain("request field \"assets\" requires an image-capable target"));
     }
     let questions = root
         .get("questions")
         .and_then(Node::as_object)
-        .ok_or_else(CodecError::invalid_body)?;
+        .ok_or_else(|| missing_field("questions"))?;
     if questions.is_empty() {
-        return Err(CodecError::invalid_body());
+        return Err(count_error(None, "questions", "at least 1", 0));
     }
-    for (_, question) in questions {
-        let question = question.as_object().ok_or_else(CodecError::invalid_body)?;
+    for (index, (_, question)) in questions.iter().enumerate() {
+        let ordinal = index + 1;
+        let question = question.as_object().ok_or_else(|| {
+            CodecError::invalid_body()
+                .explain(format!("{} must be a JSON object", subject(Some(ordinal))))
+        })?;
         let mut kind = None;
         let mut criteria = None;
-        for (name, value) in question {
-            match name.as_str() {
+        for (member, value) in question {
+            match member.as_str() {
                 "type" => kind = Some(value.as_str().unwrap_or("")),
                 "instructions" => {}
                 "criteria" => criteria = Some(value),
-                _ => return Err(CodecError::unsupported()),
+                _ => {
+                    return Err(CodecError::unsupported()
+                        .explain("question contains a field the selected target cannot represent"))
+                }
             }
         }
         match kind {
             Some("noul") => {}
             Some("score") => {
+                let limit = if target.protocol == Protocol::SystemOne {
+                    "1-10"
+                } else {
+                    "at least 1"
+                };
                 let criteria = criteria
                     .and_then(Node::as_array)
-                    .ok_or_else(CodecError::invalid_body)?;
+                    .ok_or_else(|| count_error(Some(ordinal), "criteria", limit, 0))?;
                 if criteria.is_empty()
                     || (target.protocol == Protocol::SystemOne && criteria.len() > 10)
                     || criteria.iter().any(|entry| {
@@ -277,24 +345,38 @@ fn validate_native_map(
                         )
                     })
                 {
-                    return Err(CodecError::invalid_body());
+                    return Err(count_error(
+                        Some(ordinal),
+                        "criteria",
+                        limit,
+                        criteria.len(),
+                    ));
                 }
             }
             Some("choice") => {
                 let criteria = criteria
                     .and_then(Node::as_object)
-                    .ok_or_else(CodecError::invalid_body)?;
+                    .ok_or_else(|| count_error(Some(ordinal), "criteria", "at least 1", 0))?;
                 if criteria.is_empty() {
-                    return Err(CodecError::invalid_body());
+                    return Err(count_error(Some(ordinal), "criteria", "at least 1", 0));
                 }
             }
             Some("box") => {
                 if !target.capabilities.boxes {
-                    return Err(CodecError::unsupported());
+                    return Err(CodecError::unsupported()
+                        .explain("question type \"box\" requires an explicit box-capable target"));
                 }
             }
-            Some(_) => return Err(CodecError::unsupported()),
-            None => return Err(CodecError::invalid_body()),
+            Some(_) => {
+                return Err(CodecError::unsupported()
+                    .explain("question type is not supported by the selected target"))
+            }
+            None => {
+                return Err(CodecError::invalid_body().explain(format!(
+                    "{} field \"type\" is required",
+                    subject(Some(ordinal))
+                )))
+            }
         }
     }
     Ok(())
@@ -334,19 +416,24 @@ fn parse_map_source(
         )?;
         for native in ["provider", "session_id", "trace", "user"] {
             if root.contains(native) {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported().explain(format!(
+                    "request field \"{native}\" is not portable across decision protocols"
+                )));
             }
         }
     } else {
         reject_unknown(root, &["model", "state", "questions", "assets"])?;
     }
 
-    let state = root.get("state").ok_or_else(CodecError::invalid_body)?;
+    let state = root.get("state").ok_or_else(|| missing_field("state"))?;
     let mut evidence = match state.kind() {
         NodeKind::String(value) => Evidence::Text(value.clone()),
         NodeKind::Object(_) => Evidence::Object(doc.raw(state).to_vec()),
         NodeKind::Array(_) => Evidence::Array,
-        _ => return Err(CodecError::invalid_body()),
+        _ => {
+            return Err(CodecError::invalid_body()
+                .explain("request field \"state\" must be a JSON string, object or array"))
+        }
     };
 
     if let Some(assets) = root.get("assets") {
@@ -356,14 +443,15 @@ fn parse_map_source(
     let questions = root
         .get("questions")
         .and_then(Node::as_object)
-        .ok_or_else(CodecError::invalid_body)?;
+        .ok_or_else(|| missing_field("questions"))?;
     if questions.is_empty() {
-        return Err(CodecError::invalid_body());
+        return Err(count_error(None, "questions", "at least 1", 0));
     }
     let mut parsed = Vec::with_capacity(questions.len());
-    for (name, question) in questions {
-        validate_cross_wire_name(name)?;
-        parsed.push(parse_map_question(doc, name, question)?);
+    for (index, (name, question)) in questions.iter().enumerate() {
+        let ordinal = index + 1;
+        validate_cross_wire_name(ordinal, name)?;
+        parsed.push(parse_map_question(doc, name, question, ordinal)?);
     }
     Ok(PortableRequest {
         evidence,
@@ -376,16 +464,23 @@ fn reference_asset(
     state: &Node,
     assets: &Node,
 ) -> Result<Evidence, CodecError> {
-    let text = state.as_str().ok_or_else(CodecError::unsupported)?;
-    let assets = assets.as_object().ok_or_else(CodecError::invalid_body)?;
+    let text = state.as_str().ok_or_else(|| {
+        CodecError::unsupported()
+            .explain("request field \"assets\" requires a string state placeholder")
+    })?;
+    let assets = assets.as_object().ok_or_else(|| missing_field("assets"))?;
     if assets.len() != 1 {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported()
+            .explain("request field \"assets\" supports exactly one referenced image asset"));
     }
     let (name, asset) = &assets[0];
     if name != text {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported()
+            .explain("request field \"assets\" must reference the exact state placeholder"));
     }
-    let asset = asset.as_object().ok_or_else(CodecError::invalid_body)?;
+    let asset = asset
+        .as_object()
+        .ok_or_else(|| CodecError::invalid_body().explain("asset must be a JSON object"))?;
     let mut kind = None;
     let mut format = None;
     let mut data = None;
@@ -394,18 +489,26 @@ fn reference_asset(
             "type" => kind = value.as_str(),
             "format" => format = value.as_str(),
             "data_base64" => data = value.as_str(),
-            _ => return Err(CodecError::unsupported()),
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("asset contains a field the initial image profile cannot carry"))
+            }
         }
     }
     if kind != Some("image") {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported().explain("asset field \"type\" must be \"image\""));
     }
     let format = match format {
         Some("png") => ImageFormat::Png,
         Some("jpg" | "jpeg") => ImageFormat::Jpeg,
-        _ => return Err(CodecError::invalid_body()),
+        _ => {
+            return Err(CodecError::invalid_body()
+                .explain("asset field \"format\" must be \"png\", \"jpg\" or \"jpeg\""))
+        }
     };
-    let data = data.ok_or_else(CodecError::invalid_body)?;
+    let data = data.ok_or_else(|| {
+        CodecError::invalid_body().explain("asset field \"data_base64\" is required")
+    })?;
     validate_image_bytes(format, data)?;
     Ok(Evidence::Image(ImageValue {
         format,
@@ -413,25 +516,51 @@ fn reference_asset(
     }))
 }
 
-fn parse_map_question(doc: &JsonDoc<'_>, name: &str, raw: &Node) -> Result<Question, CodecError> {
-    let question = raw.as_object().ok_or_else(CodecError::invalid_body)?;
+fn parse_map_question(
+    doc: &JsonDoc<'_>,
+    name: &str,
+    raw: &Node,
+    ordinal: usize,
+) -> Result<Question, CodecError> {
+    let question = raw.as_object().ok_or_else(|| {
+        CodecError::invalid_body()
+            .explain(format!("{} must be a JSON object", subject(Some(ordinal))))
+    })?;
     let mut kind = None;
     let mut instructions = None;
     let mut criteria = None;
     for (key, value) in question {
         match key.as_str() {
-            "type" => kind = Some(value.as_str().ok_or_else(CodecError::invalid_body)?),
+            "type" => {
+                kind = Some(value.as_str().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"type\" must be a string",
+                        subject(Some(ordinal))
+                    ))
+                })?)
+            }
             "instructions" => instructions = Some(parse_structured_instructions(doc, value)?),
             "criteria" => criteria = Some(value),
-            _ => return Err(CodecError::unsupported()),
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("question contains a field the selected target cannot represent"))
+            }
         }
     }
-    let kind = match kind.ok_or_else(CodecError::invalid_body)? {
+    let kind = match kind.ok_or_else(|| {
+        CodecError::invalid_body().explain(format!(
+            "{} field \"type\" is required",
+            subject(Some(ordinal))
+        ))
+    })? {
         "noul" => QuestionKind::Binary,
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
         "box" => QuestionKind::Box,
-        _ => return Err(CodecError::unsupported()),
+        _ => {
+            return Err(CodecError::unsupported()
+                .explain("question type is not supported by the selected target"))
+        }
     };
     let mut binary = BinaryCriteria::default();
     let mut choices = Vec::new();
@@ -439,12 +568,22 @@ fn parse_map_question(doc: &JsonDoc<'_>, name: &str, raw: &Node) -> Result<Quest
     match kind {
         QuestionKind::Binary => {
             if let Some(criteria) = criteria {
-                let members = criteria.as_object().ok_or_else(CodecError::invalid_body)?;
+                let members = criteria.as_object().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"criteria\" must be a JSON object",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 for (key, value) in members {
                     match key.as_str() {
-                        "true" => binary.true_value = Some(parse_criterion(doc, value)?),
-                        "false" => binary.false_value = Some(parse_criterion(doc, value)?),
-                        _ => return Err(CodecError::unsupported()),
+                        "true" => binary.true_value = Some(parse_criterion(doc, value, ordinal)?),
+                        "false" => binary.false_value = Some(parse_criterion(doc, value, ordinal)?),
+                        _ => {
+                            return Err(CodecError::unsupported().explain(format!(
+                                "{} field \"criteria\" contains a key the selected target cannot represent",
+                                subject(Some(ordinal))
+                            )))
+                        }
                     }
                 }
             }
@@ -452,35 +591,48 @@ fn parse_map_question(doc: &JsonDoc<'_>, name: &str, raw: &Node) -> Result<Quest
         QuestionKind::Choice => {
             let criteria = criteria
                 .and_then(Node::as_object)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "criteria", "1-255", 0))?;
             if criteria.is_empty() || criteria.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(
+                    Some(ordinal),
+                    "criteria",
+                    "1-255",
+                    criteria.len(),
+                ));
             }
             for (value, description) in criteria {
                 choices.push(ChoiceOption {
                     value: ChoiceValue::Text(value.clone()),
-                    description: Some(parse_criterion(doc, description)?),
+                    description: Some(parse_criterion(doc, description, ordinal)?),
                 });
             }
         }
         QuestionKind::Score => {
             let criteria = criteria
                 .and_then(Node::as_array)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "criteria", "1-255", 0))?;
             if criteria.is_empty() || criteria.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(
+                    Some(ordinal),
+                    "criteria",
+                    "1-255",
+                    criteria.len(),
+                ));
             }
             for entry in criteria {
-                score.push(parse_score_entry(doc, entry)?);
+                score.push(parse_score_entry(doc, ordinal, entry)?);
             }
         }
         QuestionKind::Box => {
             if criteria.is_some() {
-                return Err(CodecError::unsupported());
+                return Err(
+                    CodecError::unsupported().explain("a box question does not accept criteria")
+                );
             }
         }
     }
     Ok(Question {
+        ordinal,
         name: name.to_owned(),
         kind,
         instructions,
@@ -490,20 +642,34 @@ fn parse_map_question(doc: &JsonDoc<'_>, name: &str, raw: &Node) -> Result<Quest
     })
 }
 
-fn parse_criterion(doc: &JsonDoc<'_>, raw: &Node) -> Result<CriterionValue, CodecError> {
+fn parse_criterion(
+    doc: &JsonDoc<'_>,
+    raw: &Node,
+    ordinal: usize,
+) -> Result<CriterionValue, CodecError> {
     match raw.kind() {
         NodeKind::String(value) => Ok(CriterionValue::Text(value.clone())),
         NodeKind::Object(_) | NodeKind::Array(_) => Ok(CriterionValue::Raw(doc.raw(raw).to_vec())),
         NodeKind::Null => Ok(CriterionValue::Null),
-        _ => Err(CodecError::invalid_body()),
+        _ => Err(CodecError::invalid_body().explain(format!(
+            "{} field \"criteria\" values must be strings, objects, arrays or null",
+            subject(Some(ordinal))
+        ))),
     }
 }
 
-fn parse_score_entry(doc: &JsonDoc<'_>, raw: &Node) -> Result<ScoreEntry, CodecError> {
+fn parse_score_entry(
+    doc: &JsonDoc<'_>,
+    ordinal: usize,
+    raw: &Node,
+) -> Result<ScoreEntry, CodecError> {
     match raw.kind() {
         NodeKind::String(value) => {
             if value.is_empty() {
-                return Err(CodecError::invalid_body());
+                return Err(CodecError::invalid_body().explain(format!(
+                    "{} field \"criteria\" entries must not be empty",
+                    subject(Some(ordinal))
+                )));
             }
             Ok(ScoreEntry {
                 text: Some(value.clone()),
@@ -516,7 +682,10 @@ fn parse_score_entry(doc: &JsonDoc<'_>, raw: &Node) -> Result<ScoreEntry, CodecE
             raw: Some(doc.raw(raw).to_vec()),
             has_description: false,
         }),
-        _ => Err(CodecError::invalid_body()),
+        _ => Err(CodecError::invalid_body().explain(format!(
+            "{} field \"criteria\" entries must be strings, objects or arrays",
+            subject(Some(ordinal))
+        ))),
     }
 }
 
@@ -534,19 +703,20 @@ fn parse_structured_instructions(
 
 fn parse_gemini_source(root: &Node) -> Result<PortableRequest, CodecError> {
     reject_unknown(root, &["model", "input", "questions"])?;
-    let input = root.get("input").ok_or_else(CodecError::invalid_body)?;
+    let input = root.get("input").ok_or_else(|| missing_field("input"))?;
     let evidence = parse_gemini_input(input)?;
     let questions = root
         .get("questions")
         .and_then(Node::as_object)
-        .ok_or_else(CodecError::invalid_body)?;
+        .ok_or_else(|| missing_field("questions"))?;
     if questions.is_empty() || questions.len() > 1_000 {
-        return Err(CodecError::invalid_body());
+        return Err(count_error(None, "questions", "1-1000", questions.len()));
     }
     let mut parsed = Vec::with_capacity(questions.len());
-    for (name, question) in questions {
-        validate_cross_wire_name(name)?;
-        parsed.push(parse_gemini_question(name, question)?);
+    for (index, (name, question)) in questions.iter().enumerate() {
+        let ordinal = index + 1;
+        validate_cross_wire_name(ordinal, name)?;
+        parsed.push(parse_gemini_question(name, question, ordinal)?);
     }
     Ok(PortableRequest {
         evidence,
@@ -560,7 +730,8 @@ fn parse_gemini_input(input: &Node) -> Result<Evidence, CodecError> {
         NodeKind::Object(_) => parse_gemini_media(input),
         NodeKind::Array(items) => {
             if items.len() != 1 {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("the initial portable image profile accepts one shared input part"));
             }
             match items[0].kind() {
                 NodeKind::String(value) => Ok(Evidence::Text(value.clone())),
@@ -570,21 +741,26 @@ fn parse_gemini_input(input: &Node) -> Result<Evidence, CodecError> {
                         let text = item
                             .get("text")
                             .and_then(Node::as_str)
-                            .ok_or_else(CodecError::invalid_body)?;
+                            .ok_or_else(|| missing_field("input[0].text"))?;
                         Ok(Evidence::Text(text.to_owned()))
                     } else {
                         parse_gemini_media(item)
                     }
                 }
-                _ => Err(CodecError::unsupported()),
+                _ => Err(CodecError::unsupported().explain(
+                    "request field \"input\" has a part the initial profile cannot carry",
+                )),
             }
         }
-        _ => Err(CodecError::invalid_body()),
+        _ => Err(CodecError::invalid_body()
+            .explain("request field \"input\" must be a string, object or array")),
     }
 }
 
 fn parse_gemini_media(raw: &Node) -> Result<Evidence, CodecError> {
-    let members = raw.as_object().ok_or_else(CodecError::invalid_body)?;
+    let members = raw
+        .as_object()
+        .ok_or_else(|| CodecError::invalid_body().explain("input media must be a JSON object"))?;
     let mut kind = None;
     let mut mime = None;
     let mut data = None;
@@ -595,23 +771,43 @@ fn parse_gemini_media(raw: &Node) -> Result<Evidence, CodecError> {
             "mime_type" => mime = value.as_str(),
             "data" => data = value.as_str(),
             "uri" => uri = value.as_str(),
-            "resolution" | "processing" => return Err(CodecError::unsupported()),
-            _ => return Err(CodecError::unsupported()),
+            "resolution" | "processing" => {
+                return Err(CodecError::unsupported()
+                    .explain("media controls are not part of the initial portable image profile"))
+            }
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("media contains a field the initial image profile cannot carry"))
+            }
         }
     }
     if uri.is_some() {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported().explain(
+            "remote media URIs are not part of the initial portable inline-image profile",
+        ));
     }
     if kind != Some("image") {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported()
+            .explain("the initial portable media profile supports images only"));
     }
     let (format, base64) = match mime {
-        Some("image/png") => (ImageFormat::Png, data.ok_or_else(CodecError::invalid_body)?),
+        Some("image/png") => (
+            ImageFormat::Png,
+            data.ok_or_else(|| {
+                CodecError::invalid_body().explain("image media requires inline field \"data\"")
+            })?,
+        ),
         Some("image/jpeg") => (
             ImageFormat::Jpeg,
-            data.ok_or_else(CodecError::invalid_body)?,
+            data.ok_or_else(|| {
+                CodecError::invalid_body().explain("image media requires inline field \"data\"")
+            })?,
         ),
-        _ => return Err(CodecError::invalid_body()),
+        _ => {
+            return Err(CodecError::invalid_body().explain(
+                "image media field \"mime_type\" must be \"image/png\" or \"image/jpeg\"",
+            ))
+        }
     };
     validate_image_bytes(format, base64)?;
     Ok(Evidence::Image(ImageValue {
@@ -620,24 +816,45 @@ fn parse_gemini_media(raw: &Node) -> Result<Evidence, CodecError> {
     }))
 }
 
-fn parse_gemini_question(name: &str, raw: &Node) -> Result<Question, CodecError> {
-    let question = raw.as_object().ok_or_else(CodecError::invalid_body)?;
+fn parse_gemini_question(name: &str, raw: &Node, ordinal: usize) -> Result<Question, CodecError> {
+    let question = raw.as_object().ok_or_else(|| {
+        CodecError::invalid_body()
+            .explain(format!("{} must be a JSON object", subject(Some(ordinal))))
+    })?;
     let mut kind = None;
     let mut instructions = None;
     let mut criteria = None;
     for (key, value) in question {
         match key.as_str() {
-            "type" => kind = Some(value.as_str().ok_or_else(CodecError::invalid_body)?),
+            "type" => {
+                kind = Some(value.as_str().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"type\" must be a string",
+                        subject(Some(ordinal))
+                    ))
+                })?)
+            }
             "instructions" => instructions = Some(parse_gemini_instructions(value)?),
             "criteria" => criteria = Some(value),
-            _ => return Err(CodecError::unsupported()),
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("question contains a field the selected target cannot represent"))
+            }
         }
     }
-    let kind = match kind.ok_or_else(CodecError::invalid_body)? {
+    let kind = match kind.ok_or_else(|| {
+        CodecError::invalid_body().explain(format!(
+            "{} field \"type\" is required",
+            subject(Some(ordinal))
+        ))
+    })? {
         "noul" => QuestionKind::Binary,
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
-        _ => return Err(CodecError::unsupported()),
+        _ => {
+            return Err(CodecError::unsupported()
+                .explain("question type is not supported by the selected target"))
+        }
     };
     let mut binary = BinaryCriteria::default();
     let mut choices = Vec::new();
@@ -663,13 +880,23 @@ fn parse_gemini_question(name: &str, raw: &Node) -> Result<Question, CodecError>
         QuestionKind::Choice => {
             let criteria = criteria
                 .and_then(Node::as_object)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "criteria", "2-255", 0))?;
             if criteria.len() < 2 || criteria.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(
+                    Some(ordinal),
+                    "criteria",
+                    "2-255",
+                    criteria.len(),
+                ));
             }
             for (value, description) in criteria {
-                validate_gemini_option_id(value)?;
-                let text = description.as_str().ok_or_else(CodecError::unsupported)?;
+                validate_gemini_option_id(ordinal, value)?;
+                let text = description.as_str().ok_or_else(|| {
+                    CodecError::unsupported().explain(format!(
+                        "{} field \"criteria\" descriptions must be strings",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 choices.push(ChoiceOption {
                     value: ChoiceValue::Text(value.clone()),
                     description: Some(CriterionValue::Text(text.to_owned())),
@@ -679,14 +906,27 @@ fn parse_gemini_question(name: &str, raw: &Node) -> Result<Question, CodecError>
         QuestionKind::Score => {
             let criteria = criteria
                 .and_then(Node::as_array)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "criteria", "2-255", 0))?;
             if criteria.len() < 2 || criteria.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(
+                    Some(ordinal),
+                    "criteria",
+                    "2-255",
+                    criteria.len(),
+                ));
             }
             for entry in criteria {
-                let text = entry.as_str().ok_or_else(CodecError::invalid_body)?;
+                let text = entry.as_str().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"criteria\" entries must be strings",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 if text.is_empty() {
-                    return Err(CodecError::invalid_body());
+                    return Err(CodecError::invalid_body().explain(format!(
+                        "{} field \"criteria\" entries must not be empty",
+                        subject(Some(ordinal))
+                    )));
                 }
                 score.push(ScoreEntry {
                     text: Some(text.to_owned()),
@@ -698,6 +938,7 @@ fn parse_gemini_question(name: &str, raw: &Node) -> Result<Question, CodecError>
         QuestionKind::Box => unreachable!(),
     }
     Ok(Question {
+        ordinal,
         name: name.to_owned(),
         kind,
         instructions,
@@ -746,27 +987,30 @@ fn parse_openai_source(doc: &JsonDoc<'_>, root: &Node) -> Result<PortableRequest
         "safety_identifier",
     ] {
         if root.contains(native) {
-            return Err(CodecError::unsupported());
+            return Err(CodecError::unsupported().explain(format!(
+                "request field \"{native}\" is not portable across decision protocols"
+            )));
         }
     }
-    let input = root.get("input").ok_or_else(CodecError::invalid_body)?;
+    let input = root.get("input").ok_or_else(|| missing_field("input"))?;
     let evidence = parse_openai_input(doc, input)?;
     let questions = root
         .get("questions")
         .and_then(Node::as_array)
-        .ok_or_else(CodecError::invalid_body)?;
+        .ok_or_else(|| missing_field("questions"))?;
     if questions.is_empty() || questions.len() > 400 {
-        return Err(CodecError::invalid_body());
+        return Err(count_error(None, "questions", "1-400", questions.len()));
     }
     let mut parsed = Vec::with_capacity(questions.len());
     let mut names = Vec::with_capacity(questions.len());
-    for question in questions {
-        let q = parse_openai_question(question)?;
+    for (index, question) in questions.iter().enumerate() {
+        let ordinal = index + 1;
+        let q = parse_openai_question(question, ordinal)?;
         if names.iter().any(|name| name == &q.name) {
-            return Err(CodecError::invalid_body());
+            return Err(unique_error(Some(ordinal), "name"));
         }
         names.push(q.name.clone());
-        validate_cross_wire_name(&q.name)?;
+        validate_cross_wire_name(ordinal, &q.name)?;
         parsed.push(q);
     }
     Ok(PortableRequest {
@@ -780,25 +1024,37 @@ fn parse_openai_input(doc: &JsonDoc<'_>, input: &Node) -> Result<Evidence, Codec
         NodeKind::String(value) => Ok(Evidence::Text(value.clone())),
         NodeKind::Array(items) => {
             if items.len() != 1 {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("the initial portable image profile accepts one shared input item"));
             }
-            let item = items[0].as_object().ok_or_else(CodecError::unsupported)?;
+            let item = items[0].as_object().ok_or_else(|| {
+                CodecError::invalid_body()
+                    .explain("request field \"input\" items must be JSON objects")
+            })?;
             let mut role = None;
             let mut content = None;
             for (key, value) in item {
                 match key.as_str() {
                     "role" => role = value.as_str(),
                     "content" => content = Some(value),
-                    _ => return Err(CodecError::unsupported()),
+                    _ => {
+                        return Err(CodecError::unsupported().explain(
+                            "input item contains a field the initial profile cannot carry",
+                        ))
+                    }
                 }
             }
             if role != Some("user") {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("conversation history is not portable between decision protocols"));
             }
-            let content = content.ok_or_else(CodecError::invalid_body)?;
+            let content = content.ok_or_else(|| missing_field("input[0].content"))?;
             parse_openai_content(doc, content)
         }
-        _ => Err(CodecError::invalid_body()),
+        _ => {
+            Err(CodecError::invalid_body()
+                .explain("request field \"input\" must be a string or array"))
+        }
     }
 }
 
@@ -806,11 +1062,16 @@ fn parse_openai_content(doc: &JsonDoc<'_>, content: &Node) -> Result<Evidence, C
     if let Some(text) = content.as_str() {
         return Ok(Evidence::Text(text.to_owned()));
     }
-    let parts = content.as_array().ok_or_else(CodecError::invalid_body)?;
+    let parts = content.as_array().ok_or_else(|| {
+        CodecError::invalid_body().explain("input message content must be a string or array")
+    })?;
     if parts.len() != 1 {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported()
+            .explain("the initial portable image profile accepts one content part"));
     }
-    let part = parts[0].as_object().ok_or_else(CodecError::invalid_body)?;
+    let part = parts[0].as_object().ok_or_else(|| {
+        CodecError::invalid_body().explain("input content parts must be JSON objects")
+    })?;
     let mut kind = None;
     let mut text = None;
     let mut data = None;
@@ -821,19 +1082,31 @@ fn parse_openai_content(doc: &JsonDoc<'_>, content: &Node) -> Result<Evidence, C
             "text" => text = value.as_str(),
             "data" => data = Some(value),
             "image_url" => image_url = value.as_str(),
-            "prompt_cache_breakpoint" => return Err(CodecError::unsupported()),
-            "detail" => return Err(CodecError::unsupported()),
-            _ => return Err(CodecError::unsupported()),
+            "prompt_cache_breakpoint" => {
+                return Err(CodecError::unsupported()
+                    .explain("request field \"prompt_cache_breakpoint\" is not portable"))
+            }
+            "detail" => {
+                return Err(CodecError::unsupported().explain(
+                    "image field \"detail\" is not part of the initial portable image profile",
+                ))
+            }
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("input part contains a field the initial profile cannot carry"))
+            }
         }
     }
     match kind {
         Some("input_text") => Ok(Evidence::Text(
-            text.ok_or_else(CodecError::invalid_body)?.to_owned(),
+            text.ok_or_else(|| missing_field("input[0].content[0].text"))?
+                .to_owned(),
         )),
         Some("input_json") => {
-            let data = data.ok_or_else(CodecError::invalid_body)?;
+            let data = data.ok_or_else(|| missing_field("input[0].content[0].data"))?;
             if data.as_object().is_none() {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("only one plain JSON object can map between these decision wires"));
             }
             Ok(Evidence::Object(doc.raw(data).to_vec()))
         }
@@ -845,8 +1118,10 @@ fn parse_openai_content(doc: &JsonDoc<'_>, content: &Node) -> Result<Evidence, C
     }
 }
 
-fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
-    let question = raw.as_object().ok_or_else(CodecError::invalid_body)?;
+fn parse_openai_question(raw: &Node, ordinal: usize) -> Result<Question, CodecError> {
+    let question = raw.as_object().ok_or_else(|| {
+        CodecError::invalid_body().explain("questions entries must be JSON objects")
+    })?;
     let mut kind = None;
     let mut name = None;
     let mut instructions = None;
@@ -859,20 +1134,32 @@ fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
             "instructions" => instructions = Some(parse_openai_instructions(value)?),
             "choices" => choices = Some(value),
             "levels" => levels = Some(value),
-            _ => return Err(CodecError::unsupported()),
+            _ => {
+                return Err(CodecError::unsupported()
+                    .explain("question contains a field the selected target cannot represent"))
+            }
         }
     }
     let name = name
         .filter(|value| !value.is_empty())
-        .ok_or_else(CodecError::invalid_body)?
+        .ok_or_else(|| question_name_error(ordinal))?
         .to_owned();
-    let kind = match kind.ok_or_else(CodecError::invalid_body)? {
+    let kind = match kind.ok_or_else(|| {
+        CodecError::invalid_body().explain(format!(
+            "{} field \"type\" is required",
+            subject(Some(ordinal))
+        ))
+    })? {
         "predicate" => QuestionKind::Binary,
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
-        _ => return Err(CodecError::unsupported()),
+        _ => {
+            return Err(CodecError::unsupported()
+                .explain("question type is not supported by the selected target"))
+        }
     };
     let mut parsed = Question {
+        ordinal,
         name,
         kind,
         instructions,
@@ -889,13 +1176,23 @@ fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
         QuestionKind::Choice => {
             let options = choices
                 .and_then(Node::as_array)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "choices", "2-255", 0))?;
             if options.len() < 2 || options.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(
+                    Some(ordinal),
+                    "choices",
+                    "2-255",
+                    options.len(),
+                ));
             }
             let mut seen: Vec<ChoiceValue> = Vec::with_capacity(options.len());
             for option in options {
-                let option = option.as_object().ok_or_else(CodecError::invalid_body)?;
+                let option = option.as_object().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"choices\" entries must be JSON objects",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 let mut value = None;
                 let mut description = None;
                 for (key, field) in option {
@@ -904,23 +1201,42 @@ fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
                             value = Some(match field.kind() {
                                 NodeKind::String(text) => ChoiceValue::Text(text.clone()),
                                 NodeKind::Bool(boolean) => ChoiceValue::Bool(*boolean),
-                                _ => return Err(CodecError::invalid_body()),
+                                _ => {
+                                    return Err(CodecError::invalid_body().explain(format!(
+                                        "{} field \"choices.value\" must be a string or boolean",
+                                        subject(Some(ordinal))
+                                    )))
+                                }
                             })
                         }
                         "description" => {
                             description = Some(CriterionValue::Text(
                                 field
                                     .as_str()
-                                    .ok_or_else(CodecError::invalid_body)?
+                                    .ok_or_else(|| {
+                                        CodecError::invalid_body().explain(format!(
+                                            "{} field \"choices.description\" must be a string",
+                                            subject(Some(ordinal))
+                                        ))
+                                    })?
                                     .to_owned(),
                             ))
                         }
-                        _ => return Err(CodecError::unsupported()),
+                        _ => {
+                            return Err(CodecError::unsupported().explain(
+                                "choice contains a field the selected target cannot represent",
+                            ))
+                        }
                     }
                 }
-                let value = value.ok_or_else(CodecError::invalid_body)?;
+                let value = value.ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"choices.value\" is required",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 if seen.contains(&value) {
-                    return Err(CodecError::invalid_body());
+                    return Err(unique_error(Some(ordinal), "choices"));
                 }
                 seen.push(value.clone());
                 parsed.choices.push(ChoiceOption { value, description });
@@ -929,12 +1245,17 @@ fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
         QuestionKind::Score => {
             let entries = levels
                 .and_then(Node::as_array)
-                .ok_or_else(CodecError::invalid_body)?;
+                .ok_or_else(|| count_error(Some(ordinal), "levels", "2-10", 0))?;
             if entries.len() < 2 || entries.len() > 10 {
-                return Err(CodecError::invalid_body());
+                return Err(count_error(Some(ordinal), "levels", "2-10", entries.len()));
             }
             for entry in entries {
-                let entry = entry.as_object().ok_or_else(CodecError::invalid_body)?;
+                let entry = entry.as_object().ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"levels\" entries must be JSON objects",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 let mut label = None;
                 let mut has_description = false;
                 for (key, field) in entry {
@@ -945,12 +1266,19 @@ fn parse_openai_question(raw: &Node) -> Result<Question, CodecError> {
                                 has_description = true;
                             }
                         }
-                        _ => return Err(CodecError::unsupported()),
+                        _ => {
+                            return Err(CodecError::unsupported().explain(
+                                "score level contains a field the selected target cannot represent",
+                            ))
+                        }
                     }
                 }
-                let label = label
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(CodecError::invalid_body)?;
+                let label = label.filter(|value| !value.is_empty()).ok_or_else(|| {
+                    CodecError::invalid_body().explain(format!(
+                        "{} field \"levels.label\" is required and must not be empty",
+                        subject(Some(ordinal))
+                    ))
+                })?;
                 parsed.score.push(ScoreEntry {
                     text: Some(label.to_owned()),
                     raw: None,
@@ -1044,14 +1372,19 @@ fn map_evidence(
         Evidence::Text(text) => Ok((Out::OwnedStr(text), None)),
         Evidence::Object(raw) => {
             if !target.capabilities.structured {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported().explain(
+                    "request field \"state\" carries a structured object the selected target cannot represent",
+                ));
             }
             Ok((Out::OwnedRaw(raw), None))
         }
-        Evidence::Array => Err(CodecError::unsupported()),
+        Evidence::Array => Err(CodecError::unsupported().explain(
+            "request field \"state\" is an array whose media, history or plain-JSON meaning cannot be guessed",
+        )),
         Evidence::Image(image) => {
             if !target.capabilities.images {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("request image requires an image-capable target"));
             }
             if target.protocol == Protocol::SystemOne {
                 let (state, assets) = asset_evidence(image);
@@ -1078,10 +1411,12 @@ fn gemini_evidence(
 ) -> Result<Out<'static>, CodecError> {
     match evidence {
         Evidence::Text(text) => Ok(Out::OwnedStr(text)),
-        Evidence::Object(_) | Evidence::Array => Err(CodecError::unsupported()),
+        Evidence::Object(_) | Evidence::Array => Err(CodecError::unsupported()
+            .explain("gemini-decisions accepts only text or supported media in the shared input")),
         Evidence::Image(image) => {
             if !target.capabilities.images {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("request image requires an image-capable target"));
             }
             Ok(Out::Object(vec![
                 ("type".to_owned(), Out::Str("image")),
@@ -1108,10 +1443,13 @@ fn openai_evidence(
                 ])]),
             ),
         ])])),
-        Evidence::Array => Err(CodecError::unsupported()),
+        Evidence::Array => Err(CodecError::unsupported().explain(
+            "request field \"state\" is an array whose media, history or plain-JSON meaning cannot be guessed",
+        )),
         Evidence::Image(image) => {
             if !target.capabilities.images {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("request image requires an image-capable target"));
             }
             let url = format!("data:{};base64,{}", image.format.mime(), image.base64);
             Ok(Out::Array(vec![Out::Object(vec![
@@ -1147,17 +1485,27 @@ fn validate_target_counts(target: Protocol, questions: &[Question]) -> Result<()
     match target {
         Protocol::OpenAiDecisions => {
             if questions.is_empty() || questions.len() > 400 {
-                return Err(CodecError::invalid_body());
+                return Err(unsupported_count_error(
+                    None,
+                    "questions",
+                    "1-400",
+                    questions.len(),
+                ));
             }
         }
         Protocol::GeminiDecisions => {
             if questions.is_empty() || questions.len() > 1_000 {
-                return Err(CodecError::invalid_body());
+                return Err(unsupported_count_error(
+                    None,
+                    "questions",
+                    "1-1000",
+                    questions.len(),
+                ));
             }
         }
         Protocol::SystemOne | Protocol::OpenRouterDecisions => {
             if questions.is_empty() {
-                return Err(CodecError::invalid_body());
+                return Err(unsupported_count_error(None, "questions", "at least 1", 0));
             }
         }
     }
@@ -1224,21 +1572,36 @@ fn emit_binary(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
             push_instructions(&mut members, &question.instructions, target)?;
             if !question.binary.is_empty() {
                 let mut criteria = Vec::new();
-                if let Some(value) = &question.binary.true_value {
-                    criteria.push(("true_description".to_owned(), emit_gemini_criterion(value)?));
-                }
-                if let Some(value) = &question.binary.false_value {
-                    criteria.push((
-                        "false_description".to_owned(),
-                        emit_gemini_criterion(value)?,
-                    ));
+                for (value, source_field, target_field) in [
+                    (
+                        &question.binary.true_value,
+                        "criteria.true",
+                        "true_description",
+                    ),
+                    (
+                        &question.binary.false_value,
+                        "criteria.false",
+                        "false_description",
+                    ),
+                ] {
+                    let Some(value) = value else { continue };
+                    let CriterionValue::Text(text) = value else {
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"{source_field}\" must be a string on gemini-decisions",
+                            subject(Some(question.ordinal))
+                        )));
+                    };
+                    criteria.push((target_field.to_owned(), Out::OwnedStr(text.clone())));
                 }
                 members.push(("criteria".to_owned(), Out::Object(criteria)));
             }
         }
         Protocol::OpenAiDecisions => {
             if !question.binary.is_empty() {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported().explain(format!(
+                    "{} field \"criteria\" has no predicate representation on openai-decisions",
+                    subject(Some(question.ordinal))
+                )));
             }
             members.push(("type".to_owned(), Out::Str("predicate")));
             members.push(("name".to_owned(), Out::OwnedStr(question.name.clone())));
@@ -1246,13 +1609,6 @@ fn emit_binary(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
         }
     }
     Ok(Out::Object(members))
-}
-
-fn emit_gemini_criterion(value: &CriterionValue) -> Result<Out<'static>, CodecError> {
-    match value {
-        CriterionValue::Text(text) => Ok(Out::OwnedStr(text.clone())),
-        CriterionValue::Raw(_) | CriterionValue::Null => Err(CodecError::unsupported()),
-    }
 }
 
 fn emit_criterion(
@@ -1263,7 +1619,8 @@ fn emit_criterion(
         CriterionValue::Text(text) => Ok(Out::OwnedStr(text.clone())),
         CriterionValue::Raw(raw) => {
             if !target.capabilities.structured {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("structured criteria require an explicitly capable target"));
             }
             Ok(Out::OwnedRaw(raw.clone()))
         }
@@ -1280,7 +1637,12 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
             for option in sorted {
                 let key = match &option.value {
                     ChoiceValue::Text(text) => text.clone(),
-                    ChoiceValue::Bool(_) => return Err(CodecError::unsupported()),
+                    ChoiceValue::Bool(_) => {
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"criteria\" cannot coerce a boolean option to a string key",
+                            subject(Some(question.ordinal))
+                        )))
+                    }
                 };
                 let value = match &option.description {
                     Some(description) => emit_criterion(description, target)?,
@@ -1289,7 +1651,12 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
                 criteria.push((key, value));
             }
             if question.choices.is_empty() || question.choices.len() > 255 {
-                return Err(CodecError::invalid_body());
+                return Err(unsupported_count_error(
+                    Some(question.ordinal),
+                    "criteria",
+                    "1-255",
+                    question.choices.len(),
+                ));
             }
             let mut members = Vec::new();
             members.push(("type".to_owned(), Out::Str("choice")));
@@ -1299,7 +1666,12 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
         }
         Protocol::OpenAiDecisions => {
             if question.choices.len() < 2 || question.choices.len() > 255 {
-                return Err(CodecError::unsupported());
+                return Err(unsupported_count_error(
+                    Some(question.ordinal),
+                    "choices",
+                    "2-255",
+                    question.choices.len(),
+                ));
             }
             let mut sorted: Vec<&ChoiceOption> = question.choices.iter().collect();
             sorted.sort_by(|a, b| choice_key(a).as_bytes().cmp(choice_key(b).as_bytes()));
@@ -1307,7 +1679,12 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
             for option in sorted {
                 let value = match &option.value {
                     ChoiceValue::Text(text) => Out::OwnedStr(text.clone()),
-                    ChoiceValue::Bool(_) => return Err(CodecError::unsupported()),
+                    ChoiceValue::Bool(_) => {
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"choices.value\" cannot coerce a boolean to a string",
+                            subject(Some(question.ordinal))
+                        )))
+                    }
                 };
                 let mut fields = vec![("value".to_owned(), value)];
                 match &option.description {
@@ -1315,7 +1692,10 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
                         fields.push(("description".to_owned(), Out::OwnedStr(text.clone())))
                     }
                     Some(CriterionValue::Raw(_)) | Some(CriterionValue::Null) => {
-                        return Err(CodecError::unsupported())
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"choices.description\" has no string destination",
+                            subject(Some(question.ordinal))
+                        )))
                     }
                     None => {}
                 }
@@ -1338,15 +1718,23 @@ fn emit_choice(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'sta
             for option in sorted {
                 let key = match &option.value {
                     ChoiceValue::Text(text) => {
-                        validate_gemini_option_id(text)?;
+                        validate_gemini_option_id(question.ordinal, text)?;
                         text.clone()
                     }
-                    ChoiceValue::Bool(_) => return Err(CodecError::unsupported()),
+                    ChoiceValue::Bool(_) => {
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"criteria\" cannot coerce a boolean option to a string key",
+                            subject(Some(question.ordinal))
+                        )))
+                    }
                 };
                 let value = match &option.description {
                     Some(CriterionValue::Text(text)) => Out::OwnedStr(text.clone()),
                     Some(CriterionValue::Raw(_)) | Some(CriterionValue::Null) => {
-                        return Err(CodecError::unsupported())
+                        return Err(CodecError::unsupported().explain(format!(
+                            "{} field \"criteria\" descriptions must be strings on gemini-decisions",
+                            subject(Some(question.ordinal))
+                        )))
                     }
                     None => Out::OwnedStr(key.clone()),
                 };
@@ -1370,18 +1758,27 @@ fn choice_key(option: &ChoiceOption) -> &str {
 }
 
 fn emit_score(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'static>, CodecError> {
-    let max = match target.protocol {
-        Protocol::SystemOne => 10,
-        Protocol::OpenAiDecisions => 10,
-        Protocol::GeminiDecisions => 255,
-        Protocol::OpenRouterDecisions => 255,
+    let (field, limit, max) = match target.protocol {
+        Protocol::SystemOne => ("criteria", "1-10", 10),
+        Protocol::OpenAiDecisions => ("levels", "2-10", 10),
+        Protocol::GeminiDecisions => ("criteria", "2-255", 255),
+        Protocol::OpenRouterDecisions => ("criteria", "1-255", 255),
     };
     if question.score.is_empty() || question.score.len() > max {
-        return Err(CodecError::unsupported());
+        return Err(unsupported_count_error(
+            Some(question.ordinal),
+            field,
+            limit,
+            question.score.len(),
+        ));
     }
     for entry in &question.score {
         if entry.has_description {
-            return Err(CodecError::unsupported());
+            return Err(CodecError::unsupported().explain(format!(
+                "{} field \"levels\" descriptions cannot be flattened into {}",
+                subject(Some(question.ordinal)),
+                field
+            )));
         }
     }
     match target.protocol {
@@ -1406,12 +1803,14 @@ fn emit_score(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'stat
             Ok(Out::Object(members))
         }
         Protocol::OpenAiDecisions => {
-            if question.score.len() < 2 {
-                return Err(CodecError::unsupported());
-            }
             let mut levels = Vec::with_capacity(question.score.len());
             for entry in &question.score {
-                let text = entry.text.as_ref().ok_or_else(CodecError::unsupported)?;
+                let text = entry.text.as_ref().ok_or_else(|| {
+                    CodecError::unsupported().explain(format!(
+                        "{} field \"levels\" must use plain string labels on openai-decisions",
+                        subject(Some(question.ordinal))
+                    ))
+                })?;
                 levels.push(Out::Object(vec![(
                     "label".to_owned(),
                     Out::OwnedStr(text.clone()),
@@ -1425,14 +1824,19 @@ fn emit_score(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'stat
             Ok(Out::Object(members))
         }
         Protocol::GeminiDecisions => {
-            if question.score.len() < 2 {
-                return Err(CodecError::unsupported());
-            }
             let mut entries = Vec::with_capacity(question.score.len());
             for entry in &question.score {
-                let text = entry.text.as_ref().ok_or_else(CodecError::unsupported)?;
+                let text = entry.text.as_ref().ok_or_else(|| {
+                    CodecError::unsupported().explain(format!(
+                        "{} field \"criteria\" must use plain string rubric entries on gemini-decisions",
+                        subject(Some(question.ordinal))
+                    ))
+                })?;
                 if text.is_empty() {
-                    return Err(CodecError::unsupported());
+                    return Err(CodecError::unsupported().explain(format!(
+                        "{} field \"criteria\" entries must not be empty",
+                        subject(Some(question.ordinal))
+                    )));
                 }
                 entries.push(Out::OwnedStr(text.clone()));
             }
@@ -1452,7 +1856,10 @@ fn emit_box(question: &Question, target: &TargetRoute<'_>) -> Result<Out<'static
             Protocol::SystemOne | Protocol::OpenRouterDecisions
         )
     {
-        return Err(CodecError::unsupported());
+        return Err(CodecError::unsupported().explain(format!(
+            "{} field \"type\" is \"box\", which requires an explicit box-capable target",
+            subject(Some(question.ordinal))
+        )));
     }
     let mut members = Vec::new();
     members.push(("type".to_owned(), Out::Str("box")));
@@ -1473,7 +1880,8 @@ fn push_instructions(
         }
         Some(Instructions::Raw(raw)) => {
             if !target.capabilities.structured {
-                return Err(CodecError::unsupported());
+                return Err(CodecError::unsupported()
+                    .explain("structured instructions require an explicitly capable target"));
             }
             members.push(("instructions".to_owned(), Out::OwnedRaw(raw.clone())));
             Ok(())
@@ -1483,50 +1891,110 @@ fn push_instructions(
 
 fn expect_object(node: &Node) -> Result<&Node, CodecError> {
     if node.as_object().is_none() {
-        return Err(CodecError::invalid_body());
+        return Err(CodecError::invalid_body().explain("request body must be one JSON object"));
     }
     Ok(node)
 }
 
 fn required_string<'a>(root: &'a Node, key: &str) -> Result<&'a str, CodecError> {
-    root.get(key)
-        .and_then(Node::as_str)
-        .ok_or_else(CodecError::invalid_body)
+    root.get(key).and_then(Node::as_str).ok_or_else(|| {
+        CodecError::invalid_body().explain(format!(
+            "request field \"{key}\" is required and must be a JSON string"
+        ))
+    })
+}
+
+fn missing_field(field: &'static str) -> CodecError {
+    CodecError::invalid_body().explain(format!("request field \"{field}\" is required"))
+}
+
+/// A diagnostic subject is either a one-based source question ordinal or the
+/// whole request. It never repeats a client, overlay or upstream label, so
+/// private configuration cannot leak into a client-facing message.
+pub(crate) fn subject(ordinal: Option<usize>) -> String {
+    match ordinal {
+        Some(ordinal) => format!("question {ordinal}"),
+        None => "request".to_owned(),
+    }
+}
+
+fn count_error(ordinal: Option<usize>, field: &str, limit: &str, got: usize) -> CodecError {
+    CodecError::invalid_body().explain(format!(
+        "{} field \"{field}\" must have {limit} entries (got {got})",
+        subject(ordinal)
+    ))
+}
+
+/// A source value that is valid on its own wire but exceeds the selected
+/// target's documented limit is a representability failure, not a malformed
+/// request.
+fn unsupported_count_error(
+    ordinal: Option<usize>,
+    field: &str,
+    limit: &str,
+    got: usize,
+) -> CodecError {
+    CodecError::unsupported().explain(format!(
+        "{} field \"{field}\" must have {limit} entries (got {got})",
+        subject(ordinal)
+    ))
+}
+
+fn unique_error(ordinal: Option<usize>, field: &str) -> CodecError {
+    CodecError::invalid_body().explain(format!(
+        "{} field \"{field}\" values must be unique",
+        subject(ordinal)
+    ))
+}
+
+fn question_name_error(ordinal: usize) -> CodecError {
+    CodecError::invalid_body().explain(format!(
+        "{} field \"name\" must be 1-64 ASCII characters from [A-Za-z0-9_-]",
+        subject(Some(ordinal))
+    ))
 }
 
 fn reject_unknown(root: &Node, allowed: &[&str]) -> Result<(), CodecError> {
     let members = root.entries().ok_or_else(CodecError::invalid_body)?;
     for (name, _) in members {
         if !allowed.contains(&name.as_str()) {
-            return Err(CodecError::unsupported());
+            return Err(CodecError::unsupported().explain(
+                "request contains a field the selected decision target cannot represent",
+            ));
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_cross_wire_name(name: &str) -> Result<(), CodecError> {
+pub(crate) fn validate_cross_wire_name(ordinal: usize, name: &str) -> Result<(), CodecError> {
     if name.is_empty() || name.len() > 64 {
-        return Err(CodecError::invalid_body());
+        return Err(question_name_error(ordinal));
     }
     if !name
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
     {
-        return Err(CodecError::invalid_body());
+        return Err(question_name_error(ordinal));
     }
     Ok(())
 }
 
-fn validate_gemini_option_id(value: &str) -> Result<(), CodecError> {
+fn validate_gemini_option_id(ordinal: usize, value: &str) -> Result<(), CodecError> {
+    let error = || {
+        CodecError::invalid_body().explain(format!(
+            "{} field \"criteria\" option IDs must be 1-128 characters, at most 512 UTF-8 bytes, with no control characters or whitespace",
+            subject(Some(ordinal))
+        ))
+    };
     let count = value.chars().count();
     if count == 0 || count > 128 || value.len() > 512 {
-        return Err(CodecError::invalid_body());
+        return Err(error());
     }
     if value.chars().any(|ch| ch.is_control()) {
-        return Err(CodecError::invalid_body());
+        return Err(error());
     }
     if value.trim() != value || value.chars().any(char::is_whitespace) {
-        return Err(CodecError::invalid_body());
+        return Err(error());
     }
     Ok(())
 }
@@ -1694,9 +2162,22 @@ mod tests {
                 let body = format!(
                     r#"{{"model":"build","state":"evidence","questions":{{"rating":{{"type":"score"{criteria}}}}}}}"#
                 );
-                assert_eq!(
-                    translate_request(protocol, body.as_bytes(), &route).unwrap_err(),
-                    CodecError::invalid_body()
+                let error = translate_request(protocol, body.as_bytes(), &route).unwrap_err();
+                assert_eq!(error.status, 400);
+                assert_eq!(error.code, ErrorCode::InvalidBody);
+                // The diagnostic names the question, field and limit without
+                // ever repeating the rejected criteria shape.
+                let diagnostic = error.diagnostic.unwrap_or_default();
+                let limit = if protocol == Protocol::SystemOne {
+                    "1-10"
+                } else {
+                    "at least 1"
+                };
+                assert!(
+                    diagnostic.contains("question 1")
+                        && diagnostic.contains("field \"criteria\"")
+                        && diagnostic.contains(limit),
+                    "{diagnostic:?} limit={limit:?} protocol={protocol:?}"
                 );
             }
         }
@@ -1706,9 +2187,12 @@ mod tests {
     fn native_system_one_score_respects_its_rubric_width() {
         let body = br#"{"model":"build","state":"evidence","questions":{"rating":{"type":"score","criteria":["a","b","c","d","e","f","g","h","i","j","k"]}}}"#;
         let route = TargetRoute::new(Protocol::SystemOne, "wire-model");
+        let error = translate_request(Protocol::SystemOne, body, &route).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.code, ErrorCode::InvalidBody);
         assert_eq!(
-            translate_request(Protocol::SystemOne, body, &route).unwrap_err(),
-            CodecError::invalid_body()
+            error.diagnostic.as_deref(),
+            Some("question 1 field \"criteria\" must have 1-10 entries (got 11)")
         );
     }
 
@@ -1716,10 +2200,10 @@ mod tests {
     fn native_openai_rejects_fields_outside_the_decision_envelope() {
         let body = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}],"tools":[]}"#;
         let route = TargetRoute::new(Protocol::OpenAiDecisions, "wire-model");
-        assert_eq!(
-            translate_request(Protocol::OpenAiDecisions, body, &route).unwrap_err(),
-            CodecError::unsupported()
-        );
+        let error = translate_request(Protocol::OpenAiDecisions, body, &route).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.code, ErrorCode::UnsupportedFeature);
+        assert!(error.diagnostic.is_some());
     }
 
     #[test]
@@ -1740,5 +2224,91 @@ mod tests {
         assert!(decode_base64("aGVsbG8=").is_some());
         assert!(decode_base64("aGVsbG8").is_none());
         assert!(decode_base64("====").is_none());
+    }
+
+    #[test]
+    fn openai_ingress_preflights_usage_against_the_selected_schema() {
+        let body = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}]}"#;
+        for (upstream, missing) in [
+            (
+                Protocol::SystemOne,
+                &[
+                    "total_tokens",
+                    "input_tokens_details.cached_tokens",
+                    "input_tokens_details.cache_write_tokens",
+                    "output_tokens_details.reasoning_tokens",
+                ][..],
+            ),
+            (
+                Protocol::GeminiDecisions,
+                &["input_tokens_details.cache_write_tokens"][..],
+            ),
+            (
+                Protocol::OpenRouterDecisions,
+                &[
+                    "total_tokens",
+                    "input_tokens_details.cache_write_tokens",
+                    "output_tokens_details.reasoning_tokens",
+                ][..],
+            ),
+        ] {
+            let route = TargetRoute::new(upstream, "wire-model");
+            let error = translate_request(Protocol::OpenAiDecisions, body, &route).unwrap_err();
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code, ErrorCode::UnsupportedFeature);
+            let diagnostic = error.diagnostic.unwrap_or_default();
+            for field in missing {
+                assert!(diagnostic.contains(field), "{diagnostic} missing {field}");
+            }
+            assert!(diagnostic.contains("before any upstream send"));
+        }
+        // The same-wire OpenAI pair is the only one whose response schema can
+        // express every required counter.
+        assert!(translate_request(
+            Protocol::OpenAiDecisions,
+            body,
+            &TargetRoute::new(Protocol::OpenAiDecisions, "gpt-6-luna"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn preflight_diagnostics_name_the_question_field_and_limit() {
+        let choice = br#"{"model":"build","state":"evidence","questions":{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Payments"}}}}"#;
+        let error = translate_request(
+            Protocol::SystemOne,
+            choice,
+            &TargetRoute::new(Protocol::OpenAiDecisions, "gpt-6-luna"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some("question 1 field \"choices\" must have 2-255 entries (got 1)")
+        );
+
+        let score = br#"{"model":"build","input":"evidence","questions":{"severity":{"type":"score","instructions":"Rate it","criteria":["0","1","2","3","4","5","6","7","8","9","10"]}}}"#;
+        let error = translate_request(
+            Protocol::GeminiDecisions,
+            score,
+            &TargetRoute::new(Protocol::SystemOne, "jev-latest"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some("question 1 field \"criteria\" must have 1-10 entries (got 11)")
+        );
+
+        let name = br#"{"model":"build","state":"evidence","questions":{" damaged.bad ":{"type":"noul","instructions":"Is it damaged?"}}}"#;
+        let error = translate_request(
+            Protocol::SystemOne,
+            name,
+            &TargetRoute::new(Protocol::GeminiDecisions, "gemini-decision-1"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic.as_deref(),
+            Some("question 1 field \"name\" must be 1-64 ASCII characters from [A-Za-z0-9_-]")
+        );
+        assert!(!error.diagnostic.unwrap_or_default().contains("damaged"));
     }
 }
