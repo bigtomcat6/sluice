@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
-use serde::Deserialize;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
 
 use crate::adapter::{AdapterConversion, AdapterError};
@@ -490,9 +491,61 @@ pub fn encode_request(
     let value = encode_request_value(to, ir, model, overrides)?;
     let hint = json_size_hint(&value);
     let mut out = Vec::with_capacity(hint.saturating_add(4096));
-    serde_json::to_writer(&mut out, &value)
+    write_request_value(&mut out, &value)
         .map_err(|_| AdapterError::invalid("converted request could not be encoded"))?;
     Ok(out)
+}
+
+/// Write a request value with the one legacy object order the Go seam exposes.
+///
+/// `serde_json`'s default map is sorted. Its `preserve_order` feature would
+/// keep the ordered Go spelling everywhere, but that feature is crate-wide and
+/// also changes the stream codecs' allocation profile. Keep the order rule
+/// local to request output instead: Go writes the enabled Messages thinking
+/// budget as `type` then `budget_tokens`, while every other request object is
+/// deterministic by sorted key.
+fn write_request_value(writer: impl std::io::Write, value: &Value) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &RequestWire(value))
+}
+
+struct RequestWire<'a>(&'a Value);
+
+impl Serialize for RequestWire<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Number(value) => value.serialize(serializer),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&RequestWire(value))?;
+                }
+                sequence.end()
+            }
+            Value::Object(members) => {
+                let mut object = serializer.serialize_map(Some(members.len()))?;
+                let budget = members
+                    .get("budget_tokens")
+                    .filter(|_| members.get("type").and_then(Value::as_str) == Some("enabled"));
+                if let Some(budget) = budget {
+                    object.serialize_entry("type", "enabled")?;
+                    object.serialize_entry("budget_tokens", &RequestWire(budget))?;
+                    for (key, value) in members {
+                        if key != "type" && key != "budget_tokens" {
+                            object.serialize_entry(key, &RequestWire(value))?;
+                        }
+                    }
+                } else {
+                    for (key, value) in members {
+                        object.serialize_entry(key, &RequestWire(value))?;
+                    }
+                }
+                object.end()
+            }
+        }
+    }
 }
 
 /// Serialize a plain-text/tool Responses request without first building a
@@ -7172,7 +7225,7 @@ fn serialize_bounded(value: &Value, limit: usize) -> Result<Vec<u8>, RequestConv
         limit,
         exceeded: false,
     };
-    if serde_json::to_writer(&mut writer, value).is_err() {
+    if write_request_value(&mut writer, value).is_err() {
         return if writer.exceeded {
             Err(RequestConversionError::TooLarge)
         } else {

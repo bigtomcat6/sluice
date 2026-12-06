@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	"sluice/internal/configured"
 	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
 )
@@ -27,5 +29,20 @@ func TestSelectedNativeOversizedConversionIsRefusedBeforeSend(t *testing.T) {
 	var gatewayError *Error
 	if !errors.As(err, &gatewayError) || gatewayError.Code != CodeBodyTooLarge {
 		t.Fatalf("over-cap conversion error = %v, want %s", err, CodeBodyTooLarge)
+	}
+}
+
+// TestSelectedNativeLongTopLevelKeyKeepsTheGoCategory pins the admitted input
+// boundary: Go has no per-key byte cap, so a long unknown top-level key must
+// reach the selected conversion and keep the unsupported-feature category
+// instead of becoming an invalid body at the Rust snapshot.
+func TestSelectedNativeLongTopLevelKeyKeepsTheGoCategory(t *testing.T) {
+	key := strings.Repeat("0", 257)
+	raw := `{"model":"build","` + key + `":0,"messages":[{"role":"user","content":"x","":""}]}`
+	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.Ollama}, raw)
+	_, _, err := selectedOptionBody(t, req, selectedOptionTarget(t, protocol.OpenAIChat), true, nil)
+	var gatewayError *Error
+	if !errors.As(err, &gatewayError) || gatewayError.Code != CodeUnsupportedFeature {
+		t.Fatalf("long top-level key error = %v, want %s", err, CodeUnsupportedFeature)
 	}
 }

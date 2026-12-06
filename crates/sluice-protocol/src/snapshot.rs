@@ -23,7 +23,6 @@ use crate::protocol::Protocol;
 
 const MAX_REQUEST_FIELDS: usize = 512;
 const MAX_OPTION_FIELDS: usize = 16;
-const MAX_KEY_BYTES: usize = 256;
 const MAX_ALIAS_BYTES: usize = 1024;
 
 /// Test-only observation counter, compiled only when debug assertions are on
@@ -143,7 +142,7 @@ impl<'a> RequestSnapshot<'a> {
             if error.contains("duplicate field") {
                 error
             } else {
-                "the request body must be a JSON object with at most 512 fields and field names up to 256 encoded bytes".to_string()
+                "the request body must be a JSON object with at most 512 fields".to_string()
             }
         })?;
         let model = match fields.get("model") {
@@ -168,18 +167,17 @@ impl<'a> RequestSnapshot<'a> {
         };
         let chat_options = if protocol == Protocol::OpenAiChat && stream {
             Some(match fields.get("stream_options") {
-                Some((_, raw)) if raw.get() != "null" => parse_object(
-                    raw.get().as_bytes(),
-                    MAX_OPTION_FIELDS,
-                    "stream_options.",
-                )
-                .map_err(|error| {
-                    if error.contains("duplicate field") {
-                        error
-                    } else {
-                        "stream_options must be an object with at most 16 fields and field names up to 256 encoded bytes".to_string()
-                    }
-                })?,
+                Some((_, raw)) if raw.get() != "null" => {
+                    parse_object(raw.get().as_bytes(), MAX_OPTION_FIELDS, "stream_options.")
+                        .map_err(|error| {
+                            if error.contains("duplicate field") {
+                                error
+                            } else {
+                                "stream_options must be an object with at most 16 fields"
+                                    .to_string()
+                            }
+                        })?
+                }
                 _ => Fields::new(),
             })
         } else {
@@ -506,8 +504,6 @@ fn parse_object<'a>(
         fn visit_map<M: MapAccess<'a>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut fields = Fields::new();
             let mut count = 0;
-            // Read a borrowed key first, so an oversized escaped name is
-            // rejected without allocating its decoded string.
             while let Some(raw_key) = map.next_key::<&RawValue>()? {
                 count += 1;
                 if count > self.0 {
@@ -515,9 +511,10 @@ fn parse_object<'a>(
                 }
                 let quoted = raw_key.get();
                 let key = &quoted[1..quoted.len() - 1];
-                if key.len() > MAX_KEY_BYTES {
-                    return Err(de::Error::custom("object field name is too long"));
-                }
+                // Keys stay borrowed from the admitted body. Go applies only
+                // the body bound and the field-count bound, so a per-key byte
+                // cap would reject input Go accepts. An escaped key allocates
+                // at most its decoded form, still bounded by that body.
                 let name = if key.contains('\\') {
                     Cow::Owned(serde_json::from_str(quoted).map_err(de::Error::custom)?)
                 } else {
@@ -708,12 +705,13 @@ mod tests {
     }
 
     #[test]
-    fn bounds_encoded_key_before_decoding() {
+    fn long_keys_are_indexed_instead_of_refused_before_decode() {
+        // Go's admission has no per-key byte limit; only the body bound and
+        // the field count apply. The snapshot must reach the same decoder
+        // decision instead of failing as an invalid body first.
         let body = |key: &str| format!(r#"{{"model":"alias","{key}":0}}"#);
-        let ok = body(&"x".repeat(256));
-        assert!(RequestSnapshot::parse(ok.as_bytes(), Protocol::OpenAiChat).is_ok());
         for key in ["x".repeat(257), r"\u0078".repeat(43)] {
-            assert!(RequestSnapshot::parse(body(&key).as_bytes(), Protocol::OpenAiChat).is_err());
+            assert!(RequestSnapshot::parse(body(&key).as_bytes(), Protocol::OpenAiChat).is_ok());
         }
     }
 

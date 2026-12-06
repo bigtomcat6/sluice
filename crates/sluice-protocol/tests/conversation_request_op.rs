@@ -94,6 +94,26 @@ fn empty_target_arrays_stay_null_like_the_go_encoders() {
     }
 }
 
+#[test]
+fn a_long_top_level_key_stays_in_the_unsupported_category() {
+    // Go's Ollama decoder has no per-key byte cap: it reads the body and
+    // reports the unsupported category, including when a message also carries
+    // an unsupported member. The snapshot must not pre-empt that with an
+    // invalid-body refusal from a 256-byte key cap.
+    let key = "0".repeat(257);
+    let body = format!(r#"{{"model":"a","{key}":0,"messages":[{{"role":"user","":""}}]}}"#);
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body.as_bytes(), Protocol::Ollama).expect("body parses");
+    let mut options = base_options("wire", false, &[]);
+    options.body_stream = parsed_stream;
+    let error = convert_request(Protocol::Ollama, Protocol::OpenAiChat, &snapshot, &options)
+        .expect_err("the long key must not become an invalid body");
+    assert!(matches!(
+        error,
+        RequestConversionError::UnsupportedFeature { .. }
+    ));
+}
+
 fn carry_record() -> CarryRecord {
     CarryRecord {
         replacement: "router_replace_aaa".to_owned(),
@@ -257,6 +277,31 @@ fn intent_override_replaces_a_decoded_value() {
     )
     .expect("intent override converts");
     assert_eq!(output["reasoning_effort"], "high");
+}
+
+#[test]
+fn messages_budget_thinking_keeps_the_go_member_order() {
+    let mut options = base_options("wire", false, &[]);
+    options.default_max_tokens = Some(32768);
+    options.intent = Some(RequestReasoning::Budget(4096));
+    let (snapshot, _, parsed_stream) = RequestSnapshot::parse(
+        br#"{"model":"a","messages":[{"role":"user","content":"x"}]}"#,
+        Protocol::OpenAiChat,
+    )
+    .expect("body parses");
+    options.body_stream = parsed_stream;
+    let converted = convert_request(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        &snapshot,
+        &options,
+    )
+    .expect("budget converts");
+    let body = std::str::from_utf8(&converted.body).expect("encoded JSON is UTF-8");
+    assert!(
+        body.contains(r#""thinking":{"type":"enabled","budget_tokens":4096}"#),
+        "{body}"
+    );
 }
 
 #[test]
