@@ -1,7 +1,7 @@
 use serde_json::Value;
 use sluice_protocol::cross_request::{
-    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestOptions, RequestPhase,
-    RequestReasoning,
+    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
+    RequestPhase, RequestReasoning,
 };
 use sluice_protocol::snapshot::RequestSnapshot;
 use sluice_protocol::Protocol;
@@ -34,6 +34,7 @@ fn convert(
     options.body_stream = parsed_stream;
     convert_request(source, target, &snapshot, &options)
         .map(|converted| serde_json::from_slice(&converted.body).expect("encoded JSON"))
+        .map_err(|failure| failure.error)
 }
 
 #[test]
@@ -109,7 +110,7 @@ fn a_long_top_level_key_stays_in_the_unsupported_category() {
     let error = convert_request(Protocol::Ollama, Protocol::OpenAiChat, &snapshot, &options)
         .expect_err("the long key must not become an invalid body");
     assert!(matches!(
-        error,
+        error.error,
         RequestConversionError::UnsupportedFeature { .. }
     ));
 }
@@ -121,6 +122,7 @@ fn carry_record() -> CarryRecord {
         round: "round-1".to_owned(),
         before_call: 0,
         has_text: true,
+        sealed: true,
         phase: Some(RequestPhase::Value("final".to_owned())),
         items: vec![
             CarryItem {
@@ -355,4 +357,133 @@ fn hint_drop_is_reported_only_for_targets_without_the_member() {
     )
     .expect("chat target keeps hints");
     assert!(!converted.dropped_hints);
+}
+
+fn foreign_carry_record() -> CarryRecord {
+    let mut record = carry_record();
+    record.sealed = false;
+    record.original = String::new();
+    for item in &mut record.items {
+        item.ciphertext = String::new();
+    }
+    record
+}
+
+#[test]
+fn foreign_carry_keeps_summaries_and_replacement_ids_only() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let records = [foreign_carry_record()];
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-ollama", false, &records);
+    options.body_stream = parsed_stream;
+    options.default_max_tokens = Some(32);
+    let converted = convert_request(Protocol::OpenAiChat, Protocol::Ollama, &snapshot, &options)
+        .expect("a foreign record keeps summaries only");
+    // Only the summaries reach the target's own thinking member; the sealed
+    // ciphertext and the original call IDs never do.
+    let text = std::str::from_utf8(&converted.body).expect("encoded JSON is UTF-8");
+    assert!(
+        !text.contains("cipher-one") && !text.contains("cipher-two"),
+        "{text}"
+    );
+    assert!(!text.contains("call_original"), "{text}");
+    assert!(text.contains(r#""thinking":"second\n\nfirst""#), "{text}");
+    assert!(text.contains(r#""id":"router_replace_aaa""#), "{text}");
+    assert!(
+        text.contains(r#""tool_call_id":"router_replace_aaa""#),
+        "{text}"
+    );
+    assert!(converted.losses.thinking_signature);
+    assert!(!converted.losses.thinking);
+}
+
+#[test]
+fn foreign_carry_text_dropped_on_chat_reports_both_losses() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let records = [foreign_carry_record()];
+    let converted = convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        body,
+        &base_options("wire-chat", false, &records),
+    )
+    .expect("ordinary Chat drops foreign history");
+    assert!(converted["messages"][1].get("reasoning_content").is_none());
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-chat", false, &records);
+    options.body_stream = parsed_stream;
+    let converted = convert_request(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        &snapshot,
+        &options,
+    )
+    .expect("ordinary Chat drops foreign history");
+    assert!(converted.losses.thinking);
+    assert!(converted.losses.thinking_signature);
+}
+
+#[test]
+fn foreign_carry_without_items_reports_no_loss() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let mut record = foreign_carry_record();
+    record.items.clear();
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-ollama", false, std::slice::from_ref(&record));
+    options.body_stream = parsed_stream;
+    options.default_max_tokens = Some(32);
+    let converted = convert_request(Protocol::OpenAiChat, Protocol::Ollama, &snapshot, &options)
+        .expect("an empty item group restores nothing");
+    assert!(!converted.losses.thinking_signature);
+    assert!(!converted.losses.thinking);
+}
+
+#[test]
+fn restore_failure_publishes_no_restore_losses() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let mut record = foreign_carry_record();
+    record.before_call = 1;
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-ollama", false, std::slice::from_ref(&record));
+    options.body_stream = parsed_stream;
+    let failure = convert_request(Protocol::OpenAiChat, Protocol::Ollama, &snapshot, &options)
+        .expect_err("position mismatch fails the restore");
+    assert_eq!(failure.error, RequestConversionError::CarryState);
+    assert_eq!(failure.restore_losses, RequestLosses::default());
+}
+
+#[test]
+fn later_bound_failure_keeps_completed_restore_losses() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let records = [foreign_carry_record()];
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-ollama", false, &records);
+    options.body_stream = parsed_stream;
+    options.max_tokens_override = Some(0);
+    let failure = convert_request(Protocol::OpenAiChat, Protocol::Ollama, &snapshot, &options)
+        .expect_err("a zero effective output bound fails after the restore");
+    assert_eq!(failure.error, RequestConversionError::MissingMaxTokens);
+    assert!(failure.restore_losses.thinking_signature);
+}
+
+#[test]
+fn later_size_failure_keeps_restore_losses_only() {
+    let body = br#"{"model":"link-a","messages":[{"role":"user","content":"start"},{"role":"assistant","content":"visible","tool_calls":[{"id":"router_replace_aaa","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"router_replace_aaa","content":"ok"}]}"#;
+    let records = [foreign_carry_record()];
+    let (snapshot, _, parsed_stream) =
+        RequestSnapshot::parse(body, Protocol::OpenAiChat).expect("body parses");
+    let mut options = base_options("wire-ollama", false, &records);
+    options.body_stream = parsed_stream;
+    options.default_max_tokens = Some(32);
+    options.hard_cap = 8;
+    let failure = convert_request(Protocol::OpenAiChat, Protocol::Ollama, &snapshot, &options)
+        .expect_err("the output cannot fit the admitted bound");
+    assert_eq!(failure.error, RequestConversionError::TooLarge);
+    assert!(failure.restore_losses.thinking_signature);
+    assert!(!failure.restore_losses.thinking);
 }

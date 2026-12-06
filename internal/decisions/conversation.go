@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"unsafe"
 
 	"sluice/internal/protocol"
@@ -57,6 +58,13 @@ const (
 	conversationFlagUnsupportedField = 2
 )
 
+// Conversation loss bits mirror the crate's fixed request-loss vocabulary.
+// They are decoded into the gateway's existing sorted labels.
+const (
+	conversationLossThinking          = 1
+	conversationLossThinkingSignature = 2
+)
+
 // ConversationError is one stable conversion outcome. Field is a fixed known
 // request-field name for a field-shaped refusal, or empty for an anonymous
 // unknown field. Detail is the codec's fixed diagnostic and never carries a
@@ -66,6 +74,9 @@ type ConversationError struct {
 	FieldShaped bool
 	Field       string
 	Detail      string
+	// Losses are the fixed request-loss labels completed before a later
+	// bound or encode failure. A restore failure carries none.
+	Losses []string
 }
 
 func (e *ConversationError) Error() string {
@@ -99,13 +110,16 @@ type CarryItem struct {
 }
 
 // CarryRecord is one admitted reasoning-carry record, already verified by the
-// gateway. It contains no store, owner, issuer or endpoint authority.
+// gateway. It contains no store, owner, issuer or endpoint authority. Sealed is
+// the gateway's per-record decision: only a sealed record carries its original
+// call IDs and item ciphertext, and only a sealed record may replace both.
 type CarryRecord struct {
 	Replacement string
 	Original    string
 	Round       string
 	BeforeCall  int
 	HasText     bool
+	Sealed      bool
 	Phase       *CarryPhase
 	Items       []CarryItem
 }
@@ -131,7 +145,11 @@ type ConversationOptions struct {
 type ConversationResult struct {
 	Body         []byte
 	DroppedHints bool
-	owned        conversationOwned
+	// Losses are the sorted, deduplicated fixed request-loss labels: the
+	// completed restore losses plus the target encoder losses. They exist only
+	// after the output was bounded and encoded.
+	Losses []string
+	owned  conversationOwned
 }
 
 type conversationOwned struct {
@@ -186,6 +204,7 @@ type carryDocument struct {
 	Round       string     `json:"round"`
 	BeforeCall  int        `json:"before_call"`
 	HasText     bool       `json:"has_text,omitempty"`
+	Sealed      bool       `json:"sealed"`
 	Phase       *phaseJSON `json:"phase,omitempty"`
 	Items       []itemJSON `json:"items"`
 }
@@ -290,6 +309,11 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 		if uint32(out.flags)&conversationFlagHintDropped != 0 {
 			result.DroppedHints = true
 		}
+		result.Losses = conversationLossLabels(uint32(out.losses))
+		if result.DroppedHints {
+			result.Losses = append(result.Losses, protocol.LossHintField)
+			sort.Strings(result.Losses)
+		}
 		if out.len > 0 {
 			if out.data == nil {
 				result.Release()
@@ -299,7 +323,7 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 		}
 		return result, nil
 	}
-	failure := &ConversationError{Code: int(out.code)}
+	failure := &ConversationError{Code: int(out.code), Losses: conversationLossLabels(uint32(out.losses))}
 	switch failure.Code {
 	case ConversationCodeUnsupportedFeature, ConversationCodeInvalidToolCallID,
 		ConversationCodeMissingMaxTokens, ConversationCodeInvalidBody,
@@ -378,6 +402,7 @@ func encodeCarry(carry []CarryRecord) ([]byte, error) {
 			Round:       record.Round,
 			BeforeCall:  record.BeforeCall,
 			HasText:     record.HasText,
+			Sealed:      record.Sealed,
 			Items:       make([]itemJSON, 0, len(record.Items)),
 		}
 		if record.HasText && record.Phase != nil {
@@ -394,6 +419,33 @@ func encodeCarry(carry []CarryRecord) ([]byte, error) {
 		document = append(document, entry)
 	}
 	return json.Marshal(document)
+}
+
+// conversationLossLabels materializes the crate's fixed loss bits into the
+// protocol package's sorted label vocabulary. Empty stays nil.
+func conversationLossLabels(bits uint32) []string {
+	var labels []string
+	if bits&conversationLossThinking != 0 {
+		labels = append(labels, protocol.LossThinking)
+	}
+	if bits&conversationLossThinkingSignature != 0 {
+		labels = append(labels, protocol.LossThinkingSignature)
+	}
+	if len(labels) > 1 {
+		sort.Strings(labels)
+	}
+	return labels
+}
+
+// ConversationLosses returns the fixed labels a conversion completed before a
+// later bound or encode failure. A restore failure reports none, and an
+// unrecognized error has no labels.
+func ConversationLosses(err error) []string {
+	var failure *ConversationError
+	if !errors.As(err, &failure) {
+		return nil
+	}
+	return failure.Losses
 }
 
 // IsConversationError reports whether err is a typed conversion outcome.

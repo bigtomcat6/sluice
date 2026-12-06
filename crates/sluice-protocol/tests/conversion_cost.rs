@@ -412,8 +412,11 @@ fn direct_responses_uses_the_original_error_for_mixed_invalid_input() {
         &BodyOverrides::default(),
     )
     .expect_err("value must refuse");
+    // Foreign historical thinking text is dropped as a recorded loss instead
+    // of refusing the conversion, so the later deterministic check is the
+    // first failure both encoders agree on.
     assert_eq!(direct.to_string(), value.to_string());
-    assert_eq!(direct.to_string(), "thinking history cannot be represented");
+    assert_eq!(direct.to_string(), "stop sequences cannot be represented");
 
     let mut mixed_tool = mixed.clone();
     mixed_tool.messages[0].parts = vec![RequestPart::ToolResult(

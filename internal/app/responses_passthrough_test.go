@@ -89,8 +89,19 @@ func TestResponsesPassthroughFailoverKeepsCooldownAndQuotaGate(t *testing.T) {
 					return resp, nil
 				}
 				backup++
-				if r.URL.Path != "/v1/chat/completions" || !strings.Contains(string(raw), `"messages":[{"role":"user","content":"synthetic turn"}]`) ||
-					strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"include"`) || !strings.Contains(string(raw), `"store":true`) {
+				// The converted Chat wire is a JSON object; member order is not
+				// a contract, so compare the decoded shape rather than bytes.
+				var converted struct {
+					Messages []struct {
+						Role    string `json:"role"`
+						Content string `json:"content"`
+					} `json:"messages"`
+					Store bool `json:"store"`
+				}
+				if r.URL.Path != "/v1/chat/completions" || json.Unmarshal(raw, &converted) != nil ||
+					len(converted.Messages) != 1 || converted.Messages[0].Role != "user" ||
+					converted.Messages[0].Content != "synthetic turn" || !converted.Store ||
+					strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"include"`) {
 					t.Fatalf("backup did not convert from Responses: %s %s", r.URL.Path, raw)
 				}
 				return hotResponse(http.StatusOK, hotOK), nil

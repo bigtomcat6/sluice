@@ -923,12 +923,13 @@ fn direct_assistant_items(
                     out.push(b'}');
                     continue;
                 }
-                if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
+                if thinking.origin == Some(Protocol::OpenAiResponses)
+                    && !thinking.signature.is_empty()
+                {
                     return Err(AdapterError::new("signed thinking cannot be converted"));
                 }
-                if !thinking.text.is_empty() {
-                    return Err(AdapterError::new("thinking history cannot be represented"));
-                }
+                // Foreign reasoning and text without sealed content have no
+                // Responses item shape; they are dropped with a recorded loss.
             }
             RequestPart::ToolCall(call) => {
                 if open {
@@ -1119,23 +1120,15 @@ fn json_size_hint(value: &Value) -> usize {
 /// Options that are structural facts of one conversion rather than client
 /// request fields. The public conformance entry points keep their historical
 /// defaults; the gateway passes the exact frozen target policy here.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct EncodeOptions<'a> {
+    /// An empty field means an ordinary Chat target: a native Chat reasoning
+    /// history still returns to its own `reasoning_content` member, while
+    /// foreign thinking text is dropped with a recorded loss unless a route
+    /// names an exact field.
     pub chat_reasoning_field: &'a str,
     pub allow_max_effort: bool,
     pub default_max_tokens: Option<i64>,
-}
-
-impl Default for EncodeOptions<'_> {
-    fn default() -> Self {
-        Self {
-            // The imported conformance codecs historically wrote this exact
-            // field when a Chat target received reasoning history.
-            chat_reasoning_field: "reasoning_content",
-            allow_max_effort: false,
-            default_max_tokens: None,
-        }
-    }
 }
 
 /// Encode a request for callers that must inspect the effective target
@@ -4265,15 +4258,11 @@ fn encode_gemini(ir: &RequestIr) -> Result<Value, AdapterError> {
                             value["thoughtSignature"] = Value::String(thinking.signature.clone());
                         }
                         parts.push(value);
-                    } else if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                        return Err(AdapterError::unsupported(
-                            "thinking signatures cannot be converted",
-                        ));
-                    } else if !thinking.text.is_empty() {
-                        return Err(AdapterError::unsupported(
-                            "thinking history cannot be represented",
-                        ));
                     }
+                    // A foreign signature or sealed payload was dropped before
+                    // the strict signature guard. Gemini keeps thinking text
+                    // only when Gemini itself issued it; other text is dropped
+                    // with a recorded loss.
                 }
                 RequestPart::ToolCall(call) => {
                     let mut function = Map::new();
@@ -4828,11 +4817,9 @@ fn encode_ollama(ir: &RequestIr, model: &str) -> Result<Value, AdapterError> {
                     match part {
                         RequestPart::Text { text: value, .. } => text.push(value.as_str()),
                         RequestPart::Thinking(reasoning) => {
-                            if !reasoning.signature.is_empty() || !reasoning.opaque.is_empty() {
-                                return Err(AdapterError::unsupported(
-                                    "thinking signatures cannot be converted",
-                                ));
-                            }
+                            // A foreign signature or sealed payload was dropped
+                            // before the strict signature guard. Ollama keeps
+                            // the thinking text in its own `thinking` member.
                             if !reasoning.text.is_empty() {
                                 thinking.push(reasoning.text.as_str());
                             }
@@ -5255,12 +5242,15 @@ fn chat_assistant_message(
         match part {
             RequestPart::Text { text: value, .. } => text.push(RequestPart::text(value.clone())),
             RequestPart::Thinking(thinking) => {
-                if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                    return Err(AdapterError::unsupported(
-                        "thinking signatures cannot be converted",
-                    ));
+                if thinking.text.is_empty() {
+                    continue;
                 }
-                if !thinking.text.is_empty() {
+                // A native Chat reasoning history keeps its own member. Foreign
+                // thinking text is carried only when the route names the exact
+                // Chat field; otherwise it is dropped with a recorded loss.
+                if thinking.origin == Some(Protocol::OpenAiChat)
+                    || !options.chat_reasoning_field.is_empty()
+                {
                     reasoning.push(thinking.text.clone());
                 }
             }
@@ -5286,15 +5276,14 @@ fn chat_assistant_message(
     message.insert("role".into(), Value::String("assistant".into()));
     message.insert("content".into(), content);
     if !reasoning.is_empty() {
-        if options.chat_reasoning_field.is_empty() {
-            return Err(AdapterError::unsupported(
-                "thinking history has no exact Chat spelling",
-            ));
-        }
-        message.insert(
-            options.chat_reasoning_field.into(),
-            Value::String(reasoning.join("\n\n")),
-        );
+        // A configured field owns every reasoning part. Without one, only a
+        // native Chat history reached `reasoning` and keeps its own member.
+        let field = if options.chat_reasoning_field.is_empty() {
+            "reasoning_content"
+        } else {
+            options.chat_reasoning_field
+        };
+        message.insert(field.into(), Value::String(reasoning.join("\n\n")));
     }
     if !calls.is_empty() {
         message.insert("tool_calls".into(), Value::Array(calls));
@@ -5808,16 +5797,17 @@ fn responses_assistant_items(
                     input.push(Value::Object(item));
                     continue;
                 }
-                if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
+                if thinking.origin == Some(Protocol::OpenAiResponses)
+                    && !thinking.signature.is_empty()
+                {
                     return Err(AdapterError::unsupported(
                         "signed thinking cannot be converted",
                     ));
                 }
-                if !thinking.text.is_empty() {
-                    return Err(AdapterError::unsupported(
-                        "thinking history cannot be represented",
-                    ));
-                }
+                // A foreign signature or sealed payload was dropped before the
+                // strict signature guard. Without a sealed native item there is
+                // no Responses history shape, so the text is dropped with a
+                // recorded loss rather than refused.
             }
             RequestPart::ToolCall(call) => {
                 flush(input, &mut content, &phase);
@@ -6186,15 +6176,11 @@ fn messages_blocks(message: &RequestMessage) -> Result<Vec<Value>, AdapterError>
                         "thinking": thinking.text,
                         "signature": thinking.signature,
                     }));
-                } else if !thinking.signature.is_empty() || !thinking.opaque.is_empty() {
-                    return Err(AdapterError::unsupported(
-                        "thinking signatures cannot be converted",
-                    ));
-                } else if !thinking.text.is_empty() {
-                    return Err(AdapterError::unsupported(
-                        "thinking history cannot be represented",
-                    ));
                 }
+                // A foreign signature or sealed payload was dropped before the
+                // strict signature guard. Messages has no history shape for
+                // another protocol's thinking text, so it is dropped with a
+                // recorded loss rather than refused.
             }
         }
     }
@@ -6940,10 +6926,15 @@ pub struct CarryRecord {
     pub before_call: usize,
     /// Whether the upstream turn carried assistant text before this call.
     pub has_text: bool,
+    /// Whether this exact target may receive the record's sealed material and
+    /// original call IDs. A foreign record contributes only its summaries and
+    /// keeps the client's replacement IDs.
+    pub sealed: bool,
     /// The assistant text phase captured before this call. `None` applies no
     /// phase; the caller's admitted record decides this, not the crate.
     pub phase: Option<RequestPhase>,
-    /// Ordered sealed reasoning items for this call.
+    /// Ordered reasoning items for this call. `ciphertext` is present only on a
+    /// sealed record.
     pub items: Vec<CarryItem>,
 }
 
@@ -7028,12 +7019,51 @@ impl RequestConversionError {
     }
 }
 
+/// Fixed request-loss observations. They are never failures: a target may drop
+/// another protocol's reasoning signature or text that its wire cannot spell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestLosses {
+    pub thinking: bool,
+    pub thinking_signature: bool,
+    pub hint_field: bool,
+}
+
+impl RequestLosses {
+    fn union(self, other: Self) -> Self {
+        Self {
+            thinking: self.thinking || other.thinking,
+            thinking_signature: self.thinking_signature || other.thinking_signature,
+            hint_field: self.hint_field || other.hint_field,
+        }
+    }
+}
+
 /// One successful conversion. `dropped_hints` records the fixed observation
-/// the gateway's request log reports as `hint_field`.
+/// the gateway's request log reports as `hint_field`; `losses` carries every
+/// completed observation once the output was bounded and encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertedRequest {
     pub body: Vec<u8>,
     pub dropped_hints: bool,
+    pub losses: RequestLosses,
+}
+
+/// A conversion failure plus the restore losses that were already completed.
+/// A restore failure itself carries none; a later output-bound or encode
+/// failure keeps the completed restore losses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestConversionFailure {
+    pub error: RequestConversionError,
+    pub restore_losses: RequestLosses,
+}
+
+impl From<RequestConversionError> for RequestConversionFailure {
+    fn from(error: RequestConversionError) -> Self {
+        Self {
+            error,
+            restore_losses: RequestLosses::default(),
+        }
+    }
 }
 
 /// Decode, apply the frozen target policy, restore admitted carry material and
@@ -7044,26 +7074,33 @@ pub fn convert_request(
     target: Protocol,
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
-) -> Result<ConvertedRequest, RequestConversionError> {
+) -> Result<ConvertedRequest, RequestConversionFailure> {
     if !options.strict || options.model.is_empty() {
-        return Err(RequestConversionError::InvalidBody);
+        return Err(RequestConversionError::InvalidBody.into());
     }
-    let mut ir = decode_request_for_conversion(source, snapshot, options.stream)
-        .map_err(RequestConversionError::from_adapter)?;
+    let mut ir =
+        decode_request_for_conversion(source, snapshot, options.stream).map_err(|error| {
+            RequestConversionFailure::from(RequestConversionError::from_adapter(error))
+        })?;
     // Every conversation source except Gemini carries its stream flag in the
     // body, and the decoded request is compared against the frozen mode after
     // the source shape is accepted. Gemini selects the mode in the path.
     if source != Protocol::Gemini && options.body_stream != options.stream {
-        return Err(RequestConversionError::StreamChanged);
+        return Err(RequestConversionError::StreamChanged.into());
     }
     if let Some(override_max) = options.max_tokens_override {
         ir.max_tokens = Some(override_max);
     }
     ir.reasoning = options.intent.clone();
-    restore_carry(&mut ir, options.carry)?;
+    let mut restore_losses = RequestLosses::default();
+    restore_carry(&mut ir, options.carry, &mut restore_losses)
+        .map_err(RequestConversionFailure::from)?;
     if let Some(max) = ir.max_tokens {
         if max < 1 || options.output_limit.is_some_and(|limit| max > limit) {
-            return Err(RequestConversionError::MissingMaxTokens);
+            return Err(RequestConversionFailure {
+                error: RequestConversionError::MissingMaxTokens,
+                restore_losses,
+            });
         }
     }
     let encode_options = EncodeOptions {
@@ -7080,11 +7117,75 @@ pub fn convert_request(
         &BodyOverrides::default(),
         &encode_options,
     )
-    .map_err(RequestConversionError::from_adapter)?;
+    .map_err(|error| RequestConversionFailure {
+        error: RequestConversionError::from_adapter(error),
+        restore_losses,
+    })?;
+    let body =
+        serialize_bounded(&value, options.hard_cap).map_err(|error| RequestConversionFailure {
+            error,
+            restore_losses,
+        })?;
+    // Encoder observations exist only after the output was bounded and
+    // encoded; the restore observations above survive an earlier failure.
+    let mut losses = restore_losses.union(encoder_losses(target, &ir, &encode_options));
+    losses.hint_field = hint_dropped(target, &ir);
     Ok(ConvertedRequest {
-        body: serialize_bounded(&value, options.hard_cap)?,
-        dropped_hints: hint_dropped(target, &ir),
+        body,
+        dropped_hints: losses.hint_field,
+        losses,
     })
+}
+
+/// Fixed losses a target encoder records. Foreign thinking signatures and
+/// sealed bytes are dropped before the strict signature guard, and historically
+/// dropped when the target has no exact wire spelling. Unrelated signed text,
+/// tool calls and nested tool content stay a strict refusal in the encoders.
+fn encoder_losses(target: Protocol, ir: &RequestIr, options: &EncodeOptions<'_>) -> RequestLosses {
+    let mut losses = RequestLosses::default();
+    for message in &ir.messages {
+        for part in &message.parts {
+            let RequestPart::Thinking(thinking) = part else {
+                continue;
+            };
+            if thinking.origin != Some(target)
+                && (!thinking.signature.is_empty() || !thinking.opaque.is_empty())
+            {
+                losses.thinking_signature = true;
+            }
+            if !thinking_text_representable(target, thinking, options) {
+                losses.thinking = true;
+            }
+        }
+    }
+    losses
+}
+
+/// Whether a target can spell this thinking part's text without losing it.
+/// Only a target with its own historical member keeps text: Ollama's
+/// `thinking`, a native Chat `reasoning_content`, or a configured Chat
+/// reasoning field. A native Messages/Responses/Gemini part is representable
+/// only in its own shape.
+fn thinking_text_representable(
+    target: Protocol,
+    thinking: &ThinkingPart,
+    options: &EncodeOptions<'_>,
+) -> bool {
+    if thinking.text.is_empty() {
+        return true;
+    }
+    match target {
+        Protocol::Ollama => true,
+        Protocol::OpenAiChat => {
+            thinking.origin == Some(Protocol::OpenAiChat)
+                || !options.chat_reasoning_field.is_empty()
+        }
+        Protocol::AnthropicMessages => thinking.origin == Some(Protocol::AnthropicMessages),
+        Protocol::OpenAiResponses => {
+            thinking.origin == Some(Protocol::OpenAiResponses) && !thinking.opaque.is_empty()
+        }
+        Protocol::Gemini => thinking.origin == Some(Protocol::Gemini),
+    }
 }
 
 /// Restore one admitted reasoning history. The records are keyed by the
@@ -7094,6 +7195,7 @@ pub fn convert_request(
 fn restore_carry(
     ir: &mut RequestIr,
     records: &[CarryRecord],
+    losses: &mut RequestLosses,
 ) -> Result<(), RequestConversionError> {
     if records.is_empty() {
         return Ok(());
@@ -7149,12 +7251,21 @@ fn restore_carry(
                             return Err(RequestConversionError::CarryState);
                         }
                         round.clone_from(&record.round);
+                        if !record.sealed && !record.items.is_empty() {
+                            // The summaries remain representable, but this
+                            // target can never receive the sealed ciphertext.
+                            losses.thinking_signature = true;
+                        }
                         for item in &record.items {
                             out.push(RequestPart::Thinking(ThinkingPart {
                                 text: item.summary.clone(),
                                 id: item.id.clone(),
                                 signature: String::new(),
-                                opaque: item.ciphertext.clone(),
+                                opaque: if record.sealed {
+                                    item.ciphertext.clone()
+                                } else {
+                                    String::new()
+                                },
                                 origin: Some(Protocol::OpenAiResponses),
                             }));
                         }
@@ -7165,7 +7276,10 @@ fn restore_carry(
                                 }
                             }
                         }
-                        call.id = record.original.clone();
+                        // A foreign record keeps the client's replacement ID.
+                        if record.sealed {
+                            call.id = record.original.clone();
+                        }
                         restored += 1;
                         if text_position.is_none() || Some(position) == text_position {
                             out.append(&mut text);
@@ -7182,7 +7296,11 @@ fn restore_carry(
                 }
                 RequestPart::ToolResult(mut result) => {
                     if let Some(record) = by_replacement.get(result.call_id.as_str()) {
-                        result.call_id = record.original.clone();
+                        // A foreign record keeps the client's replacement ID;
+                        // only its issuer may receive the original call ID.
+                        if record.sealed {
+                            result.call_id = record.original.clone();
+                        }
                     }
                     out.push(RequestPart::ToolResult(result));
                 }
@@ -7605,10 +7723,13 @@ mod tests {
         });
         let snapshot = parse_snapshot(&signed, Protocol::AnthropicMessages, false);
         let ir = decode_request(Protocol::AnthropicMessages, &snapshot, false).expect("decode");
+        // A foreign signed thinking block drops its signature and text instead of
+        // refusing the whole conversion; the same-origin signed content stays
+        // strict. Other signed content is exercised by the guard tests.
         for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
             assert!(
-                encode_request(target, &ir, "wire-large", &BodyOverrides::default()).is_err(),
-                "signed thinking must not cross to {target:?}"
+                encode_request(target, &ir, "wire-large", &BodyOverrides::default()).is_ok(),
+                "signed thinking history is dropped, not refused, for {target:?}"
             );
         }
     }

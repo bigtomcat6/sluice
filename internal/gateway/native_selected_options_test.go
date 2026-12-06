@@ -166,20 +166,29 @@ func TestSelectedNativeRequestOptionFixtures(t *testing.T) {
 	})
 
 	t.Run("chat reasoning field follows the exact target", func(t *testing.T) {
-		// Responses assistant reasoning history converted to Chat: the general
-		// Chat target cannot carry it, so strict conversion refuses it.
+		// Responses assistant reasoning history converted to a general Chat
+		// target has no exact member: the text is dropped with the fixed
+		// thinking loss instead of refusing the whole request.
 		history := responsesSource(`{"model":"build","input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}`)
-		if _, _, err := selectedOptionBody(t, history, selectedOptionTarget(t, protocol.OpenAIChat), true, nil); err == nil {
-			t.Fatal("general Chat target accepted reasoning history")
-		} else {
-			wantSelectedCode(t, err, CodeUnsupportedFeature)
+		body, losses, err := selectedOptionBody(t, history, selectedOptionTarget(t, protocol.OpenAIChat), true, nil)
+		if err != nil {
+			t.Fatalf("general Chat reasoning history: %v", err)
+		}
+		if strings.Contains(string(body), "reasoning_content") || strings.Contains(string(body), `"plan"`) {
+			t.Fatalf("general Chat target carried reasoning history: %s", body)
+		}
+		if want := []string{protocol.LossThinking}; !reflect.DeepEqual(losses, want) {
+			t.Fatalf("general Chat losses = %v, want %v", losses, want)
 		}
 
 		// The exact Mistral Chat target owns the reasoning_content field.
 		mistral := selectedOptionRoute("openai-compatible", "https://api.mistral.ai/v1", "wire-chat")
-		body, _, err := selectedOptionBody(t, history, mistral, true, nil)
+		body, losses, err = selectedOptionBody(t, history, mistral, true, nil)
 		if err != nil {
 			t.Fatalf("mistral reasoning history: %v", err)
+		}
+		if len(losses) != 0 {
+			t.Fatalf("mistral reasoning history losses = %v", losses)
 		}
 		var top struct {
 			Messages []struct {
@@ -237,6 +246,9 @@ func TestSelectedNativeRequestOptionFixtures(t *testing.T) {
 			Version: 2, Replacement: replacement, Original: "call_original",
 			Chain: "same", Model: "link-a", Endpoint: "link-a", Round: "round-1",
 			BeforeCall: 0, HasText: true, Phase: "final", HasPhase: true,
+			// The record is sealed only for the exact issuer; this is the
+			// matching route, so the ciphertext and original IDs must return.
+			Issuer: carryIssuer(responses),
 			Items: []reasoningcarry.Item{
 				{ID: "rs_two", Summary: "second", Ciphertext: "cipher-two"},
 				{ID: "rs_one", Summary: "first", Ciphertext: "cipher-one"},

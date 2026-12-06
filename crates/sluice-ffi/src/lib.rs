@@ -29,7 +29,8 @@ use sluice_decision::{
     ErrorCode, Protocol, TargetRoute, Usage,
 };
 use sluice_protocol::cross_request::{
-    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestOptions, RequestPhase,
+    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
+    RequestPhase,
 };
 use sluice_protocol::snapshot::RequestSnapshot;
 use sluice_protocol::Protocol as ConversationProtocol;
@@ -503,6 +504,20 @@ const CONVERSATION_CODE_STREAM_CHANGED: u32 = 7;
 const CONVERSATION_FLAG_HINT_DROPPED: u32 = 1;
 const CONVERSATION_FLAG_UNSUPPORTED_FIELD: u32 = 2;
 
+const CONVERSATION_LOSS_THINKING: u32 = 1;
+const CONVERSATION_LOSS_THINKING_SIGNATURE: u32 = 2;
+
+fn conversation_loss_bits(losses: RequestLosses) -> u32 {
+    let mut bits = 0;
+    if losses.thinking {
+        bits |= CONVERSATION_LOSS_THINKING;
+    }
+    if losses.thinking_signature {
+        bits |= CONVERSATION_LOSS_THINKING_SIGNATURE;
+    }
+    bits
+}
+
 /// One conversation conversion's result. On status 200 the body pair owns the
 /// encoded request. On a non-200 codec outcome the body pair owns an optional
 /// fixed diagnostic and the field pair owns an optional safe fixed field name.
@@ -516,6 +531,7 @@ pub struct SluiceConversationOutput {
     pub status: u16,
     pub code: u32,
     pub flags: u32,
+    pub losses: u32,
 }
 
 impl SluiceConversationOutput {
@@ -528,6 +544,7 @@ impl SluiceConversationOutput {
             status: 0,
             code: 0,
             flags: 0,
+            losses: 0,
         }
     }
 }
@@ -678,6 +695,8 @@ struct CarryJson {
     before_call: usize,
     #[serde(default)]
     has_text: bool,
+    #[serde(default)]
+    sealed: bool,
     #[serde(default)]
     phase: Option<PhaseJson>,
     items: Vec<ItemJson>,
@@ -833,6 +852,7 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
                 round: record.round.clone(),
                 before_call: record.before_call,
                 has_text: record.has_text,
+                sealed: record.sealed,
                 phase,
                 items: record
                     .items
@@ -866,10 +886,16 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
                 if converted.dropped_hints {
                     out.flags |= CONVERSATION_FLAG_HINT_DROPPED;
                 }
+                out.losses = conversation_loss_bits(converted.losses);
                 set_conversation_body(out, converted.body);
                 STATUS_OK
             }
-            Err(error) => conversation_error(out, error),
+            Err(failure) => {
+                // A restore failure carries no completed losses; a later
+                // bound/encode failure keeps them.
+                out.losses = conversation_loss_bits(failure.restore_losses);
+                conversation_error(out, failure.error)
+            }
         }
     })
 }

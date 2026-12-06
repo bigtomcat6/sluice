@@ -66,7 +66,10 @@ func selectedConversationIntent(intent *protocol.Reasoning) *decisions.Conversat
 // selectedCarryRecords projects the admitted, authenticated carry records. It
 // never copies store, owner, issuer, endpoint or model authority: those checks
 // already ran in Go, and the crate only restores the exact recorded material.
-func selectedCarryRecords(carry *ReasoningCarryRequest) []decisions.CarryRecord {
+// The sealed decision is made per record against the exact target: a foreign
+// record sends only summaries and no original IDs, so its sealed material can
+// never reach the crate.
+func selectedCarryRecords(carry *ReasoningCarryRequest, route configured.Route) []decisions.CarryRecord {
 	if carry == nil || len(carry.records) == 0 {
 		return nil
 	}
@@ -78,18 +81,28 @@ func selectedCarryRecords(carry *ReasoningCarryRequest) []decisions.CarryRecord 
 	records := make([]decisions.CarryRecord, 0, len(keys))
 	for _, replacement := range keys {
 		record := carry.records[replacement]
+		sealed := carry.sealedRecord(route, record)
 		projected := decisions.CarryRecord{
 			Replacement: replacement,
-			Original:    record.Original,
 			Round:       record.Round,
 			BeforeCall:  record.BeforeCall,
 			HasText:     record.HasText,
+			Sealed:      sealed,
+		}
+		if sealed {
+			projected.Original = record.Original
 		}
 		if record.HasText {
 			projected.Phase = &decisions.CarryPhase{Set: record.HasPhase, Null: record.PhaseNull, Value: record.Phase}
 		}
 		for _, item := range record.Items {
-			projected.Items = append(projected.Items, decisions.CarryItem{ID: item.ID, Summary: item.Summary, Ciphertext: item.Ciphertext})
+			projectedItem := decisions.CarryItem{ID: item.ID, Summary: item.Summary}
+			// The ciphertext is valid only for its issuer. A foreign target
+			// receives the summary and never the sealed payload.
+			if sealed {
+				projectedItem.Ciphertext = item.Ciphertext
+			}
+			projected.Items = append(projected.Items, projectedItem)
 		}
 		records = append(records, projected)
 	}

@@ -102,6 +102,12 @@ uint32_t sluice_decision_translate_error(
 #define SLUICE_CONVERSATION_FLAG_HINT_DROPPED 1u
 #define SLUICE_CONVERSATION_FLAG_UNSUPPORTED_FIELD 2u
 
+/* Fixed request-loss bits. On success they carry the completed restore and
+ * encoder losses. On a post-restore bound/encode failure they carry only the
+ * completed restore losses; a restore failure carries none. */
+#define SLUICE_CONVERSATION_LOSS_THINKING 1u
+#define SLUICE_CONVERSATION_LOSS_THINKING_SIGNATURE 2u
+
 typedef struct SluiceConversationOutput {
     uint8_t *data;
     size_t len;
@@ -110,6 +116,7 @@ typedef struct SluiceConversationOutput {
     uint16_t status;
     uint32_t code;
     uint32_t flags;
+    uint32_t losses;
 } SluiceConversationOutput;
 
 uint32_t sluice_conversation_request_v1(
