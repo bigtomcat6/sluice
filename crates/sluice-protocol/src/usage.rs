@@ -160,6 +160,8 @@ pub fn usage_from_value(protocol: Protocol, value: &Value) -> Option<Usage> {
         Protocol::OpenAiChat => parse_chat_usage(value),
         Protocol::AnthropicMessages => parse_messages_usage(value),
         Protocol::OpenAiResponses => parse_responses_usage(value),
+        Protocol::Gemini => parse_gemini_usage(value),
+        Protocol::Ollama => parse_ollama_usage(value),
     }
 }
 
@@ -189,6 +191,8 @@ pub fn usage_from_event(protocol: Protocol, value: &Value, event: Option<&str>) 
             }
         }
         Protocol::OpenAiChat => parse_chat_usage(value),
+        Protocol::Gemini => parse_gemini_usage(value),
+        Protocol::Ollama => None,
     }
 }
 
@@ -326,6 +330,67 @@ fn parse_responses_usage(value: &Value) -> Option<Usage> {
         invalid,
         suspect: false,
         missing: false,
+    })
+}
+
+/// Gemini reports candidate tokens without thoughts; the billable output is
+/// their sum and is unknown unless both counters are present.
+fn parse_gemini_usage(value: &Value) -> Option<Usage> {
+    let usage = value.get("usageMetadata")?;
+    if usage.is_null() {
+        return None;
+    }
+    let input = usage_u64(usage, "promptTokenCount");
+    let candidates = usage_u64(usage, "candidatesTokenCount");
+    let reasoning = usage_u64(usage, "thoughtsTokenCount");
+    let cached = usage_u64(usage, "cachedContentTokenCount");
+    let output = match (candidates.value(), reasoning.value()) {
+        (Some(candidates), Some(reasoning)) => candidates.checked_add(reasoning),
+        _ => None,
+    };
+    let invalid = UsageInvalid {
+        input: input.is_invalid(),
+        output: candidates.is_invalid()
+            || reasoning.is_invalid()
+            || (candidates.value().is_some() && reasoning.value().is_some() && output.is_none()),
+        cached_read: cached.is_invalid(),
+        cache_write: false,
+    };
+    if input.is_absent()
+        && candidates.is_absent()
+        && reasoning.is_absent()
+        && cached.is_absent()
+        && !invalid.any()
+    {
+        return None;
+    }
+    Some(Usage {
+        input: input.value(),
+        output,
+        cached_read: cached.value(),
+        cache_write: None,
+        invalid,
+        suspect: false,
+        missing: false,
+    })
+}
+
+fn parse_ollama_usage(value: &Value) -> Option<Usage> {
+    let input = usage_u64(value, "prompt_eval_count");
+    let output = usage_u64(value, "eval_count");
+    let invalid = UsageInvalid {
+        input: input.is_invalid(),
+        output: output.is_invalid(),
+        ..UsageInvalid::default()
+    };
+    if input.is_absent() && output.is_absent() && !invalid.any() {
+        return None;
+    }
+    Some(Usage {
+        input: input.value(),
+        output: output.value(),
+        invalid,
+        ..Usage::default()
     })
 }
 

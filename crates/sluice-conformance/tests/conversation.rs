@@ -29,8 +29,8 @@ fn replay(case: &ResponseCase) -> Vec<String> {
 #[test]
 fn the_imported_conversation_error_and_hint_cases_are_replayed() {
     // These are the exact cases that were deferred only for the imported
-    // conversation surface. Gemini/Ollama cases stay deferred for another
-    // task and are deliberately not listed.
+    // conversation surface. The Gemini/Ollama protocol cases are asserted
+    // separately below; media cases live in the multimodal test.
     let cleared = [
         "request-cross-openai-chat-to-openai-responses-hints",
         "request-cross-openai-responses-to-anthropic-messages-hints",
@@ -55,6 +55,51 @@ fn the_imported_conversation_error_and_hint_cases_are_replayed() {
         "error-same-openai-responses-429",
         "error-same-openai-responses-500",
         "error-stream-error-chat-to-messages",
+        // Gemini/Ollama text, tools, cache, response and error surface.
+        "request-cross-gemini-to-openai-chat-text",
+        "request-cross-ollama-to-openai-chat-text",
+        "request-cross-openai-chat-to-gemini-text",
+        "request-cross-openai-chat-to-ollama-text",
+        "request-same-gemini-text-stream",
+        "request-same-gemini-text",
+        "request-same-gemini-tools",
+        "request-same-ollama-text-stream",
+        "request-same-ollama-text",
+        "request-same-ollama-tools",
+        "response-cache-up-gemini-same",
+        "response-cache-up-gemini-to-openai-chat",
+        "response-cross-up-gemini-to-openai-chat-text-stream",
+        "response-cross-up-gemini-to-openai-chat-text",
+        "response-cross-up-ollama-to-openai-chat-text-stream",
+        "response-cross-up-ollama-to-openai-chat-text",
+        "response-cross-up-openai-chat-to-gemini-text-stream",
+        "response-cross-up-openai-chat-to-gemini-text",
+        "response-cross-up-openai-chat-to-ollama-text-stream",
+        "response-cross-up-openai-chat-to-ollama-text",
+        "response-same-gemini-text-stream",
+        "response-same-gemini-text",
+        "response-same-gemini-tools-stream",
+        "response-same-gemini-tools",
+        "response-same-ollama-text-stream",
+        "response-same-ollama-text",
+        "response-same-ollama-tools-stream",
+        "response-same-ollama-tools",
+        "error-same-gemini-401",
+        "error-same-gemini-429-retry-after",
+        "error-same-gemini-429",
+        "error-same-gemini-500",
+        "error-same-ollama-401",
+        "error-same-ollama-429",
+        "error-same-ollama-500",
+        "error-stream-text-chat-to-gemini",
+        "error-stream-text-chat-to-ollama",
+        "error-stream-text-gemini-to-chat",
+        "error-stream-text-ollama-to-chat",
+        "request-cross-gemini-to-ollama-thinking-history",
+        "request-cross-openai-chat-to-ollama-reasoning-history",
+        "request-cross-openai-responses-to-ollama-reasoning-history",
+        "request-same-gemini-signed-thinking-history",
+        "request-same-ollama-thinking-history",
     ];
     let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
     let report = runner::replay_conversations(&loaded);
@@ -77,9 +122,9 @@ fn the_imported_conversation_error_and_hint_cases_are_replayed() {
 
 #[test]
 fn the_imported_multimodal_cases_replay_from_the_shared_corpus() {
-    // Images, documents, audio, tool-result image relocation and Chat reasoning
-    // history are owned by the imported crate for the three native protocols.
-    // Gemini/Ollama multimodal cases stay deferred for another task.
+    // Images, documents, audio, video, tool-result image relocation and Chat
+    // reasoning history are owned by the imported crate for all five protocols,
+    // including Gemini's inline media and video metadata.
     let cleared = [
         "request-cross-anthropic-messages-to-openai-chat-image",
         "request-cross-anthropic-messages-to-openai-responses-image",
@@ -113,6 +158,24 @@ fn the_imported_multimodal_cases_replay_from_the_shared_corpus() {
         "request-cross-anthropic-messages-to-openai-responses-document-text",
         "request-cross-openai-responses-to-anthropic-messages-document-url",
         "request-cross-anthropic-messages-to-openai-responses-document-url",
+        "request-cross-anthropic-messages-to-gemini-image",
+        "request-cross-gemini-to-anthropic-messages-image",
+        "request-cross-gemini-to-openai-chat-image",
+        "request-cross-gemini-to-openai-responses-image",
+        "request-cross-openai-chat-to-gemini-image",
+        "request-cross-openai-responses-to-gemini-image",
+        "request-same-gemini-image-inline",
+        "request-same-gemini-document-pdf",
+        "request-same-gemini-audio-wav",
+        "request-same-gemini-audio-mp3",
+        "request-same-gemini-audio-mpeg",
+        "request-same-gemini-video-mp4",
+        "request-cross-openai-chat-to-gemini-document-pdf",
+        "request-cross-gemini-to-openai-chat-document-pdf",
+        "request-cross-openai-responses-to-gemini-document-pdf",
+        "request-cross-gemini-to-openai-responses-document-pdf",
+        "request-cross-anthropic-messages-to-gemini-document-pdf",
+        "request-cross-gemini-to-anthropic-messages-document-pdf",
     ];
     let loaded = runner::load(&runner::corpus_root()).expect("load the conformance corpus");
     let report = runner::replay_conversations(&loaded);

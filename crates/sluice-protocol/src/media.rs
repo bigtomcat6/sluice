@@ -20,6 +20,7 @@ pub(crate) const AUDIO_MP3: &str = "audio/mp3";
 pub(crate) const AUDIO_MPEG: &str = "audio/mpeg";
 pub(crate) const AUDIO_FORMAT_WAV: &str = "wav";
 pub(crate) const AUDIO_FORMAT_MP3: &str = "mp3";
+pub(crate) const VIDEO_MP4: &str = "video/mp4";
 
 const PDF_SIGNATURE: &[u8] = b"%PDF-";
 const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -57,6 +58,17 @@ pub struct AudioPart {
     pub format: String,
 }
 
+/// One user video source. Only inline MP4 bytes are carried; the audited
+/// Gemini `videoMetadata` offsets and FPS keep their original spelling.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoPart {
+    pub media_type: String,
+    pub data: String,
+    pub start_offset: String,
+    pub end_offset: String,
+    pub fps: String,
+}
+
 impl ImagePart {
     pub fn validate(&self) -> Result<(), AdapterError> {
         validate_image_values(&self.media_type, &self.data, &self.url, &self.detail)
@@ -81,6 +93,18 @@ impl DocumentPart {
 impl AudioPart {
     pub fn validate(&self) -> Result<(), AdapterError> {
         validate_audio_values(&self.media_type, &self.data, &self.format)
+    }
+}
+
+impl VideoPart {
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        validate_video_values(
+            &self.media_type,
+            &self.data,
+            &self.start_offset,
+            &self.end_offset,
+            &self.fps,
+        )
     }
 }
 
@@ -191,6 +215,112 @@ pub(crate) fn validate_audio_values(
         return Err(error("audio data does not match its format"));
     }
     Ok(())
+}
+
+pub(crate) fn validate_video_values(
+    media_type: &str,
+    data: &str,
+    start_offset: &str,
+    end_offset: &str,
+    fps: &str,
+) -> Result<(), AdapterError> {
+    if media_type != VIDEO_MP4 {
+        return Err(unsupported("video media type is not supported"));
+    }
+    if data.is_empty() {
+        return Err(error("video data is required"));
+    }
+    if data.starts_with("data:") {
+        return Err(unsupported("inline video data must be bare base64"));
+    }
+    let header = decode_base64_prefix(data, 8)?;
+    if header.len() < 8 || &header[4..8] != b"ftyp" {
+        return Err(error("video data does not match its media type"));
+    }
+    let start = video_offset(start_offset, "start")?;
+    let end = video_offset(end_offset, "end")?;
+    if let (Some(start), Some(end)) = (start, end) {
+        if end.before(start) {
+            return Err(error("video end offset precedes its start offset"));
+        }
+    }
+    if !fps.is_empty() {
+        let Ok(value) = fps.parse::<f64>() else {
+            return Err(error("video fps must be a finite number"));
+        };
+        if !value.is_finite() {
+            return Err(error("video fps must be a finite number"));
+        }
+        if value <= 0.0 || value > 24.0 {
+            return Err(error("video fps is out of range"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct VideoDuration {
+    seconds: i64,
+    nanos: i32,
+}
+
+impl VideoDuration {
+    fn before(self, other: Self) -> bool {
+        self.seconds < other.seconds || (self.seconds == other.seconds && self.nanos < other.nanos)
+    }
+}
+
+/// Parse the non-negative protobuf JSON duration form used by
+/// `videoMetadata`: decimal seconds with a trailing `s` and at most nine
+/// fractional digits. The original bytes stay in the IR.
+fn video_offset(value: &str, which: &str) -> Result<Option<VideoDuration>, AdapterError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Some(body) = value.strip_suffix('s') else {
+        return Err(error(format!("video {which} offset is not a duration")));
+    };
+    if body.is_empty() {
+        return Err(error(format!("video {which} offset is not a duration")));
+    }
+    let (whole, fraction) = match body.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (body, None),
+    };
+    let invalid = || error(format!("video {which} offset is not a duration"));
+    if whole.is_empty()
+        || (whole.len() > 1 && whole.starts_with('0'))
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    if let Some(fraction) = fraction {
+        if fraction.is_empty()
+            || fraction.len() > 9
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+    }
+    let seconds: i64 = whole
+        .parse()
+        .map_err(|_| error(format!("video {which} offset is out of range")))?;
+    if seconds > 315_576_000_000 {
+        return Err(error(format!("video {which} offset is out of range")));
+    }
+    let nanos = match fraction {
+        None => 0,
+        Some(fraction) => {
+            let mut padded = fraction.to_owned();
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            padded
+                .parse::<i32>()
+                .map_err(|_| error(format!("video {which} offset is out of range")))?
+        }
+    };
+    Ok(Some(VideoDuration { seconds, nanos }))
 }
 
 /// Owned image source: a data URL is unwrapped in place so the payload is

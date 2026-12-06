@@ -130,10 +130,16 @@ fn json_error(client: Protocol, error: &ClientError) -> serde_json::Value {
         Protocol::AnthropicMessages => json!({"type": "error", "error": {
             "type": kind.unwrap_or_else(|| messages_error_type(error.status)), "message": error.message,
         }}),
+        Protocol::Gemini => json!({"error": {
+            "code": error.status,
+            "message": error.message,
+            "status": gemini_status(error.status),
+        }}),
+        Protocol::Ollama => json!({"error": error.message}),
     }
 }
 
-/// Serialize a caller-mapped failure as one native SSE error frame, without a
+/// Serialize a caller-mapped failure as one native SSE/NDJSON error frame, without a
 /// success terminal. The caller's policy must supply sanitized text and code.
 pub fn render_stream_error(client: Protocol, error: &ClientError) -> Vec<u8> {
     match client {
@@ -148,6 +154,23 @@ pub fn render_stream_error(client: Protocol, error: &ClientError) -> Vec<u8> {
         Protocol::AnthropicMessages => {
             encode_event(Some("error"), &json_error(client, error).to_string())
         }
+        Protocol::Gemini => encode_event(None, &json_error(client, error).to_string()),
+        Protocol::Ollama => {
+            serde_json::to_vec(&json_error(client, error)).expect("JSON always serializes")
+        }
+    }
+}
+
+fn gemini_status(status: u16) -> &'static str {
+    match status {
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ if status >= 500 => "INTERNAL",
+        _ => "INVALID_ARGUMENT",
     }
 }
 
@@ -287,6 +310,10 @@ impl ErrorMapping for DefaultErrorMapping {
         let error_type = match context.client {
             Protocol::OpenAiChat | Protocol::OpenAiResponses => Some(code.to_owned()),
             Protocol::AnthropicMessages => Some(messages_error_type(status).to_owned()),
+            Protocol::Gemini => None,
+            // Ollama's native error envelope carries only a message string, so
+            // the stable gateway code never reaches the client wire.
+            Protocol::Ollama => None,
         };
         ClientError {
             status,
@@ -492,6 +519,91 @@ mod tests {
                 stream
             );
             assert!(frame.ends_with(b"\n\n"));
+        }
+    }
+
+    #[test]
+    fn gemini_and_ollama_render_their_native_error_envelopes() {
+        let cases = [
+            (401, 401, "UNAUTHENTICATED"),
+            (429, 429, "RESOURCE_EXHAUSTED"),
+            (500, 502, "INTERNAL"),
+        ];
+        for (upstream_status, client_status, wire_status) in cases {
+            for client in [Protocol::Gemini, Protocol::Ollama] {
+                let source = response(upstream_status, r#"{"error":{"message":"private"}}"#);
+                let outcome = classify(&source);
+                let wire = render_http_error(
+                    &DefaultErrorMapping,
+                    &outcome,
+                    &context(client, upstream_status),
+                    source.headers,
+                );
+                assert_eq!(wire.status, client_status, "{client:?} {upstream_status}");
+                let body: Value = serde_json::from_slice(&wire.body).unwrap();
+                assert!(!wire.body.windows(7).any(|window| window == b"private"));
+                match client {
+                    Protocol::Gemini => assert_eq!(
+                        body,
+                        json!({"error": {
+                            "code": client_status,
+                            "message": outcome_message(&outcome),
+                            "status": wire_status,
+                        }}),
+                        "{upstream_status}"
+                    ),
+                    Protocol::Ollama => assert_eq!(
+                        body,
+                        json!({"error": outcome_message(&outcome)}),
+                        "{upstream_status}"
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let failure = Outcome::UpstreamInternal { status: 200 };
+        let stream_context = |client| ErrorContext {
+            client,
+            upstream_status: 200,
+            origin: FailureOrigin::StreamFrame,
+        };
+        let gemini =
+            DefaultErrorMapping.render_stream(Some(&failure), &stream_context(Protocol::Gemini));
+        assert_eq!(
+            gemini,
+            b"data: {\"error\":{\"code\":502,\"message\":\"upstream reported a stream failure\",\"status\":\"INTERNAL\"}}\n\n"
+        );
+        let ollama =
+            DefaultErrorMapping.render_stream(Some(&failure), &stream_context(Protocol::Ollama));
+        assert_eq!(ollama, br#"{"error":"upstream reported a stream failure"}"#);
+
+        let mut observed = HeaderMap::new();
+        observed.insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
+        let limited = classify(&UpstreamResponse {
+            status: 429,
+            headers: &observed,
+            body: None,
+        });
+        let wire = render_http_error(
+            &DefaultErrorMapping,
+            &limited,
+            &context(Protocol::Gemini, 429),
+            &observed,
+        );
+        assert_eq!(wire.headers[header::RETRY_AFTER], "7");
+    }
+
+    fn outcome_message(outcome: &Outcome) -> &'static str {
+        match outcome {
+            Outcome::AuthExpired => {
+                "the upstream credential is invalid or expired; contact the operator"
+            }
+            Outcome::RateLimited { .. } => "the upstream rate limit was reached; retry later",
+            Outcome::UpstreamInternal { .. } => {
+                "the upstream is temporarily unavailable; retry shortly"
+            }
+            _ => unreachable!("this test covers auth, rate limit and server failure"),
         }
     }
 

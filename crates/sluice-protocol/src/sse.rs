@@ -30,6 +30,7 @@ pub struct SseDecoder {
     pending: Vec<u8>,
     event: Option<String>,
     data: String,
+    event_open: bool,
     data_truncated: bool,
     skip_line: bool,
     finished: bool,
@@ -48,6 +49,7 @@ impl SseDecoder {
             pending: Vec::new(),
             event: None,
             data: String::new(),
+            event_open: false,
             data_truncated: false,
             skip_line: false,
             finished: false,
@@ -64,6 +66,7 @@ impl SseDecoder {
             pending: Vec::new(),
             event: None,
             data: String::new(),
+            event_open: false,
             data_truncated: false,
             skip_line: false,
             finished: false,
@@ -176,6 +179,12 @@ impl SseDecoder {
         }
     }
 
+    /// Call after `finish_framed_ordered` to detect a partial line or an event
+    /// that was never closed by a blank line. Neither is a framed EOF.
+    pub fn has_unframed_tail(&self) -> bool {
+        !self.pending.is_empty() || self.event_open || self.skip_line
+    }
+
     /// Also salvage an unterminated tail for observation (e.g. usage). An
     /// event from that tail is not evidence of protocol completion.
     pub fn finish(&mut self) -> Vec<SseEvent> {
@@ -220,6 +229,7 @@ impl SseDecoder {
     fn discard_current_event(&mut self) {
         self.event = None;
         self.data.clear();
+        self.event_open = false;
         self.data_truncated = false;
     }
 
@@ -241,6 +251,7 @@ impl SseDecoder {
             }
             None => (text.as_ref(), ""),
         };
+        self.event_open |= matches!(field, "event" | "data");
         match field {
             "event" => self.event = Some(value.to_string()),
             "data" if !self.data_truncated => {
@@ -260,6 +271,7 @@ impl SseDecoder {
     }
 
     fn dispatch(&mut self) -> Option<SseItem> {
+        self.event_open = false;
         let event = self.event.take();
         let data = std::mem::take(&mut self.data);
         let truncated = std::mem::replace(&mut self.data_truncated, false);

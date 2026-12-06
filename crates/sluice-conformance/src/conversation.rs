@@ -29,6 +29,7 @@ use sluice_protocol::error_map::{
     render_http_error, DefaultErrorMapping, ErrorContext, ErrorMapping, FailureOrigin,
     HttpErrorResponse,
 };
+use sluice_protocol::ndjson::{NdjsonDecoder, NdjsonItem};
 use sluice_protocol::responses_relay::{relay_responses_json, ResponsesStreamRelay};
 use sluice_protocol::snapshot::{BodyOverrides, RequestSnapshot};
 use sluice_protocol::sse::{SseDecoder, SseEvent, SseItem};
@@ -48,6 +49,8 @@ pub fn protocol_from_id(id: &str) -> Option<Protocol> {
         "openai-chat" => Some(Protocol::OpenAiChat),
         "openai-responses" => Some(Protocol::OpenAiResponses),
         "anthropic-messages" => Some(Protocol::AnthropicMessages),
+        "gemini" => Some(Protocol::Gemini),
+        "ollama" => Some(Protocol::Ollama),
         _ => None,
     }
 }
@@ -91,16 +94,17 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
                 return failures;
             }
         };
-    if parsed_stream != case.stream {
+    if parsed_stream != case.stream && !inbound.stream_in_path() {
         failures.push(format!(
             "client body stream={parsed_stream} but the fixture declares {}",
             case.stream
         ));
     }
 
-    // Same-protocol requests keep the client's own wire shape; the runtime
-    // rewrites only the model (and a stateless Responses default). The cross
-    // codec deliberately canonicalizes content, which is not the native wire.
+    // Same-protocol relay keeps the client's own wire shape; the runtime
+    // rewrites only what the protocol carries outside the conversation body
+    // (the model). Gemini has no body model, so its body is unchanged. A
+    // stateless Responses relay also applies its omitted-store default.
     let encoded = if inbound == target && target == Protocol::AnthropicMessages {
         snapshot.rewrite(&case.upstream_model)
     } else if inbound == target && target == Protocol::OpenAiResponses {
@@ -111,6 +115,10 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
                 return failures;
             }
         }
+    } else if inbound == target && target == Protocol::Gemini {
+        snapshot.unchanged_body()
+    } else if inbound == target && target == Protocol::Ollama {
+        snapshot.rewrite(&case.upstream_model)
     } else {
         let ir = match decode_request(inbound, &snapshot, case.stream) {
             Ok(ir) => ir,
@@ -128,7 +136,16 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
         }
     };
 
-    let actual_path = target.endpoint();
+    let actual_path = match target.request_path(&case.upstream_model, case.stream) {
+        Some(path) => path,
+        None => {
+            failures.push(format!(
+                "upstream model {:?} cannot form a {:?} path",
+                case.upstream_model, target
+            ));
+            return failures;
+        }
+    };
     if actual_path != case.expect_path {
         failures.push(format!(
             "upstream path {actual_path:?} != {:?}",
@@ -158,10 +175,10 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
 }
 
 fn request_headers(target: Protocol, stream: bool) -> BTreeMap<String, String> {
-    let auth = if target == Protocol::AnthropicMessages {
-        AuthKind::XApiKey
-    } else {
-        AuthKind::Bearer
+    let auth = match target {
+        Protocol::AnthropicMessages => AuthKind::XApiKey,
+        Protocol::Gemini => AuthKind::Header("x-goog-api-key".to_owned()),
+        _ => AuthKind::Bearer,
     };
     let fixed_headers = if target == Protocol::AnthropicMessages {
         vec![("anthropic-version".to_owned(), "2023-06-01".to_owned())]
@@ -199,8 +216,10 @@ fn request_headers(target: Protocol, stream: bool) -> BTreeMap<String, String> {
         .collect();
     headers.insert(
         "accept".to_owned(),
-        if stream {
+        if stream && target.uses_sse() {
             "text/event-stream".to_owned()
+        } else if stream {
+            "application/x-ndjson".to_owned()
         } else {
             "application/json".to_owned()
         },
@@ -224,8 +243,10 @@ fn replay_response(case: &ResponseCase) -> Vec<String> {
             return failures;
         }
     };
-    let expected_content_type = if case.stream {
+    let expected_content_type = if case.stream && client.uses_sse() {
         "text/event-stream"
+    } else if case.stream {
+        "application/x-ndjson"
     } else {
         "application/json"
     };
@@ -406,35 +427,100 @@ fn stream_response_wire(
         return wire;
     }
 
+    if upstream == Protocol::Ollama {
+        // Ollama streams one JSON object per NDJSON line. The decoder is
+        // bounded and keeps a partial line, so a split anywhere is identical
+        // to the whole body; an over-long line is a protocol failure.
+        let mut decoder = NdjsonDecoder::new();
+        let mut items = decoder.feed(raw.as_bytes());
+        items.extend(decoder.finish());
+        let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
+        for item in items {
+            let line = match item {
+                NdjsonItem::Line(line) => line,
+                NdjsonItem::Truncated => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            };
+            let value: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            };
+            if let Some(outcome) = classify_event(upstream, &value, None) {
+                wire.failure = Some(outcome);
+                break;
+            }
+            match translator.push(ParsedFrame::Json {
+                event: None,
+                value: &value,
+            }) {
+                Ok(step) => {
+                    wire.terminal |= step.terminal;
+                    for frame in step.into_frames() {
+                        wire.bytes.extend_from_slice(&frame);
+                    }
+                    while let Some(step) = translator.drain().ok().flatten() {
+                        wire.terminal |= step.terminal;
+                        for frame in step.into_frames() {
+                            wire.bytes.extend_from_slice(&frame);
+                        }
+                    }
+                }
+                Err(_) => {
+                    wire.failure = Some(Outcome::UpstreamProtocol);
+                    break;
+                }
+            }
+        }
+        return wire;
+    }
+
+    let mut prefix = raw;
+    if upstream == Protocol::Gemini {
+        // SSE would ignore a bare marker as an unknown field. Stop there,
+        // without losing any valid framed records that preceded it.
+        let mut offset = 0;
+        for line in raw.split_inclusive(['\r', '\n']) {
+            if line.trim() == "[DONE]" {
+                prefix = &raw[..offset];
+                break;
+            }
+            offset += line.len();
+        }
+    }
     let mut decoder = SseDecoder::new_relay();
-    let events = decoder.feed_ordered(raw.as_bytes());
+    let events = decoder.feed_ordered(prefix.as_bytes());
     let tail = decoder.finish_framed_ordered();
     let mut translator = StreamTranslator::new(upstream, client, model, "conformance");
     for item in events.into_iter().chain(tail) {
         let event = match item {
-            SseItem::Truncated => break,
+            SseItem::Truncated => return wire,
             SseItem::LeadingBom => {
                 wire.failure = Some(Outcome::UpstreamProtocol);
-                break;
+                return wire;
             }
             SseItem::Event(event) => event,
         };
         if let Some(outcome) = detect_stream_failure(upstream, &event) {
             wire.failure = Some(outcome);
-            break;
+            return wire;
         }
-        match push_event(&mut translator, event) {
-            Ok((frames, terminal)) => {
-                for frame in frames {
-                    wire.bytes.extend_from_slice(&frame);
-                }
-                wire.terminal |= terminal;
-            }
-            Err(_) => {
-                wire.failure = Some(Outcome::UpstreamProtocol);
-                break;
-            }
+        if push_event(&mut translator, &mut wire, event).is_err() {
+            wire.failure = Some(Outcome::UpstreamProtocol);
+            return wire;
         }
+    }
+    // Only Gemini ends at EOF. Do not salvage an unfinished line or event.
+    if prefix.len() != raw.len()
+        || (upstream == Protocol::Gemini
+            && !decoder.has_unframed_tail()
+            && push_frame(&mut translator, &mut wire, ParsedFrame::CleanEof).is_err())
+    {
+        wire.failure = Some(Outcome::UpstreamProtocol);
     }
     wire
 }
@@ -462,9 +548,11 @@ fn replay_stream_response(
     if !wire.terminal {
         failures.push("stream fixture did not reach its genuine terminal".to_owned());
     }
-    if let Some(error) = strict_sse_error(&wire.bytes, client) {
-        failures.push(format!("client stream is not strict SSE: {error}"));
-        return;
+    if client.uses_sse() {
+        if let Some(error) = strict_sse_error(&wire.bytes, client) {
+            failures.push(format!("client stream is not strict SSE: {error}"));
+            return;
+        }
     }
     let view = stream_view(client, &wire.bytes);
     match &case.expect {
@@ -517,6 +605,12 @@ fn replay_error_with_policy(case: &ErrorCase, mapping: &dyn ErrorMapping) -> Vec
     // Format 1 has no upstream headers field. Supply the fixed fake upstream
     // input for this scenario independently of its downstream assertion.
     if case.id == "error-same-openai-chat-429-retry-after" && status == 429 {
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("7"),
+        );
+    }
+    if case.id == "error-same-gemini-429-retry-after" && status == 429 {
         headers.insert(
             http::header::RETRY_AFTER,
             http::HeaderValue::from_static("7"),
@@ -602,9 +696,11 @@ fn replay_stream_error(
             return failures;
         }
         wire.extend(mapping.render_stream(failure.as_ref(), &context));
-        if let Some(error) = strict_sse_error(&wire, client) {
-            failures.push(format!("client stream is not strict SSE: {error}"));
-            return failures;
+        if client.uses_sse() {
+            if let Some(error) = strict_sse_error(&wire, client) {
+                failures.push(format!("client stream is not strict SSE: {error}"));
+                return failures;
+            }
         }
         let view = stream_view(client, &wire);
         let expected_text = case.expect.text.as_deref().unwrap_or_default();
@@ -643,34 +739,43 @@ fn detect_stream_failure(upstream: Protocol, event: &SseEvent) -> Option<Outcome
 
 fn push_event(
     translator: &mut StreamTranslator,
+    wire: &mut StreamWire,
     event: SseEvent,
-) -> Result<(Vec<Vec<u8>>, bool), String> {
+) -> Result<(), AdapterError> {
     let data = event.data.trim();
-    let mut frames = Vec::new();
-    let mut terminal = false;
     if data == "[DONE]" {
-        let step = translator
-            .push(ParsedFrame::Done)
-            .map_err(|error| error.to_string())?;
-        terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
-    } else {
-        let value: Value = serde_json::from_str(data)
-            .map_err(|error| format!("stream frame is not JSON: {error}"))?;
-        let step = translator
-            .push(ParsedFrame::Json {
-                event: event.event.as_deref(),
-                value: &value,
-            })
-            .map_err(|error| error.to_string())?;
-        terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+        return push_frame(translator, wire, ParsedFrame::Done);
     }
-    while let Some(step) = translator.drain().map_err(|error| error.to_string())? {
+    let value: Value =
+        serde_json::from_str(data).map_err(|_| AdapterError::new("stream frame is not JSON"))?;
+    push_frame(
+        translator,
+        wire,
+        ParsedFrame::Json {
+            event: event.event.as_deref(),
+            value: &value,
+        },
+    )
+}
+
+fn push_frame(
+    translator: &mut StreamTranslator,
+    wire: &mut StreamWire,
+    frame: ParsedFrame<'_>,
+) -> Result<(), AdapterError> {
+    let mut bytes = Vec::new();
+    let mut terminal = false;
+    let mut next = Some(translator.push(frame)?);
+    while let Some(step) = next {
         terminal |= step.terminal;
-        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+        for frame in step.into_frames() {
+            bytes.extend_from_slice(&frame);
+        }
+        next = translator.drain()?;
     }
-    Ok((frames, terminal))
+    wire.bytes.extend(bytes);
+    wire.terminal |= terminal;
+    Ok(())
 }
 
 struct StreamErrorSurface {
@@ -680,11 +785,30 @@ struct StreamErrorSurface {
 }
 
 fn stream_error_surface(client: Protocol, wire: &[u8]) -> StreamErrorSurface {
-    let mut decoder = SseDecoder::new();
-    let events = decoder.feed(wire);
-    let tail = decoder.finish();
-    for event in events.into_iter().chain(tail) {
-        let data = event.data.trim();
+    let frames = if client == Protocol::Ollama {
+        // Ollama streams NDJSON, not SSE: each line is one frame.
+        let mut decoder = NdjsonDecoder::new();
+        let mut items = decoder.feed(wire);
+        items.extend(decoder.finish());
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                NdjsonItem::Line(line) => Some(line),
+                NdjsonItem::Truncated => None,
+            })
+            .collect::<Vec<String>>()
+    } else {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(wire);
+        let tail = decoder.finish();
+        events
+            .into_iter()
+            .chain(tail)
+            .map(|event| event.data)
+            .collect::<Vec<String>>()
+    };
+    for data in frames {
+        let data = data.trim();
         if data == "[DONE]" {
             continue;
         }
@@ -700,6 +824,8 @@ fn stream_error_surface(client: Protocol, wire: &[u8]) -> StreamErrorSurface {
             Protocol::AnthropicMessages => {
                 value.get("type").and_then(Value::as_str) == Some("error")
             }
+            Protocol::Gemini => value.get("error").is_some(),
+            Protocol::Ollama => value.get("error").is_some(),
         };
         if !error_shaped {
             continue;
@@ -740,6 +866,30 @@ fn stream_error_surface(client: Protocol, wire: &[u8]) -> StreamErrorSurface {
                     .map(str::to_owned),
                 value
                     .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Protocol::Gemini => (
+                value
+                    .pointer("/error/code")
+                    .and_then(Value::as_u64)
+                    .map(|code| code.to_string()),
+                value
+                    .pointer("/error/status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Protocol::Ollama => (
+                None,
+                None,
+                value
+                    .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
@@ -799,12 +949,21 @@ fn compare_http_error(expect: &ErrorExpect, wire: &HttpErrorResponse, failures: 
         }
     }
     if let Some(wanted) = expect.wire_status.as_deref() {
-        failures.push(format!(
-            "error wire status {wanted:?} is not conversation-owned"
-        ));
+        // Gemini's native envelope carries the provider status string beside
+        // the numeric code. Ollama has no such member.
+        match body.pointer("/error/status").and_then(Value::as_str) {
+            Some(actual) if actual == wanted => {}
+            actual => failures.push(format!("error wire status {actual:?} != {wanted:?}")),
+        }
     }
     if expect.message_nonempty {
-        match body.pointer("/error/message").and_then(Value::as_str) {
+        // Ollama's native envelope is {"error": "<message>"} with no nested
+        // object; every other conversation protocol nests it under message.
+        let message = body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("error").and_then(Value::as_str));
+        match message {
             Some(message) if !message.trim().is_empty() => {}
             Some(_) => failures.push("client error message is empty".to_owned()),
             None => failures.push(
@@ -856,6 +1015,14 @@ fn compare_committed_stream_error(
         match surface.kind.as_deref() {
             Some(actual) if actual == wanted => {}
             actual => failures.push(format!("stream error type {actual:?} != {wanted:?}")),
+        }
+    }
+    if let Some(wanted) = expect.wire_status.as_deref() {
+        // Only Gemini asserts a native status string on a committed stream;
+        // it lives beside the numeric code in the same error envelope.
+        match surface.kind.as_deref() {
+            Some(actual) if actual == wanted => {}
+            actual => failures.push(format!("stream error wire status {actual:?} != {wanted:?}")),
         }
     }
     if expect.message_nonempty && surface.message.trim().is_empty() {
@@ -968,11 +1135,18 @@ fn same_arguments(left: &str, right: &str) -> bool {
 
 fn json_view(protocol: Protocol, body: &Value) -> View {
     let mut view = View {
-        model: body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        model: match protocol {
+            Protocol::Gemini => body
+                .get("modelVersion")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            _ => body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        },
         ..View::default()
     };
     match protocol {
@@ -1100,21 +1274,163 @@ fn json_view(protocol: Protocol, body: &Value) -> View {
                 insert_usage(&mut view.usage, "output", usage, "output_tokens");
             }
         }
+        Protocol::Gemini => {
+            if let Some(candidates) = body.get("candidates").and_then(Value::as_array) {
+                for candidate in candidates {
+                    if let Some(parts) = candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                    {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                                    view.text.push_str(text);
+                                }
+                            }
+                            if let Some(call) = part.get("functionCall") {
+                                view.tool_calls.push((
+                                    string(call.get("id")),
+                                    string(call.get("name")),
+                                    compact_arguments(call.get("args")),
+                                ));
+                            }
+                        }
+                    }
+                    view.finish_reason = string(candidate.get("finishReason"));
+                }
+            }
+            if let Some(usage) = body.get("usageMetadata") {
+                insert_usage(&mut view.usage, "input", usage, "promptTokenCount");
+                insert_usage(&mut view.usage, "output", usage, "candidatesTokenCount");
+                insert_usage(&mut view.usage, "reasoning", usage, "thoughtsTokenCount");
+                insert_usage(&mut view.usage, "cached", usage, "cachedContentTokenCount");
+                insert_usage(&mut view.usage, "total", usage, "totalTokenCount");
+            }
+        }
+        Protocol::Ollama => {
+            if let Some(message) = body.get("message") {
+                view.text = string(message.get("content"));
+                if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let function = call.get("function");
+                        view.tool_calls.push((
+                            string(call.get("id")),
+                            string(function.and_then(|value| value.get("name"))),
+                            compact_arguments(function.and_then(|value| value.get("arguments"))),
+                        ));
+                    }
+                }
+            }
+            view.finish_reason = string(body.get("done_reason"));
+            insert_usage(&mut view.usage, "input", body, "prompt_eval_count");
+            insert_usage(&mut view.usage, "output", body, "eval_count");
+        }
     }
     view
 }
 
 fn stream_view(protocol: Protocol, wire: &[u8]) -> View {
-    let mut decoder = SseDecoder::new();
-    let events = decoder.feed(wire);
-    let tail = decoder.finish();
     let mut view = View::default();
     match protocol {
-        Protocol::OpenAiChat => chat_stream_view(&events, &tail, &mut view),
-        Protocol::OpenAiResponses => responses_stream_view(&events, &tail, &mut view),
-        Protocol::AnthropicMessages => messages_stream_view(&events, &tail, &mut view),
+        Protocol::Ollama => ollama_stream_view(wire, &mut view),
+        _ => {
+            let mut decoder = SseDecoder::new();
+            let events = decoder.feed(wire);
+            let tail = decoder.finish();
+            match protocol {
+                Protocol::OpenAiChat => chat_stream_view(&events, &tail, &mut view),
+                Protocol::OpenAiResponses => responses_stream_view(&events, &tail, &mut view),
+                Protocol::AnthropicMessages => messages_stream_view(&events, &tail, &mut view),
+                Protocol::Gemini => gemini_stream_view(&events, &tail, &mut view),
+                Protocol::Ollama => unreachable!("ollama uses NDJSON"),
+            }
+        }
     }
     view
+}
+
+fn gemini_stream_view(events: &[SseEvent], tail: &[SseEvent], view: &mut View) {
+    for event in events.iter().chain(tail) {
+        let Ok(value) = serde_json::from_str::<Value>(event.data.trim()) else {
+            continue;
+        };
+        if let Some(model) = value.get("modelVersion").and_then(Value::as_str) {
+            if !model.is_empty() {
+                view.model = model.to_owned();
+            }
+        }
+        if let Some(usage) = value.get("usageMetadata") {
+            merge_stream_usage(Protocol::Gemini, usage, &mut view.usage);
+        }
+        if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+            for candidate in candidates {
+                if let Some(parts) = candidate
+                    .pointer("/content/parts")
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                                view.text.push_str(text);
+                            }
+                        }
+                        if let Some(call) = part.get("functionCall") {
+                            view.tool_calls.push((
+                                string(call.get("id")),
+                                string(call.get("name")),
+                                compact_arguments(call.get("args")),
+                            ));
+                        }
+                    }
+                }
+                if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                    if !reason.is_empty() {
+                        view.finish_reason = reason.to_owned();
+                        view.terminal = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ollama_stream_view(wire: &[u8], view: &mut View) {
+    let mut decoder = NdjsonDecoder::new();
+    let mut items = decoder.feed(wire);
+    items.extend(decoder.finish());
+    for item in items {
+        let NdjsonItem::Line(line) = item else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(model) = value.get("model").and_then(Value::as_str) {
+            if !model.is_empty() {
+                view.model = model.to_owned();
+            }
+        }
+        if let Some(message) = value.get("message") {
+            if let Some(text) = message.get("content").and_then(Value::as_str) {
+                view.text.push_str(text);
+            }
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let function = call.get("function");
+                    view.tool_calls.push((
+                        string(call.get("id")),
+                        string(function.and_then(|value| value.get("name"))),
+                        compact_arguments(function.and_then(|value| value.get("arguments"))),
+                    ));
+                }
+            }
+        }
+        if value.get("done").and_then(Value::as_bool) == Some(true) {
+            view.terminal = true;
+            view.finish_reason = string(value.get("done_reason"));
+        }
+        merge_stream_usage(Protocol::Ollama, &value, &mut view.usage);
+    }
 }
 
 fn chat_stream_view(events: &[SseEvent], tail: &[SseEvent], view: &mut View) {
@@ -1403,6 +1719,17 @@ fn merge_stream_usage(protocol: Protocol, usage: &Value, out: &mut BTreeMap<Stri
             insert_usage(out, "cached", usage, "cache_read_input_tokens");
             insert_usage(out, "cache_write", usage, "cache_creation_input_tokens");
         }
+        Protocol::Gemini => {
+            insert_usage(out, "input", usage, "promptTokenCount");
+            insert_usage(out, "output", usage, "candidatesTokenCount");
+            insert_usage(out, "reasoning", usage, "thoughtsTokenCount");
+            insert_usage(out, "cached", usage, "cachedContentTokenCount");
+            insert_usage(out, "total", usage, "totalTokenCount");
+        }
+        Protocol::Ollama => {
+            insert_usage(out, "input", usage, "prompt_eval_count");
+            insert_usage(out, "output", usage, "eval_count");
+        }
     }
 }
 
@@ -1509,6 +1836,7 @@ fn flush_frame(
     let data = data_lines.join("\n");
     let error = match protocol {
         Protocol::OpenAiChat => None,
+        Protocol::Gemini | Protocol::Ollama => None,
         Protocol::OpenAiResponses | Protocol::AnthropicMessages => {
             if event.is_empty() {
                 Some("named-event frame has no event name".to_owned())
@@ -1664,6 +1992,79 @@ mod wire_tests {
         let rejected = stream_response_wire(native, native, "ignored", &with_bom);
         assert!(!rejected.terminal && rejected.failure.is_some());
         assert!(rejected.bytes.is_empty());
+    }
+
+    const GEMINI_FINISH: &str = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},",
+        "\"finishReason\":\"STOP\"}]}\r\n\r\n",
+    );
+    const GEMINI_USAGE: &str =
+        "data: {\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}";
+
+    #[test]
+    fn gemini_replay_requires_a_framed_eof_after_finish() {
+        let replay =
+            |raw: &str| stream_response_wire(Protocol::Gemini, Protocol::OpenAiChat, "model", raw);
+        let clean = format!("{GEMINI_FINISH}{GEMINI_USAGE}\r\r");
+        let wire = replay(&clean);
+        assert!(wire.terminal && wire.failure.is_none());
+        assert_eq!(
+            stream_view(Protocol::OpenAiChat, &wire.bytes)
+                .usage
+                .get("input"),
+            Some(&11)
+        );
+
+        for (label, raw) in [
+            ("partial line", format!("{GEMINI_FINISH}{GEMINI_USAGE}")),
+            (
+                "unclosed event",
+                format!("{GEMINI_FINISH}{GEMINI_USAGE}\r\n"),
+            ),
+            (
+                "empty unclosed data field",
+                format!("{GEMINI_FINISH}data:\n"),
+            ),
+            ("invalid JSON", format!("{GEMINI_FINISH}data: {{\n\n")),
+            ("leading BOM", format!("\u{feff}{clean}")),
+            (
+                "truncated line",
+                format!(
+                    "{GEMINI_FINISH}data: {}\n\n",
+                    "x".repeat(sluice_protocol::sse::MAX_SSE_LINE_BYTES)
+                ),
+            ),
+        ] {
+            let wire = replay(&raw);
+            let view = stream_view(Protocol::OpenAiChat, &wire.bytes);
+            assert!(
+                !wire.terminal && !view.terminal,
+                "{label} emitted a terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_replay_rejects_source_done_markers() {
+        for marker in ["data: [DONE]\n\n", "[DONE]\n\n"] {
+            let raw = format!("{GEMINI_FINISH}{marker}{GEMINI_USAGE}\n\n");
+            let wire = stream_response_wire(Protocol::Gemini, Protocol::OpenAiChat, "model", &raw);
+            assert!(!wire.terminal, "{marker:?} emitted a terminal");
+            assert_eq!(wire.failure, Some(Outcome::UpstreamProtocol));
+            let view = stream_view(Protocol::OpenAiChat, &wire.bytes);
+            assert_eq!(view.text, "answer");
+            assert!(
+                !view.terminal,
+                "the committed prefix must not end in [DONE]"
+            );
+        }
+
+        let chat = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let wire = stream_response_wire(Protocol::OpenAiChat, Protocol::OpenAiChat, "model", chat);
+        assert!(wire.terminal && wire.failure.is_none());
     }
 
     #[test]
