@@ -1,0 +1,802 @@
+package decisions
+
+/*
+#include "ffi.h"
+*/
+import "C"
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"unsafe"
+
+	"sluice/internal/protocol"
+)
+
+// EventCodecFormatVersion is the byte-format version this Go wrapper and the
+// Rust event codec agree on. It is independent of ABIVersion and of the
+// conversation request schema.
+const EventCodecFormatVersion uint32 = 1
+
+const (
+	eventRecordsHeaderBytes = 24
+	eventRecordBytes        = 112
+	eventMaxRecordsBlob     = 8 << 20
+	eventMaxStepBytes       = 32 << 20
+	eventMaxFrameRecords    = 4096
+	eventMaxChunkBytes      = 8 << 20
+	eventDetailVersion      = 9
+)
+
+// EventCodecIssue is one fixed, non-textual event codec failure category.
+type EventCodecIssue int
+
+const (
+	EventCodecMalformed EventCodecIssue = iota + 1
+	EventCodecTruncated
+	EventCodecUnsupportedSource
+	EventCodecUnrepresentable
+	EventCodecOrder
+	EventCodecState
+	EventCodecBackpressure
+	EventCodecTooLarge
+	EventCodecUpstreamFailed
+)
+
+func (i EventCodecIssue) String() string {
+	switch i {
+	case EventCodecMalformed:
+		return "malformed"
+	case EventCodecTruncated:
+		return "truncated"
+	case EventCodecUnsupportedSource:
+		return "unsupported source"
+	case EventCodecUnrepresentable:
+		return "unrepresentable"
+	case EventCodecOrder:
+		return "order"
+	case EventCodecState:
+		return "state"
+	case EventCodecBackpressure:
+		return "backpressure"
+	case EventCodecTooLarge:
+		return "too large"
+	case EventCodecUpstreamFailed:
+		return "upstream failed"
+	default:
+		return "unknown"
+	}
+}
+
+// EventCodecError is one typed event codec outcome. Detail is a fixed numeric
+// boundary code; neither it nor Error carries an upstream value or sentence.
+type EventCodecError struct {
+	Issue  EventCodecIssue
+	Detail uint16
+}
+
+func (e *EventCodecError) Error() string {
+	return fmt.Sprintf("event codec %s (detail %d)", e.Issue, e.Detail)
+}
+
+// IsEventCodecError reports whether err is a typed event codec outcome.
+func IsEventCodecError(err error) bool {
+	var failure *EventCodecError
+	return errors.As(err, &failure)
+}
+
+// EventBlockKind is the public streaming block channel.
+type EventBlockKind uint8
+
+const (
+	EventBlockText     EventBlockKind = 1
+	EventBlockThinking EventBlockKind = 2
+	EventBlockTool     EventBlockKind = 3
+)
+
+// EventFinishReason is the public streaming finish reason.
+type EventFinishReason uint8
+
+const (
+	EventFinishStop          EventFinishReason = 1
+	EventFinishLength        EventFinishReason = 2
+	EventFinishToolCalls     EventFinishReason = 3
+	EventFinishContentFilter EventFinishReason = 4
+	EventFinishRefusal       EventFinishReason = 5
+)
+
+// EventUsage is one typed usage observation. A nil pointer means absent; it is
+// never replaced by zero.
+type EventUsage struct {
+	Input      *int64
+	Output     *int64
+	CachedRead *int64
+	CacheWrite *int64
+	Reasoning  *int64
+}
+
+// EventKind is one decoded record tag.
+type EventKind uint8
+
+const (
+	EventStart      EventKind = 1
+	EventBlockStart EventKind = 2
+	EventText       EventKind = 3
+	EventThinking   EventKind = 4
+	EventSignature  EventKind = 5
+	EventOpaque     EventKind = 6
+	EventToolStart  EventKind = 7
+	EventToolArgs   EventKind = 8
+	EventBlockEnd   EventKind = 9
+	EventUsageEvent EventKind = 10
+	EventFinish     EventKind = 11
+)
+
+// EventRecord is one owned decoded record. Index is the stream-order identity
+// used by EventStream.EncodeOne; it is ignored when materializing a rewrite.
+// Fields that do not apply to Kind are zero and are rejected if set.
+type EventRecord struct {
+	Index uint64
+	Kind  EventKind
+
+	Block     uint64
+	BlockKind EventBlockKind
+	ToolIndex uint64
+
+	Text         string
+	Signature    string
+	HasSignature bool
+	ID           string
+	Name         string
+
+	StopSequence    string
+	HasStopSequence bool
+	Finish          EventFinishReason
+
+	Usage EventUsage
+}
+
+// EventDecodeStatus is one decode step outcome.
+type EventDecodeStatus int
+
+const (
+	EventDecodeFrame     EventDecodeStatus = 1
+	EventDecodeNeedInput EventDecodeStatus = 2
+	EventDecodeEnd       EventDecodeStatus = 3
+)
+
+// EventDecodeResult is one bounded decode step. Records and ObservedModel are
+// copied into Go-owned strings before the call returns.
+type EventDecodeResult struct {
+	Status         EventDecodeStatus
+	Consumed       int
+	FrameIndex     uint64
+	SourceTerminal bool
+	ObservedModel  string
+	Records        []EventRecord
+}
+
+// EventEncodeResult is one bounded encode step. Frames are complete target wire
+// frames, each copied into Go-owned memory.
+type EventEncodeResult struct {
+	Frames   [][]byte
+	Semantic bool
+	Terminal bool
+}
+
+// EventStream is one single-owner Rust stream codec handle. It must be closed
+// exactly once. It is not safe for concurrent use.
+type EventStream struct {
+	handle *C.SluiceEventStream
+	closed bool
+}
+
+// ErrEventTooLarge reports a chunk, record envelope or encode step over its
+// documented independent bound.
+var ErrEventTooLarge = errors.New("event codec exceeds its bound")
+
+// EventCodecFormat reports the linked library's event byte-format version.
+func EventCodecFormat() uint32 {
+	return uint32(C.sluice_event_codec_format_v1())
+}
+
+func verifyEventCodecFormat(actual uint32) error {
+	if actual == EventCodecFormatVersion {
+		return nil
+	}
+	return fmt.Errorf("event codec format mismatch: Core requires %d, linked sluice-ffi reports %d; rebuild the Rust static library and Core from the same commit (go run ./scripts/build-ffi --target <host>)", EventCodecFormatVersion, actual)
+}
+
+// NewEventStream creates one single-owner stream codec handle. Source and
+// target are conversation protocol ids; model is the client-visible public
+// model and responseID is the runtime's stable response identity.
+func NewEventStream(source, target protocol.ID, model, responseID string) (*EventStream, error) {
+	sourceText, targetText := protocolText(source), protocolText(target)
+	var out *C.SluiceEventStream
+	transport := C.sluice_event_stream_new_v1(
+		stringPointer(sourceText), C.size_t(len(sourceText)),
+		stringPointer(targetText), C.size_t(len(targetText)),
+		stringPointer(model), C.size_t(len(model)),
+		stringPointer(responseID), C.size_t(len(responseID)),
+		&out,
+	)
+	runtime.KeepAlive(sourceText)
+	runtime.KeepAlive(targetText)
+	runtime.KeepAlive(model)
+	runtime.KeepAlive(responseID)
+	if err := classifyEventTransport(transport); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, ErrInvalidArgument
+	}
+	return &EventStream{handle: out}, nil
+}
+
+// Close frees the Rust handle. It is safe to call more than once.
+func (s *EventStream) Close() {
+	if s == nil || s.closed {
+		return
+	}
+	s.closed = true
+	C.sluice_event_stream_free_v1(s.handle)
+	s.handle = nil
+}
+
+func (s *EventStream) available() bool {
+	return s != nil && !s.closed && s.handle != nil
+}
+
+// DecodeNext feeds one source chunk and returns at most one ordered frame. A
+// non-empty chunk is consumed in full; the caller passes each read chunk once.
+// eof reports transport EOF and is remembered until the clean End is returned.
+func (s *EventStream) DecodeNext(chunk []byte, eof bool) (EventDecodeResult, error) {
+	if !s.available() {
+		return EventDecodeResult{}, ErrInvalidArgument
+	}
+	if len(chunk) > eventMaxChunkBytes {
+		return EventDecodeResult{}, ErrEventTooLarge
+	}
+	eofFlag := C.uint32_t(0)
+	if eof {
+		eofFlag = 1
+	}
+	var out C.SluiceEventDecodeOutput
+	transport := C.sluice_event_decode_next_v1(
+		s.handle,
+		bytePointer(chunk), C.size_t(len(chunk)),
+		eofFlag,
+		&out,
+	)
+	runtime.KeepAlive(chunk)
+	if err := classifyEventTransport(transport); err != nil {
+		return EventDecodeResult{}, err
+	}
+	if out.code != 0 {
+		return EventDecodeResult{}, eventCodecFailure(out.code, out.detail)
+	}
+	result := EventDecodeResult{
+		Consumed:       int(out.consumed),
+		FrameIndex:     uint64(out.frame_index),
+		SourceTerminal: uint32(out.flags)&uint32(C.SLUICE_EVENT_FLAG_SOURCE_TERMINAL) != 0,
+	}
+	switch uint16(out.state) {
+	case uint16(C.SLUICE_EVENT_DECODE_FRAME):
+		result.Status = EventDecodeFrame
+		if out.len > C.SLUICE_EVENT_CODEC_MAX_RECORDS_BLOB_BYTES {
+			return EventDecodeResult{}, ErrEventTooLarge
+		}
+		if out.len > 0 {
+			if out.data == nil {
+				return EventDecodeResult{}, ErrInvalidArgument
+			}
+			records, model, err := parseEventRecords(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
+			if err != nil {
+				return EventDecodeResult{}, err
+			}
+			result.Records = records
+			result.ObservedModel = model
+		}
+	case uint16(C.SLUICE_EVENT_DECODE_NEED_INPUT):
+		result.Status = EventDecodeNeedInput
+	case uint16(C.SLUICE_EVENT_DECODE_END):
+		result.Status = EventDecodeEnd
+	default:
+		return EventDecodeResult{}, ErrInvalidArgument
+	}
+	return result, nil
+}
+
+// EncodeOne encodes one stream-order record. Pass nil to use the retained
+// decoded record at index; pass a record to encode a materialized rewrite.
+func (s *EventStream) EncodeOne(index uint64, record *EventRecord) (EventEncodeResult, error) {
+	if !s.available() {
+		return EventEncodeResult{}, ErrInvalidArgument
+	}
+	var materialized []byte
+	if record != nil {
+		var err error
+		materialized, err = encodeEventRecord(*record)
+		if err != nil {
+			return EventEncodeResult{}, err
+		}
+	}
+	var out C.SluiceEventEncodeOutput
+	transport := C.sluice_event_encode_one_v1(
+		s.handle,
+		C.uint64_t(index),
+		bytePointer(materialized), C.size_t(len(materialized)),
+		&out,
+	)
+	runtime.KeepAlive(materialized)
+	if err := classifyEventTransport(transport); err != nil {
+		return EventEncodeResult{}, err
+	}
+	return classifyEventEncode(out)
+}
+
+// EndOutput flushes the target terminal after a clean source EOF. Every decoded
+// record must have been encoded first.
+func (s *EventStream) EndOutput() (EventEncodeResult, error) {
+	if !s.available() {
+		return EventEncodeResult{}, ErrInvalidArgument
+	}
+	var out C.SluiceEventEncodeOutput
+	transport := C.sluice_event_end_output_v1(s.handle, &out)
+	if err := classifyEventTransport(transport); err != nil {
+		return EventEncodeResult{}, err
+	}
+	return classifyEventEncode(out)
+}
+
+func classifyEventTransport(transport C.uint32_t) error {
+	switch uint32(transport) {
+	case uint32(C.SLUICE_FFI_STATUS_OK):
+		return nil
+	case uint32(C.SLUICE_FFI_STATUS_TOO_LARGE):
+		return ErrEventTooLarge
+	case uint32(C.SLUICE_FFI_STATUS_PANIC):
+		return ErrPanic
+	default:
+		return ErrInvalidArgument
+	}
+}
+
+func eventCodecFailure(code C.uint32_t, detail C.uint32_t) error {
+	issue, ok := eventIssue(uint32(code))
+	if !ok {
+		return ErrInvalidArgument
+	}
+	return &EventCodecError{Issue: issue, Detail: uint16(detail)}
+}
+
+func eventIssue(code uint32) (EventCodecIssue, bool) {
+	switch code {
+	case uint32(C.SLUICE_EVENT_CODE_MALFORMED):
+		return EventCodecMalformed, true
+	case uint32(C.SLUICE_EVENT_CODE_TRUNCATED):
+		return EventCodecTruncated, true
+	case uint32(C.SLUICE_EVENT_CODE_UNSUPPORTED_SOURCE):
+		return EventCodecUnsupportedSource, true
+	case uint32(C.SLUICE_EVENT_CODE_UNREPRESENTABLE):
+		return EventCodecUnrepresentable, true
+	case uint32(C.SLUICE_EVENT_CODE_ORDER):
+		return EventCodecOrder, true
+	case uint32(C.SLUICE_EVENT_CODE_STATE):
+		return EventCodecState, true
+	case uint32(C.SLUICE_EVENT_CODE_BACKPRESSURE):
+		return EventCodecBackpressure, true
+	case uint32(C.SLUICE_EVENT_CODE_TOO_LARGE):
+		return EventCodecTooLarge, true
+	case uint32(C.SLUICE_EVENT_CODE_UPSTREAM_FAILED):
+		return EventCodecUpstreamFailed, true
+	default:
+		return 0, false
+	}
+}
+
+func classifyEventEncode(out C.SluiceEventEncodeOutput) (EventEncodeResult, error) {
+	if out.code != 0 {
+		return EventEncodeResult{}, eventCodecFailure(out.code, out.detail)
+	}
+	if out.len > C.SLUICE_EVENT_CODEC_MAX_STEP_BYTES {
+		return EventEncodeResult{}, ErrEventTooLarge
+	}
+	result := EventEncodeResult{
+		Semantic: uint32(out.flags)&uint32(C.SLUICE_EVENT_ENCODE_SEMANTIC) != 0,
+		Terminal: uint32(out.flags)&uint32(C.SLUICE_EVENT_ENCODE_TERMINAL) != 0,
+	}
+	if out.len > 0 {
+		if out.data == nil {
+			return EventEncodeResult{}, ErrInvalidArgument
+		}
+		frames, err := parseEventStep(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
+		if err != nil {
+			return EventEncodeResult{}, err
+		}
+		result.Frames = frames
+	}
+	return result, nil
+}
+
+// parseEventRecords copies every record string into Go-owned memory. The input
+// view must not be retained; the caller parses it before the next FFI call.
+func parseEventRecords(blob []byte) ([]EventRecord, string, error) {
+	if len(blob) < eventRecordsHeaderBytes || len(blob) > eventMaxRecordsBlob {
+		return nil, "", malformedEvent()
+	}
+	if binary.LittleEndian.Uint32(blob[0:4]) != EventCodecFormatVersion {
+		return nil, "", &EventCodecError{Issue: EventCodecState, Detail: eventDetailVersion}
+	}
+	count := int(binary.LittleEndian.Uint32(blob[4:8]))
+	stringBytes := int(binary.LittleEndian.Uint32(blob[8:12]))
+	modelOffset := int(binary.LittleEndian.Uint32(blob[12:16]))
+	modelLen := int(binary.LittleEndian.Uint32(blob[16:20]))
+	reserved := binary.LittleEndian.Uint32(blob[20:24])
+	if reserved != 0 || count < 0 || count > eventMaxFrameRecords {
+		return nil, "", malformedEvent()
+	}
+	fixedBytes := eventRecordsHeaderBytes + count*eventRecordBytes
+	if fixedBytes < eventRecordsHeaderBytes || fixedBytes > len(blob) {
+		return nil, "", malformedEvent()
+	}
+	if stringBytes < 0 || fixedBytes+stringBytes != len(blob) {
+		return nil, "", malformedEvent()
+	}
+	strings := blob[fixedBytes:]
+	model, ok := eventRecordString(strings, modelOffset, modelLen)
+	if !ok || (modelLen == 0 && modelOffset != 0) {
+		return nil, "", malformedEvent()
+	}
+	records := make([]EventRecord, 0, count)
+	for position := 0; position < count; position++ {
+		base := eventRecordsHeaderBytes + position*eventRecordBytes
+		record := blob[base : base+eventRecordBytes]
+		parsed, ok := parseEventRecord(record, strings)
+		if !ok {
+			return nil, "", malformedEvent()
+		}
+		records = append(records, parsed)
+	}
+	return records, model, nil
+}
+
+func parseEventRecord(record []byte, strings []byte) (EventRecord, bool) {
+	kind := EventKind(record[0])
+	blockKind := EventBlockKind(record[1])
+	finish := EventFinishReason(record[2])
+	if record[3] != 0 || binary.LittleEndian.Uint16(record[6:8]) != 0 {
+		return EventRecord{}, false
+	}
+	presence := binary.LittleEndian.Uint16(record[4:6])
+	block := binary.LittleEndian.Uint64(record[8:16])
+	index := binary.LittleEndian.Uint64(record[16:24])
+	toolIndex := binary.LittleEndian.Uint64(record[24:32])
+	usage := [5]uint64{
+		binary.LittleEndian.Uint64(record[32:40]),
+		binary.LittleEndian.Uint64(record[40:48]),
+		binary.LittleEndian.Uint64(record[48:56]),
+		binary.LittleEndian.Uint64(record[56:64]),
+		binary.LittleEndian.Uint64(record[64:72]),
+	}
+	text, ok := eventStringField(strings, record[72:76], record[76:80], presence&1 != 0)
+	if !ok {
+		return EventRecord{}, false
+	}
+	signature, ok := eventStringField(strings, record[80:84], record[84:88], presence&2 != 0)
+	if !ok {
+		return EventRecord{}, false
+	}
+	id, ok := eventStringField(strings, record[88:92], record[92:96], presence&4 != 0)
+	if !ok {
+		return EventRecord{}, false
+	}
+	name, ok := eventStringField(strings, record[96:100], record[100:104], presence&8 != 0)
+	if !ok {
+		return EventRecord{}, false
+	}
+	stop, ok := eventStringField(strings, record[104:108], record[108:112], presence&16 != 0)
+	if !ok {
+		return EventRecord{}, false
+	}
+	const stringPresence = uint16(0x1f)
+	const usagePresence = uint16(0x3e0)
+	if presence&^(stringPresence|usagePresence) != 0 {
+		return EventRecord{}, false
+	}
+	noUsage := presence&usagePresence == 0
+	parsed := EventRecord{
+		Index:           index,
+		Kind:            kind,
+		Block:           block,
+		BlockKind:       blockKind,
+		ToolIndex:       toolIndex,
+		Text:            text,
+		Signature:       signature,
+		HasSignature:    presence&2 != 0,
+		ID:              id,
+		Name:            name,
+		StopSequence:    stop,
+		HasStopSequence: presence&16 != 0,
+		Finish:          finish,
+	}
+	switch kind {
+	case EventStart:
+		return parsed, presence == 0
+	case EventBlockStart:
+		return parsed, presence == 0 && validEventBlockKind(blockKind)
+	case EventText:
+		return parsed, noUsage && (presence&0x1f == 1 || presence&0x1f == 3)
+	case EventThinking:
+		return parsed, presence == 1 && !parsed.HasSignature
+	case EventSignature:
+		return parsed, presence == 2 && parsed.HasSignature
+	case EventOpaque:
+		return parsed, presence == 1
+	case EventToolStart:
+		return parsed, noUsage && (presence&0x1f == 12 || presence&0x1f == 14) && parsed.HasSignature == (presence&2 != 0)
+	case EventToolArgs:
+		return parsed, presence == 1
+	case EventBlockEnd:
+		return parsed, presence == 0
+	case EventUsageEvent:
+		if presence&^usagePresence != 0 {
+			return EventRecord{}, false
+		}
+		if value := usage[0]; presence&32 != 0 {
+			parsed.Usage.Input = eventCounter(value)
+			if parsed.Usage.Input == nil {
+				return EventRecord{}, false
+			}
+		}
+		if value := usage[1]; presence&64 != 0 {
+			parsed.Usage.Output = eventCounter(value)
+			if parsed.Usage.Output == nil {
+				return EventRecord{}, false
+			}
+		}
+		if value := usage[2]; presence&128 != 0 {
+			parsed.Usage.CachedRead = eventCounter(value)
+			if parsed.Usage.CachedRead == nil {
+				return EventRecord{}, false
+			}
+		}
+		if value := usage[3]; presence&256 != 0 {
+			parsed.Usage.CacheWrite = eventCounter(value)
+			if parsed.Usage.CacheWrite == nil {
+				return EventRecord{}, false
+			}
+		}
+		if value := usage[4]; presence&512 != 0 {
+			parsed.Usage.Reasoning = eventCounter(value)
+			if parsed.Usage.Reasoning == nil {
+				return EventRecord{}, false
+			}
+		}
+		return parsed, true
+	case EventFinish:
+		return parsed, (presence == 0 || presence == 16) && validEventFinish(finish)
+	default:
+		return EventRecord{}, false
+	}
+}
+
+func eventStringField(section []byte, offsetBytes []byte, lengthBytes []byte, present bool) (string, bool) {
+	offset := int(binary.LittleEndian.Uint32(offsetBytes))
+	length := int(binary.LittleEndian.Uint32(lengthBytes))
+	if !present {
+		return "", offset == 0 && length == 0
+	}
+	return eventRecordString(section, offset, length)
+}
+
+func eventRecordString(section []byte, offset, length int) (string, bool) {
+	if offset < 0 || length < 0 || offset > len(section) || length > len(section)-offset {
+		return "", false
+	}
+	return string(section[offset : offset+length]), true
+}
+
+func eventCounter(value uint64) *int64 {
+	if value > math.MaxInt64 {
+		return nil
+	}
+	counter := int64(value)
+	return &counter
+}
+
+func malformedEvent() error {
+	return &EventCodecError{Issue: EventCodecMalformed}
+}
+
+// encodeEventRecord materializes one Go-owned record into the versioned
+// little-endian envelope. It is immediately consumed by the synchronous FFI
+// call and never retained by Rust.
+func encodeEventRecord(record EventRecord) ([]byte, error) {
+	if record.Kind == 0 || record.Kind > EventFinish {
+		return nil, malformedEvent()
+	}
+	fixed := make([]byte, eventRecordBytes)
+	fixed[0] = byte(record.Kind)
+	fixed[1] = byte(record.BlockKind)
+	fixed[2] = byte(record.Finish)
+	binary.LittleEndian.PutUint64(fixed[8:16], record.Block)
+	binary.LittleEndian.PutUint64(fixed[24:32], record.ToolIndex)
+	var presence uint16
+	var strings []byte
+	putField := func(bits uint16, value string, present bool, offsetAt, lengthAt int) error {
+		if !present {
+			if value != "" {
+				return malformedEvent()
+			}
+			return nil
+		}
+		if len(strings) > math.MaxUint32 || len(value) > math.MaxUint32 {
+			return ErrEventTooLarge
+		}
+		presence |= bits
+		binary.LittleEndian.PutUint32(fixed[offsetAt:offsetAt+4], uint32(len(strings)))
+		binary.LittleEndian.PutUint32(fixed[lengthAt:lengthAt+4], uint32(len(value)))
+		strings = append(strings, value...)
+		return nil
+	}
+	usageField := func(value *int64, bit uint16, slot int) error {
+		if value == nil {
+			return nil
+		}
+		if *value < 0 {
+			return malformedEvent()
+		}
+		presence |= bit
+		binary.LittleEndian.PutUint64(fixed[32+slot*8:40+slot*8], uint64(*value))
+		return nil
+	}
+	switch record.Kind {
+	case EventStart:
+		if record.Text != "" || record.Signature != "" || record.HasSignature || record.ID != "" || record.Name != "" || record.StopSequence != "" || record.HasStopSequence || record.Block != 0 || record.ToolIndex != 0 {
+			return nil, malformedEvent()
+		}
+	case EventBlockStart:
+		if !validEventBlockKind(record.BlockKind) || record.Text != "" || record.HasSignature {
+			return nil, malformedEvent()
+		}
+	case EventText:
+		if !record.HasSignature && record.Signature != "" {
+			return nil, malformedEvent()
+		}
+		if err := putField(1, record.Text, true, 72, 76); err != nil {
+			return nil, err
+		}
+		if err := putField(2, record.Signature, record.HasSignature, 80, 84); err != nil {
+			return nil, err
+		}
+	case EventThinking:
+		if record.HasSignature || record.Signature != "" {
+			return nil, malformedEvent()
+		}
+		if err := putField(1, record.Text, true, 72, 76); err != nil {
+			return nil, err
+		}
+	case EventSignature:
+		if !record.HasSignature {
+			return nil, malformedEvent()
+		}
+		if err := putField(2, record.Signature, true, 80, 84); err != nil {
+			return nil, err
+		}
+	case EventOpaque:
+		if record.HasSignature {
+			return nil, malformedEvent()
+		}
+		if err := putField(1, record.Text, true, 72, 76); err != nil {
+			return nil, err
+		}
+	case EventToolStart:
+		if err := putField(4, record.ID, true, 88, 92); err != nil {
+			return nil, err
+		}
+		if err := putField(8, record.Name, true, 96, 100); err != nil {
+			return nil, err
+		}
+		if err := putField(2, record.Signature, record.HasSignature, 80, 84); err != nil {
+			return nil, err
+		}
+	case EventToolArgs:
+		if record.HasSignature {
+			return nil, malformedEvent()
+		}
+		if err := putField(1, record.Text, true, 72, 76); err != nil {
+			return nil, err
+		}
+	case EventBlockEnd:
+		if record.Text != "" || record.HasSignature {
+			return nil, malformedEvent()
+		}
+	case EventUsageEvent:
+		if record.Block != 0 || record.ToolIndex != 0 || record.Text != "" || record.HasSignature {
+			return nil, malformedEvent()
+		}
+		if err := usageField(record.Usage.Input, 32, 0); err != nil {
+			return nil, err
+		}
+		if err := usageField(record.Usage.Output, 64, 1); err != nil {
+			return nil, err
+		}
+		if err := usageField(record.Usage.CachedRead, 128, 2); err != nil {
+			return nil, err
+		}
+		if err := usageField(record.Usage.CacheWrite, 256, 3); err != nil {
+			return nil, err
+		}
+		if err := usageField(record.Usage.Reasoning, 512, 4); err != nil {
+			return nil, err
+		}
+	case EventFinish:
+		if !validEventFinish(record.Finish) || record.Text != "" || record.HasSignature {
+			return nil, malformedEvent()
+		}
+		if err := putField(16, record.StopSequence, record.HasStopSequence, 104, 108); err != nil {
+			return nil, err
+		}
+	}
+	binary.LittleEndian.PutUint16(fixed[4:6], presence)
+	if eventRecordsHeaderBytes+len(fixed)+len(strings) > eventMaxRecordsBlob {
+		return nil, ErrEventTooLarge
+	}
+	blob := make([]byte, eventRecordsHeaderBytes, eventRecordsHeaderBytes+len(fixed)+len(strings))
+	binary.LittleEndian.PutUint32(blob[0:4], EventCodecFormatVersion)
+	binary.LittleEndian.PutUint32(blob[4:8], 1)
+	binary.LittleEndian.PutUint32(blob[8:12], uint32(len(strings)))
+	blob = append(blob, fixed...)
+	blob = append(blob, strings...)
+	return blob, nil
+}
+
+func parseEventStep(blob []byte) ([][]byte, error) {
+	if len(blob) < 16 {
+		return nil, malformedEvent()
+	}
+	if binary.LittleEndian.Uint32(blob[0:4]) != EventCodecFormatVersion {
+		return nil, &EventCodecError{Issue: EventCodecState, Detail: eventDetailVersion}
+	}
+	count := int(binary.LittleEndian.Uint32(blob[4:8]))
+	total := int(binary.LittleEndian.Uint32(blob[8:12]))
+	flags := binary.LittleEndian.Uint32(blob[12:16])
+	if count < 0 || total < 0 || total > eventMaxStepBytes || flags&^uint32(3) != 0 {
+		return nil, malformedEvent()
+	}
+	expected := 16 + count*4 + total
+	if expected < 16 || expected != len(blob) {
+		return nil, malformedEvent()
+	}
+	frames := make([][]byte, 0, count)
+	offset := 16
+	for position := 0; position < count; position++ {
+		if offset+4 > len(blob) {
+			return nil, malformedEvent()
+		}
+		length := int(binary.LittleEndian.Uint32(blob[offset : offset+4]))
+		offset += 4
+		if length < 0 || length > len(blob)-offset {
+			return nil, malformedEvent()
+		}
+		frame := append([]byte(nil), blob[offset:offset+length]...)
+		frames = append(frames, frame)
+		offset += length
+	}
+	if offset != len(blob) || total != len(blob)-16-count*4 {
+		return nil, malformedEvent()
+	}
+	return frames, nil
+}
+
+func validEventBlockKind(kind EventBlockKind) bool {
+	return kind >= EventBlockText && kind <= EventBlockTool
+}
+
+func validEventFinish(finish EventFinishReason) bool {
+	return finish >= EventFinishStop && finish <= EventFinishRefusal
+}

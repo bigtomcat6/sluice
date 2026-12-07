@@ -128,6 +128,98 @@ uint32_t sluice_conversation_request_v1(
     size_t hard_cap,
     SluiceConversationOutput *out);
 
+
+/* --- F2b coupled event codec (inactive pilot), independent of ABI_VERSION ---
+ *
+ * This additive surface does not change the decision ABI version, the decision
+ * output layout, or the conversation request schema.
+ *
+ * The stream handle is single-owner. The caller copies every record or frame it
+ * retains: `data` points into Rust-owned memory that is valid only until the
+ * next call writing the same arena, or until the handle is freed. Materialized
+ * records and encode-step frames use a little-endian, versioned byte format.
+ */
+#define SLUICE_EVENT_CODEC_FORMAT_VERSION 1u
+#define SLUICE_EVENT_CODEC_MAX_CHUNK_BYTES (8u * 1024u * 1024u)
+#define SLUICE_EVENT_CODEC_MAX_RECORDS_BLOB_BYTES (8u * 1024u * 1024u)
+#define SLUICE_EVENT_CODEC_MAX_STEP_BYTES (32u * 1024u * 1024u)
+
+#define SLUICE_EVENT_DECODE_FRAME 1u
+#define SLUICE_EVENT_DECODE_NEED_INPUT 2u
+#define SLUICE_EVENT_DECODE_END 3u
+
+#define SLUICE_EVENT_FLAG_SOURCE_TERMINAL 1u
+#define SLUICE_EVENT_ENCODE_SEMANTIC 1u
+#define SLUICE_EVENT_ENCODE_TERMINAL 2u
+
+#define SLUICE_EVENT_CODE_NONE 0u
+#define SLUICE_EVENT_CODE_MALFORMED 1u
+#define SLUICE_EVENT_CODE_TRUNCATED 2u
+#define SLUICE_EVENT_CODE_UNSUPPORTED_SOURCE 3u
+#define SLUICE_EVENT_CODE_UNREPRESENTABLE 4u
+#define SLUICE_EVENT_CODE_ORDER 5u
+#define SLUICE_EVENT_CODE_STATE 6u
+#define SLUICE_EVENT_CODE_BACKPRESSURE 7u
+#define SLUICE_EVENT_CODE_TOO_LARGE 8u
+#define SLUICE_EVENT_CODE_UPSTREAM_FAILED 9u
+
+typedef struct SluiceEventStream SluiceEventStream;
+
+typedef struct SluiceEventDecodeOutput {
+    uint8_t *data;
+    size_t len;
+    uint64_t frame_index;
+    size_t consumed;
+    uint16_t state;
+    uint16_t reserved;
+    uint32_t code;
+    uint32_t detail;
+    uint32_t flags;
+} SluiceEventDecodeOutput;
+
+typedef struct SluiceEventEncodeOutput {
+    uint8_t *data;
+    size_t len;
+    uint32_t flags;
+    uint32_t code;
+    uint32_t detail;
+    uint32_t reserved;
+} SluiceEventEncodeOutput;
+
+/* Byte-format version, checked by startup Verify independently of the ABI. */
+uint32_t sluice_event_codec_format_v1(void);
+
+/* Source and target ids are the conversation protocol ids. The public model is
+ * the client-visible model; response_id is the runtime's stable response id. */
+uint32_t sluice_event_stream_new_v1(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *public_model, size_t public_model_len,
+    const uint8_t *response_id, size_t response_id_len,
+    SluiceEventStream **out);
+
+void sluice_event_stream_free_v1(SluiceEventStream *stream);
+
+/* Feed one chunk. `eof` is 0/1. A non-zero code carries a fixed typed error. */
+uint32_t sluice_event_decode_next_v1(
+    SluiceEventStream *stream,
+    const uint8_t *chunk, size_t chunk_len,
+    uint32_t eof,
+    SluiceEventDecodeOutput *out);
+
+/* Pass records=NULL for the retained decoded record, or one versioned record
+ * envelope to encode a materialized rewrite. */
+uint32_t sluice_event_encode_one_v1(
+    SluiceEventStream *stream,
+    uint64_t index,
+    const uint8_t *records, size_t records_len,
+    SluiceEventEncodeOutput *out);
+
+/* Flush the target terminal after a clean EOF. */
+uint32_t sluice_event_end_output_v1(
+    SluiceEventStream *stream,
+    SluiceEventEncodeOutput *out);
+
 #ifdef __cplusplus
 }
 #endif

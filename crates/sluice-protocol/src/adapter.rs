@@ -81,6 +81,8 @@ enum AdapterErrorKind {
     UnsupportedMedia,
     /// A bounded interleaving buffer could not accept more retained bytes.
     InterleaveBufferOverflow,
+    /// A recognized native upstream failure frame, not a malformed source.
+    UpstreamFailed,
 }
 
 /// The conversion-facing classification of an adapter failure. It separates
@@ -164,6 +166,15 @@ impl AdapterError {
         }
     }
 
+    /// A source stream frame the protocol recognizes as its own upstream
+    /// failure envelope. It is not a malformed or unsupported source shape.
+    pub(crate) fn upstream_failed(message: impl Into<String>) -> Self {
+        Self {
+            kind: AdapterErrorKind::UpstreamFailed,
+            ..Self::new(message)
+        }
+    }
+
     pub fn conversion(&self) -> AdapterConversion {
         self.conversion
     }
@@ -218,6 +229,12 @@ impl AdapterError {
     /// The source names media the target protocol recognizes but cannot accept.
     pub fn is_unsupported_media(&self) -> bool {
         self.kind == AdapterErrorKind::UnsupportedMedia
+    }
+
+    /// The source frame is the protocol's own recognized upstream failure
+    /// envelope. Callers must not treat it as an unsupported source shape.
+    pub fn is_upstream_failed(&self) -> bool {
+        self.kind == AdapterErrorKind::UpstreamFailed
     }
 }
 

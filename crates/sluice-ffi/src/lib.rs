@@ -28,6 +28,11 @@ use sluice_decision::{
     limit_output, translate_error, translate_request, translate_response, Capabilities, CodecError,
     ErrorCode, Protocol, TargetRoute, Usage,
 };
+use sluice_protocol::cross_events::{
+    DecodeOutcome, EncodeStep, EventBlockKind, EventCodecError, EventCodecIssue, EventFinish,
+    EventRecord, EventStream, EventUsage, EVENT_DETAIL_VERSION, EVENT_STREAM_MAX_CHUNK_BYTES,
+    EVENT_STREAM_MAX_FRAME_RECORDS, EVENT_STREAM_MAX_STEP_BYTES,
+};
 use sluice_protocol::cross_request::{
     convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
     RequestPhase,
@@ -901,6 +906,1068 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
     })
 }
 
+// ---------------------------------------------------------------------------
+// F2b coupled event codec (inactive pilot)
+// ---------------------------------------------------------------------------
+//
+// This ABI is additive. It does not change the decision codec layout, the
+// conversation request schema, or ABI_VERSION. The stream handle is
+// single-owner; the caller must close it exactly once.
+
+/// Version of the byte format used for decoded records and materialized
+/// records, and of the encode-step envelope. It is independent of the request
+/// codec schema and of the decision C ABI version.
+pub const EVENT_CODEC_FORMAT_VERSION: u32 = 1;
+
+const EVENT_MAX_ID_BYTES: usize = 64;
+const EVENT_MAX_MODEL_BYTES: usize = 8 * 1024;
+const EVENT_MAX_RECORDS_BLOB_BYTES: usize = 8 * 1024 * 1024;
+const EVENT_RECORDS_HEADER_BYTES: usize = 24;
+const EVENT_RECORD_BYTES: usize = 112;
+
+pub const EVENT_DECODE_FRAME: u16 = 1;
+pub const EVENT_DECODE_NEED_INPUT: u16 = 2;
+pub const EVENT_DECODE_END: u16 = 3;
+
+const EVENT_FLAG_SOURCE_TERMINAL: u32 = 1;
+
+const EVENT_ENCODE_SEMANTIC: u32 = 1;
+const EVENT_ENCODE_TERMINAL: u32 = 2;
+
+const EVENT_CODE_MALFORMED: u32 = 1;
+const EVENT_CODE_TRUNCATED: u32 = 2;
+const EVENT_CODE_UNSUPPORTED_SOURCE: u32 = 3;
+const EVENT_CODE_UNREPRESENTABLE: u32 = 4;
+const EVENT_CODE_ORDER: u32 = 5;
+const EVENT_CODE_STATE: u32 = 6;
+const EVENT_CODE_BACKPRESSURE: u32 = 7;
+const EVENT_CODE_TOO_LARGE: u32 = 8;
+const EVENT_CODE_UPSTREAM_FAILED: u32 = 9;
+
+const EVENT_PRESENCE_TEXT: u16 = 1;
+const EVENT_PRESENCE_SIGNATURE: u16 = 2;
+const EVENT_PRESENCE_ID: u16 = 4;
+const EVENT_PRESENCE_NAME: u16 = 8;
+const EVENT_PRESENCE_STOP: u16 = 16;
+const EVENT_PRESENCE_INPUT: u16 = 32;
+const EVENT_PRESENCE_OUTPUT: u16 = 64;
+const EVENT_PRESENCE_CACHED_READ: u16 = 128;
+const EVENT_PRESENCE_CACHE_WRITE: u16 = 256;
+const EVENT_PRESENCE_REASONING: u16 = 512;
+const EVENT_STRING_PRESENCE: u16 = EVENT_PRESENCE_TEXT
+    | EVENT_PRESENCE_SIGNATURE
+    | EVENT_PRESENCE_ID
+    | EVENT_PRESENCE_NAME
+    | EVENT_PRESENCE_STOP;
+const EVENT_USAGE_PRESENCE: u16 = EVENT_PRESENCE_INPUT
+    | EVENT_PRESENCE_OUTPUT
+    | EVENT_PRESENCE_CACHED_READ
+    | EVENT_PRESENCE_CACHE_WRITE
+    | EVENT_PRESENCE_REASONING;
+
+const EVENT_TAG_START: u8 = 1;
+const EVENT_TAG_BLOCK_START: u8 = 2;
+const EVENT_TAG_TEXT: u8 = 3;
+const EVENT_TAG_THINKING: u8 = 4;
+const EVENT_TAG_SIGNATURE: u8 = 5;
+const EVENT_TAG_OPAQUE: u8 = 6;
+const EVENT_TAG_TOOL_START: u8 = 7;
+const EVENT_TAG_TOOL_ARGS: u8 = 8;
+const EVENT_TAG_BLOCK_END: u8 = 9;
+const EVENT_TAG_USAGE: u8 = 10;
+const EVENT_TAG_FINISH: u8 = 11;
+
+/// One single-owner stream handle. The arenas are owned by Rust and are only
+/// valid until the next call that writes the same arena, or until the handle is
+/// freed. Callers copy any frame or record they retain.
+pub struct SluiceEventStream {
+    stream: EventStream,
+    decode_arena: Vec<u8>,
+    encode_arena: Vec<u8>,
+}
+
+/// One decode step. `data`/`len` view the handle's decode arena. `code` is zero
+/// on success; a non-zero code is a fixed typed error and `state` is zero.
+#[repr(C)]
+pub struct SluiceEventDecodeOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub frame_index: u64,
+    pub consumed: usize,
+    pub state: u16,
+    pub reserved: u16,
+    pub code: u32,
+    pub detail: u32,
+    pub flags: u32,
+}
+
+impl SluiceEventDecodeOutput {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            frame_index: 0,
+            consumed: 0,
+            state: 0,
+            reserved: 0,
+            code: 0,
+            detail: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// One encode step. `data`/`len` view the handle's encode arena and carry the
+/// versioned frame envelope. Flags are meaningful only when `code` is zero.
+#[repr(C)]
+pub struct SluiceEventEncodeOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub flags: u32,
+    pub code: u32,
+    pub detail: u32,
+    pub reserved: u32,
+}
+
+impl SluiceEventEncodeOutput {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            flags: 0,
+            code: 0,
+            detail: 0,
+            reserved: 0,
+        }
+    }
+}
+
+fn event_code(issue: EventCodecIssue) -> u32 {
+    match issue {
+        EventCodecIssue::Malformed => EVENT_CODE_MALFORMED,
+        EventCodecIssue::Truncated => EVENT_CODE_TRUNCATED,
+        EventCodecIssue::UnsupportedSource => EVENT_CODE_UNSUPPORTED_SOURCE,
+        EventCodecIssue::Unrepresentable => EVENT_CODE_UNREPRESENTABLE,
+        EventCodecIssue::Order => EVENT_CODE_ORDER,
+        EventCodecIssue::State => EVENT_CODE_STATE,
+        EventCodecIssue::Backpressure => EVENT_CODE_BACKPRESSURE,
+        EventCodecIssue::TooLarge => EVENT_CODE_TOO_LARGE,
+        EventCodecIssue::UpstreamFailed => EVENT_CODE_UPSTREAM_FAILED,
+    }
+}
+
+fn set_decode_error(out: &mut SluiceEventDecodeOutput, error: EventCodecError) {
+    out.code = event_code(error.issue);
+    out.detail = u32::from(error.detail);
+}
+
+fn set_encode_error(out: &mut SluiceEventEncodeOutput, error: EventCodecError) {
+    out.code = event_code(error.issue);
+    out.detail = u32::from(error.detail);
+}
+
+fn guard_event_decode<F>(out: *mut SluiceEventDecodeOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceEventDecodeOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceEventDecodeOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer. The arenas belong to the handle,
+            // so only the view fields need clearing.
+            unsafe { *out = SluiceEventDecodeOutput::empty() };
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn guard_event_encode<F>(out: *mut SluiceEventEncodeOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceEventEncodeOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceEventEncodeOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; arenas stay with the handle.
+            unsafe { *out = SluiceEventEncodeOutput::empty() };
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn guard_event_new<F>(out: *mut *mut SluiceEventStream, body: F) -> u32
+where
+    F: FnOnce() -> Result<*mut SluiceEventStream, u32>,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable handle pointer.
+    unsafe { *out = ptr::null_mut() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(handle)) => {
+            // SAFETY: same writable pointer.
+            unsafe { *out = handle };
+            STATUS_OK
+        }
+        Ok(Err(status)) => status,
+        Err(_) => STATUS_PANIC,
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn check_event_part(address: usize, len: usize, bound: usize) -> Result<(), u32> {
+    if len > bound {
+        return Err(STATUS_TOO_LARGE);
+    }
+    if len != 0 && address == 0 {
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+fn arena_ptr(arena: &mut Vec<u8>) -> (*mut u8, usize) {
+    if arena.is_empty() {
+        (ptr::null_mut(), 0)
+    } else {
+        (arena.as_mut_ptr(), arena.len())
+    }
+}
+
+fn push_string_field(
+    presence: &mut u16,
+    bits: u16,
+    strings: &mut Vec<u8>,
+    fixed: &mut [u8],
+    value: Option<&str>,
+    offset_slot: usize,
+    length_slot: usize,
+) -> Result<(), EventCodecError> {
+    let (offset, len) = match value {
+        Some(value) => {
+            *presence |= bits;
+            let offset = strings.len();
+            strings.extend_from_slice(value.as_bytes());
+            (offset, value.len())
+        }
+        None => (0, 0),
+    };
+    let offset =
+        u32::try_from(offset).map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    let len = u32::try_from(len).map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    fixed[offset_slot..offset_slot + 4].copy_from_slice(&offset.to_le_bytes());
+    fixed[length_slot..length_slot + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// Serialize one frame's ordered records into the versioned little-endian
+/// record envelope. Offsets are relative to the string section; presence bits
+/// distinguish an absent string from an empty one.
+fn serialize_records(
+    records: &[sluice_protocol::cross_events::IndexedRecord],
+    observed_model: Option<&str>,
+    out: &mut Vec<u8>,
+) -> Result<(), EventCodecError> {
+    if records.len() > u32::MAX as usize {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    out.clear();
+    out.extend_from_slice(&EVENT_CODEC_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // string_bytes
+    out.extend_from_slice(&0u32.to_le_bytes()); // model offset
+    out.extend_from_slice(&0u32.to_le_bytes()); // model length
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+    let mut strings = Vec::new();
+    let mut fixed = Vec::with_capacity(records.len().saturating_mul(EVENT_RECORD_BYTES));
+    for indexed in records {
+        let mut presence = 0u16;
+        let mut finish = 0u8;
+        let mut block = 0u64;
+        let mut tool_index = 0u64;
+        let mut usage = [0u64; 5];
+        let mut layout = [0u8; EVENT_RECORD_BYTES];
+        let (tag, text, signature, id, name, stop) = match &indexed.record {
+            EventRecord::Start => (EVENT_TAG_START, None, None, None, None, None),
+            EventRecord::BlockStart {
+                block: record_block,
+                kind,
+            } => {
+                block = *record_block;
+                layout[1] = kind.tag();
+                (EVENT_TAG_BLOCK_START, None, None, None, None, None)
+            }
+            EventRecord::Text {
+                block: record_block,
+                text,
+                signature,
+            } => {
+                block = *record_block;
+                (
+                    EVENT_TAG_TEXT,
+                    Some(text.as_str()),
+                    signature.as_deref(),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            EventRecord::Thinking {
+                block: record_block,
+                text,
+            } => {
+                block = *record_block;
+                (
+                    EVENT_TAG_THINKING,
+                    Some(text.as_str()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            EventRecord::Signature {
+                block: record_block,
+                signature,
+            } => {
+                block = *record_block;
+                (
+                    EVENT_TAG_SIGNATURE,
+                    None,
+                    Some(signature.as_str()),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            EventRecord::Opaque {
+                block: record_block,
+                data,
+            } => {
+                block = *record_block;
+                (
+                    EVENT_TAG_OPAQUE,
+                    Some(data.as_str()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            EventRecord::ToolStart {
+                block: record_block,
+                index,
+                id,
+                name,
+                signature,
+            } => {
+                block = *record_block;
+                tool_index = *index;
+                (
+                    EVENT_TAG_TOOL_START,
+                    None,
+                    signature.as_deref(),
+                    Some(id.as_str()),
+                    Some(name.as_str()),
+                    None,
+                )
+            }
+            EventRecord::ToolArgs {
+                block: record_block,
+                index,
+                text,
+            } => {
+                block = *record_block;
+                tool_index = *index;
+                (
+                    EVENT_TAG_TOOL_ARGS,
+                    Some(text.as_str()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            EventRecord::BlockEnd {
+                block: record_block,
+            } => {
+                block = *record_block;
+                (EVENT_TAG_BLOCK_END, None, None, None, None, None)
+            }
+            EventRecord::Usage(EventUsage {
+                input,
+                output,
+                cached_read,
+                cache_write,
+                reasoning,
+            }) => {
+                if let Some(value) = input {
+                    presence |= EVENT_PRESENCE_INPUT;
+                    usage[0] = *value;
+                }
+                if let Some(value) = output {
+                    presence |= EVENT_PRESENCE_OUTPUT;
+                    usage[1] = *value;
+                }
+                if let Some(value) = cached_read {
+                    presence |= EVENT_PRESENCE_CACHED_READ;
+                    usage[2] = *value;
+                }
+                if let Some(value) = cache_write {
+                    presence |= EVENT_PRESENCE_CACHE_WRITE;
+                    usage[3] = *value;
+                }
+                if let Some(value) = reasoning {
+                    presence |= EVENT_PRESENCE_REASONING;
+                    usage[4] = *value;
+                }
+                (EVENT_TAG_USAGE, None, None, None, None, None)
+            }
+            EventRecord::Finish {
+                finish: reason,
+                stop_sequence,
+            } => {
+                finish = reason.tag();
+                (
+                    EVENT_TAG_FINISH,
+                    None,
+                    None,
+                    None,
+                    None,
+                    stop_sequence.as_deref(),
+                )
+            }
+        };
+        layout[0] = tag;
+        layout[2] = finish;
+        layout[8..16].copy_from_slice(&block.to_le_bytes());
+        layout[16..24].copy_from_slice(&indexed.index.to_le_bytes());
+        layout[24..32].copy_from_slice(&tool_index.to_le_bytes());
+        for (slot, value) in usage.iter().enumerate() {
+            let at = 32 + slot * 8;
+            layout[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        push_string_field(
+            &mut presence,
+            EVENT_PRESENCE_TEXT,
+            &mut strings,
+            &mut layout,
+            text,
+            72,
+            76,
+        )?;
+        push_string_field(
+            &mut presence,
+            EVENT_PRESENCE_SIGNATURE,
+            &mut strings,
+            &mut layout,
+            signature,
+            80,
+            84,
+        )?;
+        push_string_field(
+            &mut presence,
+            EVENT_PRESENCE_ID,
+            &mut strings,
+            &mut layout,
+            id,
+            88,
+            92,
+        )?;
+        push_string_field(
+            &mut presence,
+            EVENT_PRESENCE_NAME,
+            &mut strings,
+            &mut layout,
+            name,
+            96,
+            100,
+        )?;
+        push_string_field(
+            &mut presence,
+            EVENT_PRESENCE_STOP,
+            &mut strings,
+            &mut layout,
+            stop,
+            104,
+            108,
+        )?;
+        layout[4..6].copy_from_slice(&presence.to_le_bytes());
+        fixed.extend_from_slice(&layout);
+    }
+    if fixed.len().saturating_add(EVENT_RECORDS_HEADER_BYTES) > EVENT_MAX_RECORDS_BLOB_BYTES
+        || strings.len() > EVENT_MAX_RECORDS_BLOB_BYTES
+    {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    let (model_offset, model_len) = match observed_model {
+        // An empty observation is a string at the origin with zero length; it
+        // must not point past the string section merely because records wrote
+        // text first.
+        Some(model) if !model.is_empty() => {
+            let offset = u32::try_from(strings.len())
+                .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+            let len = u32::try_from(model.len())
+                .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+            strings.extend_from_slice(model.as_bytes());
+            (offset, len)
+        }
+        _ => (0, 0),
+    };
+    if strings.len() > EVENT_MAX_RECORDS_BLOB_BYTES {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    let string_bytes = u32::try_from(strings.len())
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    out[8..12].copy_from_slice(&string_bytes.to_le_bytes());
+    out[12..16].copy_from_slice(&model_offset.to_le_bytes());
+    out[16..20].copy_from_slice(&model_len.to_le_bytes());
+    out.extend_from_slice(&fixed);
+    out.extend_from_slice(&strings);
+    if out.len() > EVENT_MAX_RECORDS_BLOB_BYTES {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    Ok(())
+}
+
+fn read_u16(blob: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([blob[offset], blob[offset + 1]])
+}
+
+fn read_u32(blob: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        blob[offset],
+        blob[offset + 1],
+        blob[offset + 2],
+        blob[offset + 3],
+    ])
+}
+
+fn read_u64(blob: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        blob[offset],
+        blob[offset + 1],
+        blob[offset + 2],
+        blob[offset + 3],
+        blob[offset + 4],
+        blob[offset + 5],
+        blob[offset + 6],
+        blob[offset + 7],
+    ])
+}
+
+fn read_record_string(
+    strings: &[u8],
+    offset: u32,
+    len: u32,
+    present: bool,
+    copied: &mut usize,
+) -> Result<Option<String>, EventCodecError> {
+    if !present {
+        if offset != 0 || len != 0 {
+            return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+        }
+        return Ok(None);
+    }
+    let start = offset as usize;
+    let end = start
+        .checked_add(len as usize)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    // Field ranges may overlap in a hostile envelope. Charge every copied byte
+    // against the string section so overlapping references cannot multiply the
+    // materialized strings beyond the envelope itself.
+    *copied = copied
+        .checked_add(len as usize)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    if *copied > strings.len() {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let value = strings
+        .get(start..end)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    let value = std::str::from_utf8(value)
+        .map_err(|_| EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    Ok(Some(value.to_string()))
+}
+
+/// Parse one materialized record envelope. `EncodeOne` requires exactly one
+/// record, so a different count is rejected before any record field is parsed
+/// or copied.
+fn parse_records(blob: &[u8]) -> Result<Option<EventRecord>, EventCodecError> {
+    if blob.len() < EVENT_RECORDS_HEADER_BYTES {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let version = read_u32(blob, 0);
+    if version != EVENT_CODEC_FORMAT_VERSION {
+        return Err(EventCodecError::new(
+            EventCodecIssue::State,
+            EVENT_DETAIL_VERSION,
+        ));
+    }
+    let count = read_u32(blob, 4) as usize;
+    if count > EVENT_STREAM_MAX_FRAME_RECORDS {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    if count != 1 {
+        return Ok(None);
+    }
+    let string_bytes = read_u32(blob, 8) as usize;
+    let model_offset = read_u32(blob, 12);
+    let model_len = read_u32(blob, 16);
+    let reserved = read_u32(blob, 20);
+    if reserved != 0 {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let fixed_bytes = EVENT_RECORDS_HEADER_BYTES
+        .checked_add(EVENT_RECORD_BYTES)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    let expected = fixed_bytes
+        .checked_add(string_bytes)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    if blob.len() != expected {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let strings = &blob[fixed_bytes..];
+    let mut copied = 0usize;
+    let _ = read_record_string(
+        strings,
+        model_offset,
+        model_len,
+        model_len != 0,
+        &mut copied,
+    )?;
+    let record = &blob[EVENT_RECORDS_HEADER_BYTES..fixed_bytes];
+    let tag = record[0];
+    let block_kind = record[1];
+    let finish = record[2];
+    if record[3] != 0 || read_u16(record, 6) != 0 {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let presence = read_u16(record, 4);
+    let block = read_u64(record, 8);
+    let tool_index = read_u64(record, 24);
+    let usage = [
+        read_u64(record, 32),
+        read_u64(record, 40),
+        read_u64(record, 48),
+        read_u64(record, 56),
+        read_u64(record, 64),
+    ];
+    let text = read_record_string(
+        strings,
+        read_u32(record, 72),
+        read_u32(record, 76),
+        presence & EVENT_PRESENCE_TEXT != 0,
+        &mut copied,
+    )?;
+    let signature = read_record_string(
+        strings,
+        read_u32(record, 80),
+        read_u32(record, 84),
+        presence & EVENT_PRESENCE_SIGNATURE != 0,
+        &mut copied,
+    )?;
+    let id = read_record_string(
+        strings,
+        read_u32(record, 88),
+        read_u32(record, 92),
+        presence & EVENT_PRESENCE_ID != 0,
+        &mut copied,
+    )?;
+    let name = read_record_string(
+        strings,
+        read_u32(record, 96),
+        read_u32(record, 100),
+        presence & EVENT_PRESENCE_NAME != 0,
+        &mut copied,
+    )?;
+    let stop = read_record_string(
+        strings,
+        read_u32(record, 104),
+        read_u32(record, 108),
+        presence & EVENT_PRESENCE_STOP != 0,
+        &mut copied,
+    )?;
+    if presence & !(EVENT_STRING_PRESENCE | EVENT_USAGE_PRESENCE) != 0 {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let no_usage = presence & EVENT_USAGE_PRESENCE == 0;
+    let usage_present = presence & EVENT_USAGE_PRESENCE;
+    let malformed = || EventCodecError::new(EventCodecIssue::Malformed, 0);
+    let record = match tag {
+        EVENT_TAG_START if presence == 0 => EventRecord::Start,
+        EVENT_TAG_BLOCK_START if presence == 0 => {
+            let kind = EventBlockKind::from_tag(block_kind).ok_or_else(malformed)?;
+            EventRecord::BlockStart { block, kind }
+        }
+        EVENT_TAG_TEXT if no_usage && presence & 0x1c == 0 && presence & 1 != 0 => {
+            EventRecord::Text {
+                block,
+                text: text.ok_or_else(malformed)?,
+                signature,
+            }
+        }
+        EVENT_TAG_THINKING if presence == EVENT_PRESENCE_TEXT => EventRecord::Thinking {
+            block,
+            text: text.ok_or_else(malformed)?,
+        },
+        EVENT_TAG_SIGNATURE if presence == EVENT_PRESENCE_SIGNATURE => EventRecord::Signature {
+            block,
+            signature: signature.ok_or_else(malformed)?,
+        },
+        EVENT_TAG_OPAQUE if presence == EVENT_PRESENCE_TEXT => EventRecord::Opaque {
+            block,
+            data: text.ok_or_else(malformed)?,
+        },
+        EVENT_TAG_TOOL_START
+            if no_usage
+                && (presence & 0x1f == 12 || presence & 0x1f == 14)
+                && (presence & EVENT_PRESENCE_SIGNATURE != 0) == signature.is_some() =>
+        {
+            EventRecord::ToolStart {
+                block,
+                index: tool_index,
+                id: id.ok_or_else(malformed)?,
+                name: name.ok_or_else(malformed)?,
+                signature,
+            }
+        }
+        EVENT_TAG_TOOL_ARGS if presence == EVENT_PRESENCE_TEXT => EventRecord::ToolArgs {
+            block,
+            index: tool_index,
+            text: text.ok_or_else(malformed)?,
+        },
+        EVENT_TAG_BLOCK_END if presence == 0 => EventRecord::BlockEnd { block },
+        EVENT_TAG_USAGE if presence & !EVENT_USAGE_PRESENCE == 0 => {
+            EventRecord::Usage(EventUsage {
+                input: (usage_present & EVENT_PRESENCE_INPUT != 0).then_some(usage[0]),
+                output: (usage_present & EVENT_PRESENCE_OUTPUT != 0).then_some(usage[1]),
+                cached_read: (usage_present & EVENT_PRESENCE_CACHED_READ != 0).then_some(usage[2]),
+                cache_write: (usage_present & EVENT_PRESENCE_CACHE_WRITE != 0).then_some(usage[3]),
+                reasoning: (usage_present & EVENT_PRESENCE_REASONING != 0).then_some(usage[4]),
+            })
+        }
+        EVENT_TAG_FINISH if presence == 0 || presence == EVENT_PRESENCE_STOP => {
+            EventRecord::Finish {
+                finish: EventFinish::from_tag(finish).ok_or_else(malformed)?,
+                stop_sequence: stop,
+            }
+        }
+        _ => return Err(malformed()),
+    };
+    Ok(Some(record))
+}
+
+fn serialize_step(step: &EncodeStep, out: &mut Vec<u8>) -> Result<(), EventCodecError> {
+    if step.frames.len() > u32::MAX as usize {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    // The whole serialized envelope shares the 32 MiB bound, including the
+    // step header and every per-frame length prefix, not only payload bytes.
+    if step
+        .envelope_len()
+        .is_none_or(|len| len > EVENT_STREAM_MAX_STEP_BYTES)
+    {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    let total = step.wire_len();
+    out.clear();
+    out.extend_from_slice(&EVENT_CODEC_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&(step.frames.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    let mut flags = 0u32;
+    if step.semantic {
+        flags |= EVENT_ENCODE_SEMANTIC;
+    }
+    if step.terminal {
+        flags |= EVENT_ENCODE_TERMINAL;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    for frame in &step.frames {
+        let len = u32::try_from(frame.len())
+            .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    Ok(())
+}
+
+/// Byte-format version of the coupled event codec. Startup compares it
+/// independently from the decision ABI version.
+#[no_mangle]
+pub extern "C" fn sluice_event_codec_format_v1() -> u32 {
+    EVENT_CODEC_FORMAT_VERSION
+}
+
+/// Create one single-owner event stream handle.
+///
+/// # Safety
+/// Every pointer/length pair must describe a readable range for this call, and
+/// `out` must be null or point to a writable handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_event_stream_new_v1(
+    source_id: *const u8,
+    source_id_len: usize,
+    target_id: *const u8,
+    target_id_len: usize,
+    public_model: *const u8,
+    public_model_len: usize,
+    response_id: *const u8,
+    response_id_len: usize,
+    out: *mut *mut SluiceEventStream,
+) -> u32 {
+    guard_event_new(out, || {
+        let parts = [
+            (source_id as usize, source_id_len, EVENT_MAX_ID_BYTES),
+            (target_id as usize, target_id_len, EVENT_MAX_ID_BYTES),
+            (
+                public_model as usize,
+                public_model_len,
+                EVENT_MAX_MODEL_BYTES,
+            ),
+            (response_id as usize, response_id_len, EVENT_MAX_MODEL_BYTES),
+        ];
+        for (address, len, bound) in parts {
+            check_event_part(address, len, bound)?;
+        }
+        let (source, target, public_model, response_id) = unsafe {
+            (
+                text(source_id as usize, source_id_len),
+                text(target_id as usize, target_id_len),
+                text(public_model as usize, public_model_len),
+                text(response_id as usize, response_id_len),
+            )
+        };
+        let (source, target) = match (source, target) {
+            (Ok(source), Ok(target)) => (source, target),
+            _ => return Err(STATUS_INVALID_ARGUMENT),
+        };
+        let (public_model, response_id) = match (public_model, response_id) {
+            (Ok(public_model), Ok(response_id)) => (public_model, response_id),
+            _ => return Err(STATUS_INVALID_ARGUMENT),
+        };
+        let (source, target) = match (
+            ConversationProtocol::from_id(source),
+            ConversationProtocol::from_id(target),
+        ) {
+            (Some(source), Some(target)) => (source, target),
+            _ => return Err(STATUS_INVALID_ARGUMENT),
+        };
+        let handle = Box::new(SluiceEventStream {
+            stream: EventStream::new(source, target, public_model, response_id),
+            decode_arena: Vec::new(),
+            encode_arena: Vec::new(),
+        });
+        Ok(Box::into_raw(handle))
+    })
+}
+
+/// Free one stream handle. A null handle is a no-op.
+///
+/// # Safety
+/// `handle` must be null or the exact pointer from `sluice_event_stream_new_v1`,
+/// and must be freed once.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_event_stream_free_v1(handle: *mut SluiceEventStream) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: the caller contract supplies one Box from the matching new call.
+    unsafe { drop(Box::from_raw(handle)) };
+}
+
+/// Feed one bounded source chunk. The returned records view remains valid until
+/// the next decode call or handle free.
+///
+/// # Safety
+/// `chunk` must describe a readable range for this call, `handle` must be a
+/// live stream pointer, and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_event_decode_next_v1(
+    handle: *mut SluiceEventStream,
+    chunk: *const u8,
+    chunk_len: usize,
+    eof: u32,
+    out: *mut SluiceEventDecodeOutput,
+) -> u32 {
+    guard_event_decode(out, |out| {
+        if handle.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if let Err(status) =
+            check_event_part(chunk as usize, chunk_len, EVENT_STREAM_MAX_CHUNK_BYTES)
+        {
+            return status;
+        }
+        let chunk = unsafe { bytes(chunk as usize, chunk_len) };
+        // SAFETY: handle is a live single-owner pointer for this call.
+        let handle = unsafe { &mut *handle };
+        let step = match handle.stream.decode_next(chunk, eof != 0) {
+            Ok(step) => step,
+            Err(error) => {
+                set_decode_error(out, error);
+                return STATUS_OK;
+            }
+        };
+        out.consumed = step.consumed;
+        match step.outcome {
+            DecodeOutcome::Frame(frame) => {
+                out.state = EVENT_DECODE_FRAME;
+                out.frame_index = frame.frame_index;
+                if frame.source_terminal {
+                    out.flags |= EVENT_FLAG_SOURCE_TERMINAL;
+                }
+                if let Err(error) = serialize_records(
+                    &frame.records,
+                    frame.observed_model.as_deref(),
+                    &mut handle.decode_arena,
+                ) {
+                    set_decode_error(out, error);
+                    return STATUS_OK;
+                }
+            }
+            DecodeOutcome::NeedInput => out.state = EVENT_DECODE_NEED_INPUT,
+            DecodeOutcome::End => out.state = EVENT_DECODE_END,
+        }
+        let (data, len) = arena_ptr(&mut handle.decode_arena);
+        out.data = data;
+        out.len = len;
+        STATUS_OK
+    })
+}
+
+/// Encode one stream-order record. Pass a null `records` pointer to use the
+/// retained decoded record; pass one versioned record envelope to materialize a
+/// rewrite. The returned frames view remains valid until the next encode call or
+/// handle free.
+///
+/// # Safety
+/// `records` must be null or describe a readable range for this call, `handle`
+/// must be a live stream pointer, and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_event_encode_one_v1(
+    handle: *mut SluiceEventStream,
+    index: u64,
+    records: *const u8,
+    records_len: usize,
+    out: *mut SluiceEventEncodeOutput,
+) -> u32 {
+    guard_event_encode(out, |out| {
+        if handle.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let record = if records.is_null() {
+            if records_len != 0 {
+                return STATUS_INVALID_ARGUMENT;
+            }
+            None
+        } else {
+            if records_len == 0 || records_len > EVENT_MAX_RECORDS_BLOB_BYTES {
+                return STATUS_INVALID_ARGUMENT;
+            }
+            let blob = unsafe { bytes(records as usize, records_len) };
+            let parsed = match parse_records(blob) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => return STATUS_INVALID_ARGUMENT,
+                Err(error) => {
+                    set_encode_error(out, error);
+                    return STATUS_OK;
+                }
+            };
+            Some(parsed)
+        };
+        // SAFETY: handle is a live single-owner pointer for this call.
+        let handle = unsafe { &mut *handle };
+        let step = match handle.stream.encode_one(index, record) {
+            Ok(step) => step,
+            Err(error) => {
+                set_encode_error(out, error);
+                return STATUS_OK;
+            }
+        };
+        if let Err(error) = serialize_step(&step, &mut handle.encode_arena) {
+            set_encode_error(out, error);
+            return STATUS_OK;
+        }
+        let mut flags = 0u32;
+        if step.semantic {
+            flags |= EVENT_ENCODE_SEMANTIC;
+        }
+        if step.terminal {
+            flags |= EVENT_ENCODE_TERMINAL;
+        }
+        out.flags = flags;
+        let (data, len) = arena_ptr(&mut handle.encode_arena);
+        out.data = data;
+        out.len = len;
+        STATUS_OK
+    })
+}
+
+/// Flush the target terminal after a clean source EOF. The returned frames view
+/// remains valid until the next encode call or handle free.
+///
+/// # Safety
+/// `handle` must be a live stream pointer and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_event_end_output_v1(
+    handle: *mut SluiceEventStream,
+    out: *mut SluiceEventEncodeOutput,
+) -> u32 {
+    guard_event_encode(out, |out| {
+        if handle.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        // SAFETY: handle is a live single-owner pointer for this call.
+        let handle = unsafe { &mut *handle };
+        let step = match handle.stream.end_output() {
+            Ok(step) => step,
+            Err(error) => {
+                set_encode_error(out, error);
+                return STATUS_OK;
+            }
+        };
+        if let Err(error) = serialize_step(&step, &mut handle.encode_arena) {
+            set_encode_error(out, error);
+            return STATUS_OK;
+        }
+        let mut flags = 0u32;
+        if step.semantic {
+            flags |= EVENT_ENCODE_SEMANTIC;
+        }
+        if step.terminal {
+            flags |= EVENT_ENCODE_TERMINAL;
+        }
+        out.flags = flags;
+        let (data, len) = arena_ptr(&mut handle.encode_arena);
+        out.data = data;
+        out.len = len;
+        STATUS_OK
+    })
+}
+
 #[cfg(feature = "alloc-counter")]
 mod alloc_counter {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -1021,6 +2088,22 @@ mod tests {
             )
         };
         assert_eq!(status, STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn serialized_encode_step_counts_header_and_frame_prefixes() {
+        let mut step = EncodeStep {
+            frames: vec![vec![0u8; EVENT_STREAM_MAX_STEP_BYTES - 16]],
+            semantic: false,
+            terminal: false,
+        };
+        let mut out = Vec::new();
+        let error = serialize_step(&step, &mut out).unwrap_err();
+        assert_eq!(error.issue, EventCodecIssue::TooLarge);
+        assert!(out.is_empty(), "oversized output must not reach the wire");
+        // The payload alone is below the bound; the whole envelope is not.
+        assert!(step.wire_len() < EVENT_STREAM_MAX_STEP_BYTES);
+        step.frames.clear();
     }
 
     #[test]

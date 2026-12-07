@@ -234,10 +234,10 @@ pub enum ParsedFrame<'a> {
 /// frames carry actual downstream content (or the genuine terminal); a FIFO
 /// placeholder or a usage-only observation is not safe to commit.
 #[derive(Debug, Default)]
-struct Encoded {
-    frames: Vec<Vec<u8>>,
-    semantic: bool,
-    terminal: bool,
+pub(crate) struct Encoded {
+    pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) semantic: bool,
+    pub(crate) terminal: bool,
 }
 
 impl Encoded {
@@ -486,7 +486,7 @@ pub fn stream_error_frame(to: Protocol, code: &str, message: &str) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Finish {
+pub(crate) enum Finish {
     Stop,
     Length,
     ToolCalls,
@@ -516,12 +516,12 @@ impl Finish {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Tokens {
-    input: Option<u64>,
-    output: Option<u64>,
-    cached_read: Option<u64>,
-    cache_write: Option<u64>,
-    reasoning: Option<u64>,
+pub(crate) struct Tokens {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) cached_read: Option<u64>,
+    pub(crate) cache_write: Option<u64>,
+    pub(crate) reasoning: Option<u64>,
 }
 
 impl Tokens {
@@ -555,17 +555,17 @@ impl Tokens {
 /// A source-visible streaming block. IDs are monotonic within one response, so
 /// ordering by ID is ordering by source block start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct BlockId(u64);
+pub(crate) struct BlockId(pub(crate) u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockKind {
+pub(crate) enum BlockKind {
     Text,
     Thinking,
     Tool,
 }
 
 #[derive(Debug)]
-enum Event {
+pub(crate) enum Event {
     Start,
     /// A source block has genuinely started. It carries no content yet, so a
     /// target may install a FIFO placeholder without committing the stream.
@@ -620,7 +620,7 @@ enum Event {
 // Source decoders
 // ---------------------------------------------------------------------------
 
-enum Decoder {
+pub(crate) enum Decoder {
     Chat(ChatDecoder),
     Responses(ResponsesDecoder),
     Messages(MessagesDecoder),
@@ -629,7 +629,7 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn new(protocol: Protocol) -> Self {
+    pub(crate) fn new(protocol: Protocol) -> Self {
         match protocol {
             Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
             Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder::new()),
@@ -639,7 +639,7 @@ impl Decoder {
         }
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         event: Option<&str>,
         value: &Value,
@@ -653,7 +653,7 @@ impl Decoder {
         }
     }
 
-    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+    pub(crate) fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
         match self {
             Decoder::Chat(d) => d.done(),
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
@@ -663,10 +663,21 @@ impl Decoder {
             Decoder::Ollama(d) => d.done(),
         }
     }
+
+    /// Validate a source stream that legitimately ends at bare EOF. Only Gemini
+    /// currently streams without a typed terminal frame.
+    pub(crate) fn finish_at_eof(&mut self) -> Result<(), AdapterError> {
+        match self {
+            Decoder::Gemini(d) => d.finish_at_eof(),
+            _ => Err(AdapterError::new(
+                "the source protocol requires an explicit terminal",
+            )),
+        }
+    }
 }
 
 #[derive(Default)]
-struct ChatDecoder {
+pub(crate) struct ChatDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
@@ -706,7 +717,7 @@ impl ChatDecoder {
         }
         let object = as_object(value, "openai-chat stream frame")?;
         if object.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an openai-chat stream error",
             ));
         }
@@ -945,7 +956,7 @@ impl ChatDecoder {
 }
 
 #[derive(Default)]
-struct MessagesDecoder {
+pub(crate) struct MessagesDecoder {
     started: bool,
     finished: bool,
     open: Option<OpenBlock>,
@@ -991,7 +1002,7 @@ impl MessagesDecoder {
             return Ok((Vec::new(), false));
         }
         if kind == "error" {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an anthropic-messages stream error",
             ));
         }
@@ -1485,10 +1496,10 @@ impl ResponsesDecoder {
             "response.function_call_arguments.done" => self.args_done(object).map(|e| (e, false)),
             "response.output_item.done" => self.item_done(object).map(|e| (e, false)),
             "response.completed" | "response.incomplete" => self.terminal(object, kind),
-            "response.failed" => Err(AdapterError::new(
+            "response.failed" => Err(AdapterError::upstream_failed(
                 "upstream reported a failed openai-responses stream",
             )),
-            "error" => Err(AdapterError::new(
+            "error" => Err(AdapterError::upstream_failed(
                 "upstream reported an openai-responses stream error",
             )),
             "response.output_text.annotation.added" => Err(AdapterError::new(
@@ -2173,7 +2184,7 @@ fn responses_reasoning_values(
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct GeminiDecoder {
+pub(crate) struct GeminiDecoder {
     started: bool,
     finished: bool,
     tool_seen: bool,
@@ -2194,7 +2205,9 @@ impl GeminiDecoder {
         }
         let chunk = as_object(value, "gemini stream chunk")?;
         if chunk.get("error").is_some_and(|value| !value.is_null()) {
-            return Err(AdapterError::new("upstream reported a gemini stream error"));
+            return Err(AdapterError::upstream_failed(
+                "upstream reported a gemini stream error",
+            ));
         }
         let mut events = Vec::new();
         if !self.started {
@@ -2403,7 +2416,7 @@ fn gemini_stream_finish(reason: &str, tool_calls: bool) -> Result<Finish, Adapte
 }
 
 #[derive(Default)]
-struct OllamaDecoder {
+pub(crate) struct OllamaDecoder {
     started: bool,
     finished: bool,
     tool_seen: bool,
@@ -2424,7 +2437,7 @@ impl OllamaDecoder {
         }
         let line = as_object(value, "ollama stream line")?;
         if line.get("error").is_some_and(|value| !value.is_null()) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an ollama stream error",
             ));
         }
@@ -2597,7 +2610,7 @@ fn tokens_from_usage(usage: Option<crate::usage::Usage>) -> Option<Tokens> {
 // Target encoders
 // ---------------------------------------------------------------------------
 
-enum Encoder {
+pub(crate) enum Encoder {
     Chat(ChatEncoder),
     Responses(ResponsesEncoder),
     Messages(MessagesEncoder),
@@ -2606,7 +2619,7 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(
+    pub(crate) fn new(
         to: Protocol,
         from: Protocol,
         public_model: &str,
@@ -2631,7 +2644,7 @@ impl Encoder {
         }
     }
 
-    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+    pub(crate) fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match self {
             Encoder::Chat(e) => e.encode(event),
             Encoder::Responses(e) => e.encode(event),
@@ -2641,7 +2654,7 @@ impl Encoder {
         }
     }
 
-    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+    pub(crate) fn finish(&mut self) -> Result<Encoded, AdapterError> {
         match self {
             Encoder::Chat(e) => e.finish(),
             Encoder::Responses(e) => e.finish(),
@@ -2651,7 +2664,7 @@ impl Encoder {
         }
     }
 
-    fn drain(&mut self) -> Result<Encoded, AdapterError> {
+    pub(crate) fn drain(&mut self) -> Result<Encoded, AdapterError> {
         match self {
             Encoder::Messages(e) => e.drain(),
             Encoder::Responses(e) => e.drain(),
@@ -2667,7 +2680,7 @@ impl Encoder {
         }
     }
 
-    fn abort(&mut self) {
+    pub(crate) fn abort(&mut self) {
         match self {
             Encoder::Messages(e) => e.abort(),
             Encoder::Responses(e) => e.abort(),
@@ -2678,7 +2691,7 @@ impl Encoder {
 
 /// OpenAI Chat target. Chat can stream interleaved tool argument fragments
 /// natively, so no tool buffering is needed.
-struct ChatEncoder {
+pub(crate) struct ChatEncoder {
     model: String,
     id: String,
     created: i64,
@@ -2849,7 +2862,7 @@ impl ChatEncoder {
 /// every later block retains whole deltas (never coalescing their boundaries)
 /// until each predecessor genuinely ends. A held tool block is opened exactly
 /// once: it is never closed and reopened under the same ID.
-struct MessagesEncoder {
+pub(crate) struct MessagesEncoder {
     from: Protocol,
     model: String,
     id: String,
@@ -3559,7 +3572,7 @@ impl Drop for MessagesEncoder {
 /// Responses target. Output items are ordered, while function-call argument
 /// deltas may arrive for any open item; the encoder keeps only the item state
 /// needed for each terminal done event and the final response snapshot.
-struct ResponsesEncoder {
+pub(crate) struct ResponsesEncoder {
     from: Protocol,
     model: String,
     id: String,
@@ -4287,7 +4300,7 @@ struct StreamCall {
     signature: Option<String>,
 }
 
-struct GeminiEncoder {
+pub(crate) struct GeminiEncoder {
     model: String,
     id: String,
     started: bool,
@@ -4519,7 +4532,7 @@ fn gemini_tokens(tokens: &Tokens) -> Value {
     Value::Object(out)
 }
 
-struct OllamaEncoder {
+pub(crate) struct OllamaEncoder {
     model: String,
     started: bool,
     usage: Tokens,
