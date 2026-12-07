@@ -336,7 +336,7 @@ func TestProjectChatResponseShapeDiagnostics(t *testing.T) {
 }
 
 func TestProjectChatResponseReasoningCollision(t *testing.T) {
-	body := `{"choices":[{"index":0,"message":{"role":"assistant",
+	body := `{"model":"wire-model","choices":[{"index":0,"message":{"role":"assistant",
 		"content":"x","thinking":"a","reasoning_content":"b"},"finish_reason":"stop"}]}`
 	_, err := ProjectChatResponse(false, "thinking", []byte(body))
 	var failure *ChatCodecError
@@ -345,6 +345,9 @@ func TestProjectChatResponseReasoningCollision(t *testing.T) {
 	}
 	if failure.Shape != nil || !strings.Contains(failure.Detail, "collided") {
 		t.Fatalf("collision detail = %+v", failure)
+	}
+	if failure.Model.State != ChatModelDeclared || failure.Model.Model != "wire-model" {
+		t.Fatalf("collision model = %+v", failure.Model)
 	}
 }
 

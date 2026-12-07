@@ -15,8 +15,8 @@ import (
 
 // rustNativeStreamCodec is the candidate stream backend backed by the linked
 // Rust coupled event codec. It is never selected by the default factory: tests
-// inject it through the seam, and the temporary F2b integration wrapper selects
-// it with an explicit build tag. The shared nativeStream policy still owns
+// inject it through the seam, and production streaming remains Go for the
+// follow-up cutover. The shared nativeStream policy still owns
 // answer timing, thinking, carry, privacy restoration, provisional/commit
 // rules, the client encoder surface and every write.
 //

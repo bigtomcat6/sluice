@@ -17,12 +17,12 @@ import (
 )
 
 // ChatResponseFormatVersion is the fixed legacy Chat projection envelope
-// version this Go wrapper and the linked Rust codec agree on. Version 2 changed
-// the per-projection source binding to a 32-byte SHA-256 digest, so a linked
-// library that still reports version 1 is rejected at startup. It is
-// independent of ABIVersion, of the stream event format, of the non-stream
+// version this Go wrapper and the linked Rust codec agree on. Version 3 carries
+// the legacy-observed non-null top-level usage token, so the legacy RawUsage
+// side channel never needs a Go JSON parse. Older linked layouts are rejected at startup. It
+// is independent of ABIVersion, of the stream event format, of the non-stream
 // response event envelope, and of the conversation request schema.
-const ChatResponseFormatVersion uint32 = 2
+const ChatResponseFormatVersion uint32 = 3
 
 // The Chat projection envelope mirrors the Rust protocol bounds. They are
 // independent of the decision codec's 32 MiB aggregate and of every other
@@ -47,10 +47,14 @@ const (
 	// ChatResponseMaxRewrittenBytes is the bound on one Rust-encoded
 	// replacement data payload.
 	ChatResponseMaxRewrittenBytes = 32 << 20
+	// ChatResponseMaxRawUsageBytes is the bound on the observed raw usage
+	// token.
+	ChatResponseMaxRawUsageBytes = 32 << 20
 	// ChatResponseMaxProjectionBytes is the aggregate envelope refusal checked
 	// before any section is sliced. Each section has its own tighter bound.
 	ChatResponseMaxProjectionBytes = ChatResponseMaxRetainedBytes +
 		ChatResponseMaxRewrittenBytes +
+		ChatResponseMaxRawUsageBytes +
 		ChatResponseMaxOccurrences*chatResponseOccurrenceBytes +
 		chatResponseHeaderBytes
 )
@@ -60,6 +64,8 @@ const (
 	chatResponseOccurrenceBytes       = 64
 	chatResponseDiagnosticHeaderBytes = 48
 	chatResponseMaxFieldBytes         = 64
+	chatResponseCollisionHeaderBytes  = 12
+	chatResponseMaxCollisionBytes     = chatResponseCollisionHeaderBytes + ChatResponseMaxModelBytes
 	chatResponseMaxSentenceBytes      = 256
 )
 
@@ -74,9 +80,12 @@ var (
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_OCCURRENCES)-uint32(ChatResponseMaxOccurrences)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_RETAINED_BYTES)-uint32(ChatResponseMaxRetainedBytes)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_REWRITTEN_BYTES)-uint32(ChatResponseMaxRewrittenBytes)]
+	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_RAW_USAGE_BYTES)-uint32(ChatResponseMaxRawUsageBytes)]
 	_ = [1]struct{}{}[uint64(C.SLUICE_CHAT_RESPONSE_MAX_PROJECTION_BYTES)-uint64(ChatResponseMaxProjectionBytes)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_DIAGNOSTIC_BYTES)-uint32(chatResponseDiagnosticHeaderBytes)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_FIELD_BYTES)-uint32(chatResponseMaxFieldBytes)]
+	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_COLLISION_BYTES)-uint32(chatResponseCollisionHeaderBytes)]
+	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_MAX_COLLISION_BYTES)-uint32(chatResponseMaxCollisionBytes)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_CODE_MALFORMED)-uint32(ChatCodecMalformed)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_CODE_VERSION)-uint32(ChatCodecVersion)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_CHAT_RESPONSE_CODE_TOO_LARGE)-uint32(ChatCodecTooLarge)]
@@ -89,9 +98,11 @@ const (
 	chatResponseFlagOutputUnchanged uint32 = 1
 	chatResponseFlagUsageOnly       uint32 = 2
 	chatResponseFlagHasChoice       uint32 = 4
+	chatResponseFlagRawUsage        uint32 = 8
 	chatResponseFlagMask                   = chatResponseFlagOutputUnchanged |
 		chatResponseFlagUsageOnly |
-		chatResponseFlagHasChoice
+		chatResponseFlagHasChoice |
+		chatResponseFlagRawUsage
 )
 
 // Model states.
@@ -215,10 +226,13 @@ func (i ChatCodecIssue) String() string {
 
 // ChatCodecError is one typed Chat projection outcome. Detail is a fixed
 // diagnostic chosen by the Rust codec or this wrapper; it never contains an
-// upstream value, response text, or a client field key.
+// upstream value, response text, or a client field key. Model is the declared
+// model fact observed before a reasoning-collision failure; every other issue
+// leaves it absent.
 type ChatCodecError struct {
 	Issue  ChatCodecIssue
 	Shape  *ChatShapeError
+	Model  ChatModelFact
 	Detail string
 }
 
@@ -592,6 +606,7 @@ type ChatOccurrence struct {
 type ChatFacts struct {
 	Model       ChatModelFact
 	Usage       ChatUsageFacts
+	RawUsage    []byte
 	Error       ChatErrorFacts
 	Occurrences []ChatOccurrence
 	Semantic    ChatSemanticFacts
@@ -831,7 +846,21 @@ func chatResponseFailure(out *C.SluiceChatResponseOutput) error {
 			return ErrInvalidArgument
 		}
 		return &ChatCodecError{Issue: ChatCodecShape, Shape: &shape}
-	case ChatCodecMalformed, ChatCodecVersion, ChatCodecTooLarge, ChatCodecReasoningCollision:
+	case ChatCodecReasoningCollision:
+		if out.data == nil || out.len < chatResponseCollisionHeaderBytes ||
+			out.len > chatResponseMaxCollisionBytes {
+			return ErrInvalidArgument
+		}
+		model, err := parseChatCollisionDiagnostic(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
+		if err != nil {
+			return ErrInvalidArgument
+		}
+		return &ChatCodecError{
+			Issue:  ChatCodecReasoningCollision,
+			Model:  model,
+			Detail: "configured reasoning field collided with an existing member",
+		}
+	case ChatCodecMalformed, ChatCodecVersion, ChatCodecTooLarge:
 		detail := ""
 		if out.len != 0 {
 			if out.data == nil || out.len > chatResponseMaxSentenceBytes {
@@ -903,6 +932,53 @@ func parseChatShapeDiagnostic(blob []byte) (ChatShapeError, error) {
 		FieldPresent: fieldPresent == 1,
 		FieldNull:    fieldNull == 1,
 	}, nil
+}
+
+// parseChatCollisionDiagnostic decodes the fixed declared-model fact carried by
+// a reasoning-collision failure. It never carries an upstream message.
+func parseChatCollisionDiagnostic(blob []byte) (ChatModelFact, error) {
+	if len(blob) < chatResponseCollisionHeaderBytes {
+		return ChatModelFact{}, chatMalformed("chat collision diagnostic is truncated")
+	}
+	if binary.LittleEndian.Uint32(blob[0:4]) != ChatResponseFormatVersion {
+		return ChatModelFact{}, &ChatCodecError{
+			Issue:  ChatCodecVersion,
+			Detail: "chat collision diagnostic version is not supported",
+		}
+	}
+	if blob[5] != 0 || blob[6] != 0 || blob[7] != 0 {
+		return ChatModelFact{}, chatMalformed("chat collision diagnostic reserved bytes are not zero")
+	}
+	length := int(binary.LittleEndian.Uint32(blob[8:12]))
+	if length > ChatResponseMaxModelBytes {
+		return ChatModelFact{}, ErrChatResponseTooLarge
+	}
+	if len(blob) != chatResponseCollisionHeaderBytes+length {
+		return ChatModelFact{}, chatMalformed("chat collision diagnostic length does not match its model")
+	}
+	model := blob[chatResponseCollisionHeaderBytes:]
+	switch blob[4] {
+	case chatResponseModelAbsent:
+		if length != 0 {
+			return ChatModelFact{}, chatMalformed("absent colliding chat model carried bytes")
+		}
+		return ChatModelFact{State: ChatModelAbsent}, nil
+	case chatResponseModelInvalid:
+		if length != 0 {
+			return ChatModelFact{}, chatMalformed("invalid colliding chat model carried bytes")
+		}
+		return ChatModelFact{State: ChatModelInvalid}, nil
+	case chatResponseModelDeclared:
+		if length == 0 {
+			return ChatModelFact{}, chatMalformed("declared colliding chat model is empty")
+		}
+		if !utf8.Valid(model) {
+			return ChatModelFact{}, chatMalformed("declared colliding chat model is not UTF-8")
+		}
+		return ChatModelFact{State: ChatModelDeclared, Model: string(model)}, nil
+	default:
+		return ChatModelFact{}, chatMalformed("chat collision model state is not recognized")
+	}
 }
 
 func chatOptionalUint64(value uint64) *uint64 {
@@ -1126,16 +1202,29 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 	if rewrittenBytes > ChatResponseMaxRewrittenBytes {
 		return ChatProjection{}, ErrChatResponseTooLarge
 	}
+	rawUsageBytes := int(binary.LittleEndian.Uint32(blob[84:88]))
+	if rawUsageBytes > ChatResponseMaxRawUsageBytes {
+		return ChatProjection{}, ErrChatResponseTooLarge
+	}
+	if (flags&chatResponseFlagRawUsage != 0) != (rawUsageBytes != 0) {
+		return ChatProjection{}, chatMalformed("chat raw usage flag did not match its byte count")
+	}
 	occurrenceBytes := occurrenceCount * chatResponseOccurrenceBytes
 	stringsStart := chatResponseHeaderBytes + occurrenceBytes
 	stringsEnd := stringsStart + stringBytes
-	total := stringsEnd + rewrittenBytes
-	if stringsStart < chatResponseHeaderBytes || stringsEnd < stringsStart || total != len(blob) {
+	rewrittenEnd := stringsEnd + rewrittenBytes
+	total := rewrittenEnd + rawUsageBytes
+	if stringsStart < chatResponseHeaderBytes || stringsEnd < stringsStart ||
+		rewrittenEnd < stringsEnd || total != len(blob) {
 		return ChatProjection{}, chatMalformed("chat event envelope sections do not match its length")
 	}
 	occurrencesBlob := blob[chatResponseHeaderBytes:stringsStart]
 	strings := blob[stringsStart:stringsEnd]
-	rewritten := blob[stringsEnd:]
+	rewritten := blob[stringsEnd:rewrittenEnd]
+	var rawUsage []byte
+	if rawUsageBytes != 0 {
+		rawUsage = append([]byte(nil), blob[rewrittenEnd:]...)
+	}
 	copied := 0
 	sourceBytes, err := chatBytes(
 		strings,
@@ -1266,7 +1355,7 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 		return ChatProjection{}, chatMalformed("present chat tool-order field had no value")
 	}
 
-	if blob[80] > 1 || blob[81] > 1 || binary.LittleEndian.Uint32(blob[84:88]) != 0 {
+	if blob[80] > 1 || blob[81] > 1 {
 		return ChatProjection{}, chatMalformed("chat usage flags are not recognized")
 	}
 	usageBits := blob[83]
@@ -1419,6 +1508,7 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 		Facts: ChatFacts{
 			Model:       model,
 			Usage:       usage,
+			RawUsage:    rawUsage,
 			Error:       chatError,
 			Occurrences: occurrences,
 			Semantic:    semantic,

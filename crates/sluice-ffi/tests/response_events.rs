@@ -1,12 +1,14 @@
 use std::ptr;
 
+use serde_json::Value;
 use sluice_ffi::response_events_codec::{
-    decode_envelope, encode_envelope, sluice_response_events_encode_seeded_v1, ResponseCodecIssue,
+    decode_envelope, encode_envelope, sluice_response_events_encode_seeded_clock_v1,
+    sluice_response_events_encode_seeded_v1, ResponseCodecIssue,
 };
 use sluice_ffi::{
     sluice_ffi_buffer_free, sluice_response_events_decode_v1, sluice_response_events_encode_v1,
     sluice_response_events_format_v1, SluiceResponseEventsOutput, STATUS_INVALID_ARGUMENT,
-    STATUS_OK,
+    STATUS_OK, STATUS_TOO_LARGE,
 };
 use sluice_protocol::response_events::{
     InputTransformation, RawResponsesBypass, ResponseArguments, ResponseEvents, ResponseFacts,
@@ -100,6 +102,43 @@ fn encode_seeded(
     (status, out, data)
 }
 
+fn encode_seeded_clock(
+    target: &str,
+    blob: &[u8],
+    seed_hi: u64,
+    seed_lo: u64,
+    created_at: &str,
+) -> (u32, SluiceResponseEventsOutput, Vec<u8>) {
+    let mut out = SluiceResponseEventsOutput {
+        data: ptr::null_mut(),
+        len: 0,
+        code: 0,
+        reserved: 0,
+    };
+    // SAFETY: the target, blob and clock are live for this call and `out` is
+    // writable.
+    let status = unsafe {
+        sluice_response_events_encode_seeded_clock_v1(
+            target.as_ptr(),
+            target.len(),
+            blob.as_ptr(),
+            blob.len(),
+            seed_hi,
+            seed_lo,
+            created_at.as_ptr(),
+            created_at.len(),
+            &mut out,
+        )
+    };
+    let data = if out.data.is_null() || out.len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the export wrote this exact view; copy before freeing.
+        unsafe { std::slice::from_raw_parts(out.data, out.len).to_vec() }
+    };
+    (status, out, data)
+}
+
 fn release(out: &mut SluiceResponseEventsOutput) {
     if !out.data.is_null() {
         // SAFETY: the export wrote this exact pair and it is released once.
@@ -181,6 +220,30 @@ fn linked_decode_rewrite_encode_round_trips() {
     assert!(messages.contains("HELLO"), "{messages}");
     assert!(messages.contains("\"tool_use\""), "{messages}");
     assert!(messages.contains("\"city\":\"B\""), "{messages}");
+
+    release(&mut out);
+    release(&mut encoded);
+}
+
+#[test]
+fn gemini_out_of_range_argument_numbers_survive_decode_and_encode() {
+    let args = r#"{"over":1e400,"negative":-1e400,"precise":9007199254740993}"#;
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"role":"model","parts":[{{"functionCall":{{"name":"lookup","args":{args}}}}}]}},"finishReason":"STOP"}}]}}"#
+    );
+    let (status, mut out, blob) = decode("gemini", body.as_bytes());
+    assert_eq!(status, STATUS_OK);
+    if out.code != 0 {
+        panic!("diagnostic: {}", String::from_utf8_lossy(&blob));
+    }
+    let (status, mut encoded, wire) = encode("gemini", &blob);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(encoded.code, 0);
+    let wire = String::from_utf8(wire).expect("UTF-8");
+    assert!(
+        wire.contains(&format!(r#""args":{args}"#)),
+        "the encoded Gemini tool object lost its source number lexemes: {wire}"
+    );
 
     release(&mut out);
     release(&mut encoded);
@@ -486,4 +549,60 @@ fn seeded_encode_is_deterministic_per_seed_and_preserves_semantic_ids() {
     release(&mut first);
     release(&mut again);
     release(&mut other);
+}
+
+#[test]
+fn clocked_seeded_encode_carries_go_utc_clock_and_keeps_generated_ids() {
+    let mut events = minimal_events();
+    events.parts.push(ResponsePart {
+        kind: ResponsePartKind::ToolCall,
+        index: 1,
+        id: String::new(),
+        name: "lookup".into(),
+        arguments: ResponseArguments {
+            text: Some("{}".into()),
+            json: Some("{}".into()),
+        },
+        ..ResponsePart::default()
+    });
+    let blob = encode_envelope(&events).expect("clocked envelope");
+
+    let (status, mut fixture_out, fixture_body) = encode_seeded("ollama", &blob, 1, 2);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(fixture_out.code, 0);
+    let (status, mut clocked_out, clocked_body) =
+        encode_seeded_clock("ollama", &blob, 1, 2, "2026-12-07T10:46:08.423359Z");
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(clocked_out.code, 0);
+
+    let fixture: Value = serde_json::from_slice(&fixture_body).expect("fixture JSON");
+    let clocked: Value = serde_json::from_slice(&clocked_body).expect("clocked JSON");
+    assert_eq!(fixture["created_at"], "1970-01-01T00:00:00Z");
+    assert_eq!(clocked["created_at"], "2026-12-07T10:46:08.423359Z");
+    let fixture_id = fixture["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .expect("fixture tool id");
+    let clocked_id = clocked["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .expect("clocked tool id");
+    assert_eq!(
+        fixture_id, clocked_id,
+        "the clock must not affect identity generation"
+    );
+    assert_eq!(clocked_id.len(), 29, "{clocked_id}");
+    assert!(clocked_id.starts_with("call_"), "{clocked_id}");
+
+    let (status, mut empty, empty_body) = encode_seeded_clock("ollama", &blob, 1, 2, "");
+    assert_eq!(status, STATUS_INVALID_ARGUMENT);
+    assert!(empty_body.is_empty());
+
+    let (status, mut oversized, oversized_body) =
+        encode_seeded_clock("ollama", &blob, 1, 2, &"x".repeat(65));
+    assert_eq!(status, STATUS_TOO_LARGE);
+    assert!(oversized_body.is_empty());
+
+    release(&mut fixture_out);
+    release(&mut clocked_out);
+    release(&mut empty);
+    release(&mut oversized);
 }

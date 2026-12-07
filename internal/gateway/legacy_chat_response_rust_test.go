@@ -9,62 +9,27 @@ import (
 	"reflect"
 	"testing"
 
+	"sluice/internal/protocol"
+	"sluice/internal/upstream"
 	"sluice/internal/usage"
 )
 
-// The legacy Chat adapter tests drive the real Relay path. The frozen Go oracle
-// is selected by leaving the trial factory nil; the Rust candidate is selected
-// by injecting the same adapter the explicit build tag installs. Each candidate
-// run must prove the actual Rust projection and render operations entered the
-// boundary through the request-scoped observer, not a startup banner or a Go
-// fallback.
+// The legacy Chat adapter tests drive the real Relay path, which now selects
+// the linked Rust projection/render pair for every Chat-to-Chat non-stream
+// response. They assert the exact client bytes and the typed observations
+// directly rather than comparing two backends.
 
 type legacyChatRustOutcome struct {
-	result     RelayResult
-	rec        *httptest.ResponseRecorder
-	err        error
-	operations []string
+	result RelayResult
+	rec    *httptest.ResponseRecorder
+	err    error
 }
 
-func runLegacyChatBackend(t *testing.T, body []byte, options RelayOptions, rust bool) legacyChatRustOutcome {
+func runLegacyChatBackend(t *testing.T, body []byte, options RelayOptions) legacyChatRustOutcome {
 	t.Helper()
-	previous := legacyChatResponseRustFactory
-	legacyChatResponseRustFactory = nil
-	var operations []string
-	if rust {
-		legacyChatResponseRustFactory = func(r *relayRun) legacyChatResponseCodec {
-			return rustLegacyChatResponseCodec{
-				reasoningField: r.mapping.UpstreamField,
-				observe: func(operation, source, target string) {
-					operations = append(operations, operation+" "+source+"->"+target)
-				},
-			}
-		}
-	}
-	t.Cleanup(func() { legacyChatResponseRustFactory = previous })
-
 	rec := httptest.NewRecorder()
 	result, err := Relay(context.Background(), rec, jsonResponse(body), options)
-	return legacyChatRustOutcome{result: result, rec: rec, err: err, operations: operations}
-}
-
-func requireLegacyChatRustPair(t *testing.T, operations []string) {
-	t.Helper()
-	want := []string{
-		"response-events-decode openai-chat->openai-chat",
-		"response-events-encode openai-chat->openai-chat",
-	}
-	if !reflect.DeepEqual(operations, want) {
-		t.Fatalf("Rust operations = %v, want the actual project/render pair %v", operations, want)
-	}
-}
-
-func requireLegacyChatRustProjectOnly(t *testing.T, operations []string) {
-	t.Helper()
-	want := []string{"response-events-decode openai-chat->openai-chat"}
-	if !reflect.DeepEqual(operations, want) {
-		t.Fatalf("Rust operations = %v, want only the actual projection %v", operations, want)
-	}
+	return legacyChatRustOutcome{result: result, rec: rec, err: err}
 }
 
 func requireLegacyChatRustSuccess(t *testing.T, out legacyChatRustOutcome) {
@@ -80,65 +45,41 @@ func requireLegacyChatRustSuccess(t *testing.T, out legacyChatRustOutcome) {
 	}
 }
 
-// requireLegacyChatJSONEqual compares complete JSON values without losing
-// native number precision. It is used only where the Rust projector's documented
-// mapping-only member order differs from the Go oracle's sorted re-encoding.
-func requireLegacyChatJSONEqual(t *testing.T, got, want []byte) {
-	t.Helper()
-	decode := func(raw []byte) any {
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		var value any
-		if err := decoder.Decode(&value); err != nil {
-			t.Fatalf("decode JSON value: %v", err)
-		}
-		return value
-	}
-	if !reflect.DeepEqual(decode(got), decode(want)) {
-		t.Fatalf("JSON output differs:\n got %s\nwant %s", got, want)
-	}
-}
-
 func TestLegacyChatRustNonStreamExactBody(t *testing.T) {
 	body := wireFixture(t, "go/nonstream-response.json")
 	options := relayOpts("", testRequestID, false)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	requireLegacyChatRustSuccess(t, goOut)
-	requireLegacyChatRustSuccess(t, rustOut)
+	out := runLegacyChatBackend(t, body, options)
+	requireLegacyChatRustSuccess(t, out)
 
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), body) {
-		t.Fatalf("tagged Chat path changed the exact upstream bytes:\n got %q\nwant %q", rustOut.rec.Body.Bytes(), body)
+	if !bytes.Equal(out.rec.Body.Bytes(), body) {
+		t.Fatalf("Chat path changed the exact upstream bytes:\n got %q\nwant %q", out.rec.Body.Bytes(), body)
 	}
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		t.Fatalf("tagged Chat output differs from the Go oracle:\n rust=%q\n  go=%q", rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
+	var fixtureModel struct {
+		Model string `json:"model"`
 	}
-	requireLegacyChatRustPair(t, rustOut.operations)
-
-	if !reflect.DeepEqual(rustOut.result.ResponseModel, goOut.result.ResponseModel) {
-		t.Fatalf("model observation = %+v, want %+v", rustOut.result.ResponseModel, goOut.result.ResponseModel)
+	if err := json.Unmarshal(body, &fixtureModel); err != nil {
+		t.Fatalf("decode fixture model: %v", err)
 	}
-	if !reflect.DeepEqual(rustOut.result.Usage, goOut.result.Usage) {
-		t.Fatalf("usage observation = %+v, want %+v", rustOut.result.Usage, goOut.result.Usage)
+	if out.result.ResponseModel == nil || out.result.ResponseModel.ReturnedModel != fixtureModel.Model ||
+		out.result.ResponseModel.Invalid || out.result.ResponseModel.ConflictingModel != "" {
+		t.Fatalf("model observation = %+v, want %q", out.result.ResponseModel, fixtureModel.Model)
 	}
-	if (rustOut.result.FinishReason == nil) != (goOut.result.FinishReason == nil) ||
-		rustOut.result.FinishReason != nil && *rustOut.result.FinishReason != *goOut.result.FinishReason {
-		t.Fatalf("finish observation = %v, want %v", rustOut.result.FinishReason, goOut.result.FinishReason)
+	wantUsage := usage.NormalizeNative(protocol.OpenAIChat, body)
+	if out.result.Usage == nil || !reflect.DeepEqual(*out.result.Usage, wantUsage) {
+		t.Fatalf("usage observation = %+v, want %+v", out.result.Usage, wantUsage)
 	}
-	if rustOut.result.Thinking != goOut.result.Thinking || rustOut.result.BusinessSuccess != goOut.result.BusinessSuccess ||
-		rustOut.result.Recovery != goOut.result.Recovery || rustOut.result.BytesForwarded != int64(len(body)) {
-		t.Fatalf("observations diverge: thinking=%s/%s recovery=%+v/%+v bytes=%d",
-			rustOut.result.Thinking, goOut.result.Thinking, rustOut.result.Recovery, goOut.result.Recovery, rustOut.result.BytesForwarded)
+	if out.result.FinishReason == nil || *out.result.FinishReason != "stop" {
+		t.Fatalf("finish observation = %v", out.result.FinishReason)
 	}
-	// Rust typed facts intentionally carry no raw usage bytes. The typed
-	// observation above is exact; the legacy RawUsage side channel is a
-	// reported limitation of this tagged path, never filled by a Go JSON parse.
-	if goOut.result.RawUsage == nil {
-		t.Fatal("Go oracle did not extract raw usage; the fixture is wrong")
+	if out.result.Recovery != upstream.VerifiedSuccessEvidence() ||
+		out.result.BytesForwarded != int64(len(body)) || !out.result.BusinessSuccess {
+		t.Fatalf("observations = recovery %+v bytes=%d success=%t",
+			out.result.Recovery, out.result.BytesForwarded, out.result.BusinessSuccess)
 	}
-	if rustOut.result.RawUsage != nil {
-		t.Fatalf("tagged Chat path unexpectedly gained a raw usage side channel: %s", rustOut.result.RawUsage)
+	wantRawUsage := extractUsage(body)
+	if wantRawUsage == nil || !bytes.Equal(out.result.RawUsage, wantRawUsage) {
+		t.Fatalf("raw usage = %s, want the exact source token %s", out.result.RawUsage, wantRawUsage)
 	}
 }
 
@@ -146,23 +87,14 @@ func TestLegacyChatRustNonStreamNormalizationAndMapping(t *testing.T) {
 	body := []byte(`{"id":"chatcmpl-synthetic","object":"chat.completion","model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"a<b&c"}],"reasoning":"think"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
 	options := relayOpts("reasoning", testRequestID, false)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	requireLegacyChatRustSuccess(t, goOut)
-	requireLegacyChatRustSuccess(t, rustOut)
+	out := runLegacyChatBackend(t, body, options)
+	requireLegacyChatRustSuccess(t, out)
 
-	// The Rust projector preserves source member order when its reasoning
-	// mapping rewrites a body; the Go oracle re-marshals that stage from maps
-	// and sorts keys. Values, types and escaping must stay exact. This is a
-	// documented body-byte gap, not a semantic conversion gap.
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		requireLegacyChatJSONEqual(t, rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
+	if bytes.Contains(out.rec.Body.Bytes(), []byte(`"reasoning":`)) {
+		t.Fatalf("configured reasoning alias leaked downstream: %s", out.rec.Body.Bytes())
 	}
-	if bytes.Contains(rustOut.rec.Body.Bytes(), []byte(`"reasoning":`)) {
-		t.Fatalf("configured reasoning alias leaked downstream: %s", rustOut.rec.Body.Bytes())
-	}
-	if !bytes.Contains(rustOut.rec.Body.Bytes(), []byte(`"reasoning_content":"think"`)) {
-		t.Fatalf("reasoning was not mapped to the local member: %s", rustOut.rec.Body.Bytes())
+	if !bytes.Contains(out.rec.Body.Bytes(), []byte(`"reasoning_content":"think"`)) {
+		t.Fatalf("reasoning was not mapped to the local member: %s", out.rec.Body.Bytes())
 	}
 	var decoded struct {
 		Choices []struct {
@@ -171,13 +103,31 @@ func TestLegacyChatRustNonStreamNormalizationAndMapping(t *testing.T) {
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(rustOut.rec.Body.Bytes(), &decoded); err != nil || len(decoded.Choices) != 1 {
+	if err := json.Unmarshal(out.rec.Body.Bytes(), &decoded); err != nil || len(decoded.Choices) != 1 {
 		t.Fatalf("normalized body is not one chat choice: %v", err)
 	}
 	if decoded.Choices[0].Message.Content != "a<b&c" {
 		t.Fatalf("normalized content = %q", decoded.Choices[0].Message.Content)
 	}
-	requireLegacyChatRustPair(t, rustOut.operations)
+	if !bytes.Equal(out.result.RawUsage, json.RawMessage(`{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}`)) {
+		t.Fatalf("raw usage = %s", out.result.RawUsage)
+	}
+}
+
+func TestLegacyChatRustNonStreamReasoningCollisionPreservesModel(t *testing.T) {
+	body := []byte(`{"model":"wire-model","choices":[{"index":0,"message":{"role":"assistant","content":"x","reasoning":"a","reasoning_content":"b"},"finish_reason":"stop"}]}`)
+	options := relayOpts("reasoning", testRequestID, false)
+
+	out := runLegacyChatBackend(t, body, options)
+	if out.err == nil || out.result.TerminalState != TerminalFailed ||
+		out.result.ErrorCode != CodeTransformFailed || out.rec.Code == http.StatusOK {
+		t.Fatalf("collision output = (%v,%s,%s,%d)",
+			out.err, out.result.TerminalState, out.result.ErrorCode, out.rec.Code)
+	}
+	if out.result.ResponseModel == nil || out.result.ResponseModel.ReturnedModel != "wire-model" ||
+		out.result.ResponseModel.Invalid || out.result.ResponseModel.ConflictingModel != "" {
+		t.Fatalf("collision model observation = %+v", out.result.ResponseModel)
+	}
 }
 
 func TestLegacyChatRustNonStreamUsageObservation(t *testing.T) {
@@ -195,20 +145,21 @@ func TestLegacyChatRustNonStreamUsageObservation(t *testing.T) {
 		t.Run(string(tc.state)+"/"+tc.raw, func(t *testing.T) {
 			body := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"你好","tool_calls":[{"id":"call-1","type":"function","function":{"name":"f","arguments":"not parsed JSON"}}]},"finish_reason":"tool_calls"}],"usage":` + tc.raw + `,"model":"opaque-actual-model"}`)
 			options := relayOpts("", testRequestID, false)
-			goOut := runLegacyChatBackend(t, body, options, false)
-			rustOut := runLegacyChatBackend(t, body, options, true)
-			requireLegacyChatRustSuccess(t, goOut)
-			requireLegacyChatRustSuccess(t, rustOut)
-			if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-				t.Fatalf("usage-state output changed: rust=%s go=%s", rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
+			out := runLegacyChatBackend(t, body, options)
+			requireLegacyChatRustSuccess(t, out)
+			if !bytes.Equal(out.rec.Body.Bytes(), body) {
+				t.Fatalf("usage-state output changed: got %s want %s", out.rec.Body.Bytes(), body)
 			}
-			if !reflect.DeepEqual(rustOut.result.Usage, goOut.result.Usage) {
-				t.Fatalf("typed usage = %+v, want %+v", rustOut.result.Usage, goOut.result.Usage)
+			want := usage.NormalizeNative(protocol.OpenAIChat, body)
+			if out.result.Usage == nil || !reflect.DeepEqual(*out.result.Usage, want) {
+				t.Fatalf("typed usage = %+v, want %+v", out.result.Usage, want)
 			}
-			if rustOut.result.Usage == nil || rustOut.result.Usage.State != tc.state {
-				t.Fatalf("usage state = %+v, want %s", rustOut.result.Usage, tc.state)
+			if out.result.Usage.State != tc.state {
+				t.Fatalf("usage state = %+v, want %s", out.result.Usage, tc.state)
 			}
-			requireLegacyChatRustPair(t, rustOut.operations)
+			if wantRaw := extractUsage(body); !bytes.Equal(out.result.RawUsage, wantRaw) {
+				t.Fatalf("raw usage = %s, want %s", out.result.RawUsage, wantRaw)
+			}
 		})
 	}
 }
@@ -217,18 +168,65 @@ func TestLegacyChatRustNonStreamNormalizationBytes(t *testing.T) {
 	body := []byte(`{"id":"chatcmpl-synthetic","object":"chat.completion","model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"a<b&c"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
 	options := relayOpts("", testRequestID, false)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	requireLegacyChatRustSuccess(t, goOut)
-	requireLegacyChatRustSuccess(t, rustOut)
-	// As with mapping, a normalization-only Rust rewrite preserves source
-	// member order while the Go oracle re-marshals and sorts. The JSON value
-	// and normalized content must stay exact. A byte-identical rewrite is a
-	// documented body-format gap, not a conversion gap.
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		requireLegacyChatJSONEqual(t, rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
+	out := runLegacyChatBackend(t, body, options)
+	requireLegacyChatRustSuccess(t, out)
+	if !bytes.Contains(out.rec.Body.Bytes(), []byte(`"content":"a<b&c"`)) {
+		t.Fatalf("normalization lost content: %s", out.rec.Body.Bytes())
 	}
-	requireLegacyChatRustPair(t, rustOut.operations)
+	if bytes.Contains(out.rec.Body.Bytes(), []byte(`"type":"text"`)) {
+		t.Fatalf("normalization left a content-part array: %s", out.rec.Body.Bytes())
+	}
+	if wantRaw := extractUsage(body); !bytes.Equal(out.result.RawUsage, wantRaw) {
+		t.Fatalf("raw usage = %s, want %s", out.result.RawUsage, wantRaw)
+	}
+}
+
+func TestLegacyChatRustNonStreamRawUsageMatchesFrozenRepresentation(t *testing.T) {
+	// The frozen Go relay extracted usage after content-part normalization and
+	// before the reasoning mapping. Normalization re-encodes raw values without
+	// HTML escaping, so the observation is compact but keeps member order,
+	// literal <, > and &, and the exact number token. The other stages observe
+	// the source token unchanged.
+	for _, tc := range []struct {
+		name     string
+		field    string
+		body     string
+		want     string
+		wantBody bool
+	}{
+		{
+			name: "normalized",
+			body: `{"id":"chatcmpl-synthetic","object":"chat.completion","model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"a"}]},"finish_reason":"stop"}],"usage": { "z": 1, "prompt_tokens": 2, "completion_tokens": 3, "note": "a<b&c", "large": 9007199254740993 }}`,
+			want: `{"z":1,"prompt_tokens":2,"completion_tokens":3,"note":"a<b&c","large":9007199254740993}`,
+		},
+		{
+			name:  "mapping-only",
+			field: "reasoning",
+			body:  `{"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":"x","reasoning":"a"},"finish_reason":"stop"}],"usage": { "prompt_tokens": 2 }}`,
+			want:  `{ "prompt_tokens": 2 }`,
+		},
+		{
+			name:     "unchanged",
+			body:     `{"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}],"usage": { "prompt_tokens": 2 }}`,
+			want:     `{ "prompt_tokens": 2 }`,
+			wantBody: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			out := runLegacyChatBackend(t, body, relayOpts(tc.field, testRequestID, false))
+			requireLegacyChatRustSuccess(t, out)
+			if string(out.result.RawUsage) != tc.want {
+				t.Fatalf("raw usage = %s, want %s", out.result.RawUsage, tc.want)
+			}
+			if tc.wantBody && !bytes.Equal(out.rec.Body.Bytes(), body) {
+				t.Fatalf("unchanged output differs: got %s want %s", out.rec.Body.Bytes(), body)
+			}
+			if bytes.Contains(out.rec.Body.Bytes(), []byte(`\u003c`)) || bytes.Contains(out.rec.Body.Bytes(), []byte(`\u003e`)) {
+				t.Fatalf("normalization HTML-escaped the body: %s", out.rec.Body.Bytes())
+			}
+		})
+	}
 }
 
 func TestLegacyChatRustNonStreamRestoresTypedOccurrences(t *testing.T) {
@@ -265,15 +263,8 @@ func TestLegacyChatRustNonStreamRestoresTypedOccurrences(t *testing.T) {
 	}
 	options := privacyRelayOpts("", testRequestID, false, fixture.restorer)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	requireLegacyChatRustSuccess(t, goOut)
-	requireLegacyChatRustSuccess(t, rustOut)
-
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		t.Fatalf("restored typed output differs from the Go oracle:\n rust=%s\n  go=%s", rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
-	}
-	requireLegacyChatRustPair(t, rustOut.operations)
+	out := runLegacyChatBackend(t, body, options)
+	requireLegacyChatRustSuccess(t, out)
 
 	var decoded struct {
 		Extra   json.RawMessage `json:"extra"`
@@ -291,7 +282,7 @@ func TestLegacyChatRustNonStreamRestoresTypedOccurrences(t *testing.T) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(rustOut.rec.Body.Bytes(), &decoded); err != nil {
+	if err := json.Unmarshal(out.rec.Body.Bytes(), &decoded); err != nil {
 		t.Fatalf("restored body is not JSON: %v", err)
 	}
 	if len(decoded.Choices) != 1 || len(decoded.Choices[0].Message.ToolCalls) != 2 {
@@ -315,17 +306,14 @@ func TestLegacyChatRustNonStreamRestoresTypedOccurrences(t *testing.T) {
 	if string(decoded.Extra) != "9007199254740993" {
 		t.Fatalf("untouched number changed: %s", decoded.Extra)
 	}
-	bodyWithoutRefusal := bytes.ReplaceAll(rustOut.rec.Body.Bytes(), []byte(plainReplacement+" refusal"), nil)
+	bodyWithoutRefusal := bytes.ReplaceAll(out.rec.Body.Bytes(), []byte(plainReplacement+" refusal"), nil)
 	if bytes.Contains(bodyWithoutRefusal, []byte(plainReplacement)) ||
 		bytes.Contains(bodyWithoutRefusal, []byte(quotedReplacement)) {
 		t.Fatal("a replacement string survived in a restorable field")
 	}
-	if !reflect.DeepEqual(rustOut.result.PrivacyRestored, goOut.result.PrivacyRestored) {
-		t.Fatalf("restoration counts = %v, want %v", rustOut.result.PrivacyRestored, goOut.result.PrivacyRestored)
-	}
-	if rustOut.result.PrivacyRestored[plainReplacement] != 2 ||
-		rustOut.result.PrivacyRestored[quotedReplacement] != 2 {
-		t.Fatalf("restoration counts = %v, want two of each replacement", rustOut.result.PrivacyRestored)
+	if out.result.PrivacyRestored[plainReplacement] != 2 ||
+		out.result.PrivacyRestored[quotedReplacement] != 2 {
+		t.Fatalf("restoration counts = %v, want two of each replacement", out.result.PrivacyRestored)
 	}
 	if decoded.Choices[0].FinishReason != "tool_calls" {
 		t.Fatalf("finish reason = %q", decoded.Choices[0].FinishReason)
@@ -341,17 +329,14 @@ func TestLegacyChatRustNonStreamRestoredBytesUnsortedSource(t *testing.T) {
 	body := []byte(`{"usage":{"total_tokens":7,"prompt_tokens":1},"choices":[{"finish_reason":"stop","message":{"reasoning_content":"` + replacement + ` think","content":"` + replacement + ` text","role":"assistant"},"index":0}],"model":"synthetic-model","id":"chatcmpl-x","object":"chat.completion"}`)
 	options := privacyRelayOpts("", testRequestID, false, fixture.restorer)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	requireLegacyChatRustSuccess(t, goOut)
-	requireLegacyChatRustSuccess(t, rustOut)
-	if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		t.Fatalf("restored unsorted source differs from the Go oracle:\n rust=%s\n  go=%s", rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes())
+	out := runLegacyChatBackend(t, body, options)
+	requireLegacyChatRustSuccess(t, out)
+	if !bytes.Contains(out.rec.Body.Bytes(), []byte(value+" text")) ||
+		!bytes.Contains(out.rec.Body.Bytes(), []byte(value+" think")) {
+		t.Fatalf("restored values missing: %s", out.rec.Body.Bytes())
 	}
-	requireLegacyChatRustPair(t, rustOut.operations)
-	if !bytes.Contains(rustOut.rec.Body.Bytes(), []byte(value+" text")) ||
-		!bytes.Contains(rustOut.rec.Body.Bytes(), []byte(value+" think")) {
-		t.Fatalf("restored values missing: %s", rustOut.rec.Body.Bytes())
+	if out.result.RawUsage == nil || !bytes.Contains(out.result.RawUsage, []byte(`"total_tokens":7`)) {
+		t.Fatalf("raw usage = %s", out.result.RawUsage)
 	}
 }
 
@@ -368,35 +353,28 @@ func TestLegacyChatRustNonStreamHTTP200Error(t *testing.T) {
 	body := []byte(`{"error":{"message":"synthetic context","type":"invalid_request_error","code":"context_length_exceeded"}}`)
 	options := relayOpts("", testRequestID, false)
 
-	goOut := runLegacyChatBackend(t, body, options, false)
-	rustOut := runLegacyChatBackend(t, body, options, true)
-	if goOut.err == nil || rustOut.err == nil {
-		t.Fatalf("HTTP 200 error envelope must fail closed: go=%v rust=%v", goOut.err, rustOut.err)
+	out := runLegacyChatBackend(t, body, options)
+	if out.err == nil {
+		t.Fatal("HTTP 200 error envelope was accepted")
 	}
-	if rustOut.result.TerminalState != goOut.result.TerminalState ||
-		rustOut.result.ErrorCode != goOut.result.ErrorCode ||
-		rustOut.rec.Code != goOut.rec.Code ||
-		!bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-		t.Fatalf("HTTP 200 error output differs: rust=(%s,%s,%d,%s) go=(%s,%s,%d,%s)",
-			rustOut.result.TerminalState, rustOut.result.ErrorCode, rustOut.rec.Code, rustOut.rec.Body.Bytes(),
-			goOut.result.TerminalState, goOut.result.ErrorCode, goOut.rec.Code, goOut.rec.Body.Bytes())
+	if out.result.TerminalState != TerminalFailed ||
+		out.result.ErrorCode != CodeUpstreamProtocolMismatch ||
+		out.rec.Code != http.StatusBadGateway {
+		t.Fatalf("HTTP 200 error output = (%s,%s,%d)", out.result.TerminalState, out.result.ErrorCode, out.rec.Code)
 	}
-	if rustOut.result.ErrorCode != CodeUpstreamProtocolMismatch {
-		t.Fatalf("error code = %s, want %s", rustOut.result.ErrorCode, CodeUpstreamProtocolMismatch)
+	if out.result.ErrorCode != CodeUpstreamProtocolMismatch {
+		t.Fatalf("error code = %s, want %s", out.result.ErrorCode, CodeUpstreamProtocolMismatch)
 	}
-	if !reflect.DeepEqual(rustOut.result.ChatShape, goOut.result.ChatShape) {
-		t.Fatalf("chat shape = %+v, want %+v", rustOut.result.ChatShape, goOut.result.ChatShape)
+	if out.result.ChatShape == nil || out.result.ChatShape.Reason != chatShapeReasonErrorField ||
+		out.result.ChatShape.Stage != chatShapeStageNonStream || out.result.ChatShape.Field != "error" ||
+		!out.result.ChatShape.FieldPresent || out.result.ChatShape.FieldNull {
+		t.Fatalf("chat shape did not preserve error-before-shape attribution: %+v", out.result.ChatShape)
 	}
-	if rustOut.result.ChatShape == nil || rustOut.result.ChatShape.Reason != chatShapeReasonErrorField ||
-		rustOut.result.ChatShape.Stage != chatShapeStageNonStream || rustOut.result.ChatShape.Field != "error" ||
-		!rustOut.result.ChatShape.FieldPresent || rustOut.result.ChatShape.FieldNull {
-		t.Fatalf("chat shape did not preserve error-before-shape attribution: %+v", rustOut.result.ChatShape)
+	wantFailure := upstream.Failure{Class: upstream.FailureContext, Evidence: upstream.EvidenceChatProtocol}
+	if out.result.Failure != wantFailure {
+		t.Fatalf("HTTP 200 body evidence = %+v, want %+v", out.result.Failure, wantFailure)
 	}
-	if !reflect.DeepEqual(rustOut.result.Failure, goOut.result.Failure) {
-		t.Fatalf("failure evidence = %+v, want %+v", rustOut.result.Failure, goOut.result.Failure)
-	}
-	requireLegacyChatRustProjectOnly(t, rustOut.operations)
-	if bytes.Contains(rustOut.rec.Body.Bytes(), []byte("synthetic context")) {
+	if bytes.Contains(out.rec.Body.Bytes(), []byte("synthetic context")) {
 		t.Fatal("upstream error message leaked downstream")
 	}
 }
@@ -437,32 +415,16 @@ func TestLegacyChatRustNonStreamShapeFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			options := relayOpts(tc.field, testRequestID, false)
-			goOut := runLegacyChatBackend(t, []byte(tc.body), options, false)
-			rustOut := runLegacyChatBackend(t, []byte(tc.body), options, true)
-			if (goOut.err == nil) != (rustOut.err == nil) {
-				t.Fatalf("failure presence differs: go=%v rust=%v", goOut.err, rustOut.err)
+			out := runLegacyChatBackend(t, []byte(tc.body), options)
+			if out.err == nil || out.result.TerminalState != TerminalFailed || out.rec.Code == http.StatusOK {
+				t.Fatalf("shape failure output = (%v,%s,%d)", out.err, out.result.TerminalState, out.rec.Code)
 			}
-			if rustOut.result.TerminalState != goOut.result.TerminalState ||
-				rustOut.result.ErrorCode != goOut.result.ErrorCode ||
-				rustOut.rec.Code != goOut.rec.Code ||
-				!bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-				t.Fatalf("shape failure output differs: rust=(%s,%s,%d,%s) go=(%s,%s,%d,%s)",
-					rustOut.result.TerminalState, rustOut.result.ErrorCode, rustOut.rec.Code, rustOut.rec.Body.Bytes(),
-					goOut.result.TerminalState, goOut.result.ErrorCode, goOut.rec.Code, goOut.rec.Body.Bytes())
+			if tc.reason != "" && (out.result.ChatShape == nil || out.result.ChatShape.Reason != tc.reason) {
+				t.Fatalf("chat shape reason = %+v, want %s", out.result.ChatShape, tc.reason)
 			}
-			if !reflect.DeepEqual(rustOut.result.ChatShape, goOut.result.ChatShape) {
-				t.Fatalf("chat shape = %+v, want %+v", rustOut.result.ChatShape, goOut.result.ChatShape)
+			if out.result.Failure != (upstream.Failure{}) {
+				t.Fatalf("shape failure invented evidence: %+v", out.result.Failure)
 			}
-			if !reflect.DeepEqual(rustOut.result.Failure, goOut.result.Failure) {
-				t.Fatalf("failure evidence = %+v, want %+v", rustOut.result.Failure, goOut.result.Failure)
-			}
-			if tc.reason != "" && (rustOut.result.ChatShape == nil || rustOut.result.ChatShape.Reason != tc.reason) {
-				t.Fatalf("chat shape reason = %+v, want %s", rustOut.result.ChatShape, tc.reason)
-			}
-			if !bytes.Equal(rustOut.rec.Body.Bytes(), goOut.rec.Body.Bytes()) {
-				t.Fatal("shape failure body differs")
-			}
-			requireLegacyChatRustProjectOnly(t, rustOut.operations)
 		})
 	}
 }

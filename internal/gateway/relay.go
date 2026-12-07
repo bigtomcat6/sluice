@@ -21,6 +21,7 @@ import (
 	"sluice/internal/jsonstrict"
 	"sluice/internal/privacy"
 	"sluice/internal/protocol"
+	"sluice/internal/rejection"
 	"sluice/internal/responsemodel"
 	"sluice/internal/upstream"
 	"sluice/internal/usage"
@@ -1302,7 +1303,20 @@ func (r *relayRun) quotaEvidenceBeforeCommit() bool {
 // caller's transient detail sink. The client receives a fixed local message.
 func (r *relayRun) failUpstreamStatus() (RelayResult, error) {
 	status, code, retryAfter := MapUpstreamStatus(r.resp.StatusCode, r.resp.Header.Get("Retry-After"))
-	observation, upstreamMessage, _ := upstream.ReadHTTPFailureMessage(&reportingReader{r: r.resp.Body, onRead: r.onUpstreamBytes}, r.resp.StatusCode, r.classifier)
+	failureBody := &reportingReader{r: r.resp.Body, onRead: r.onUpstreamBytes}
+	var observation upstream.FailureObservation
+	var upstreamMessage string
+	if !r.expectedStream && rejection.ConversationUpstream(r.upstreamID) {
+		// Frozen non-stream intent selects the Rust projection, because this
+		// read can never commit an SSE frame. Decision protocols keep their
+		// existing Go vendor reader, and a stream rejection keeps the Go
+		// reader's exact first-frame semantics.
+		observation, upstreamMessage, _ = rejection.ReadHTTPFailureMessage(
+			failureBody, r.resp.StatusCode, r.classifier, r.upstreamID,
+		)
+	} else {
+		observation, upstreamMessage, _ = upstream.ReadHTTPFailureMessage(failureBody, r.resp.StatusCode, r.classifier)
+	}
 	if r.ctx.Err() != nil || r.idleFired.Load() || r.totalFired.Load() {
 		return r.readFailure(nil)
 	}
@@ -1628,8 +1642,9 @@ func (r *relayRun) addPrivacyRestored(counts map[string]uint64) {
 	}
 }
 
-// nonStream buffers a bounded non-stream body, extracts raw usage, applies the
-// configured reasoning mapping and fails before commit when oversized.
+// nonStream buffers one bounded legacy Chat-to-Chat body and hands it to the
+// linked Rust projection/render pair. The shared relay keeps the read bound,
+// typed observations, privacy restoration, thinking policy, commit and write.
 func (r *relayRun) nonStream() (RelayResult, error) {
 	body := io.Reader(&reportingReader{r: r.resp.Body, onRead: r.onUpstreamBytes})
 	data, err := io.ReadAll(io.LimitReader(body, MaxNonStreamResponseBytes+1))
@@ -1639,114 +1654,9 @@ func (r *relayRun) nonStream() (RelayResult, error) {
 	if int64(len(data)) > MaxNonStreamResponseBytes {
 		return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
 	}
-	// The explicit F2b trial tag installs a typed legacy Chat projection/render
-	// backend. The ordinary build leaves the factory nil and keeps the Go
-	// oracle below unchanged.
-	if !r.native && legacyChatResponseRustFactory != nil {
-		if codec := legacyChatResponseRustFactory(r); codec != nil {
-			return r.nonStreamLegacyChat(codec, data)
-		}
-	}
-	// Content arrays carrying only text/thinking parts are rewritten before
-	// shape validation, reasoning mapping and restoration. A body without such
-	// an array keeps its original bytes.
-	normalized, partsNormalized, nerr := protocol.NormalizeChatContentParts(data, false, r.mapping.UpstreamField)
-	if nerr != nil {
-		r.recordChatShape(chatShapeRejectedField(chatShapeReasonContentInvalid, "content", nil, true), chatShapeStageNonStream)
-		return r.failChatShape()
-	}
-	if partsNormalized {
-		data = normalized
-		if int64(len(data)) > MaxNonStreamResponseBytes {
-			return r.fail(CodeResponseTooLarge, "normalized non-stream response exceeds the fixed limit")
-		}
-	}
-	if err := validateChatResponse(data, false); err != nil {
-		// A top-level error envelope is still the original protocol failure,
-		// but a recognized EnvelopeChat semantic is independent health evidence.
-		r.res.Failure = r.classifier.ClassifyErrorEnvelope(upstream.EnvelopeChat, r.resp.StatusCode, data)
-		if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
-			r.reportUpstreamFailure(message)
-		}
-		r.recordChatShape(err, chatShapeStageNonStream)
-		return r.failChatShape()
-	}
-	r.observeResponseModel(data)
-
-	// The eligibility of this object is read from the normalized upstream message
-	// before remapping; the timestamp is recorded only after the mapping and
-	// the downstream write succeed, so a failed write never records a TTFT for
-	// output that was never delivered.
-	semantic := hasSemanticOutput(data, r.mapping, "message")
-	if semantic {
-		r.recordRecovery(data)
-	}
-
-	out := data
-	if r.transform {
-		transformed, changed, terr := transformNonStream(data, r.mapping)
-		if terr != nil {
-			return r.failTransform()
-		}
-		if changed {
-			if partsNormalized && int64(len(transformed)) > MaxNonStreamResponseBytes {
-				return r.fail(CodeResponseTooLarge, "normalized non-stream response exceeds the fixed limit")
-			}
-			out = transformed
-		}
-	}
-	var restoredCounts map[string]uint64
-	if r.restorer != nil {
-		// Restoration runs after shape validation and the reasoning mapping and
-		// before the commit/write. The nil path keeps the baseline exactly.
-		restored, counts, rerr := restoreChatBody(out, r.restorer)
-		if rerr != nil {
-			if errors.Is(rerr, errChatShape) {
-				r.recordChatShape(chatShapeRejected(chatShapeReasonPrivacyRestore), chatShapeStageNonStream)
-				return r.failChatShape()
-			}
-			return r.failPrivacy()
-		}
-		out, restoredCounts = restored, counts
-	}
-	r.observeUsage(data)
-	r.observeFinish(data)
-	content, reasoning := containerEligibility(data, r.mapping, "message")
-	r.thinking.answerOrTool = content || chatRefusal(data, "message") || toolSemanticOutput(data, "message")
-	r.observeThinking(reasoning)
-	if r.rejectThinkingTerminal() {
-		return r.failThinkingNotObserved()
-	}
-
-	if r.restorer != nil {
-		// A restored body is counted by the bytes the writer accepted, including
-		// a partial write that then failed. The nil path keeps its baseline
-		// accounting, which adds the body only after a complete write.
-		if err := r.commit(); err != nil {
-			return r.writeFailure()
-		}
-		n, werr := r.writeRawCount(out)
-		r.res.BytesForwarded += int64(n)
-		if werr != nil {
-			return r.writeFailure()
-		}
-		// Counts and the semantic instant are recorded only after the complete
-		// restored body was written, never for a partial or failed write.
-		if semantic {
-			r.markSemantic()
-		}
-		r.addPrivacyRestored(restoredCounts)
-		return r.complete()
-	}
-
-	if err := r.write(out); err != nil {
-		return r.writeFailure()
-	}
-	if semantic {
-		r.markSemantic()
-	}
-	r.res.BytesForwarded += int64(len(out))
-	return r.complete()
+	return r.nonStreamLegacyChat(rustLegacyChatResponseCodec{
+		reasoningField: r.mapping.UpstreamField,
+	}, data)
 }
 
 // write commits the upstream status/header once and then performs one bounded
@@ -1899,10 +1809,6 @@ var errReasoningCollision = errors.New("gateway: reasoning field collision")
 
 func transformEvent(data []byte, mapping upstream.ReasoningMapping) ([]byte, bool, error) {
 	return transformChoices(data, mapping, "delta")
-}
-
-func transformNonStream(data []byte, mapping upstream.ReasoningMapping) ([]byte, bool, error) {
-	return transformChoices(data, mapping, "message")
 }
 
 // transformChoices rewrites the configured upstream reasoning field to the local
@@ -2099,17 +2005,6 @@ func declaredStreamFailure(data []byte) bool {
 
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
-}
-
-// hasSemanticOutput reports whether one bounded event or non-stream response
-// object carries the first user-visible model output. It inspects only the named
-// choice container (delta for streaming, message for non-stream) and returns
-// true for non-empty content, configured reasoning, or generated tool function
-// names/arguments. Comments, role/usage frames and tool IDs/types never count.
-// Output is inspected transiently and never retained or copied into telemetry.
-func hasSemanticOutput(data []byte, mapping upstream.ReasoningMapping, container string) bool {
-	content, reasoning := containerEligibility(data, mapping, container)
-	return content || reasoning || toolSemanticOutput(data, container)
 }
 
 // containerEligibility reports, per output kind, whether one bounded event or

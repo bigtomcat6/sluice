@@ -16,11 +16,28 @@ type nativeFailureProjector interface {
 // projectedNativeFailureCodec decorates one backend that cannot use the Go
 // reader. Decode, Encode and Release stay the wrapped backend's own; only a
 // complete bounded error unit's typed evidence crosses the failure-projection
-// bridge. It is selected by the temporary F2b trial hook below, never by saved
-// configuration or a request value.
+// bridge. The ordinary Rust backend is always wrapped; saved configuration and
+// request values cannot select or disable it.
 type projectedNativeFailureCodec struct {
 	inner nativeResponseCodec
 }
+
+// rawResponsesNativeResponseCodec is the raw same-protocol Responses success
+// validator. Its Go Decode still proves and cleans the exact success bytes, but
+// it never lets that parse classify a rejected HTTP-200 body: the shared relay
+// must take the linked Rust typed projection instead.
+type rawResponsesNativeResponseCodec struct {
+	goNativeResponseCodec
+}
+
+// AllowsGoErrorClassification refuses the Go post-rejection parse even though
+// the embedded decoder validated the same body shape on success.
+func (rawResponsesNativeResponseCodec) AllowsGoErrorClassification() bool { return false }
+
+// projectNativeFailure is the one linked Rust typed projection boundary. Tests
+// may replace it to observe that a rejected body took this path; production
+// always calls decisions.ProjectFailure.
+var projectNativeFailure = decisions.ProjectFailure
 
 func (c projectedNativeFailureCodec) Decode(body []byte) (nativeResponseDecoded, error) {
 	return c.inner.Decode(body)
@@ -35,14 +52,16 @@ func (c projectedNativeFailureCodec) AllowsGoErrorClassification() bool {
 }
 
 func (c projectedNativeFailureCodec) ProjectFailure(unit decisions.FailureUnit) (decisions.FailureProjection, error) {
-	return decisions.ProjectFailure(unit)
+	return projectNativeFailure(unit)
 }
 
 func (c projectedNativeFailureCodec) Release() { c.inner.Release() }
 
 // withNativeFailureProjection gives one selected backend the typed projection
-// path. The Go oracle keeps its existing reader, and a backend that already
-// projects is returned unchanged.
+// path. The Go oracle used by parity tests keeps its existing reader; the raw
+// Responses success validator refuses that reader itself, so it is wrapped
+// even though Decode stays Go-owned. A backend that already projects is
+// returned unchanged.
 func withNativeFailureProjection(codec nativeResponseCodec) nativeResponseCodec {
 	if codec.AllowsGoErrorClassification() {
 		return codec
@@ -52,13 +71,6 @@ func withNativeFailureProjection(codec nativeResponseCodec) nativeResponseCodec 
 	}
 	return projectedNativeFailureCodec{inner: codec}
 }
-
-// nativeFailureProjectionFor is the single temporary F2b integration selection
-// point. The ordinary build keeps the Go response oracle and its existing
-// classification. The tagged trial selects the linked Rust response codec and
-// installs the typed projection, because that backend must not share the Go
-// error parse.
-var nativeFailureProjectionFor = func(codec nativeResponseCodec) nativeResponseCodec { return codec }
 
 // applyProjectedFailure mirrors the shared relay's Go-reader branch over one
 // typed projection: the same finite class/evidence policy, the same transient

@@ -1,15 +1,17 @@
 //! Fixed little-endian envelope for one decoded non-stream response event.
 //!
-//! The ordinary gateway path still uses the Go response codec. The explicit F2b
-//! build-tag trial and the Go boundary tests call this pilot. `decode_envelope`
+//! The ordinary gateway non-stream path uses this codec; the Go adapter remains
+//! only the eligible raw Responses success bypass validator. `decode_envelope`
 //! rebuilds the exact owned [`ResponseEvents`] value that the Rust encoder
 //! consumes, so the Go boundary can mutate ordered parts and send them back
 //! without parsing an upstream wire document.
 //!
 //! `sluice_response_events_encode_seeded_v1` carries a fixed 128-bit seed so the
 //! Go caller can supply per-response randomness without any clock or random
-//! source crossing into Rust. The unseeded encode export keeps its fixed
-//! deterministic identity sequence for fixtures.
+//! source crossing into Rust. `sluice_response_events_encode_seeded_clock_v1`
+//! adds the caller-formatted UTC encode instant for Ollama; both seeded exports
+//! generate the same identities for the same seed. The unseeded encode export
+//! keeps its fixed deterministic identity sequence for fixtures.
 //!
 //! The format is independent of the stream event codec and of [`ABI_VERSION`].
 //! Startup checks its version separately.
@@ -36,6 +38,11 @@ pub const RESPONSE_CODEC_PART_BYTES: usize = 128;
 /// so the byte bound and the entry count are the same number. Both directions
 /// check it before allocating the section.
 const RESPONSE_CODEC_MAX_TRANSFORMATIONS: usize = RESPONSE_EVENT_MAX_BODY_BYTES;
+
+/// Bound on the caller-formatted UTC encode instant carried by
+/// [`sluice_response_events_encode_seeded_clock_v1`]. Go's `time.RFC3339Nano`
+/// is far shorter; this only guards the ABI before borrowing the range.
+const RESPONSE_CODEC_MAX_CREATED_AT_BYTES: usize = 64;
 
 /// Aggregate envelope bound: retained strings plus the raw Responses bypass
 /// plus the bounded transformation section and fixed records. Every section is
@@ -1210,7 +1217,8 @@ pub fn decode_envelope(blob: &[u8]) -> Result<ResponseEvents, ResponseCodecError
 /// codec never reads a random source or the system clock. Every generated
 /// target identity derives from the seed; source-supplied semantic identities
 /// keep the existing preservation and sanitization rules. The seed is not
-/// retained.
+/// retained. The encoder's explicit fixture context keeps its fixed fallback
+/// `created_at`.
 ///
 /// # Safety
 /// `target_id` and `events` must describe readable ranges for this call, and
@@ -1223,6 +1231,70 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_v1(
     events_len: usize,
     seed_hi: u64,
     seed_lo: u64,
+    out: *mut crate::SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe {
+        encode_seeded(
+            target_id,
+            target_id_len,
+            events,
+            events_len,
+            seed_hi,
+            seed_lo,
+            None,
+            out,
+        )
+    }
+}
+
+/// Encode one fixed envelope with caller-supplied identity randomness and the
+/// exact Go-formatted UTC encode instant.
+///
+/// `created_at` is the non-empty RFC 3339 UTC string produced by Go's
+/// `time.Time.UTC().Format(time.RFC3339Nano)`. This codec copies it verbatim
+/// into Ollama's `created_at`; it never reads a system or wall clock. The two
+/// seeded exports generate the same identities for the same seed.
+///
+/// # Safety
+/// `target_id`, `events` and `created_at` must describe readable ranges for
+/// this call, and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_encode_seeded_clock_v1(
+    target_id: *const u8,
+    target_id_len: usize,
+    events: *const u8,
+    events_len: usize,
+    seed_hi: u64,
+    seed_lo: u64,
+    created_at: *const u8,
+    created_at_len: usize,
+    out: *mut crate::SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe {
+        encode_seeded(
+            target_id,
+            target_id_len,
+            events,
+            events_len,
+            seed_hi,
+            seed_lo,
+            Some((created_at, created_at_len)),
+            out,
+        )
+    }
+}
+
+/// Shared seeded encode path. `created_at` carries the validated caller clock
+/// range; `None` keeps the deterministic fixture fallback.
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_seeded(
+    target_id: *const u8,
+    target_id_len: usize,
+    events: *const u8,
+    events_len: usize,
+    seed_hi: u64,
+    seed_lo: u64,
+    created_at: Option<(*const u8, usize)>,
     out: *mut crate::SluiceResponseEventsOutput,
 ) -> u32 {
     crate::guard_response_events(out, |out| {
@@ -1244,6 +1316,22 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_v1(
             Some(target) => target,
             None => return crate::STATUS_INVALID_ARGUMENT,
         };
+        let created_at = match created_at {
+            None => String::new(),
+            Some((address, len)) => {
+                if let Err(status) = crate::check_event_part(
+                    address as usize,
+                    len,
+                    RESPONSE_CODEC_MAX_CREATED_AT_BYTES,
+                ) {
+                    return status;
+                }
+                match unsafe { crate::text(address as usize, len) } {
+                    Ok(value) if !value.is_empty() => value.to_string(),
+                    _ => return crate::STATUS_INVALID_ARGUMENT,
+                }
+            }
+        };
         let events = unsafe { crate::bytes(events as usize, events_len) };
         let events = match decode_envelope(events) {
             Ok(events) => events,
@@ -1254,6 +1342,7 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_v1(
         };
         let context = ResponseEncodeContext {
             id_seed: format!("{seed_hi:016x}{seed_lo:016x}"),
+            created_at,
             ..ResponseEncodeContext::default()
         };
         match encode_response_events_with_context(target, &events, &context) {

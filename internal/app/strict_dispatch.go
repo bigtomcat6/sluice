@@ -20,6 +20,7 @@ import (
 	"sluice/internal/privacy"
 	"sluice/internal/protocol"
 	"sluice/internal/ratelimit"
+	"sluice/internal/rejection"
 	"sluice/internal/requestbudget"
 	"sluice/internal/session"
 	"sluice/internal/strictselection"
@@ -353,7 +354,18 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		// client-scoped evidence for this caller, and a complete quota
 		// classification freezes the account. A strict target never moves.
 		classifier := d.failureClassifierForRoute(route)
-		observation, readErr := upstream.ReadHTTPFailure(resp.Body, resp.StatusCode, classifier)
+		var observation upstream.FailureObservation
+		var readErr error
+		if !request.Stream && rejection.ConversationUpstream(upstreamProtocol) {
+			// The strict binding froze this turn's non-stream mode. A decision
+			// protocol keeps its Go vendor reader; a stream keeps the Go
+			// reader's exact first-frame semantics.
+			observation, _, readErr = rejection.ReadHTTPFailureMessage(
+				resp.Body, resp.StatusCode, classifier, upstreamProtocol,
+			)
+		} else {
+			observation, readErr = upstream.ReadHTTPFailure(resp.Body, resp.StatusCode, classifier)
+		}
 		// The strict edge is a fixed target, so a complete exact unknown-field
 		// rejection of a field it actually carried may inform later in-memory
 		// decisions for that same target. This response itself stays terminal,

@@ -2,9 +2,10 @@ use std::ptr;
 
 use sluice_ffi::failure_codec::{
     EVENT_ERROR, EVENT_NONE, EVENT_RESPONSE_FAILED, FLAG_AMBIGUOUS_403, FLAG_CHAT_STATUS_CANDIDATE,
-    FLAG_CONTEXT_OVERFLOW, FLAG_DECLARED, FLAG_IMAGE_REFUSAL_VETO, FLAG_INVALID_ENCRYPTED_CONTENT,
-    FLAG_PROVISIONAL, FLAG_QUOTA_SIGNAL, FLAG_RATE_LIMIT_SIGNAL, FLAG_UNKNOWN_MESSAGE_INDEX,
-    MAX_UNIT_BYTES, ORIGIN_HTTP_RESPONSE, ORIGIN_STREAM_FRAME, ORIGIN_SUCCESS_BODY,
+    FLAG_CONTEXT_OVERFLOW, FLAG_DECLARED, FLAG_IMAGE_REFUSAL_VETO, FLAG_INSUFFICIENT_CREDITS_SHAPE,
+    FLAG_INVALID_ENCRYPTED_CONTENT, FLAG_PROVISIONAL, FLAG_QUOTA_SIGNAL, FLAG_RATE_LIMIT_SIGNAL,
+    FLAG_UNKNOWN_MESSAGE_INDEX, MAX_UNIT_BYTES, ORIGIN_HTTP_RESPONSE, ORIGIN_STREAM_FRAME,
+    ORIGIN_SUCCESS_BODY,
 };
 use sluice_ffi::{
     sluice_failure_evidence_format_v1, sluice_failure_project_v1, sluice_ffi_buffer_free,
@@ -133,7 +134,7 @@ fn assert_class(projected: &Projected, class: u8, evidence: u8) {
 
 #[test]
 fn format_version_is_independent() {
-    assert_eq!(sluice_failure_evidence_format_v1(), 1);
+    assert_eq!(sluice_failure_evidence_format_v1(), 2);
 }
 
 #[test]
@@ -398,6 +399,49 @@ fn signal_flags_are_projected_without_class_changes() {
         invalid.flags & FLAG_INVALID_ENCRYPTED_CONTENT,
         FLAG_INVALID_ENCRYPTED_CONTENT
     );
+}
+
+#[test]
+fn insufficient_credits_shape_is_payload_only() {
+    let exact = r#"{"code":"BAD_REQUEST","type":"invalid_request_error","message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}"#;
+    let top = http(b"openai-chat", 400, exact);
+    assert_class(&top, 0, 0);
+    assert_eq!(
+        top.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE,
+        FLAG_INSUFFICIENT_CREDITS_SHAPE
+    );
+
+    let nested = http(
+        b"openai-chat",
+        400,
+        r#"{"error":{"code":"BAD_REQUEST","type":"invalid_request_error","message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}}"#,
+    );
+    assert_eq!(
+        nested.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE,
+        FLAG_INSUFFICIENT_CREDITS_SHAPE
+    );
+
+    for body in [
+        r#"{"code":"BAD_REQUEST","type":"invalid_request_error","error":{"message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}}"#,
+        r#"{"code":"BAD_REQUEST","type":"invalid_request_error","message":"other"}"#,
+        r#"{"code":"INVALID","type":"invalid_request_error","message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}"#,
+    ] {
+        let split = http(b"openai-chat", 400, body);
+        assert_eq!(split.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE, 0, "{body}");
+    }
+
+    // The shape is still payload evidence on another actual status; only the
+    // caller's provider/status/class gates may accept it.
+    let rate = http(b"openai-chat", 429, exact);
+    assert_eq!(
+        rate.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE,
+        FLAG_INSUFFICIENT_CREDITS_SHAPE
+    );
+
+    let success = success_body(b"openai-chat", exact);
+    assert_eq!(success.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE, 0);
+    let frame = frame(b"openai-chat", EVENT_ERROR, exact);
+    assert_eq!(frame.flags & FLAG_INSUFFICIENT_CREDITS_SHAPE, 0);
 }
 
 #[test]

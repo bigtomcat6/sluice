@@ -57,8 +57,11 @@
 //!   a privacy candidate tail must not render that occurrence yet; the current
 //!   API has no per-occurrence delivery flag, so the gateway wiring has to
 //!   decide frame sequencing around the returned frames;
-//! - `usage` is the typed native projection; the raw usage bytes and the later
-//!   lenient `usage.NormalizeChat` pass stay with Go;
+//! - `usage` is the typed native projection, and `raw_usage` is the legacy
+//!   observation of the top-level usage token: its exact source bytes when no
+//!   content-part normalization ran, otherwise the compacted form the
+//!   normalization stage embeds in the rewritten body; the later lenient
+//!   `usage.NormalizeChat` pass stays with Go;
 //! - legacy `function_call` and `custom.input` appear only as presence/tool
 //!   facts, not as privacy-restorable occurrences.
 
@@ -240,11 +243,12 @@ impl ChatShapeError {
 
 /// Failure of one projection. Shape errors carry the Go-compatible diagnostic;
 /// a reasoning collision is the transform error the legacy relay maps to its
-/// transform-failed code; `TooLarge` is the pre/post-rewrite bound.
+/// transform-failed code and keeps the declared-model fact observed before the
+/// mapping; `TooLarge` is the pre/post-rewrite bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatCodecError {
     Shape(ChatShapeError),
-    ReasoningFieldCollision,
+    ReasoningFieldCollision(ChatModelFact),
     TooLarge,
 }
 
@@ -678,6 +682,11 @@ pub struct ChatFacts {
     /// A stream frame with zero choices and a non-null usage object.
     pub usage_only: bool,
     pub usage: ChatUsageFacts,
+    /// Legacy observation of the top-level `usage` token when it was present
+    /// and not null: the exact source bytes when content-part normalization did
+    /// not run, otherwise the compacted token that normalization embeds in the
+    /// rewritten body. It is never a re-encoding of the typed counters.
+    pub raw_usage: Option<Vec<u8>>,
     pub model: ChatModelFact,
     pub error: ChatErrorFacts,
     /// Non-empty logical text occurrences from the effective post-transform
@@ -2142,15 +2151,30 @@ impl ChatResponseCodec {
         });
         let tool_order = tool_order_facts(self.stream, outcome.choice.as_ref());
         let usage = read_usage(&top, unicode_valid);
+        let raw_usage = top.get("usage").filter(|raw| !is_null_raw(raw)).map(|raw| {
+            if normalized {
+                // The legacy normalizer re-encodes the whole body with its
+                // non-HTML-escaping marshal, which compacts raw values. The
+                // observation must be the token embedded in that body, not
+                // the source spacing. The common unnormalized path keeps
+                // the exact source token without extra work.
+                let mut bytes = Vec::with_capacity(raw.get().len());
+                compact_into(raw.get(), &mut bytes, false);
+                bytes
+            } else {
+                raw.get().as_bytes().to_vec()
+            }
+        });
         let model = read_model(&top);
 
-        let mapped = apply_reasoning_mapping(&mut top, self.stream, &self.reasoning_field)?;
+        let mapped = apply_reasoning_mapping(&mut top, self.stream, &self.reasoning_field, &model)?;
         let occurrences = read_occurrences(&top, self.stream);
 
         let facts = ChatFacts {
             choice: outcome.choice,
             usage_only: outcome.usage_only,
             usage,
+            raw_usage,
             model,
             error,
             occurrences,
@@ -3110,6 +3134,7 @@ fn apply_reasoning_mapping(
     top: &mut RawObject,
     stream: bool,
     configured: &str,
+    model: &ChatModelFact,
 ) -> Result<bool, ChatCodecError> {
     if configured == LOCAL_REASONING_FIELD {
         return Ok(false);
@@ -3136,7 +3161,7 @@ fn apply_reasoning_mapping(
             continue;
         }
         if container.get(LOCAL_REASONING_FIELD).is_some() {
-            return Err(ChatCodecError::ReasoningFieldCollision);
+            return Err(ChatCodecError::ReasoningFieldCollision(model.clone()));
         }
         let value = container
             .remove(configured)
@@ -4363,6 +4388,43 @@ mod tests {
                 .expect("content detail"),
             ChatContentIssue::TwoReasoningFields
         );
+    }
+
+    #[test]
+    fn raw_usage_matches_the_legacy_observed_representation() {
+        // Normalization re-encodes the body with the protocol marshaler: raw
+        // values are compacted, member order is preserved and HTML characters
+        // stay literal. The observation must match the token in that body.
+        let normalized = r#"{"model":"wire","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"a"}]},"finish_reason":"stop"}],"usage": { "z": 1, "prompt_tokens": 2, "completion_tokens": 3, "note": "a<b&c", "large": 9007199254740993 }}"#;
+        let projection = project(&mut new_codec(false), normalized);
+        let want = br#"{"z":1,"prompt_tokens":2,"completion_tokens":3,"note":"a<b&c","large":9007199254740993}"#;
+        assert_eq!(projection.facts.raw_usage.as_deref(), Some(want.as_slice()));
+        let rewritten = projection.rewritten().expect("normalization rewrites");
+        assert!(
+            rewritten.windows(want.len()).any(|window| window == want),
+            "normalized body did not embed the observed token"
+        );
+
+        // Without a content-part rewrite the legacy relay observes the exact
+        // source token, including its spacing.
+        let plain = r#"{"model":"wire","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"usage": { "prompt_tokens": 2 }}"#;
+        let projection = project(&mut new_codec(false), plain);
+        assert_eq!(
+            projection.facts.raw_usage.as_deref(),
+            Some(br#"{ "prompt_tokens": 2 }"#.as_slice())
+        );
+    }
+
+    #[test]
+    fn reasoning_collision_keeps_the_declared_model_fact() {
+        let body = r#"{"model":"wire-model","choices":[{"index":0,"message":{"role":"assistant","content":"x","reasoning":"a","reasoning_content":"b"},"finish_reason":"stop"}]}"#;
+        let mut codec = ChatResponseCodec::new(false, "reasoning");
+        match codec.project(body.as_bytes()) {
+            Err(ChatCodecError::ReasoningFieldCollision(model)) => {
+                assert_eq!(model, ChatModelFact::Declared("wire-model".into()));
+            }
+            other => panic!("expected a model-carrying collision, got {other:?}"),
+        }
     }
 
     #[test]

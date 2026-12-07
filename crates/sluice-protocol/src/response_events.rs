@@ -291,7 +291,9 @@ impl ResponsePhase {
 /// `json` is exact object JSON when the source carried an object or when the
 /// string was one bounded JSON object with unique keys. When both forms are
 /// present, encoding requires identical JSON tokens apart from whitespace
-/// (the empty string can also denote `{}`).
+/// (the empty string can also denote `{}`). An object-member target writes it
+/// with Go's `json.RawMessage` compaction: insignificant whitespace is removed
+/// while every string and number lexeme is retained.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResponseArguments {
     pub text: Option<String>,
@@ -528,8 +530,9 @@ pub struct ResponseEvents {
 ///   the target's prefix and uniqueness; empty generates the target's Go-shaped
 ///   identity from [`Self::id_seed`], never from the source identity.
 /// - `created_unix` is Chat's `created` and Responses' `created_at`.
-/// - `created_at` is Ollama's RFC 3339 `created_at`; empty uses a fixed valid
-///   timestamp.
+/// - `created_at` is Ollama's RFC 3339 `created_at`. Production callers pass
+///   Go's exact `time.Time.UTC().Format(time.RFC3339Nano)` shape; empty keeps
+///   the fixed valid fixture timestamp.
 /// - `id_seed` seeds every identity this encoder generates: the target
 ///   envelope when `response_id` is empty, Responses message and function-call
 ///   item IDs, and a reasoning-item or tool-call ID whose source value is
@@ -716,15 +719,143 @@ fn signature_error(part: &ResponsePart) -> ResponseEventError {
 /// tree. Charge all members, including ignored metadata, before retaining keys
 /// for duplicate detection or projecting any owned envelope maps.
 fn validate_response_json(text: &str) -> Result<(), ResponseEventError> {
+    let (issue, error) = match walk_response_json(text) {
+        Ok(()) => return Ok(()),
+        Err(failure) => failure,
+    };
+    // `deserialize_any` can reject valid numbers such as `1e400` on f64
+    // conversion. Check the original syntax without converting numbers before
+    // rewriting: replacing tokens can otherwise join invalid adjacent numbers.
+    if issue.issue != ResponseEventIssue::Malformed
+        || !error.is_syntax()
+        || serde_json::from_str::<&RawValue>(text).is_err()
+    {
+        return Err(issue);
+    }
+    let Some(validation_copy) = response_json_without_number_overflow(text) else {
+        return Err(issue);
+    };
+    // RawValue alone does not enforce duplicate keys, Unicode or depth. The
+    // strict walk still checks those and the member budget on the copy, while
+    // projection continues to read the original lexemes.
+    walk_response_json(&validation_copy).map_err(|(issue, _)| issue)
+}
+
+fn walk_response_json(input: &str) -> Result<(), (ResponseEventError, serde_json::Error)> {
     let mut walk = StrictResponseJson {
         remaining_members: RESPONSE_JSON_MAX_MEMBERS,
         error: malformed("response body is not JSON"),
     };
-    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let mut deserializer = serde_json::Deserializer::from_str(input);
     (&mut walk)
         .deserialize(&mut deserializer)
         .and_then(|()| deserializer.end())
-        .map_err(|_| walk.error)
+        .map_err(|error| (walk.error, error))
+}
+
+/// Rewrite response JSON number tokens that serde could reject while converting
+/// through `f64` (`1e400`, a 400-digit integer). Each candidate becomes `0`, so
+/// the strict walk still checks syntax, depth, duplicate keys and the member
+/// budget without converting a user number. Returns `None` when no rewrite is
+/// needed or when a token is malformed, leaving the original text for serde.
+fn response_json_without_number_overflow(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                // The string's own syntax is still serde's responsibility.
+                index += 1;
+                loop {
+                    match bytes.get(index) {
+                        Some(b'\\') => index += 2,
+                        Some(b'"') => {
+                            index += 1;
+                            break;
+                        }
+                        Some(_) => index += 1,
+                        None => return None,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = index;
+                let end = response_json_number_end(bytes, start)?;
+                if response_json_number_may_overflow(&text[start..end]) {
+                    if !matches!(
+                        bytes.get(end),
+                        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                    ) {
+                        // Replacing a token before a non-delimiter could turn a
+                        // malformed sequence such as `1e400.5` into valid JSON.
+                        return None;
+                    }
+                    let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    out.push_str(&text[copied..start]);
+                    out.push('0');
+                    copied = end;
+                }
+                index = end;
+            }
+            _ => index += 1,
+        }
+    }
+    let mut out = out?;
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// Return the end of one JSON number token, or `None` when the bytes at `start`
+/// are not a complete JSON number.
+fn response_json_number_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    match bytes.get(index) {
+        Some(b'0') => index += 1,
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+                index += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let digits = index;
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+        if index == digits {
+            return None;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let digits = index;
+        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
+            index += 1;
+        }
+        if index == digits {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+/// Whether this valid number token should be rewritten before serde converts
+/// it through `f64`. Floats and very long integers are rewritten; ordinary
+/// counters are not.
+fn response_json_number_may_overflow(token: &str) -> bool {
+    token.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
+        || token.trim_start_matches('-').len() > 19
 }
 
 struct StrictResponseJson {
@@ -2517,6 +2648,39 @@ impl ResponseWriter {
         self.extend(raw.as_bytes())
     }
 
+    /// Write one validated JSON object exactly as Go's `encoding/json` writes
+    /// a `json.RawMessage` with HTML escaping disabled: insignificant ASCII
+    /// whitespace outside strings is removed, while every string byte and
+    /// number lexeme is retained. Object-member targets receive tool
+    /// arguments this way, so a source's spaces are not preserved by Go's
+    /// final wire and must not be preserved here either.
+    fn push_compact_object(&mut self, raw: &str) -> Result<(), ResponseEventError> {
+        if serde_json::from_str::<&RawValue>(raw).is_err() || !raw.trim_start().starts_with('{') {
+            return Err(malformed("tool call arguments must be one JSON object"));
+        }
+        let bytes = raw.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else if byte == b'"' {
+                in_string = true;
+            } else if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                self.extend(&bytes[start..index])?;
+                start = index + 1;
+            }
+        }
+        self.extend(&bytes[start..])
+    }
+
     fn raw_number(&mut self, number: u64) -> Result<(), ResponseEventError> {
         let text = number.to_string();
         self.extend(text.as_bytes())
@@ -2577,6 +2741,40 @@ impl serde_json::ser::Formatter for FragmentFormatter {
         W: ?Sized + std::io::Write,
     {
         Ok(())
+    }
+
+    /// Go's `encoding/json` always escapes U+2028 and U+2029, even with
+    /// `SetEscapeHTML(false)`. serde writes them as raw UTF-8, so a response
+    /// text or signature containing either code point would not keep Go's
+    /// exact wire lexeme.
+    fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        // U+2028 and U+2029 are the three-byte UTF-8 sequences E2 80 A8 and
+        // E2 80 A9. A byte scan keeps ordinary text on one contiguous write.
+        let bytes = fragment.as_bytes();
+        let mut start = 0;
+        let mut index = 0;
+        while index + 2 < bytes.len() {
+            if bytes[index] == 0xe2 && bytes[index + 1] == 0x80 {
+                let escaped = match bytes[index + 2] {
+                    0xa8 => &b"\\u2028"[..],
+                    0xa9 => &b"\\u2029"[..],
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                };
+                std::io::Write::write_all(writer, &bytes[start..index])?;
+                std::io::Write::write_all(writer, escaped)?;
+                index += 3;
+                start = index;
+                continue;
+            }
+            index += 1;
+        }
+        std::io::Write::write_all(writer, &bytes[start..])
     }
 }
 
@@ -3186,7 +3384,7 @@ fn encode_messages(
                 out.extend(br#","name":"#)?;
                 out.push_string(&part.name)?;
                 out.extend(br#","input":"#)?;
-                out.push_raw(part.arguments.object_json()?)?;
+                out.push_compact_object(part.arguments.object_json()?)?;
                 out.push(b'}')?;
             }
             ResponsePartKind::GeminiOpaque => {
@@ -3348,7 +3546,7 @@ fn encode_gemini(
                 out.extend(br#","name":"#)?;
                 out.push_string(&part.name)?;
                 out.extend(br#","args":"#)?;
-                out.push_raw(part.arguments.object_json()?)?;
+                out.push_compact_object(part.arguments.object_json()?)?;
                 out.push(b'}')?;
                 if !part.signature.is_empty() {
                     out.extend(br#","thoughtSignature":"#)?;
@@ -3514,7 +3712,7 @@ fn encode_ollama(
             out.extend(br#","function":{"name":"#)?;
             out.push_string(&call.name)?;
             out.extend(br#","arguments":"#)?;
-            out.push_raw(call.arguments.object_json()?)?;
+            out.push_compact_object(call.arguments.object_json()?)?;
             out.extend(b"}}")?;
         }
         out.push(b']')?;

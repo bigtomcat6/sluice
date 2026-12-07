@@ -339,8 +339,10 @@ fn tool_argument_string_and_object_forms_keep_their_wire_shape() {
     assert!(own.contains(r#""arguments":"{\"z\":1, \"n\":9007199254740993}""#));
     assert!(own.contains(r#""arguments":"""#));
 
-    // A target with an object member receives the exact object JSON for a
-    // non-empty argument string, and `{}` for the parameterless call.
+    // A target with an object member receives one JSON object for a non-empty
+    // argument string, and `{}` for the parameterless call. Go writes a
+    // json.RawMessage through encoding/json, which drops insignificant
+    // whitespace while retaining every string and number lexeme.
     let messages = encoded("anthropic-messages", &chat);
     assert_eq!(
         messages["content"][0]["input"],
@@ -359,8 +361,8 @@ fn tool_argument_string_and_object_forms_keep_their_wire_shape() {
         encode_response_events(Protocol::AnthropicMessages, &anthropic).expect("messages encode");
     let own = String::from_utf8(own_bytes).expect("UTF-8");
     assert!(
-        own.contains(r#""input":{"z":1,   "n":9007199254740993}"#),
-        "exact object JSON was reformatted: {own}"
+        own.contains(r#""input":{"z":1,"n":9007199254740993}"#),
+        "object JSON did not match Go's compaction: {own}"
     );
 
     let mut rewritten = anthropic.clone();
@@ -433,6 +435,460 @@ fn gemini_thought_only_signature_is_a_visible_text_part() {
     assert_eq!(
         own["candidates"][0]["content"]["parts"][0],
         json!({"text": "", "thoughtSignature": "SIG_ONLY"})
+    );
+}
+
+#[test]
+fn gemini_nonstream_preserves_accepted_part_order_and_signature_shapes() {
+    let events = decoded(
+        "gemini",
+        r#"{"candidates":[{"content":{"role":"model","parts":[
+            {"text":"first"},
+            {"text":""},
+            {"text":"plan","thought":true,"thoughtSignature":"THINK_SIG"},
+            {"thoughtSignature":"SIG_ONLY"},
+            {"functionCall":{"id":"call_wire","name":"lookup",
+             "args":{"z":1, "n":9007199254740993}}},
+            {"functionCall":{"name":"generate","args":{}}}
+        ]},"finishReason":"STOP"}],"modelVersion":"wire-model"}"#,
+    );
+    assert_eq!(events.parts.len(), 6);
+    assert_eq!(
+        events
+            .parts
+            .iter()
+            .map(|part| part.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            ResponsePartKind::Text,
+            ResponsePartKind::Text,
+            ResponsePartKind::Thinking,
+            ResponsePartKind::Text,
+            ResponsePartKind::ToolCall,
+            ResponsePartKind::ToolCall,
+        ]
+    );
+    assert_eq!(events.parts[1].text, "");
+    assert_eq!(events.parts[1].signature, "");
+    assert_eq!(events.parts[2].text, "plan");
+    assert_eq!(events.parts[2].signature, "THINK_SIG");
+    assert_eq!(events.parts[2].origin, Some(Protocol::Gemini));
+    assert_eq!(events.parts[3].text, "");
+    assert_eq!(events.parts[3].signature, "SIG_ONLY");
+    assert_eq!(events.parts[3].origin, Some(Protocol::Gemini));
+    assert_eq!(events.parts[4].id, "call_wire");
+    assert_eq!(
+        events.parts[4].arguments.json.as_deref(),
+        Some(r#"{"z":1, "n":9007199254740993}"#)
+    );
+    assert_eq!(events.parts[5].id, "");
+
+    // An empty text part without a signature is not a Gemini output part: Go
+    // skips it, while an explicit signature-only part is a visible empty text
+    // part. The accepted source order is otherwise retained.
+    let output = encoded("gemini", &events);
+    let parts = output["candidates"][0]["content"]["parts"]
+        .as_array()
+        .expect("parts");
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[0], json!({"text":"first"}));
+    assert_eq!(
+        parts[1],
+        json!({"text":"plan","thought":true,"thoughtSignature":"THINK_SIG"})
+    );
+    assert_eq!(parts[2], json!({"text":"","thoughtSignature":"SIG_ONLY"}));
+    assert_eq!(parts[3]["functionCall"]["id"], "call_wire");
+    assert_eq!(parts[3]["functionCall"]["name"], "lookup");
+    assert_eq!(
+        parts[3]["functionCall"]["args"],
+        json!({"z":1,"n":9007199254740993u64})
+    );
+    assert_generated_id(&parts[4]["functionCall"]["id"], "call_");
+    assert_eq!(parts[4]["functionCall"]["args"], json!({}));
+}
+
+#[test]
+fn gemini_missing_and_empty_parts_follow_the_go_output_shape() {
+    for body in [
+        r#"{"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":null},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+        r#"{"candidates":[{"content":null,"finishReason":"STOP"}],"modelVersion":"m"}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}],"modelVersion":"m"}"#,
+    ] {
+        let events = decoded("gemini", body);
+        assert!(events.parts.is_empty(), "{body}");
+        let output = encoded("gemini", &events);
+        assert_eq!(
+            output["candidates"][0]["content"]["parts"],
+            json!([{"text":""}]),
+            "{body}"
+        );
+    }
+
+    // A source with only an empty text part and no signature is likewise the
+    // same single empty text part Go writes for an otherwise empty response.
+    let events = decoded(
+        "gemini",
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+    );
+    assert_eq!(events.parts.len(), 1);
+    assert_eq!(events.parts[0].kind, ResponsePartKind::Text);
+    assert_eq!(
+        encoded("gemini", &events)["candidates"][0]["content"]["parts"],
+        json!([{"text":""}])
+    );
+}
+
+#[test]
+fn gemini_signature_origin_is_native_only_and_covers_its_own_part() {
+    let events = decoded(
+        "gemini",
+        r#"{"candidates":[{"content":{"role":"model","parts":[
+            {"text":"visible","thoughtSignature":"TEXT_SIG"},
+            {"text":"hidden","thought":true,"thoughtSignature":"THINK_SIG"},
+            {"functionCall":{"id":"call_signed","name":"echo","args":{"x":1}},
+             "thoughtSignature":"CALL_SIG"}
+        ]},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+    );
+    for (index, signature) in ["TEXT_SIG", "THINK_SIG", "CALL_SIG"].iter().enumerate() {
+        assert_eq!(events.parts[index].signature, *signature);
+        assert_eq!(events.parts[index].origin, Some(Protocol::Gemini));
+    }
+    let own = encoded("gemini", &events);
+    let own = serde_json::to_string(&own).expect("encoded Gemini JSON");
+    for signature in ["TEXT_SIG", "THINK_SIG", "CALL_SIG"] {
+        assert!(own.contains(signature), "{own}");
+    }
+
+    // Signatures never migrate to another protocol family.
+    for target in [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::Ollama,
+    ] {
+        let error = encode_response_events(target, &events).expect_err("signature crossed");
+        assert_eq!(error.issue, ResponseEventIssue::Unsupported, "{target:?}");
+    }
+
+    // A signature is valid only while its event keeps the producing family.
+    for origin in [None, Some(Protocol::AnthropicMessages)] {
+        let mut foreign = events.clone();
+        foreign.parts[0].origin = origin;
+        let error = encode_response_events(Protocol::Gemini, &foreign)
+            .expect_err("foreign signature reached Gemini");
+        assert_eq!(error.issue, ResponseEventIssue::Unsupported);
+    }
+}
+
+#[test]
+fn gemini_object_arguments_follow_go_compaction_and_keep_lexemes() {
+    let source_args = r#"{"z":1,   "n":9007199254740993, "s":"a\u2028b", "h":"<&>"}"#;
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"role":"model","parts":[
+            {{"functionCall":{{"id":"call_wire","name":"lookup","args":{source_args}}}}}
+        ]}},"finishReason":"STOP"}}],"modelVersion":"m"}}"#
+    );
+    let mut events = decoded("gemini", &body);
+    assert_eq!(events.parts[0].arguments.text, None);
+    assert_eq!(
+        events.parts[0].arguments.json.as_deref(),
+        Some(source_args),
+        "the decoded event keeps the exact source object"
+    );
+
+    // object-member targets compact a raw object exactly like Go's
+    // encoding/json writes a json.RawMessage.
+    let compacted = r#"{"z":1,"n":9007199254740993,"s":"a\u2028b","h":"<&>"}"#;
+    let gemini = String::from_utf8(encode_response_events(Protocol::Gemini, &events).unwrap())
+        .expect("UTF-8 Gemini");
+    assert!(
+        gemini.contains(&format!(r#""args":{compacted}"#)),
+        "Gemini object arguments did not match Go: {gemini}"
+    );
+    let messages =
+        String::from_utf8(encode_response_events(Protocol::AnthropicMessages, &events).unwrap())
+            .expect("UTF-8 Messages");
+    assert!(
+        messages.contains(&format!(r#""input":{compacted}"#)),
+        "Messages object arguments did not match Go: {messages}"
+    );
+    let ollama = String::from_utf8(encode_response_events(Protocol::Ollama, &events).unwrap())
+        .expect("UTF-8 Ollama");
+    assert!(
+        ollama.contains(&format!(r#""arguments":{compacted}"#)),
+        "Ollama object arguments did not match Go: {ollama}"
+    );
+
+    // String-member targets keep the exact source text, including spaces and
+    // the source's escape lexeme. Go only compacts when the target takes an
+    // object member.
+    let chat = encoded("openai-chat", &events);
+    assert_eq!(
+        chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        source_args
+    );
+    let responses = encoded("openai-responses", &events);
+    assert_eq!(responses["output"][0]["arguments"], source_args);
+
+    // A restoration rewrites both forms; the object target still compacts the
+    // restored object rather than emitting either stale whitespace or a stale
+    // pre-restoration value.
+    let restored = r#"{"z":1,   "n":9007199254740993, "city":"B"}"#;
+    events.parts[0].arguments = ResponseArguments {
+        text: Some(restored.into()),
+        json: Some(restored.into()),
+    };
+    let gemini = String::from_utf8(encode_response_events(Protocol::Gemini, &events).unwrap())
+        .expect("UTF-8 Gemini");
+    assert!(
+        gemini.contains(r#""args":{"z":1,"n":9007199254740993,"city":"B"}"#),
+        "restored Gemini arguments did not match Go: {gemini}"
+    );
+    let chat = encoded("openai-chat", &events);
+    assert_eq!(
+        chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        restored
+    );
+}
+
+#[test]
+fn gemini_object_arguments_keep_out_of_range_number_lexemes() {
+    let huge_integer = "9".repeat(400);
+    let source_args = format!(
+        r#"{{"over":1e400,"negative":-1e400,"precise":1.7976931348623157e309,"under":1e-400,"huge":{huge_integer}}}"#
+    );
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"role":"model","parts":[
+            {{"functionCall":{{"id":"call_wire","name":"lookup","args":{source_args}}}}}
+        ]}},"finishReason":"STOP"}}],"modelVersion":"m"}}"#
+    );
+    let events = decoded("gemini", &body);
+    assert_eq!(events.parts[0].arguments.text, None);
+    assert_eq!(
+        events.parts[0].arguments.json.as_deref(),
+        Some(source_args.as_str()),
+        "the decoded event keeps the exact source object"
+    );
+
+    let gemini = String::from_utf8(encode_response_events(Protocol::Gemini, &events).unwrap())
+        .expect("UTF-8 Gemini");
+    assert!(
+        gemini.contains(&format!(r#""args":{source_args}"#)),
+        "Gemini object arguments did not keep the Go lexemes: {gemini}"
+    );
+    let messages =
+        String::from_utf8(encode_response_events(Protocol::AnthropicMessages, &events).unwrap())
+            .expect("UTF-8 Messages");
+    assert!(
+        messages.contains(&format!(r#""input":{source_args}"#)),
+        "Messages object arguments did not keep the Go lexemes: {messages}"
+    );
+    let chat = encoded("openai-chat", &events);
+    assert_eq!(
+        chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        source_args.as_str()
+    );
+
+    // The number fallback must still enforce the native strict boundary.
+    for (args, issue) in [
+        (
+            r#"{"n":1e400,"\u006e":2}"#,
+            ResponseEventIssue::DuplicateKey,
+        ),
+        (r#"{"n":1e400,"s":"\uD800"}"#, ResponseEventIssue::Malformed),
+        (r#"{"n":1e400,}"#, ResponseEventIssue::Malformed),
+        (r#"{"n":1e400.5}"#, ResponseEventIssue::Malformed),
+        (r#"{"n":01}"#, ResponseEventIssue::Malformed),
+        (r#"{"n":1e}"#, ResponseEventIssue::Malformed),
+        (r#"{"n":1e400"#, ResponseEventIssue::Malformed),
+    ] {
+        let body = format!(
+            r#"{{"candidates":[{{"content":{{"role":"model","parts":[
+                {{"functionCall":{{"name":"lookup","args":{args}}}}}
+            ]}},"finishReason":"STOP"}}]}}"#
+        );
+        assert_eq!(
+            decode_response_events(Protocol::Gemini, body.as_bytes())
+                .unwrap_err()
+                .issue,
+            issue,
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn ollama_to_chat_rejects_adjacent_numbers_in_string_arguments() {
+    for arguments in [r#"{"x":1-1e400}"#, r#"{"x":01e400}"#, r#"{"x":1-2.5}"#] {
+        let body = json!({
+            "model": "m",
+            "message": {"role": "assistant", "tool_calls": [{
+                "function": {"name": "lookup", "arguments": arguments}
+            }]},
+            "done": true,
+            "done_reason": "stop"
+        });
+        let result = decode_response_events(Protocol::Ollama, body.to_string().as_bytes())
+            .and_then(|events| encode_response_events(Protocol::OpenAiChat, &events))
+            .map(|bytes| String::from_utf8(bytes).expect("UTF-8 Chat"));
+        assert_eq!(
+            result
+                .expect_err("invalid Ollama arguments reached Chat")
+                .issue,
+            ResponseEventIssue::Malformed,
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn gemini_wire_strings_escape_line_separators_but_not_html() {
+    let text = "a\u{2028}b\u{2029}c<&>";
+    let body = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{
+                "text": text,
+                "thoughtSignature": text,
+            }]},
+            "finishReason": "STOP",
+        }],
+        "modelVersion": "m",
+    })
+    .to_string();
+    let events = decoded("gemini", &body);
+    let wire =
+        String::from_utf8(encode_response_events(Protocol::Gemini, &events).unwrap()).unwrap();
+    assert!(wire.contains(r"\u2028"), "{wire}");
+    assert!(wire.contains(r"\u2029"), "{wire}");
+    assert!(!wire.contains('\u{2028}'), "{wire}");
+    assert!(!wire.contains('\u{2029}'), "{wire}");
+    assert!(wire.contains("<&>"), "{wire}");
+    assert!(!wire.contains(r"\u003c"), "{wire}");
+
+    // The same Go string escaping applies to every target's text member.
+    let unsigned = decoded(
+        "gemini",
+        &json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": "STOP",
+            }],
+            "modelVersion": "m",
+        })
+        .to_string(),
+    );
+    for target in [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::Ollama,
+    ] {
+        let wire = String::from_utf8(encode_response_events(target, &unsigned).unwrap())
+            .expect("UTF-8 target");
+        assert!(wire.contains(r"\u2028"), "{target:?}: {wire}");
+        assert!(wire.contains(r"\u2029"), "{target:?}: {wire}");
+        assert!(!wire.contains('\u{2028}'), "{target:?}: {wire}");
+        assert!(!wire.contains('\u{2029}'), "{target:?}: {wire}");
+    }
+}
+
+#[test]
+fn gemini_same_wire_ids_are_preserved_and_missing_ids_are_generated() {
+    let body = r#"{"candidates":[{"content":{"role":"model","parts":[
+        {"functionCall":{"id":"call_keep","name":"lookup","args":{}}},
+        {"functionCall":{"id":"","name":"fresh","args":{}}}
+    ]},"finishReason":"STOP"}],"modelVersion":"m"}"#;
+    let events = decoded("gemini", body);
+    assert_eq!(events.parts[0].id, "call_keep");
+    assert_eq!(events.parts[1].id, "");
+    for target in [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::Gemini,
+        Protocol::Ollama,
+    ] {
+        let wire =
+            String::from_utf8(encode_response_events(target, &events).expect("encode target"))
+                .expect("UTF-8 target");
+        assert!(wire.contains("call_keep"), "{target:?}: {wire}");
+        let generated = wire.match_indices("call_").any(|(start, _)| {
+            wire.get(start + "call_".len()..start + "call_".len() + 24)
+                .is_some_and(|suffix| {
+                    suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+        });
+        assert!(
+            generated,
+            "missing generated call id for {target:?}: {wire}"
+        );
+    }
+}
+
+#[test]
+fn gemini_nonstream_failures_match_the_strict_oracle() {
+    for (body, issue) in [
+        (
+            r#"{"error":{"code":500,"message":"private"}}"#,
+            ResponseEventIssue::UpstreamFailed,
+        ),
+        (
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"x"}]}}],"modelVersion":"m"}"#,
+            ResponseEventIssue::UpstreamFailed,
+        ),
+        (
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"x"}]},"finishReason":"OTHER"}],"modelVersion":"m"}"#,
+            ResponseEventIssue::UnmappedFinish,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":"b"}]},"finishReason":"STOP"}]}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"functionResponse":{"name":"f"}}]},"finishReason":"STOP"}]}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"SYNTHETIC"}}]},"finishReason":"STOP"}]}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{}]},"finishReason":"STOP"}]}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"text":"x","extra":1}]},"finishReason":"STOP"}]}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+        (
+            r#"{"candidates":[],"modelVersion":"m"}"#,
+            ResponseEventIssue::UpstreamFailed,
+        ),
+        // A null error is absent for Go's object getter, but "error" is still
+        // not one of the five members the strict Gemini response admits.
+        (
+            r#"{"error":null,"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"modelVersion":"m"}"#,
+            ResponseEventIssue::Unsupported,
+        ),
+    ] {
+        let error = decode_response_events(Protocol::Gemini, body.as_bytes())
+            .expect_err(&format!("Gemini failure was accepted: {body}"));
+        assert_eq!(error.issue, issue, "{body}");
+    }
+
+    // A prompt-level block is a content-filter terminal without candidates.
+    let blocked = decoded(
+        "gemini",
+        r#"{"promptFeedback":{"blockReason":"SAFETY"},"modelVersion":"m"}"#,
+    );
+    assert_eq!(blocked.facts.finish, ResponseFinish::ContentFilter);
+    assert_eq!(
+        encoded("gemini", &blocked)["candidates"][0]["finishReason"],
+        "SAFETY"
     );
 }
 

@@ -10,11 +10,11 @@ import (
 )
 
 // nativeStreamCodec is the replaceable decoder/encoder boundary for one native
-// stream relay. The Go protocol decoder/encoder remains the default production
-// backend; tests may select the Rust event backend through the seam, and the
-// explicit F2b build tag may select it for the pilot Chat/Messages cross. The
-// raw Responses bypass does not consult this seam because it must forward the
-// exact upstream wire.
+// stream relay. The Go protocol decoder/encoder remains the production backend
+// while the stream cutover is a follow-up; tests may select the Rust event
+// backend through the seam. The trial build tag installs no stream selection.
+// The raw Responses bypass does not consult this seam because it must forward
+// the exact upstream wire.
 type nativeStreamCodec interface {
 	NewDecoder() (nativeStreamDecoder, error)
 	NewEncoder() (nativeStreamEncoder, error)
@@ -106,8 +106,8 @@ type nativeTerminalReasoning struct {
 }
 
 // nativeStreamCodecFactory builds the codec for one relay run. Production
-// resolves to the Go oracle adapter unless the explicit temporary F2b build tag
-// replaces this factory. The variable is never a user or configuration setting.
+// resolves to the Go adapter; the trial build tag never replaces this factory.
+// The variable is a test-only seam, never a user or configuration setting.
 var nativeStreamCodecFactory = func(r *relayRun) nativeStreamCodec {
 	return goNativeStreamCodec{
 		upstream:   r.upstreamID,

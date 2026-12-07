@@ -235,6 +235,68 @@ func TestFailureEvidenceNativeHTTP200MatchesExistingGoResult(t *testing.T) {
 	}
 }
 
+func TestFailureEvidenceInsufficientCreditsShapeIsPayloadOnly(t *testing.T) {
+	const (
+		code    = "BAD_REQUEST"
+		kind    = "invalid_request_error"
+		message = "You have insufficient credits to make this request. Please purchase more credits to continue using the service."
+	)
+	exact := `{"code":"` + code + `","type":"` + kind + `","message":"` + message + `"}`
+	nested := `{"error":` + exact + `}`
+	for _, body := range []string{exact, nested} {
+		projected := projectFailure(t, protocol.OpenAIChat, FailureOriginHTTPResponse, 400, FailureEventNone, false, body)
+		if !projected.InsufficientCreditsShape {
+			t.Fatalf("payload shape was lost: %s", body)
+		}
+		if projected.Class != FailureClassNone || projected.Evidence != FailureEvidenceNone {
+			t.Fatalf("payload shape changed classification: %+v", projected)
+		}
+		if projected.QuotaSignal || projected.RateLimitSignal {
+			t.Fatalf("payload shape invented a throttling signal: %+v", projected)
+		}
+	}
+
+	// The shape is independent of the caller's actual-status gate.
+	wrongStatus := projectFailure(t, protocol.OpenAIChat, FailureOriginHTTPResponse, 429, FailureEventNone, false, exact)
+	if !wrongStatus.InsufficientCreditsShape || wrongStatus.Class != FailureClassRateLimit || wrongStatus.Evidence != FailureEvidenceHTTPStatus {
+		t.Fatalf("wrong-status projection = %+v", wrongStatus)
+	}
+
+	for _, body := range []string{
+		`{"code":"BAD_REQUEST","type":"invalid_request_error","error":{"message":"` + message + `"}}`,
+		`{"message":"` + message + `","error":{"code":"BAD_REQUEST","type":"invalid_request_error"}}`,
+		`{"code":"BAD_REQUEST","type":"invalid_request_error","message":"other"}`,
+		`{"code":"INVALID","type":"invalid_request_error","message":"` + message + `"}`,
+		`{"code":"BAD_REQUEST","type":"other","message":"` + message + `"}`,
+		`{"code":"BAD_REQUEST","type":"invalid_request_error"}`,
+		`{"code":null,"type":"invalid_request_error","message":"` + message + `"}`,
+		`{"code":7,"type":"invalid_request_error","message":"` + message + `"}`,
+		`{"code":"BAD_REQUEST","type":"invalid_request_error","message":7}`,
+		`{"code":"BAD_REQUEST","type":"invalid_request_error","message":"` + message + `","type":"invalid_request_error"}`,
+	} {
+		if projectFailure(t, protocol.OpenAIChat, FailureOriginHTTPResponse, 400, FailureEventNone, false, body).InsufficientCreditsShape {
+			t.Fatalf("near miss accepted as the shape: %s", body)
+		}
+	}
+
+	for _, origin := range []FailureOrigin{FailureOriginSuccessBody, FailureOriginStreamFrame} {
+		if projectFailure(t, protocol.OpenAIChat, origin, 200, FailureEventError, false, exact).InsufficientCreditsShape {
+			t.Fatalf("origin %d accepted a non-2xx shape", origin)
+		}
+	}
+
+	// A response-nested or detail-nested lookalike is not the owning object the
+	// Go reader inspects.
+	for _, body := range []string{
+		`{"response":{"error":` + exact + `}}`,
+		`{"detail":[` + exact + `]}`,
+	} {
+		if projectFailure(t, protocol.OpenAIChat, FailureOriginHTTPResponse, 400, FailureEventNone, false, body).InsufficientCreditsShape {
+			t.Fatalf("unowned nested shape accepted: %s", body)
+		}
+	}
+}
+
 func TestFailureEvidenceChatStreamKeepsStatusCandidateAndSourceFacts(t *testing.T) {
 	projected := projectFailure(t, protocol.OpenAIChat, FailureOriginStreamFrame, 200, FailureEventError, true,
 		`{"error":{"code":"500","message":"synthetic"}}`)

@@ -29,18 +29,5 @@ func run() (code int) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	args := os.Args[1:]
-	ctx, finishEvidence, err := f2bPrepareEvidence(ctx, args, container)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "routerwrapper: %v\n", err)
-		return app.ExitUnavailable
-	}
-	defer func() {
-		if err := finishEvidence(); err != nil {
-			fmt.Fprintf(os.Stderr, "routerwrapper: %v\n", err)
-			if code == app.ExitSuccess {
-				code = app.ExitUnavailable
-			}
-		}
-	}()
 	return app.RunWithPrivacyContainer(ctx, args, os.Stdout, os.Stderr, container)
 }

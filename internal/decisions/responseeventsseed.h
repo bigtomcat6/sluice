@@ -19,7 +19,8 @@ extern "C" {
  * Encode one fixed response event envelope with a fixed 128-bit seed for every
  * generated target identity. The caller owns per-response randomness; the Rust
  * codec never reads a random source or the system clock. The deterministic
- * sluice_response_events_encode_v1 export remains the fixture path.
+ * sluice_response_events_encode_v1 export remains the fixture path; this
+ * identity-only entry keeps the fixed fixture created_at.
  *
  * On success data/len own the encoded body. On a codec failure they own a fixed
  * UTF-8 diagnostic sentence and out->code carries the issue. Free the pair once
@@ -30,6 +31,24 @@ uint32_t sluice_response_events_encode_seeded_v1(
     const uint8_t *target_id, size_t target_id_len,
     const uint8_t *events, size_t events_len,
     uint64_t seed_hi, uint64_t seed_lo,
+    SluiceResponseEventsOutput *out);
+
+/*
+ * Encode one fixed response event envelope with the same identity seed plus the
+ * caller's UTC encode instant. created_at must be the non-empty RFC 3339 UTC
+ * timestamp produced by Go's time.Time.UTC().Format(time.RFC3339Nano); Rust
+ * carries it verbatim into Ollama's created_at and never reads a clock. A clock
+ * longer than 64 bytes is rejected with SLUICE_FFI_STATUS_TOO_LARGE; a null
+ * address, invalid UTF-8 or empty is rejected with
+ * SLUICE_FFI_STATUS_INVALID_ARGUMENT.
+ *
+ * Output ownership and overlap rules match sluice_response_events_encode_seeded_v1.
+ */
+uint32_t sluice_response_events_encode_seeded_clock_v1(
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *events, size_t events_len,
+    uint64_t seed_hi, uint64_t seed_lo,
+    const uint8_t *created_at, size_t created_at_len,
     SluiceResponseEventsOutput *out);
 
 #ifdef __cplusplus

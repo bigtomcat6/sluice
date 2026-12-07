@@ -1,17 +1,19 @@
 //! Fixed little-endian envelope for one legacy same-wire Chat projection.
 //!
-//! The envelope is test-only for now: no production gateway path calls it.
-//! It carries the bounded facts the legacy Chat relay would otherwise recover
-//! by parsing the upstream JSON envelope, plus either an unchanged-passthrough
-//! flag or the exact Rust-encoded replacement data payload. Go never parses an
-//! upstream Chat document.
+//! The ordinary legacy Chat relay uses this envelope. It carries the bounded
+//! typed facts the relay policy consumes, the legacy-observed non-null raw
+//! usage token (exact source bytes, or the compacted token after content-part
+//! normalization), plus either an unchanged-passthrough flag or the exact
+//! Rust-encoded replacement data payload. Go never parses an upstream Chat
+//! document.
 //!
-//! Layout (v2, little-endian):
+//! Layout (v3, little-endian):
 //!
 //! ```text
 //! header (128 bytes)
-//!   0   u32 format_version = 2
-//!   4   u32 flags (1 unchanged output, 2 usage-only, 4 has choice)
+//!   0   u32 format_version = 3
+//!   4   u32 flags (1 unchanged output, 2 usage-only, 4 has choice,
+//!       8 exact raw usage bytes present)
 //!   8   u32 occurrence_count
 //!   12  u32 string_bytes
 //!   16  u32 rewritten_bytes
@@ -30,7 +32,7 @@
 //!   56  u64 choice, 64 u64 answer branch, 72 u64 finish choice
 //!   80  u8 usage present, 81 u8 usage null, 82 u8 usage state
 //!   83  u8 usage counter bits
-//!   84  u32 reserved = 0
+//!   84  u32 exact raw usage byte count, 0 when the flag is clear
 //!   88  u64 input, 96 u64 output, 104 u64 cached read, 112 u64 reasoning
 //!   120 u8 error present, 121 u8 error null, 122 u8 error object
 //!   123 u8 error status present, 124 u16 error status
@@ -48,6 +50,8 @@
 //! occurrence field names and values
 //! rewritten section: the Rust-encoded replacement payload, only when the
 //! unchanged flag is clear
+//! raw usage section: legacy-observed top-level usage token bytes, only when
+//! the raw usage flag is set; it follows the rewritten section
 //! ```
 //!
 //! The format is independent of the stream event codec, the non-stream
@@ -59,7 +63,9 @@
 //! Go-mutated occurrence set is not rendered back into a new Chat payload yet;
 //! the legacy privacy rewrite still owns that step. Error message text is also
 //! not retained: the envelope carries only the typed presence/null/object/status
-//! observation.
+//! observation. A reasoning collision carries the declared-model fact observed
+//! before the mapping in a separate fixed diagnostic, because the legacy relay
+//! records that observation before it reports the transform failure.
 
 use sluice_protocol::cross_stream::chat_response_events::{
     ChatAnswerFacts, ChatAnswerKind, ChatCodecError, ChatContainerKind, ChatContentIssue,
@@ -71,10 +77,11 @@ use sluice_protocol::cross_stream::chat_response_events::{
 };
 
 /// Envelope version checked by startup independently of the decision ABI.
-/// Version 2 changed the projection source binding from a 16-byte opaque
-/// value to a 32-byte SHA-256 digest; an archive built with version 1 must be
-/// rejected by the startup format check rather than read under the new layout.
-pub const CHAT_EVENT_FORMAT_VERSION: u32 = 2;
+/// Version 3 carries the legacy-observed non-null top-level usage token so
+/// the legacy relay keeps its RawUsage side channel without a Go parse. Version 2 changed
+/// the source binding to a 32-byte SHA-256 digest; an archive built for an
+/// older layout must be rejected rather than read under the new one.
+pub const CHAT_EVENT_FORMAT_VERSION: u32 = 3;
 
 /// Fixed facts/header block.
 pub const CHAT_EVENT_HEADER_BYTES: usize = 128;
@@ -94,14 +101,27 @@ pub const CHAT_EVENT_MAX_RETAINED_BYTES: usize = 64 << 20;
 /// use the full body limit; a stream frame is already limited by the projector.
 pub const CHAT_EVENT_MAX_REWRITTEN_BYTES: usize = CHAT_BODY_LIMIT;
 
+/// Bound on the observed raw usage token. It is derived from the source body
+/// and may be its compacted form after content-part normalization, so the
+/// non-stream body bound is the natural ceiling.
+pub const CHAT_EVENT_MAX_RAW_USAGE_BYTES: usize = CHAT_BODY_LIMIT;
+
 /// Aggregate envelope bound. Every section still has its own tighter bound.
 pub const CHAT_EVENT_MAX_PROJECTION_BYTES: usize = CHAT_EVENT_HEADER_BYTES
     + CHAT_EVENT_MAX_OCCURRENCES * CHAT_EVENT_OCCURRENCE_BYTES
     + CHAT_EVENT_MAX_RETAINED_BYTES
-    + CHAT_EVENT_MAX_REWRITTEN_BYTES;
+    + CHAT_EVENT_MAX_REWRITTEN_BYTES
+    + CHAT_EVENT_MAX_RAW_USAGE_BYTES;
 
 /// Fixed shape-diagnostic header. The field name follows it.
 pub const CHAT_EVENT_DIAGNOSTIC_HEADER_BYTES: usize = 48;
+
+/// Fixed reasoning-collision diagnostic header. The model bytes follow it.
+pub const CHAT_EVENT_COLLISION_HEADER_BYTES: usize = 12;
+
+/// Bound on one reasoning-collision diagnostic. It carries at most one model.
+pub const CHAT_EVENT_MAX_COLLISION_BYTES: usize =
+    CHAT_EVENT_COLLISION_HEADER_BYTES + CHAT_EVENT_MAX_MODEL_BYTES;
 
 /// Bound on the fixed protocol field name in a shape diagnostic.
 pub const CHAT_EVENT_MAX_FIELD_BYTES: usize = 64;
@@ -115,7 +135,8 @@ pub const CHAT_EVENT_MAX_MODEL_BYTES: usize = 256;
 const FLAG_OUTPUT_UNCHANGED: u32 = 1;
 const FLAG_USAGE_ONLY: u32 = 2;
 const FLAG_HAS_CHOICE: u32 = 4;
-const FLAG_MASK: u32 = FLAG_OUTPUT_UNCHANGED | FLAG_USAGE_ONLY | FLAG_HAS_CHOICE;
+const FLAG_RAW_USAGE: u32 = 8;
+const FLAG_MASK: u32 = FLAG_OUTPUT_UNCHANGED | FLAG_USAGE_ONLY | FLAG_HAS_CHOICE | FLAG_RAW_USAGE;
 
 const MODEL_ABSENT: u8 = 0;
 const MODEL_DECLARED: u8 = 1;
@@ -229,6 +250,7 @@ pub struct ChatResponseEvent {
     pub source: ChatSourceScope,
     pub model: ChatModelFact,
     pub usage: ChatUsageFacts,
+    pub raw_usage: Option<Vec<u8>>,
     pub error: ChatErrorFacts,
     pub occurrences: Vec<ChatOccurrence>,
     pub semantic: ChatSemanticFacts,
@@ -251,6 +273,7 @@ impl ChatResponseEvent {
             choice,
             usage_only,
             usage,
+            raw_usage,
             model,
             error,
             occurrences,
@@ -263,6 +286,7 @@ impl ChatResponseEvent {
             source,
             model,
             usage,
+            raw_usage,
             error,
             occurrences,
             semantic,
@@ -730,6 +754,18 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
             bytes.as_slice()
         }
     };
+    let raw_usage = match &event.raw_usage {
+        Some(bytes) => {
+            if bytes.is_empty() {
+                return Err(malformed("exact chat raw usage was empty"));
+            }
+            if bytes.len() > CHAT_EVENT_MAX_RAW_USAGE_BYTES {
+                return Err(too_large("exact chat raw usage exceeds the size limit"));
+            }
+            bytes.as_slice()
+        }
+        None => &[][..],
+    };
 
     let mut strings = Strings::new();
     // The opaque source scope travels once per projection. Go copies it onto
@@ -761,6 +797,7 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
         .checked_add(occurrence_bytes)
         .and_then(|value| value.checked_add(strings.bytes.len()))
         .and_then(|value| value.checked_add(rewritten.len()))
+        .and_then(|value| value.checked_add(raw_usage.len()))
         .ok_or_else(|| too_large("chat event envelope exceeds the size limit"))?;
     if total > CHAT_EVENT_MAX_PROJECTION_BYTES {
         return Err(too_large("chat event envelope exceeds the size limit"));
@@ -783,6 +820,9 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
     }
     if event.choice.is_some() {
         flags |= FLAG_HAS_CHOICE;
+    }
+    if !raw_usage.is_empty() {
+        flags |= FLAG_RAW_USAGE;
     }
     put_u32(&mut header, 4, flags);
     put_u32(&mut header, 8, occurrence_count);
@@ -851,7 +891,12 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
         usage_bits |= USAGE_REASONING;
     }
     header[83] = usage_bits;
-    // 84..88 reserved.
+    put_u32(
+        &mut header,
+        84,
+        u32::try_from(raw_usage.len())
+            .map_err(|_| too_large("exact chat raw usage exceeds the size limit"))?,
+    );
     put_u64(&mut header, 88, event.usage.input.unwrap_or(0));
     put_u64(&mut header, 96, event.usage.output.unwrap_or(0));
     put_u64(&mut header, 104, event.usage.cached_read.unwrap_or(0));
@@ -868,6 +913,7 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
     out.extend_from_slice(&occurrence_records);
     out.extend_from_slice(&strings.bytes);
     out.extend_from_slice(rewritten);
+    out.extend_from_slice(raw_usage);
     Ok(out)
 }
 
@@ -875,7 +921,7 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatProjectionFailure {
     Shape(ChatShapeError),
-    ReasoningCollision,
+    ReasoningCollision(ChatModelFact),
     TooLarge,
     Malformed(&'static str),
 }
@@ -884,7 +930,7 @@ impl From<ChatCodecError> for ChatProjectionFailure {
     fn from(error: ChatCodecError) -> Self {
         match error {
             ChatCodecError::Shape(shape) => Self::Shape(shape),
-            ChatCodecError::ReasoningFieldCollision => Self::ReasoningCollision,
+            ChatCodecError::ReasoningFieldCollision(model) => Self::ReasoningCollision(model),
             ChatCodecError::TooLarge => Self::TooLarge,
         }
     }
@@ -894,10 +940,12 @@ impl From<ChatEventError> for ChatProjectionFailure {
     fn from(error: ChatEventError) -> Self {
         match error.issue {
             ChatEventIssue::TooLarge => Self::TooLarge,
-            ChatEventIssue::ReasoningCollision => Self::ReasoningCollision,
-            ChatEventIssue::Malformed | ChatEventIssue::Version | ChatEventIssue::Shape => {
-                Self::Malformed(error.detail)
-            }
+            // Envelope encoding never produces a collision; keep it typed as a
+            // malformed envelope rather than inventing a model fact here.
+            ChatEventIssue::ReasoningCollision
+            | ChatEventIssue::Malformed
+            | ChatEventIssue::Version
+            | ChatEventIssue::Shape => Self::Malformed(error.detail),
         }
     }
 }
@@ -1017,8 +1065,18 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
     let strings_end = strings_start
         .checked_add(string_bytes)
         .ok_or_else(|| malformed("chat string section overflowed"))?;
+    let raw_usage_bytes = read_u32(blob, 84) as usize;
+    if raw_usage_bytes > CHAT_EVENT_MAX_RAW_USAGE_BYTES {
+        return Err(too_large("exact chat raw usage exceeds the size limit"));
+    }
+    if (flags & FLAG_RAW_USAGE == 0) != (raw_usage_bytes == 0) {
+        return Err(malformed(
+            "chat raw usage flag did not match its byte count",
+        ));
+    }
     let total = strings_end
         .checked_add(rewritten_bytes)
+        .and_then(|value| value.checked_add(raw_usage_bytes))
         .ok_or_else(|| malformed("chat event envelope overflowed"))?;
     if total != blob.len() {
         return Err(malformed(
@@ -1027,7 +1085,8 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
     }
     let occurrences_blob = &blob[CHAT_EVENT_HEADER_BYTES..strings_start];
     let strings = &blob[strings_start..strings_end];
-    let rewritten = &blob[strings_end..];
+    let rewritten = &blob[strings_end..strings_end + rewritten_bytes];
+    let raw_usage = (raw_usage_bytes != 0).then(|| blob[strings_end + rewritten_bytes..].to_vec());
     let mut copied = 0usize;
     let source = ChatSourceScope::from_bytes(read_section_bytes(
         strings,
@@ -1141,7 +1200,7 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
         tool_field: tool_order_field,
     };
 
-    if blob[80] > 1 || blob[81] > 1 || read_u32(blob, 84) != 0 {
+    if blob[80] > 1 || blob[81] > 1 {
         return Err(malformed("chat usage flags are not recognized"));
     }
     let usage_bits = blob[83];
@@ -1273,6 +1332,7 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
         source,
         model,
         usage,
+        raw_usage,
         error,
         occurrences,
         semantic,
@@ -1283,6 +1343,97 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
         choice,
         output,
     })
+}
+
+/// Serialize the declared-model fact observed before a reasoning collision.
+/// The header is a u32 format version, a u8 model state, three reserved zero
+/// bytes and a u32 model length; the model bytes follow. The version makes an
+/// older sentence payload distinguishable from this typed diagnostic.
+pub fn encode_reasoning_collision(model: &ChatModelFact) -> Result<Vec<u8>, ChatEventError> {
+    let (state, bytes): (u8, &[u8]) = match model {
+        ChatModelFact::Absent => (MODEL_ABSENT, &[]),
+        ChatModelFact::Invalid => (MODEL_INVALID, &[]),
+        ChatModelFact::Declared(model) => {
+            if model.is_empty() {
+                return Err(malformed("declared colliding chat model is empty"));
+            }
+            if model.len() > CHAT_EVENT_MAX_MODEL_BYTES {
+                return Err(too_large(
+                    "declared colliding chat model exceeds the size limit",
+                ));
+            }
+            (MODEL_DECLARED, model.as_bytes())
+        }
+    };
+    let mut out = vec![0u8; CHAT_EVENT_COLLISION_HEADER_BYTES];
+    put_u32(&mut out, 0, CHAT_EVENT_FORMAT_VERSION);
+    out[4] = state;
+    put_u32(
+        &mut out,
+        8,
+        u32::try_from(bytes.len())
+            .map_err(|_| too_large("declared colliding chat model exceeds the size limit"))?,
+    );
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// Parse one reasoning-collision diagnostic produced by
+/// [`encode_reasoning_collision`].
+pub fn decode_reasoning_collision(blob: &[u8]) -> Result<ChatModelFact, ChatEventError> {
+    if blob.len() < CHAT_EVENT_COLLISION_HEADER_BYTES {
+        return Err(malformed("chat collision diagnostic is truncated"));
+    }
+    if blob.len() > CHAT_EVENT_MAX_COLLISION_BYTES {
+        return Err(too_large(
+            "chat collision diagnostic exceeds the size limit",
+        ));
+    }
+    if read_u32(blob, 0) != CHAT_EVENT_FORMAT_VERSION {
+        return Err(version(
+            "chat collision diagnostic version is not supported",
+        ));
+    }
+    if blob[5] != 0 || blob[6] != 0 || blob[7] != 0 {
+        return Err(malformed(
+            "chat collision diagnostic reserved bytes are not zero",
+        ));
+    }
+    let length = read_u32(blob, 8) as usize;
+    if length > CHAT_EVENT_MAX_MODEL_BYTES {
+        return Err(too_large(
+            "declared colliding chat model exceeds the size limit",
+        ));
+    }
+    if blob.len() != CHAT_EVENT_COLLISION_HEADER_BYTES + length {
+        return Err(malformed(
+            "chat collision diagnostic length does not match its model",
+        ));
+    }
+    let bytes = &blob[CHAT_EVENT_COLLISION_HEADER_BYTES..];
+    match blob[4] {
+        MODEL_ABSENT => {
+            if length != 0 {
+                return Err(malformed("absent colliding chat model carried bytes"));
+            }
+            Ok(ChatModelFact::Absent)
+        }
+        MODEL_INVALID => {
+            if length != 0 {
+                return Err(malformed("invalid colliding chat model carried bytes"));
+            }
+            Ok(ChatModelFact::Invalid)
+        }
+        MODEL_DECLARED => {
+            if length == 0 {
+                return Err(malformed("declared colliding chat model is empty"));
+            }
+            let model = std::str::from_utf8(bytes)
+                .map_err(|_| malformed("declared colliding chat model is not UTF-8"))?;
+            Ok(ChatModelFact::Declared(model.to_owned()))
+        }
+        _ => Err(malformed("chat collision model state is not recognized")),
+    }
 }
 
 /// Serialize one shape diagnostic. The field name is a fixed protocol member,
@@ -1869,7 +2020,7 @@ mod tests {
         assert_eq!(CHAT_EVENT_MAX_REASONING_FIELD_BYTES, 1_024);
         assert_eq!(CHAT_EVENT_DIAGNOSTIC_HEADER_BYTES, 48);
         assert_eq!(CHAT_EVENT_MAX_FIELD_BYTES, 64);
-        assert_eq!(CHAT_EVENT_MAX_PROJECTION_BYTES, 104_857_728);
+        assert_eq!(CHAT_EVENT_MAX_PROJECTION_BYTES, 138_412_160);
     }
 
     fn test_render_request(

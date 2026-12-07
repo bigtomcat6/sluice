@@ -1,10 +1,10 @@
 # F2b non-stream response event codec format (v1)
 
-Status: linked pilot. The decoder and encoder are linked and version-checked
-at startup, and the Go `internal/decisions` boundary is usable from tests. The
-ordinary gateway factory still selects the Go response codec; only the explicit
-`sluice_f2b_rust_response` build tag selects this Rust event codec. The ordinary
-Go response path is untouched.
+Status: ordinary non-stream backend. The decoder and encoder are linked and
+version-checked at startup. The ordinary gateway non-stream path selects this
+Rust event codec; the Go response adapter remains only the eligible raw
+Responses success bypass validator. The `sluice_f2b_rust_response` tag does not
+select a stream backend.
 
 ## Shape
 
@@ -26,7 +26,8 @@ The two directions use different Rust protocol functions:
 surface is `sluice_response_events_decode_v1`,
 `sluice_response_events_encode_v1` (fixed deterministic context),
 `sluice_response_events_encode_seeded_v1` (caller-supplied per-response identity
-seed), and `sluice_response_events_format_v1`.
+seed), `sluice_response_events_encode_seeded_clock_v1` (the same seed plus the
+Go-formatted UTC encode instant), and `sluice_response_events_format_v1`.
 
 ## Ownership and lifetime
 
@@ -204,9 +205,16 @@ A non-empty source reasoning-item ID is preserved exactly; a non-empty
 tool-call ID is preserved apart from the target's existing sanitization. Only an
 empty source value is generated. Generated values use Go's target prefix and
 24 lowercase hex digits. The deterministic encode export uses a fixed identity
-sequence for fixtures; the seeded export carries the Go caller's per-response
+sequence for fixtures. The seeded exports carry the Go caller's per-response
 128-bit seed so independently encoded responses do not repeat the same
-generated identities.
+generated identities; the clocked seeded export also carries the exact Go
+`time.Time.UTC().Format(time.RFC3339Nano)` instant used by Ollama, and both
+seeded exports generate the same identities for the same seed.
+
+Rust never reads or formats a clock for Ollama's `created_at`. The clocked
+seeded export receives a non-empty UTC string already formatted by Go and copies
+it verbatim; fixed-context and identity-only seeded calls keep the deterministic
+fixture value `1970-01-01T00:00:00Z`.
 
 ## Known parity gaps (deliberately not claimed)
 
@@ -214,8 +222,6 @@ This codec is not yet a byte-for-byte replacement for the Go live path. The
 following are documented gaps; tests must not normalize them away or pretend
 they are equal.
 
-- Ollama timestamp: the Rust encoder emits an empty `created_at`; it does not
-  synthesize a wall-clock timestamp.
 - Foreign reasoning: Rust rejects signatures and sealed reasoning that cannot
   cross into a target family instead of dropping them. The Go live path may
   carry or drop such history under its own policy.

@@ -1,11 +1,11 @@
 use std::ptr;
 
 use sluice_ffi::chat_response_events_codec::{
-    decode_event, decode_shape_diagnostic, encode_event, render_issue_code,
-    sluice_chat_response_render_v1, ChatEventIssue, ChatResponseEvent, SluiceChatRenderOutput,
-    CHAT_EVENT_FORMAT_VERSION, CHAT_EVENT_HEADER_BYTES, CHAT_EVENT_MAX_OCCURRENCES,
-    CHAT_EVENT_OCCURRENCE_BYTES, CHAT_RENDER_FORMAT_VERSION, CHAT_RENDER_HEADER_BYTES,
-    CHAT_RENDER_RESULT_HEADER_BYTES,
+    decode_event, decode_reasoning_collision, decode_shape_diagnostic, encode_event,
+    render_issue_code, sluice_chat_response_render_v1, ChatEventIssue, ChatResponseEvent,
+    SluiceChatRenderOutput, CHAT_EVENT_FORMAT_VERSION, CHAT_EVENT_HEADER_BYTES,
+    CHAT_EVENT_MAX_OCCURRENCES, CHAT_EVENT_OCCURRENCE_BYTES, CHAT_RENDER_FORMAT_VERSION,
+    CHAT_RENDER_HEADER_BYTES, CHAT_RENDER_RESULT_HEADER_BYTES,
 };
 use sluice_ffi::{
     sluice_chat_response_format_v1, sluice_chat_response_project_v1,
@@ -102,6 +102,7 @@ fn complete_event() -> ChatResponseEvent {
             cached_read: Some(2),
             reasoning: Some(1),
         },
+        raw_usage: Some(br#"{"prompt_tokens": 7, "completion_tokens": 3}"#.to_vec()),
         error: ChatErrorFacts {
             present: true,
             null: false,
@@ -178,7 +179,7 @@ fn complete_event() -> ChatResponseEvent {
 
 #[test]
 fn format_version_is_independent() {
-    assert_eq!(sluice_chat_response_format_v1(), 2);
+    assert_eq!(sluice_chat_response_format_v1(), 3);
     assert_eq!(sluice_chat_response_format_v1(), CHAT_EVENT_FORMAT_VERSION);
 }
 
@@ -203,6 +204,9 @@ fn plain_body_projects_typed_facts_and_passthrough() {
     assert_eq!(event.usage.output, Some(3));
     assert_eq!(event.usage.cached_read, Some(2));
     assert_eq!(event.usage.reasoning, Some(1));
+    let raw_usage = event.raw_usage.as_deref().expect("exact raw usage");
+    assert!(raw_usage.starts_with(br#"{"prompt_tokens":7,"completion_tokens":3,"#));
+    assert!(raw_usage.ends_with(br#""completion_tokens_details":{"reasoning_tokens":1}}"#));
     assert_eq!(
         event.finish,
         Some(ChatFinishFacts {
@@ -326,14 +330,14 @@ fn shape_diagnostics_are_bounded() {
 
 #[test]
 fn reasoning_collision_is_typed() {
-    let body = br#"{"choices":[{"index":0,"message":{"role":"assistant",
+    let body = br#"{"model":"wire-model","choices":[{"index":0,"message":{"role":"assistant",
         "content":"x","thinking":"a","reasoning_content":"b"},"finish_reason":"stop"}]}"#;
     let (status, mut out, diagnostic) = project(false, "thinking", body);
     assert_eq!(status, STATUS_OK);
     assert_eq!(out.code, ChatEventIssue::ReasoningCollision.code());
     assert_eq!(
-        String::from_utf8(diagnostic).expect("UTF-8"),
-        "configured reasoning field collided with an existing member"
+        decode_reasoning_collision(&diagnostic).expect("collision diagnostic"),
+        ChatModelFact::Declared("wire-model".into())
     );
     release(&mut out);
 }

@@ -10,10 +10,9 @@ import (
 )
 
 // nativeResponseCodec is the replaceable decode/encode boundary for one native
-// non-stream relay. The Go protocol codec remains the only production backend;
-// tests may select another implementation to run the same relay policy from
-// typed source facts. The raw Responses bypass does not consult this seam
-// because it must forward the exact validated upstream wire.
+// non-stream relay. Production selects the linked Rust event codec; the Go
+// protocol adapter remains the raw Responses bypass validator. Tests may select
+// another implementation to run the same relay policy from typed source facts.
 type nativeResponseCodec interface {
 	// Decode validates one complete source body and returns the mutable source
 	// response plus observations that restoration must not change.
@@ -22,11 +21,11 @@ type nativeResponseCodec interface {
 	// the unchanged source observations from Decode.
 	Encode(decoded nativeResponseDecoded) ([]byte, error)
 	// AllowsGoErrorClassification reports whether the relay may parse the raw
-	// source body after Decode fails. Only the Go oracle, whose decoder owns
-	// that same raw shape validation, may do so. Another backend returns false;
-	// it may still establish the same finite evidence through the optional
-	// nativeFailureProjector capability, and otherwise fails closed rather than
-	// reusing a Go parse it cannot prove.
+	// source body after Decode fails. Only the retained Go oracle, used by
+	// parity tests, may do so. The raw Responses success validator and every
+	// other backend return false; they establish finite evidence only through
+	// the optional nativeFailureProjector capability, and otherwise fail closed
+	// rather than reusing a Go parse they cannot prove.
 	AllowsGoErrorClassification() bool
 	// Release releases any single-owner backend handle after decoder and
 	// encoder use has ended. It is safe to call more than once.
@@ -70,14 +69,10 @@ type nativeResponseFacts struct {
 }
 
 // nativeResponseCodecFactory builds the codec for one relay run. Production
-// always resolves to the Go oracle adapter; the variable is a test-only
+// resolves to the linked Rust event codec; the variable is a test-only
 // selection point, never a user or configuration setting.
 var nativeResponseCodecFactory = func(r *relayRun) nativeResponseCodec {
-	return goNativeResponseCodec{
-		upstream:   r.upstreamID,
-		client:     r.clientID,
-		classifier: r.classifier,
-	}
+	return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID}
 }
 
 type goNativeResponseCodec struct {
@@ -111,6 +106,8 @@ func (c goNativeResponseCodec) Encode(decoded nativeResponseDecoded) ([]byte, er
 	return out, err
 }
 
+// AllowsGoErrorClassification keeps the retained Go oracle's post-rejection
+// reader for parity tests. Production never selects the oracle directly.
 func (goNativeResponseCodec) AllowsGoErrorClassification() bool { return true }
 
 func (goNativeResponseCodec) Release() {}

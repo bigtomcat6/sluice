@@ -37,14 +37,10 @@ func TestRustStreamTrialTagKeepsGoBackend(t *testing.T) {
 	}
 }
 
-// The first real tagged stream must run through that Go selection and record
-// no Rust stream operation, even though the request-scoped evidence hook is
-// installed.
+// The first real tagged stream must run through that Go selection. The tag
+// does not install a production stream backend.
 func TestRustStreamTrialTaggedRelayUsesGoWithoutRustOperation(t *testing.T) {
-	var operations []string
-	ctx := WithNativeResponseRustTrialObserver(context.Background(), func(operation, source, target string) {
-		operations = append(operations, operation+" "+source+"->"+target)
-	})
+	ctx := context.Background()
 	descriptor, ok := protocol.Lookup(protocol.OpenAIChat)
 	if !ok {
 		t.Fatal("missing OpenAI Chat protocol descriptor")
@@ -68,9 +64,6 @@ func TestRustStreamTrialTaggedRelayUsesGoWithoutRustOperation(t *testing.T) {
 	}
 	if result.TerminalState != TerminalCompleted || !result.BusinessSuccess {
 		t.Fatalf("tagged stream terminal=%s success=%v", result.TerminalState, result.BusinessSuccess)
-	}
-	if len(operations) != 0 {
-		t.Fatalf("tagged stream entered Rust operations: %v", operations)
 	}
 	text, terminal := decodeNativeClientStream(t, protocol.AnthropicMessages, recorder.Body.Bytes())
 	if !terminal || text != "hello seam" {

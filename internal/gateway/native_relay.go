@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 
+	"sluice/internal/decisions"
 	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
@@ -39,13 +41,22 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 
 	rawResponses := r.rawResponsesRelay()
 	// The raw bypass forwards the exact upstream wire, including the
-	// diagnostic stripping of validated Responses bytes. It is a baseline
-	// exception: another backend never sees or rewrites those bytes.
+	// diagnostic stripping of validated Responses bytes. Its Go adapter proves
+	// success bytes without conversion but never classifies a rejected body:
+	// the projection wrapper supplies the linked Rust failure evidence. Every
+	// other native non-stream body uses the linked Rust backend and its typed
+	// failure projection, never the Go raw parse.
 	var codec nativeResponseCodec
 	if rawResponses {
-		codec = goNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, classifier: r.classifier}
+		codec = withNativeFailureProjection(rawResponsesNativeResponseCodec{
+			goNativeResponseCodec: goNativeResponseCodec{
+				upstream:   r.upstreamID,
+				client:     r.clientID,
+				classifier: r.classifier,
+			},
+		})
 	} else {
-		codec = nativeFailureProjectionFor(nativeResponseCodecFactory(r))
+		codec = withNativeFailureProjection(nativeResponseCodecFactory(r))
 	}
 	defer codec.Release()
 	decoded, decodeErr := codec.Decode(data)
@@ -54,9 +65,8 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		// HTTP status remains the one the upstream returned. Only a validated
 		// finite envelope sets the continuation fact; malformed, truncated,
 		// unknown or over-bound bodies keep a zero Failure. A backend that
-		// cannot prove the raw error shape never shares this Go parse: a
-		// backend with the typed projection capability establishes the same
-		// evidence through its own reader, and one without it fails closed.
+		// refuses this Go parse establishes the same evidence through the typed
+		// projection capability, and one without it fails closed.
 		if codec.AllowsGoErrorClassification() {
 			r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
 			if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
@@ -119,6 +129,9 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 			var encodeErr error
 			out, encodeErr = codec.Encode(toEncode)
 			if encodeErr != nil {
+				if nativeResponseOutputTooLarge(encodeErr) {
+					return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
+				}
 				return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
 			}
 			restoredCounts = counts
@@ -435,6 +448,20 @@ func (r *relayRun) observeNativeFinish(finish protocol.Finish) {
 	}
 	value := string(finish)
 	r.res.FinishReason = &value
+}
+
+// nativeResponseOutputTooLarge reports whether a backend encoder refused only
+// because the encoded target body exceeded the fixed response bound. The Rust
+// writer checks that bound per append, so a source under the upstream limit can
+// fail while escaping expands its output; the Go oracle returns the larger body
+// and the caller's post-encode check refuses it. Both are the same
+// nonstream_response_too_large terminal, never a transformation failure.
+func nativeResponseOutputTooLarge(err error) bool {
+	if errors.Is(err, decisions.ErrResponseEventsTooLarge) {
+		return true
+	}
+	var codecErr *decisions.ResponseCodecError
+	return errors.As(err, &codecErr) && codecErr.Issue == decisions.ResponseCodecTooLarge
 }
 
 func nativeEnvelopeKind(id protocol.ID) upstream.ErrorEnvelopeKind {

@@ -20,7 +20,9 @@ use sluice_protocol::error_map::error_evidence::{
 use sluice_protocol::{FailureOrigin, Protocol};
 
 /// Format version checked by startup independently of the decision ABI.
-pub const FAILURE_EVIDENCE_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 adds the payload-only insufficient-credits denial-shape flag.
+pub const FAILURE_EVIDENCE_FORMAT_VERSION: u32 = 2;
 
 /// Complete error-unit bound. This is the same exact 64 KiB reader bound the
 /// existing Go failure path uses: exactly this many bytes are accepted.
@@ -53,6 +55,7 @@ pub const FLAG_IMAGE_REFUSAL_VETO: u32 = 1 << 6;
 pub const FLAG_INVALID_ENCRYPTED_CONTENT: u32 = 1 << 7;
 pub const FLAG_CHAT_STATUS_CANDIDATE: u32 = 1 << 8;
 pub const FLAG_UNKNOWN_MESSAGE_INDEX: u32 = 1 << 9;
+pub const FLAG_INSUFFICIENT_CREDITS_SHAPE: u32 = 1 << 10;
 
 pub const FLAG_MASK: u32 = FLAG_AMBIGUOUS_403
     | FLAG_DECLARED
@@ -63,7 +66,8 @@ pub const FLAG_MASK: u32 = FLAG_AMBIGUOUS_403
     | FLAG_IMAGE_REFUSAL_VETO
     | FLAG_INVALID_ENCRYPTED_CONTENT
     | FLAG_CHAT_STATUS_CANDIDATE
-    | FLAG_UNKNOWN_MESSAGE_INDEX;
+    | FLAG_UNKNOWN_MESSAGE_INDEX
+    | FLAG_INSUFFICIENT_CREDITS_SHAPE;
 
 /// One projection ready for the fixed C struct. Optional strings are owned by
 /// the caller of this helper.
@@ -123,6 +127,9 @@ pub fn project(
     }
     if evidence.invalid_encrypted_content {
         flags |= FLAG_INVALID_ENCRYPTED_CONTENT;
+    }
+    if evidence.insufficient_credits_shape {
+        flags |= FLAG_INSUFFICIENT_CREDITS_SHAPE;
     }
 
     let chat_status_candidate = evidence.chat_status_candidate.unwrap_or(0);

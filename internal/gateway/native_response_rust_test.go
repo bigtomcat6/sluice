@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"sluice/internal/configured"
 	"sluice/internal/protocol"
@@ -18,10 +20,8 @@ import (
 )
 
 // These tests run the ordinary nativeNonStream policy with the linked Rust
-// response event codec injected through the existing seam. They are not a
-// production switch: the untouched factory still resolves to the Go oracle.
-// Known Rust gaps (recovery evidence and Ollama's clock) are asserted
-// explicitly rather than normalized into parity claims.
+// response event codec injected through the existing seam. The ordinary factory
+// selects the same backend; the Go adapter remains the raw bypass validator.
 
 func rustResponseObserver() (*[]string, nativeRustObserver) {
 	var operations []string
@@ -36,9 +36,8 @@ func rustResponseFactory(observe nativeRustObserver) func(*relayRun) nativeRespo
 	}
 }
 
-// frozenGoResponseFactory explicitly selects the frozen Go oracle. These tests
-// compare that oracle with the Rust candidate, so the case that must run Go may
-// not inherit the build-tag trial factory selected by native_response_rust_trial.go.
+// frozenGoResponseFactory selects the retained Go adapter for oracle parity
+// cases. Production resolves to the Rust backend.
 func frozenGoResponseFactory(r *relayRun) nativeResponseCodec {
 	return goNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, classifier: r.classifier}
 }
@@ -374,13 +373,11 @@ func TestRustNativeResponseRelaySupportedDifferential(t *testing.T) {
 	if baseline.CommitState != candidate.CommitState {
 		t.Fatalf("commit state differs: baseline=%+v candidate=%+v", baseline, candidate)
 	}
-	// The Rust facts carry no classifier success coverage. This is a concrete
-	// non-client gap, not hidden parity: recovery is left unrecorded.
 	if baseline.Recovery.Candidate == 0 {
 		t.Fatal("baseline success did not prove candidate recovery")
 	}
-	if candidate.Recovery != (upstream.RecoveryEvidence{}) {
-		t.Fatalf("candidate synthesized recovery evidence: %+v", candidate.Recovery)
+	if candidate.Recovery != baseline.Recovery {
+		t.Fatalf("candidate recovery = %+v, want the ordinary verified-success coverage %+v", candidate.Recovery, baseline.Recovery)
 	}
 }
 
@@ -646,14 +643,7 @@ func TestRustNativeResponseRawResponsesBypassDoesNotMark(t *testing.T) {
 	}
 }
 
-func TestRustNativeResponseDecodeErrorFailsClosed(t *testing.T) {
-	// This historical case measures the injected adapter with no projector.
-	// Select that explicitly so the tagged trial's global typed projection does
-	// not add evidence, health state or a transient message to its assertions.
-	previousProjection := nativeFailureProjectionFor
-	nativeFailureProjectionFor = func(codec nativeResponseCodec) nativeResponseCodec { return codec }
-	t.Cleanup(func() { nativeFailureProjectionFor = previousProjection })
-
+func TestRustNativeResponseDecodeErrorUsesTypedProjection(t *testing.T) {
 	const sentinel = "TEST_ONLY_RUST_RESPONSE_ERROR_SENTINEL"
 	body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"` + sentinel + `"}}`)
 	classifier := upstream.NewFailureClassifier(configured.ProviderSpec{API: "anthropic-messages"})
@@ -676,13 +666,14 @@ func TestRustNativeResponseDecodeErrorFailsClosed(t *testing.T) {
 	})
 	if err == nil || candidate.TerminalState != TerminalFailed ||
 		candidate.ErrorCode != CodeUpstreamProtocolMismatch ||
-		candidate.Failure != (upstream.Failure{}) || candidate.UpstreamFailure() {
+		candidate.Failure.Class != upstream.FailureRateLimit || !candidate.UpstreamFailure() {
 		t.Fatalf("candidate result=%+v err=%v", candidate, err)
 	}
-	if candidateMessages != 0 {
-		t.Fatalf("candidate shared the Go error extraction %d time(s)", candidateMessages)
+	if candidateMessages != 1 {
+		t.Fatalf("candidate typed projection messages = %d, want one", candidateMessages)
 	}
-	if len(*operations) != 1 || (*operations)[0] != "response-events-decode anthropic-messages->openai-chat" {
+	wantOperation := "response-events-decode " + string(protocol.AnthropicMessages) + "->" + string(protocol.OpenAIChat)
+	if len(*operations) != 1 || (*operations)[0] != wantOperation {
 		t.Fatalf("candidate operations = %v", *operations)
 	}
 	if strings.Contains(err.Error(), sentinel) || strings.Contains(string(wire), sentinel) {
@@ -690,43 +681,242 @@ func TestRustNativeResponseDecodeErrorFailsClosed(t *testing.T) {
 	}
 }
 
-func TestRustNativeResponseKnownOllamaClockGap(t *testing.T) {
+// assertOllamaEncodeClock requires the exact Go time.RFC3339Nano UTC shape and
+// a real encode instant inside the caller's observed interval. It deliberately
+// inspects the wire value instead of normalizing the clock away, so a fixed
+// deterministic fallback cannot pass as production parity.
+func assertOllamaEncodeClock(t *testing.T, wire []byte, earliest, latest time.Time) string {
+	t.Helper()
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &document); err != nil {
+		t.Fatalf("Ollama wire is not JSON: %v\n%s", err, wire)
+	}
+	var clock string
+	if err := json.Unmarshal(document["created_at"], &clock); err != nil || clock == "" {
+		t.Fatalf("Ollama created_at = %q (%v), want a UTC timestamp", clock, err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, clock)
+	if err != nil {
+		t.Fatalf("Ollama created_at %q is not RFC 3339: %v", clock, err)
+	}
+	if parsed.Location() != time.UTC || !strings.HasSuffix(clock, "Z") {
+		t.Fatalf("Ollama created_at %q is not UTC with Go's Z suffix", clock)
+	}
+	if formatted := parsed.UTC().Format(time.RFC3339Nano); formatted != clock {
+		t.Fatalf("Ollama created_at %q lost Go time.RFC3339Nano shape (round trip %q)", clock, formatted)
+	}
+	if parsed.Before(earliest) || parsed.After(latest) {
+		t.Fatalf("Ollama created_at %q is outside the observed encode interval [%s, %s]",
+			clock, earliest.Format(time.RFC3339Nano), latest.Format(time.RFC3339Nano))
+	}
+	return clock
+}
+
+func TestRustNativeResponseOllamaClockMatchesGoUTC(t *testing.T) {
 	body := nativeResponseBody(t, protocol.Ollama, &protocol.Response{
 		Model:  "synthetic-model",
 		Parts:  []protocol.Part{{Kind: protocol.PartText, Text: "answer"}},
 		Finish: protocol.FinishStop,
 	})
 	responseSeamWithFactory(t, frozenGoResponseFactory)
+	baselineStart := time.Now().UTC()
 	baseline, baselineWire, err := responseSeamRelay(t, protocol.Ollama, protocol.Ollama, body, nil)
+	baselineEnd := time.Now().UTC()
 	if err != nil || baseline.TerminalState != TerminalCompleted {
 		t.Fatalf("baseline result=%+v err=%v", baseline, err)
 	}
+	assertOllamaEncodeClock(t, baselineWire, baselineStart, baselineEnd)
+
 	operations, observe := rustResponseObserver()
 	responseSeamWithFactory(t, rustResponseFactory(observe))
+	candidateStart := time.Now().UTC()
 	candidate, candidateWire, err := responseSeamRelay(t, protocol.Ollama, protocol.Ollama, body, nil)
+	candidateEnd := time.Now().UTC()
 	if err != nil || candidate.TerminalState != TerminalCompleted {
 		t.Fatalf("candidate result=%+v err=%v", candidate, err)
 	}
 	if len(*operations) != 2 {
 		t.Fatalf("candidate operations = %v", *operations)
 	}
-	baselineDocument := map[string]json.RawMessage{}
-	candidateDocument := map[string]json.RawMessage{}
-	if json.Unmarshal(baselineWire, &baselineDocument) != nil {
-		t.Fatalf("baseline Ollama wire: %s", baselineWire)
+	candidateClock := assertOllamaEncodeClock(t, candidateWire, candidateStart, candidateEnd)
+	if candidateClock == "1970-01-01T00:00:00Z" {
+		t.Fatalf("candidate kept the deterministic Rust fallback clock")
 	}
-	if json.Unmarshal(candidateWire, &candidateDocument) != nil {
-		t.Fatalf("candidate Ollama wire: %s", candidateWire)
+}
+
+// TestRustNativeResponseGeminiPrivacyAndSignatures pins the non-stream Gemini
+// boundary through the shared relay restoration policy. It covers the part
+// shapes Go accepts, exact object-argument lexemes after restoration, preserved
+// wire call IDs, and the refusal to reattach a signed part whose content the
+// restorer changed.
+func TestRustNativeResponseGeminiPrivacyAndSignatures(t *testing.T) {
+	const value = "F2B68_GEMINI_PRIVATE_VALUE_4d71"
+	fixture := newPrivacyWordFixture(t, value)
+	replacement := fixture.replacement[value]
+	args := fmt.Sprintf(`{"city":%q, "n":9007199254740993, "s":"a\u2028b"}`, replacement)
+	body := fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[
+		{"text":"answer %s"},
+		{"text":"plan %s","thought":true},
+		{"functionCall":{"id":"call_wire","name":"lookup","args":%s}}
+	]},"finishReason":"STOP"}],"modelVersion":"synthetic-model","responseId":"resp_source"}`, replacement, replacement, args)
+
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
+	result, wire, err := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, []byte(body), func(options *RelayOptions) {
+		options.PrivacyRestorer = fixture.restorer
+	})
+	if err != nil || result.TerminalState != TerminalCompleted || !result.BusinessSuccess {
+		t.Fatalf("candidate result=%+v err=%v wire=%s", result, err, wire)
 	}
-	var baselineClock, candidateClock string
-	if json.Unmarshal(baselineDocument["created_at"], &baselineClock) != nil || baselineClock == "" {
-		t.Fatalf("baseline clock = %q", baselineClock)
+	if len(*operations) != 2 {
+		t.Fatalf("candidate operations = %v", *operations)
 	}
-	if json.Unmarshal(candidateDocument["created_at"], &candidateClock) != nil || candidateClock != "1970-01-01T00:00:00Z" {
-		t.Fatalf("candidate clock = %q, want the documented deterministic Rust fallback", candidateClock)
+	if result.PrivacyRestored[replacement] != 3 {
+		t.Fatalf("restored replacement count = %d, want 3: %v", result.PrivacyRestored[replacement], result.PrivacyRestored)
 	}
-	if candidateClock == baselineClock {
-		t.Fatalf("candidate clock unexpectedly matched the Go wall clock: %q", candidateClock)
+	if bytes.Contains(wire, []byte(replacement)) || !bytes.Contains(wire, []byte(value)) {
+		t.Fatalf("restoration did not reach the Gemini wire: %s", wire)
+	}
+	decoded := rustResponseDecode(t, protocol.Gemini, wire)
+	if len(decoded.Parts) != 3 ||
+		decoded.Parts[0].Kind != protocol.PartText || decoded.Parts[0].Text != "answer "+value ||
+		decoded.Parts[1].Kind != protocol.PartThinking || decoded.Parts[1].Text != "plan "+value ||
+		decoded.Parts[2].Kind != protocol.PartToolCall || decoded.Parts[2].ID != "call_wire" {
+		t.Fatalf("restored Gemini parts = %+v", decoded.Parts)
+	}
+	const compacted = `{"city":"` + value + `","n":9007199254740993,"s":"a\u2028b"}`
+	if got := string(decoded.Parts[2].Args); got != compacted {
+		t.Fatalf("restored Gemini arguments = %s, want %s", got, compacted)
+	}
+
+	// A signature covers the exact content it accompanied. Restoration that
+	// changes that content must refuse instead of reattaching the signature.
+	signed := []struct {
+		name string
+		part string
+	}{
+		{"text", fmt.Sprintf(`{"text":"answer %s","thoughtSignature":"SIG"}`, replacement)},
+		{"thinking", fmt.Sprintf(`{"text":"plan %s","thought":true,"thoughtSignature":"SIG"}`, replacement)},
+		{"tool", fmt.Sprintf(`{"functionCall":{"id":"call_wire","name":"lookup","args":%s},"thoughtSignature":"SIG"}`, args)},
+	}
+	for _, tc := range signed {
+		t.Run(tc.name, func(t *testing.T) {
+			signedBody := fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[%s]},"finishReason":"STOP"}],"modelVersion":"synthetic-model"}`, tc.part)
+			responseSeamWithFactory(t, frozenGoResponseFactory)
+			baseline, baselineWire, baselineErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, []byte(signedBody), func(options *RelayOptions) {
+				options.PrivacyRestorer = fixture.restorer
+			})
+			operations, observe := rustResponseObserver()
+			responseSeamWithFactory(t, rustResponseFactory(observe))
+			candidate, candidateWire, candidateErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, []byte(signedBody), func(options *RelayOptions) {
+				options.PrivacyRestorer = fixture.restorer
+			})
+			if baselineErr == nil || candidateErr == nil {
+				t.Fatalf("signed rewrite succeeded: baseline=%v candidate=%v", baselineErr, candidateErr)
+			}
+			if baseline.ErrorCode != CodeTransformFailed || candidate.ErrorCode != CodeTransformFailed {
+				t.Fatalf("signed failure codes: baseline=%s candidate=%s", baseline.ErrorCode, candidate.ErrorCode)
+			}
+			if len(*operations) == 0 {
+				t.Fatal("signed candidate never entered the Rust boundary")
+			}
+			for _, failedWire := range [][]byte{baselineWire, candidateWire} {
+				if bytes.Contains(failedWire, []byte("finishReason")) || bytes.Contains(failedWire, []byte("SIG")) {
+					t.Fatalf("failed signed response leaked successful content: %s", failedWire)
+				}
+			}
+		})
+	}
+}
+
+func TestRustNativeResponseGeminiOutOfRangeArgumentNumbers(t *testing.T) {
+	const args = `{"over":1e400,"negative":-1e400,"under":1e-400,"precise":9007199254740993}`
+	body := []byte(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_wire","name":"lookup","args":%s}}]},"finishReason":"STOP"}],"modelVersion":"synthetic-model"}`, args))
+
+	responseSeamWithFactory(t, frozenGoResponseFactory)
+	baseline, baselineWire, baselineErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, body, nil)
+	if baselineErr != nil || baseline.TerminalState != TerminalCompleted || !baseline.BusinessSuccess {
+		t.Fatalf("baseline result=%+v err=%v", baseline, baselineErr)
+	}
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
+	candidate, candidateWire, candidateErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, body, nil)
+	if candidateErr != nil || candidate.TerminalState != TerminalCompleted || !candidate.BusinessSuccess {
+		t.Fatalf("candidate result=%+v err=%v operations=%v", candidate, candidateErr, *operations)
+	}
+	if len(*operations) != 2 {
+		t.Fatalf("candidate operations = %v", *operations)
+	}
+	for name, wire := range map[string][]byte{"go": baselineWire, "rust": candidateWire} {
+		if !bytes.Contains(wire, []byte(`"args":`+args)) {
+			t.Fatalf("%s wire lost the source number lexemes: %s", name, wire)
+		}
+		decoded := rustResponseDecode(t, protocol.Gemini, wire)
+		if len(decoded.Parts) != 1 || string(decoded.Parts[0].Args) != args {
+			t.Fatalf("%s decoded arguments = %+v, want %s", name, decoded.Parts, args)
+		}
+	}
+
+	// The numeric fallback must not weaken the strict boundary. These shapes
+	// are malformed or duplicate-keyed for both decoders, so neither may reach
+	// a successful response.
+	for _, invalid := range []string{
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"n":1e400,"n":2}}}]},"finishReason":"STOP"}]}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"n":1e400,}}}]},"finishReason":"STOP"}]}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"n":1e400.5}}}]},"finishReason":"STOP"}]}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"n":01}}}]},"finishReason":"STOP"}]}`,
+	} {
+		responseSeamWithFactory(t, frozenGoResponseFactory)
+		baseline, _, baselineErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, []byte(invalid), nil)
+		operations, observe := rustResponseObserver()
+		responseSeamWithFactory(t, rustResponseFactory(observe))
+		candidate, _, candidateErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, []byte(invalid), nil)
+		if baselineErr == nil || candidateErr == nil {
+			t.Fatalf("invalid arguments accepted: baseline=%v candidate=%v body=%s", baselineErr, candidateErr, invalid)
+		}
+		if baseline.ErrorCode != CodeUpstreamProtocolMismatch || candidate.ErrorCode != CodeUpstreamProtocolMismatch {
+			t.Fatalf("invalid argument codes: baseline=%s candidate=%s body=%s",
+				baseline.ErrorCode, candidate.ErrorCode, invalid)
+		}
+		if len(*operations) == 0 {
+			t.Fatalf("invalid candidate never entered the Rust boundary: %s", invalid)
+		}
+	}
+}
+
+// TestRustNativeResponseEncodedOutputLimitMatchesGo covers a source body under
+// the fixed upstream bound whose target JSON grows past the encoded response
+// bound while escaping U+2028. The Go oracle notices only after building the
+// larger body; the Rust writer refuses at its same per-append bound. Both must
+// report nonstream_response_too_large with identical accounting, never
+// transform_failed.
+func TestRustNativeResponseEncodedOutputLimitMatchesGo(t *testing.T) {
+	content := strings.Repeat("\u2028", int(MaxNonStreamResponseBytes/6)+1)
+	body := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"` + content + `"}]},"finishReason":"STOP"}],"modelVersion":"synthetic-model"}`)
+	if int64(len(body)) > MaxNonStreamResponseBytes {
+		t.Fatalf("test body is %d bytes, above the upstream bound", len(body))
+	}
+
+	responseSeamWithFactory(t, frozenGoResponseFactory)
+	baseline, baselineWire, baselineErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, body, nil)
+	if baselineErr == nil || baseline.ErrorCode != CodeResponseTooLarge || baseline.TerminalState != TerminalFailed || baseline.BusinessSuccess {
+		t.Fatalf("baseline result=%+v err=%v, want %s", baseline, baselineErr, CodeResponseTooLarge)
+	}
+
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
+	candidate, candidateWire, candidateErr := responseSeamRelay(t, protocol.Gemini, protocol.Gemini, body, nil)
+	if candidateErr == nil || candidate.ErrorCode != CodeResponseTooLarge || candidate.TerminalState != TerminalFailed || candidate.BusinessSuccess {
+		t.Fatalf("candidate result=%+v err=%v, want %s", candidate, candidateErr, CodeResponseTooLarge)
+	}
+	if len(*operations) == 0 {
+		t.Fatal("candidate never entered the Rust boundary")
+	}
+	if !bytes.Equal(baselineWire, candidateWire) {
+		t.Fatalf("error wire differs: baseline=%s candidate=%s", baselineWire, candidateWire)
+	}
+	if baseline.BytesForwarded != candidate.BytesForwarded || baseline.DownstreamStatus != candidate.DownstreamStatus {
+		t.Fatalf("accounting differs: baseline=%+v candidate=%+v", baseline, candidate)
 	}
 }
 

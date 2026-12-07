@@ -1,5 +1,7 @@
 package upstream
 
+import "net/http"
+
 // ApplyProjectedFailure reapplies this package's existing finite failure policy
 // to one class and evidence pair established by an independent, already-bounded
 // error-unit reader. It never reads a body: the caller supplies only the typed
@@ -22,4 +24,17 @@ func ApplyProjectedFailure(class FailureClass, evidence FailureEvidence, ambiguo
 		Ambiguous403: ambiguous403,
 	})
 	return finalizeFailure(failure, kind, status)
+}
+
+// AcceptsProjectedInsufficientCredits applies the frozen official-upstream,
+// actual-400 and veto/quota gates to the payload-only denial shape projected by
+// an independent reader. The projection proves only the exact code, type and
+// message in one owning object; provider identity, the actual status and the
+// finite class remain here and are never sent to the projection.
+func (c FailureClassifier) AcceptsProjectedInsufficientCredits(status int, failure Failure, shape bool) bool {
+	return shape &&
+		c.commandCode &&
+		status == http.StatusBadRequest &&
+		!isVetoClass(failure.Class) &&
+		failure.Class != FailureQuota
 }

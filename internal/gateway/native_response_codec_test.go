@@ -19,11 +19,9 @@ import (
 	"sluice/internal/usage"
 )
 
-// This file exercises the native non-stream response codec seam. It is
-// test-only: the production factory always resolves to the Go oracle adapter,
-// and the raw Responses bypass never selects another backend. The recording
-// backend wraps the real Go codec, so the supported workload still runs through
-// the current decoder and encoder.
+// This file exercises the native non-stream response codec seam. Production
+// resolves to the linked Rust backend; the Go adapter remains the raw Responses
+// bypass validator. Tests may inject a recording backend around either adapter.
 
 func responseSeamWithFactory(t *testing.T, factory func(*relayRun) nativeResponseCodec) {
 	t.Helper()
@@ -32,11 +30,10 @@ func responseSeamWithFactory(t *testing.T, factory func(*relayRun) nativeRespons
 	t.Cleanup(func() { nativeResponseCodecFactory = previous })
 }
 
-// No production switch exists in this slice: the untouched factory is the
-// frozen Go oracle adapter.
-func TestNativeResponseCodecDefaultIsGo(t *testing.T) {
-	if _, ok := nativeResponseCodecFactory(&relayRun{}).(goNativeResponseCodec); !ok {
-		t.Fatalf("default codec factory = %T, want the frozen Go adapter", nativeResponseCodecFactory(&relayRun{}))
+// The ordinary factory resolves to the linked Rust event backend.
+func TestNativeResponseCodecDefaultIsRust(t *testing.T) {
+	if _, ok := nativeResponseCodecFactory(&relayRun{}).(rustNativeResponseCodec); !ok {
+		t.Fatalf("default codec factory = %T, want the Rust response event backend", nativeResponseCodecFactory(&relayRun{}))
 	}
 }
 
@@ -115,7 +112,7 @@ func TestNativeResponseCodecSeamIsUsedByRelay(t *testing.T) {
 		t.Fatalf("baseline relay: %v", err)
 	}
 
-	recording := &responseSeamCodec{inner: goNativeResponseCodec{
+	recording := &responseSeamCodec{inner: rustNativeResponseCodec{
 		upstream: protocol.OpenAIChat,
 		client:   protocol.AnthropicMessages,
 	}}

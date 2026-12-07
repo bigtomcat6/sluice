@@ -8,20 +8,21 @@ import (
 	"sluice/internal/decisions"
 	"sluice/internal/protocol"
 	"sluice/internal/responsemodel"
+	"sluice/internal/upstream"
 	"sluice/internal/usage"
 )
 
-// rustNativeResponseCodec is the candidate non-stream backend backed by the
-// linked Rust response event codec. It is never selected by the production
-// factory: tests inject it through the seam, and the temporary F2b integration
-// wrapper may select it with an explicit build tag. The shared relay policy
-// still owns order, restoration, reasoning carry, thinking checks and writes.
+// rustNativeResponseCodec is the ordinary non-stream backend backed by the
+// linked Rust response event codec; tests may still inject another codec
+// through the seam. The shared relay policy owns order, restoration, reasoning
+// carry, thinking checks and writes.
 //
 // This adapter never parses the source response body as JSON and never reads
 // the client bytes. Decode consumes only decisions.ResponseEvents, whose facts
-// and parts are already validated and owned by the Rust boundary. The typed
-// facts have no recovery evidence, so the adapter reports Recovered=false
-// instead of claiming the classifier's success coverage.
+// and parts are already validated and owned by the Rust boundary. Production
+// admits no vendor recovery rule, so a validated business success publishes the
+// same ordinary candidate coverage the Go classifier establishes without a
+// second body parse.
 type rustNativeResponseCodec struct {
 	upstream protocol.ID
 	client   protocol.ID
@@ -133,14 +134,17 @@ func rustNativeResponse(source protocol.ID, events decisions.ResponseEvents) (*p
 // Rust reports original usage counters and a finite usage validity bit, so the
 // Go projection below is exact for the fields usage.NormalizeNative reads.
 // Rust exposes only the model string, not Go's Invalid flag, so the adapter
-// applies the same typed string bounds without re-reading the body. Recovery
-// evidence is absent from the event facts and Recovered stays false.
+// applies the same typed string bounds without re-reading the body. A validated
+// body proves the production ordinary candidate recovery coverage; no vendor
+// rule exists to add a credential or quota scope.
 func rustNativeResponseFacts(source, client protocol.ID, events decisions.ResponseEvents) (nativeResponseFacts, error) {
 	facts := nativeResponseFacts{
 		ModelObserved: true,
 		Model:         rustNativeModelObservation(events.Facts.Model),
 		UsageObserved: true,
 		Usage:         rustNativeUsageObservation(events.Facts.Usage),
+		Recovery:      upstream.VerifiedSuccessEvidence(),
+		Recovered:     true,
 	}
 	if events.RawResponses.Present && source != protocol.OpenAIResponses {
 		return nativeResponseFacts{}, errRustNativeBypass
@@ -453,8 +457,8 @@ func rustNativeDecisionPart(part protocol.Part, index uint64) (decisions.Respons
 	return out, nil
 }
 
-// rustNativeResponseCodec is injected only by tests and by the explicit
-// build-tag trial. This assertion fails compilation if either adapter misses
-// the seam contract.
+// The ordinary factory selects the Rust backend; the Go adapter remains the
+// raw Responses bypass validator. These assertions also cover the seam and
+// fail compilation if either adapter misses the contract.
 var _ nativeResponseCodec = rustNativeResponseCodec{}
 var _ nativeResponseCodec = goNativeResponseCodec{}

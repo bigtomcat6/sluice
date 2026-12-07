@@ -17,7 +17,7 @@ import (
 // FailureEvidenceFormatVersion is the fixed failure-projection format this Go
 // wrapper and the Rust bridge agree on. It is independent of ABIVersion and of
 // every other codec format.
-const FailureEvidenceFormatVersion uint32 = 1
+const FailureEvidenceFormatVersion uint32 = 2
 
 // FailureEvidenceMaxUnitBytes is the exact complete error-unit bound. One more
 // byte is rejected; a shorter unit is still allowed to be malformed, which the
@@ -138,7 +138,9 @@ type FailureUnit struct {
 // logged or returned to a client without the caller's existing sanitization and
 // transient-sink rules. RawUsage is the exact top-level usage token of a
 // non-2xx HTTP body, including an explicit null; it is nil when that member was
-// absent. The type's String and GoString render both as redacted.
+// absent. InsufficientCreditsShape is payload-only evidence: the caller still
+// applies its official-provider, actual-status and veto/quota gates. The
+// type's String and GoString render the message and raw usage as redacted.
 type FailureProjection struct {
 	Class        FailureClass
 	Evidence     FailureEvidence
@@ -160,6 +162,7 @@ type FailureProjection struct {
 	RateLimitSignal          bool
 	QuotaSignal              bool
 	ImageRefusalVeto         bool
+	InsufficientCreditsShape bool
 	UnknownField             UnknownField
 	UnknownFieldLocation     UnknownFieldLocation
 	UnknownFieldMessageIndex *int
@@ -177,10 +180,11 @@ func (p FailureProjection) String() string {
 		usage = fmt.Sprintf("[redacted %d bytes]", len(p.RawUsage))
 	}
 	return fmt.Sprintf(
-		"failure projection class=%d evidence=%d ambiguous403=%t declared=%t provisional=%t context=%t rate=%t quota=%t imageVeto=%t unknownField=%d unknownLocation=%d invalidEncryptedContent=%t message=%s usage=%s",
+		"failure projection class=%d evidence=%d ambiguous403=%t declared=%t provisional=%t context=%t rate=%t quota=%t imageVeto=%t insufficientCreditsShape=%t unknownField=%d unknownLocation=%d invalidEncryptedContent=%t message=%s usage=%s",
 		p.Class, p.Evidence, p.Ambiguous403, p.Declared, p.Provisional,
 		p.ContextOverflow, p.RateLimitSignal, p.QuotaSignal, p.ImageRefusalVeto,
-		p.UnknownField, p.UnknownFieldLocation, p.InvalidEncryptedContent, message, usage,
+		p.InsufficientCreditsShape, p.UnknownField, p.UnknownFieldLocation,
+		p.InvalidEncryptedContent, message, usage,
 	)
 }
 
@@ -245,18 +249,19 @@ func boolBit(value bool) uint32 {
 }
 
 const (
-	failureFlagAmbiguous403        uint32 = 1 << 0
-	failureFlagDeclared            uint32 = 1 << 1
-	failureFlagProvisional         uint32 = 1 << 2
-	failureFlagContextOverflow     uint32 = 1 << 3
-	failureFlagRateLimitSignal     uint32 = 1 << 4
-	failureFlagQuotaSignal         uint32 = 1 << 5
-	failureFlagImageRefusalVeto    uint32 = 1 << 6
-	failureFlagInvalidEncrypted    uint32 = 1 << 7
-	failureFlagChatStatusCandidate uint32 = 1 << 8
-	failureFlagUnknownMessageIndex uint32 = 1 << 9
-	failureEvidenceNativeWireID           = 3
-	failureEvidenceFlagMask        uint32 = failureFlagAmbiguous403 |
+	failureFlagAmbiguous403             uint32 = 1 << 0
+	failureFlagDeclared                 uint32 = 1 << 1
+	failureFlagProvisional              uint32 = 1 << 2
+	failureFlagContextOverflow          uint32 = 1 << 3
+	failureFlagRateLimitSignal          uint32 = 1 << 4
+	failureFlagQuotaSignal              uint32 = 1 << 5
+	failureFlagImageRefusalVeto         uint32 = 1 << 6
+	failureFlagInvalidEncrypted         uint32 = 1 << 7
+	failureFlagChatStatusCandidate      uint32 = 1 << 8
+	failureFlagUnknownMessageIndex      uint32 = 1 << 9
+	failureFlagInsufficientCreditsShape uint32 = 1 << 10
+	failureEvidenceNativeWireID                = 3
+	failureEvidenceFlagMask             uint32 = failureFlagAmbiguous403 |
 		failureFlagDeclared |
 		failureFlagProvisional |
 		failureFlagContextOverflow |
@@ -265,7 +270,8 @@ const (
 		failureFlagImageRefusalVeto |
 		failureFlagInvalidEncrypted |
 		failureFlagChatStatusCandidate |
-		failureFlagUnknownMessageIndex
+		failureFlagUnknownMessageIndex |
+		failureFlagInsufficientCreditsShape
 )
 
 // Compile-time parity with both C headers. A mismatch makes the array index
@@ -285,6 +291,7 @@ var (
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_INVALID_ENCRYPTED_CONTENT)-failureFlagInvalidEncrypted]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE)-failureFlagChatStatusCandidate]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX)-failureFlagUnknownMessageIndex]
+	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE)-failureFlagInsufficientCreditsShape]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_CLASS_QUOTA)-uint32(FailureClassQuota)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_EVIDENCE_NATIVE_PROTOCOL)-failureEvidenceNativeWireID]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_UNKNOWN_FIELD_REASONING_DETAILS)-uint32(UnknownFieldReasoningDetails)]
@@ -345,18 +352,19 @@ func finishFailure(out *C.SluiceFailureOutput) (FailureProjection, error) {
 	}
 
 	projection := FailureProjection{
-		Class:                   class,
-		Evidence:                evidence,
-		Ambiguous403:            flags&failureFlagAmbiguous403 != 0,
-		Declared:                flags&failureFlagDeclared != 0,
-		Provisional:             flags&failureFlagProvisional != 0,
-		ContextOverflow:         flags&failureFlagContextOverflow != 0,
-		RateLimitSignal:         flags&failureFlagRateLimitSignal != 0,
-		QuotaSignal:             flags&failureFlagQuotaSignal != 0,
-		ImageRefusalVeto:        flags&failureFlagImageRefusalVeto != 0,
-		UnknownField:            UnknownField(out.unknown_field),
-		UnknownFieldLocation:    UnknownFieldLocation(out.unknown_location),
-		InvalidEncryptedContent: flags&failureFlagInvalidEncrypted != 0,
+		Class:                    class,
+		Evidence:                 evidence,
+		Ambiguous403:             flags&failureFlagAmbiguous403 != 0,
+		Declared:                 flags&failureFlagDeclared != 0,
+		Provisional:              flags&failureFlagProvisional != 0,
+		ContextOverflow:          flags&failureFlagContextOverflow != 0,
+		RateLimitSignal:          flags&failureFlagRateLimitSignal != 0,
+		QuotaSignal:              flags&failureFlagQuotaSignal != 0,
+		ImageRefusalVeto:         flags&failureFlagImageRefusalVeto != 0,
+		InsufficientCreditsShape: flags&failureFlagInsufficientCreditsShape != 0,
+		UnknownField:             UnknownField(out.unknown_field),
+		UnknownFieldLocation:     UnknownFieldLocation(out.unknown_location),
+		InvalidEncryptedContent:  flags&failureFlagInvalidEncrypted != 0,
 	}
 	if flags&failureFlagChatStatusCandidate != 0 {
 		candidate := int(out.chat_status_candidate)

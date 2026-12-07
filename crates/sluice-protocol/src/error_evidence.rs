@@ -9,9 +9,9 @@
 //!
 //! - the finite [`FailureClass`] and the [`FailureEvidence`] that established
 //!   it from the selected protocol's status / fixed error vocabulary;
-//! - `context`, `rate_limit`, `quota`, image-refusal, invalid-encrypted-content
-//!   and unknown-field evidence, the exact Chat status candidate, and the
-//!   protocol-owned transient message;
+//! - `context`, `rate_limit`, `quota`, image-refusal, invalid-encrypted-content,
+//!   verified insufficient-credit denial-shape and unknown-field evidence, the
+//!   exact Chat status candidate, and the protocol-owned transient message;
 //! - the raw top-level `usage` member of a non-2xx error body, without
 //!   normalization;
 //! - whether the source declared its own failure and whether the caller
@@ -38,6 +38,10 @@
 //! or invalid counters are never rewritten as zero. A failing 2xx body/frame
 //! currently projects no usage because the existing Go native error paths do
 //! not observe it there.
+//!
+//! The verified insufficient-credit denial shape is provider-independent: it
+//! proves only that one owning object carries the exact code, type and message.
+//! The caller keeps its official-provider, status and veto/quota gates.
 //!
 //! Vendor-rule classification and the existing caller-owned aggregate
 //! "declared upstream failure" decision remain outside this module. Callers may
@@ -125,6 +129,14 @@ const CONTEXT_PROSE: &[&str] = &[
     "exceeds the context window",
     "too many tokens",
 ];
+
+/// The exact request-shaped insufficient-credit denial triple. One owning object
+/// must carry all three members; the code and type are case-sensitive and the
+/// message is compared exactly, as the existing Go reader does.
+const INSUFFICIENT_CREDITS_CODE: &str = "BAD_REQUEST";
+const INSUFFICIENT_CREDITS_TYPE: &str = "invalid_request_error";
+const INSUFFICIENT_CREDITS_MESSAGE: &str =
+    "You have insufficient credits to make this request. Please purchase more credits to continue using the service.";
 
 /// Finite failure class vocabulary. This projection can emit every ordinary
 /// status / Chat / native class. The vendor-only classes are reserved for the
@@ -334,6 +346,13 @@ pub struct ErrorUnitEvidence {
     /// Evidence that an explicit rejection wins over an image-capability phrase.
     /// The caller applies the existing veto; this field is only its input.
     pub image_refusal_veto: bool,
+    /// The exact provider-independent request-shaped insufficient-credit denial
+    /// shape. It is true only when one owning object, the top level or its
+    /// recognized nested `error` object, carries all of `BAD_REQUEST`,
+    /// `invalid_request_error` and the fixed message. Members never combine
+    /// across objects. The caller still applies its official-provider, actual
+    /// 400-status and veto/quota gates.
+    pub insufficient_credits_shape: bool,
     /// The exact unknown-field observation appropriate to this source. A non-2xx
     /// body uses the 400/422 rule; a stream frame uses the exact 200
     /// `unsupported_parameter` rule. A success body projects no field here.
@@ -402,6 +421,10 @@ impl fmt::Debug for ErrorUnitEvidence {
             .field("rate_limit_signal", &self.rate_limit_signal)
             .field("quota_signal", &self.quota_signal)
             .field("image_refusal_veto", &self.image_refusal_veto)
+            .field(
+                "insufficient_credits_shape",
+                &self.insufficient_credits_shape,
+            )
             .field("unknown_field", &self.unknown_field)
             .field("invalid_encrypted_content", &self.invalid_encrypted_content)
             .finish()
@@ -488,6 +511,8 @@ pub fn project_error_unit(unit: ErrorUnit<'_>) -> Result<ErrorUnitEvidence, Erro
         .is_some_and(|top| quota_429_signal(unit.status, top, envelope) && !is_veto_class(class));
     let image_refusal_veto = unit.origin == FailureOrigin::HttpResponse
         && top.is_some_and(|top| image_refusal_veto(top, envelope, class));
+    let insufficient_credits_shape = unit.origin == FailureOrigin::HttpResponse
+        && top.is_some_and(|top| insufficient_credits_shape(top, envelope));
     let unknown_field = match (unit.origin, top) {
         (FailureOrigin::HttpResponse, Some(top)) => unknown_field_signal(unit.status, top),
         (FailureOrigin::StreamFrame, Some(top)) => stream_unknown_field(top),
@@ -513,6 +538,7 @@ pub fn project_error_unit(unit: ErrorUnit<'_>) -> Result<ErrorUnitEvidence, Erro
         rate_limit_signal,
         quota_signal,
         image_refusal_veto,
+        insufficient_credits_shape,
         unknown_field,
         invalid_encrypted_content,
     })
@@ -832,29 +858,46 @@ fn contains_go_lowercase_phrase(text: &[u8], phrase: &str) -> bool {
     (0..=last_start).any(|start| {
         phrase
             .bytes()
-            .try_fold(&text[start..], |rest, expected| {
-                let (&byte, tail) = rest.split_first()?;
-                if byte.to_ascii_lowercase() == expected {
-                    return Some(tail);
-                }
-                // Go's simple lowercase maps only these two non-ASCII runes
-                // to ASCII. None of the matches can start at a continuation
-                // byte; malformed bytes break a match, just like Go's RuneError.
-                match expected {
-                    b'i' => rest.strip_prefix("İ".as_bytes()),
-                    b'k' => rest.strip_prefix("K".as_bytes()),
-                    _ => None,
-                }
-            })
+            .try_fold(&text[start..], match_go_lowercase_byte)
             .is_some()
     })
+}
+
+/// Consume one expected ASCII phrase byte from `rest` as Go's simple lowercase
+/// would. Malformed bytes break a match, just like Go's RuneError.
+fn match_go_lowercase_byte(rest: &[u8], expected: u8) -> Option<&[u8]> {
+    let (&byte, tail) = rest.split_first()?;
+    if byte.to_ascii_lowercase() == expected {
+        return Some(tail);
+    }
+    // Go's simple lowercase maps only these two non-ASCII runes to ASCII. None
+    // of the matches can start at a continuation byte.
+    match expected {
+        b'i' => rest.strip_prefix("İ".as_bytes()),
+        b'k' => rest.strip_prefix("K".as_bytes()),
+        _ => None,
+    }
+}
+
+/// Compare one decoded value to a fixed lowercase ASCII marker exactly as Go's
+/// simple `strings.ToLower` and lookup would. Go maps one rune to one rune, so
+/// `İ` becomes plain `i`; Rust's full `to_lowercase` instead expands it to `i`
+/// plus a combining dot. Other non-ASCII runes cannot match an ASCII marker.
+fn matches_go_lowercase_marker(value: &str, marker: &str) -> bool {
+    marker
+        .bytes()
+        .try_fold(value.as_bytes(), match_go_lowercase_byte)
+        .is_some_and(|rest| rest.is_empty())
 }
 
 fn request_body_size_signal(top: &RawObject, envelope: Option<&RawObject>) -> bool {
     for object in [Some(top), envelope].into_iter().flatten() {
         for field in ["code", "type"] {
             let value = raw_string(raw_field(object, field));
-            if BODY_SIZE_MARKERS.contains(&value.to_lowercase().as_str()) {
+            if BODY_SIZE_MARKERS
+                .iter()
+                .any(|marker| matches_go_lowercase_marker(&value, marker))
+            {
                 return true;
             }
         }
@@ -921,6 +964,28 @@ fn invalid_encrypted_content(status: u16, top: &RawObject, envelope: Option<&Raw
         return true;
     }
     raw_string(raw_field(top, "code")) == "invalid_encrypted_content"
+}
+
+/// Match the verified request-shaped insufficient-credit denial without any
+/// provider, status or class policy. Every member is read from one owning object:
+/// the top level or the recognized nested `error` object. A top-level member is
+/// never combined with a nested one, and nested locations the Go reader does not
+/// inspect (such as `response.error` or `detail`) never participate.
+fn insufficient_credits_shape(top: &RawObject, envelope: Option<&RawObject>) -> bool {
+    [Some(top), envelope].into_iter().flatten().any(|object| {
+        raw_field(object, "code")
+            .and_then(decoded_string)
+            .as_deref()
+            == Some(INSUFFICIENT_CREDITS_CODE)
+            && raw_field(object, "type")
+                .and_then(decoded_string)
+                .as_deref()
+                == Some(INSUFFICIENT_CREDITS_TYPE)
+            && raw_field(object, "message")
+                .and_then(decoded_string)
+                .as_deref()
+                == Some(INSUFFICIENT_CREDITS_MESSAGE)
+    })
 }
 
 fn upstream_message(top: &RawObject) -> Option<String> {
@@ -2390,6 +2455,111 @@ mod tests {
     }
 
     #[test]
+    fn insufficient_credits_shape_requires_one_owning_object() {
+        let exact = format!(
+            r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+        );
+        let nested = format!(
+            r#"{{"error":{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}}}"#
+        );
+        for body in [exact.as_str(), nested.as_str()] {
+            let evidence = http(Protocol::OpenAiChat, 400, body);
+            assert!(evidence.insufficient_credits_shape, "{body}");
+            assert_class(&evidence, FailureClass::None, FailureEvidence::None);
+        }
+
+        // The payload shape is independent of the caller's status gate: the
+        // actual 429 status keeps its ordinary rate-limit class and evidence.
+        let wrong_status = http(Protocol::OpenAiChat, 429, &exact);
+        assert!(wrong_status.insufficient_credits_shape);
+        assert_class(
+            &wrong_status,
+            FailureClass::RateLimit,
+            FailureEvidence::HttpStatus,
+        );
+
+        // A nested object the Go reader does not inspect never participates.
+        for body in [
+            format!(
+                r#"{{"response":{{"error":{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"detail":[{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}]}}"#
+            ),
+        ] {
+            assert!(!http(Protocol::OpenAiChat, 400, &body).insufficient_credits_shape);
+        }
+
+        // Split objects never combine members.
+        for body in [
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","error":{{"message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}}}"#
+            ),
+            format!(
+                r#"{{"message":"{INSUFFICIENT_CREDITS_MESSAGE}","error":{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}"}}}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","error":{{"type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}}}"#
+            ),
+        ] {
+            assert!(
+                !http(Protocol::OpenAiChat, 400, &body).insufficient_credits_shape,
+                "{body}"
+            );
+        }
+
+        // Every member is required exactly; a near miss, a non-string, a null
+        // or an empty message proves nothing.
+        for body in [
+            format!(
+                r#"{{"code":"INVALID","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"other","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"other"}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}"}}"#
+            ),
+            format!(
+                r#"{{"code":null,"type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+            ),
+            format!(
+                r#"{{"code":7,"type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":["{INSUFFICIENT_CREDITS_TYPE}"],"message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+            ),
+            format!(
+                r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":""}}"#
+            ),
+        ] {
+            assert!(
+                !http(Protocol::OpenAiChat, 400, &body).insufficient_credits_shape,
+                "{body}"
+            );
+        }
+
+        // Only an actual HTTP rejection owns this non-2xx evidence.
+        assert!(!success_body(Protocol::OpenAiChat, &exact).insufficient_credits_shape);
+        assert!(!frame(Protocol::OpenAiChat, Some("error"), &exact).insufficient_credits_shape);
+
+        // Escaped spellings are decoded strings, exactly like the Go reader.
+        let escaped = format!(
+            r#"{{"code":"\u0042AD_REQUEST","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+        );
+        assert!(http(Protocol::OpenAiChat, 400, &escaped).insufficient_credits_shape);
+
+        // The strict reader rejects duplicate keys before any shape evidence.
+        let duplicate = format!(
+            r#"{{"code":"{INSUFFICIENT_CREDITS_CODE}","type":"{INSUFFICIENT_CREDITS_TYPE}","type":"{INSUFFICIENT_CREDITS_TYPE}","message":"{INSUFFICIENT_CREDITS_MESSAGE}"}}"#
+        );
+        assert!(!http(Protocol::OpenAiChat, 400, &duplicate).insufficient_credits_shape);
+    }
+
+    #[test]
     fn unknown_field_signal_keeps_only_the_allowlisted_name_and_location() {
         for (status, body, field, location, index) in [
             (
@@ -2995,6 +3165,59 @@ mod tests {
                 assert!(
                     evidence.upstream_message.as_deref() == message,
                     "status {status}, case {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn body_size_markers_match_go_simple_lowercase() {
+        // Go lowercases the structured code/type with its simple mapping
+        // (`İ` -> `i`) before the exact marker lookup. Rust's full lowercase
+        // would expand `İ` to `i` plus a combining dot and miss the marker,
+        // wrongly mapping the context phrase to an overflow.
+        for (body, message) in [
+            (
+                r#"{"error":{"code":"ENTİTY_TOO_LARGE","message":"maximum context length"}}"#,
+                "maximum context length",
+            ),
+            (
+                r#"{"error":{"type":"ENTİTY_TOO_LARGE","message":"maximum context length"}}"#,
+                "maximum context length",
+            ),
+            (
+                r#"{"error":{"code":"ENTITY_TOO_LARGE","message":"maximum context length"}}"#,
+                "maximum context length",
+            ),
+        ] {
+            for status in [400, 413, 422] {
+                let evidence = http(Protocol::OpenAiChat, status, body);
+                assert!(!evidence.context_overflow, "status {status}: {body}");
+                assert_eq!(
+                    evidence.upstream_message.as_deref(),
+                    Some(message),
+                    "status {status}: {body}"
+                );
+            }
+        }
+
+        // The marker must match exactly, and without a context phrase there is
+        // nothing for the veto to suppress.
+        for (body, overflow) in [
+            (
+                r#"{"error":{"code":"ENTİTY_TOO_LARGER","message":"maximum context length"}}"#,
+                true,
+            ),
+            (
+                r#"{"error":{"code":"ENTİTY_TOO_LARGE","message":"unrelated"}}"#,
+                false,
+            ),
+        ] {
+            for status in [400, 413, 422] {
+                let evidence = http(Protocol::OpenAiChat, status, body);
+                assert_eq!(
+                    evidence.context_overflow, overflow,
+                    "status {status}: {body}"
                 );
             }
         }

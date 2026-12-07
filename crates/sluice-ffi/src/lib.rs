@@ -919,7 +919,7 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
 }
 
 // ---------------------------------------------------------------------------
-// F2b bounded typed failure evidence (inactive pilot)
+// Bounded typed failure evidence (ordinary non-stream rejection support)
 // ---------------------------------------------------------------------------
 //
 // This ABI is additive. It does not change the decision codec layout, the
@@ -930,6 +930,8 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
 /// One bounded error-unit projection. `message` and `usage` own independent
 /// optional byte pairs; every non-null pair is freed once with
 /// `sluice_ffi_buffer_free`. Flags are fixed [`failure_codec::FLAG_*`] bits.
+/// `FLAG_INSUFFICIENT_CREDITS_SHAPE` is payload-only: the caller keeps its
+/// official-provider, actual-status and veto/quota gates.
 #[repr(C)]
 pub struct SluiceFailureOutput {
     pub message: *mut u8,
@@ -2670,7 +2672,7 @@ pub unsafe extern "C" fn sluice_event_finish_frame_v1(
 }
 
 // ---------------------------------------------------------------------------
-// F2b non-stream response events (inactive pilot)
+// Non-stream response events (ordinary native backend)
 // ---------------------------------------------------------------------------
 //
 // This surface is additive. It does not change ABI_VERSION, the decision output
@@ -2866,7 +2868,7 @@ pub unsafe extern "C" fn sluice_response_events_encode_v1(
 }
 
 // ---------------------------------------------------------------------------
-// F2b legacy same-wire Chat projection (inactive pilot)
+// Legacy same-wire Chat projection (ordinary backend)
 // ---------------------------------------------------------------------------
 //
 // This surface is additive. It does not change ABI_VERSION, the decision output
@@ -2875,9 +2877,10 @@ pub unsafe extern "C" fn sluice_response_events_encode_v1(
 // little-endian layout with its own startup version check.
 //
 // On a successful outcome `data`/`len` own the projection envelope. On a codec
-// failure they own a fixed shape diagnostic or diagnostic sentence; neither
-// carries an upstream value. The caller copies what it needs and frees the pair
-// once with `sluice_ffi_buffer_free`.
+// failure they own a fixed shape diagnostic, a fixed reasoning-collision
+// diagnostic carrying only the declared-model fact, or a diagnostic sentence;
+// none carries an upstream message. The caller copies what it needs and frees
+// the pair once with `sluice_ffi_buffer_free`.
 
 /// One Chat projection call result. `code` is zero on success; otherwise it is
 /// one stable `ChatEventIssue` code.
@@ -2958,6 +2961,17 @@ fn set_chat_shape_error(
     }
 }
 
+fn set_chat_collision(
+    out: &mut SluiceChatResponseOutput,
+    model: &sluice_protocol::cross_stream::chat_response_events::ChatModelFact,
+) {
+    out.code = chat_response_events_codec::ChatEventIssue::ReasoningCollision.code();
+    match chat_response_events_codec::encode_reasoning_collision(model) {
+        Ok(payload) => set_chat_body(out, payload),
+        Err(error) => set_chat_error(out, error.issue, error.detail),
+    }
+}
+
 /// Byte-format version of the legacy Chat projection envelope. Startup compares
 /// it independently from the decision ABI, the stream event codec and the
 /// non-stream response event envelope.
@@ -3032,12 +3046,8 @@ pub unsafe extern "C" fn sluice_chat_response_project_v1(
                 );
                 STATUS_OK
             }
-            Err(ChatCodecError::ReasoningFieldCollision) => {
-                set_chat_error(
-                    out,
-                    chat_response_events_codec::ChatEventIssue::ReasoningCollision,
-                    "configured reasoning field collided with an existing member",
-                );
+            Err(ChatCodecError::ReasoningFieldCollision(model)) => {
+                set_chat_collision(out, &model);
                 STATUS_OK
             }
             Err(ChatCodecError::Shape(shape)) => {
@@ -3152,12 +3162,8 @@ pub unsafe extern "C" fn sluice_chat_response_stream_project_v1(
                 );
                 STATUS_OK
             }
-            Err(chat_response_events_codec::ChatProjectionFailure::ReasoningCollision) => {
-                set_chat_error(
-                    out,
-                    chat_response_events_codec::ChatEventIssue::ReasoningCollision,
-                    "configured reasoning field collided with an existing member",
-                );
+            Err(chat_response_events_codec::ChatProjectionFailure::ReasoningCollision(model)) => {
+                set_chat_collision(out, &model);
                 STATUS_OK
             }
             Err(chat_response_events_codec::ChatProjectionFailure::Shape(shape)) => {

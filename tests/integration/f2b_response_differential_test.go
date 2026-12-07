@@ -1,19 +1,18 @@
 package integration
 
-// F2b response differential harness (temporary, pre-cutover).
+// F2b streaming response differential harness (temporary, pre-stream-cutover).
 //
-// This file is test-only. It adds no production toggle and does not change a
-// normal test entry: a distinct-artifact verdict requires both prebuilt Core
-// paths. It is the fixture-level half of the F2b Go/Rust
-// differential required before the response/stream codecs move behind the Rust
-// event codec.
+// This file is test-only. Non-stream response conversion already runs the
+// linked Rust codec in every ordinary build; its differential harness is
+// removed. This file keeps the real-Core streaming half so the follow-up stream
+// cutover still has an end-to-end comparator. Production streaming remains Go,
+// and the trial build tag must not select a Rust stream backend.
 //
 // Selection is deliberately by exact fixture ID from the complete conformance
-// inventory, not by either language's skip manifest. The conversation response
-// and error corpus is replayed in both output modes, including upstream errors
-// embedded in an HTTP 200 body or stream. Decision-family fixtures are outside
-// this cutover: the F2b event codec only replaces conversation response and
-// stream conversion, while the decision response path is already Rust.
+// inventory, not by either language's skip manifest. Only stream fixtures are
+// executed. Decision-family fixtures are outside this cutover: the F2b event
+// codec only replaces conversation stream conversion, while the decision
+// response path is already Rust.
 //
 // Opt-in command (build the FFI static archive and both test-entry Core
 // wrappers first). The wrapper supplies the explicit synthetic privacy
@@ -21,39 +20,21 @@ package integration
 //
 //	go run ./scripts/build-ffi --target <host>
 //	go build -trimpath -o /tmp/f2b-go-core ./tests/integration/strict_loop/routerwrapper
-//	# Build the candidate wrapper from its own source tree. The current trial
-//	# tag selects Rust for non-stream responses only; it cannot pass the full corpus.
 //	go build -tags sluice_f2b_rust_response -trimpath -o /tmp/f2b-rust-core ./tests/integration/strict_loop/routerwrapper
 //	SLUICE_F2B_GO_CORE=/tmp/f2b-go-core \
 //	SLUICE_F2B_RUST_CORE=/tmp/f2b-rust-core \
 //	go test ./tests/integration -run '^TestF2bResponseDifferential$' -count=1 -v
 //
-// With only SLUICE_F2B_GO_CORE set, the harness still runs the complete corpus
-// baseline-vs-baseline and then reports the test as SKIPPED, never PASSED: it
-// proves the fixture loader, process harness, normalization and diff report,
-// not the Rust response cutover. Two distinct paths with the same SHA-256 are
+// With only SLUICE_F2B_GO_CORE set, the harness still runs the complete stream
+// corpus baseline-vs-baseline and then reports the test as SKIPPED, never
+// PASSED: it proves the fixture loader, process harness, normalization and diff
+// report, not a stream cutover. Two distinct paths with the same SHA-256 are
 // also self-parity only, even when one file was copied from the other.
 //
-// A candidate is a differential only when its test wrapper proves, per
-// executed scenario, that the Rust operations actually ran. The wrapper receives
-// SLUICE_F2B_RESPONSE_EVIDENCE naming a private JSONL file and must append one
-// record for each operation that actually entered the Rust boundary, before the
-// client response completes:
-//
-//	{"version":1,"nonce":"<X-Sluice-F2B-Evidence request header>",
-//	 "operation":"response-events-decode"|"response-events-encode"|
-//	             "stream-events-decode"|"stream-events-encode",
-//	 "upstream":"<source protocol>","client":"<target protocol>","stream":true|false}
-//
-// A matching decode record is required; successful conversions also require
-// a matching encode record and successful client output. Duplicate operation
-// records are rejected. A startup banner, an inherited environment
-// variable or a wrapper log is not evidence. The harness fails closed when the
-// record is absent or does not match the scenario. Two paths are labeled
-// explicitly instead of claiming Rust parity: the stateless same-protocol
-// Responses exact-bytes passthrough (2xx response or committed 200 stream), and
-// a non-2xx HTTP error classified before any response/stream codec is selected.
-// Neither may claim a Rust response operation.
+// The tagged candidate must not claim any Rust operation while streaming stays
+// on Go. A stray evidence record fails the scenario. The opt-in decoder-level
+// stream differential in f2b_stream_differential_test.go is the direct Rust
+// codec parity proof.
 //
 // A comma-separated SLUICE_F2B_CASES may name exact fixture IDs for a short
 // exact-ID smoke run. There are no wildcard or prefix filters. Exact-ID runs
@@ -179,8 +160,9 @@ type f2bSelectionSummary struct {
 }
 
 // TestF2bResponseDifferentialFixtureSelection makes the inventory explicit
-// without executing a differential. It proves the harness would not silently
-// drop a conversation response, a response-shaped error, or one output mode.
+// without executing a differential. It proves the loader still sees every
+// conversation response and response-shaped error in both output modes, while
+// only the stream half is executed by the harness.
 func TestF2bResponseDifferentialFixtureSelection(t *testing.T) {
 	cases, summary := f2bLoadResponseCases(t)
 	if len(cases) != summary.total {
@@ -372,8 +354,15 @@ func TestF2bResponseDifferential(t *testing.T) {
 	}
 
 	cases, smoke := f2bFilterCases(t, f2bLoadResponseCasesOnly(t))
+	streamCases := cases[:0]
+	for _, c := range cases {
+		if c.stream {
+			streamCases = append(streamCases, c)
+		}
+	}
+	cases = streamCases
 	if len(cases) == 0 {
-		t.Fatal("no F2b response cases selected")
+		t.Fatal("no F2b stream cases selected")
 	}
 	t.Logf("F2b differential inputs: %s %s sha256=%s; %s %s sha256=%s; self-parity=%t",
 		f2bGoCoreEnv, baseline, baselineSHA, f2bRustCoreEnv, candidate, candidateSHA, selfParity)
@@ -384,7 +373,7 @@ func TestF2bResponseDifferential(t *testing.T) {
 		t.Logf("SMOKE: exact-ID subset selected %d of the complete fixture inventory; this is not a full-corpus verdict", len(cases))
 	}
 	runNonce := f2bRunNonce(t)
-	var planned, matched, rustScenarios, rawResponses, httpErrors, mismatches int
+	var planned, matched, rawResponses, httpErrors, mismatches int
 	for _, c := range cases {
 		c := c
 		schedules := f2bWriteSchedules(c)
@@ -405,11 +394,9 @@ func TestF2bResponseDifferential(t *testing.T) {
 				goOut := left.exchange(t, &c, schedule, nonce)
 				rustOut := right.exchange(t, &c, schedule, nonce)
 				if !selfParity {
-					if c.rustResponseRequired() {
-						right.requireEvidence(t, &c, nonce, c.stream && f2bStreamHasOutput(c.client, rustOut))
-					} else {
-						right.rejectEvidence(t)
-					}
+					// Streaming stays Go in both build modes. The trial tag may
+					// not claim a Rust operation.
+					right.rejectEvidence(t)
 				}
 				diffs := f2bCompareHTTPOutcomes(t, &c, goOut, rustOut)
 				for _, diff := range diffs {
@@ -430,14 +417,7 @@ func TestF2bResponseDifferential(t *testing.T) {
 					t.Logf("%s: HTTP error classification outside the response event cutover (no Rust response operation)", c.id)
 					return
 				}
-				if !selfParity {
-					rustScenarios++
-				}
-				if c.stream {
-					t.Logf("%s: status=%d stream=%q terminal=%t frames=%d", c.id, goOut.status, goOut.contentType, goOut.terminal, goOut.frames)
-				} else {
-					t.Logf("%s: status=%d content-type=%q bytes=%d", c.id, goOut.status, goOut.contentType, len(goOut.body))
-				}
+				t.Logf("%s: status=%d stream=%q terminal=%t frames=%d", c.id, goOut.status, goOut.contentType, goOut.terminal, goOut.frames)
 			})
 		}
 	}
@@ -453,10 +433,10 @@ func TestF2bResponseDifferential(t *testing.T) {
 	if selfParity {
 		t.Skipf("SELF-PARITY ONLY: %d/%d selected scenarios matched baseline-vs-baseline; no distinct Rust candidate, not cutover evidence", matched, planned)
 	}
-	if matched != planned || smoke || rustScenarios == 0 {
-		t.Skipf("SMOKE ONLY: %d/%d selected scenarios matched; %d proved Rust operations; %d raw Responses passthrough; %d HTTP error classification only; not full-corpus cutover evidence", matched, planned, rustScenarios, rawResponses, httpErrors)
+	if matched != planned || smoke {
+		t.Skipf("SMOKE ONLY: %d/%d selected stream scenarios matched; %d raw Responses passthrough; %d HTTP error classification only; not a complete stream verdict", matched, planned, rawResponses, httpErrors)
 	}
-	t.Logf("F2b response differential: %d/%d scenarios matched; %d proved Rust operations; %d raw Responses passthrough and %d HTTP error classification only (neither is Rust evidence)", matched, planned, rustScenarios, rawResponses, httpErrors)
+	t.Logf("F2b stream response differential: %d/%d scenarios matched; %d raw Responses passthrough and %d HTTP error classification only", matched, planned, rawResponses, httpErrors)
 }
 
 func f2bLoadResponseCasesOnly(t testing.TB) []f2bResponseCase {
@@ -1211,6 +1191,14 @@ func f2bNormalizeUnixClock(value exactJSONValue) exactJSONValue {
 	return value
 }
 
+// f2bRFC3339Timestamp reports whether a string is a real RFC 3339 instant. The
+// generated Ollama clock is volatile, but an empty or arbitrary string is a
+// diagnostic difference and must never be normalized into equality.
+func f2bRFC3339Timestamp(text string) bool {
+	_, err := time.Parse(time.RFC3339Nano, text)
+	return err == nil
+}
+
 // f2bNormalizeClientJSON normalizes only documented generated fields at each
 // protocol's own envelope paths. Payload JSON, tool arguments, semantic tool
 // IDs and numbers are never rewritten.
@@ -1447,7 +1435,9 @@ func f2bNormalizeOllamaJSON(value exactJSONValue, n *f2bVolatileNormalizer, upst
 	if value.kind != exactJSONObject {
 		return value
 	}
-	if created := value.object["created_at"]; created.kind == exactJSONString {
+	// Only a real RFC 3339 timestamp is a generated clock. An empty or
+	// non-timestamp string is a semantic difference, not a volatile value.
+	if created := value.object["created_at"]; created.kind == exactJSONString && f2bRFC3339Timestamp(created.text) {
 		value.object["created_at"] = exactJSONValue{kind: exactJSONString, text: "<clock>"}
 	}
 	message, ok := value.object["message"]

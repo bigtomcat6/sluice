@@ -79,7 +79,7 @@ uint32_t sluice_decision_translate_error(
     SluiceOutput *out);
 
 
-/* --- F2b bounded typed failure evidence (inactive pilot), independent of
+/* --- Bounded typed failure evidence (ordinary non-stream rejection support), independent of
  * ABI_VERSION ---
  *
  * The protocol and transport position are inputs; the payload can never select
@@ -98,10 +98,13 @@ uint32_t sluice_decision_translate_error(
  * Flags are fixed bits. `chat_status_candidate` is meaningful only when
  * SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE is set; `message_index` is
  * meaningful only when SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX is set.
+ * SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE is payload-only: it proves the
+ * exact request-shaped denial triple in one owning object, while the caller
+ * keeps its official-provider, actual-status and veto/quota gates.
  * Evidence id 3 is the native-protocol source; the Go wrapper maps it onto the
  * existing Go value 4.
  */
-#define SLUICE_FAILURE_EVIDENCE_FORMAT_VERSION 1u
+#define SLUICE_FAILURE_EVIDENCE_FORMAT_VERSION 2u
 #define SLUICE_FAILURE_EVIDENCE_MAX_UNIT_BYTES (64u * 1024u)
 
 #define SLUICE_FAILURE_ORIGIN_HTTP_RESPONSE 0u
@@ -122,6 +125,7 @@ uint32_t sluice_decision_translate_error(
 #define SLUICE_FAILURE_FLAG_INVALID_ENCRYPTED_CONTENT 128u
 #define SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE 256u
 #define SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX 512u
+#define SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE 1024u
 
 #define SLUICE_FAILURE_CLASS_NONE 0u
 #define SLUICE_FAILURE_CLASS_REQUEST 1u
@@ -341,7 +345,7 @@ uint32_t sluice_event_finish_frame_v1(
     SluiceEventFrameStatus *out);
 
 
-/* --- F2b non-stream response events (inactive pilot), independent of both
+/* --- Non-stream response events (ordinary native backend), independent of both
  * the decision ABI version and the stream event format ---
  *
  * The decode call returns one fixed little-endian envelope containing the
@@ -405,7 +409,7 @@ uint32_t sluice_response_events_encode_v1(
  * Seeded encode entry. The caller owns per-response randomness and passes a
  * fixed 128-bit seed, so the codec never reads a random source or the system
  * clock. The deterministic sluice_response_events_encode_v1 export remains the
- * fixture path.
+ * fixture path; this identity-only entry keeps the fixed fixture created_at.
  *
  * On success data/len own the encoded body. On a codec failure they own a fixed
  * UTF-8 diagnostic sentence and out->code carries the issue. Free the pair once
@@ -419,7 +423,25 @@ uint32_t sluice_response_events_encode_seeded_v1(
     SluiceResponseEventsOutput *out);
 
 /*
- * Legacy same-wire Chat projection (inactive pilot). `stream` is 0 (one whole
+ * Clocked seeded encode entry. `created_at` is the non-empty RFC 3339 UTC
+ * timestamp produced by Go's time.Time.UTC().Format(time.RFC3339Nano), carried
+ * verbatim into Ollama's created_at. Rust never reads a clock, and this export
+ * generates the same identities as sluice_response_events_encode_seeded_v1 for
+ * the same seed. A clock longer than 64 bytes is rejected with
+ * SLUICE_FFI_STATUS_TOO_LARGE; a null address, invalid UTF-8 or empty is
+ * rejected with SLUICE_FFI_STATUS_INVALID_ARGUMENT.
+ *
+ * Output ownership and overlap rules match sluice_response_events_encode_seeded_v1.
+ */
+uint32_t sluice_response_events_encode_seeded_clock_v1(
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *events, size_t events_len,
+    uint64_t seed_hi, uint64_t seed_lo,
+    const uint8_t *created_at, size_t created_at_len,
+    SluiceResponseEventsOutput *out);
+
+/*
+ * Legacy same-wire Chat projection (ordinary backend). `stream` is 0 (one whole
  * body) or 1 (one SSE data payload). A one-shot call validates one stream frame
  * in isolation; use the streaming handle below when cross-frame tool identity
  * must be preserved. `reasoning_field` is the configured upstream reasoning
@@ -427,20 +449,24 @@ uint32_t sluice_response_events_encode_seeded_v1(
  *
  * On success data/len own the fixed projection envelope. On a codec failure
  * they own a fixed UTF-8 sentence, except SHAPE, which owns a 48-byte
- * diagnostic followed by its fixed protocol field name. Free either pair once
- * with sluice_ffi_buffer_free. Neither form carries an upstream value.
+ * diagnostic followed by its fixed protocol field name, and REASONING_COLLISION,
+ * which owns a 12-byte diagnostic followed by the declared-model bytes returned
+ * before the mapping failed. Free either pair once with
+ * sluice_ffi_buffer_free. The sentence and shape
+ * diagnostic carry no upstream value; the collision diagnostic carries only
+ * the declared model fact.
  *
  * `out` must not overlap either input range. Each call overwrites *out and
  * never frees a previous pair; free any previous data/len before reusing the
  * same struct.
  *
- * The projection envelope carries model/usage/error facts, answer and
- * tool-order facts, ordered occurrence facts with immutable occurrence IDs,
- * and either an unchanged-passthrough flag or the Rust-encoded replacement
- * data payload. Each string is UTF-8 and every usage counter is at most
- * 2^63-1.
+ * The projection envelope carries model/usage/error facts, the legacy-observed
+ * non-null top-level usage token, answer and tool-order facts, ordered occurrence facts
+ * with immutable occurrence IDs, and either an unchanged-passthrough flag or
+ * the Rust-encoded replacement data payload. Each string is UTF-8 and every
+ * usage counter is at most 2^63-1.
  */
-#define SLUICE_CHAT_RESPONSE_FORMAT_VERSION 2u
+#define SLUICE_CHAT_RESPONSE_FORMAT_VERSION 3u
 #define SLUICE_CHAT_RESPONSE_MAX_STREAM_BYTES (1u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_BODY_BYTES (32u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_REASONING_FIELD_BYTES 1024u
@@ -448,10 +474,16 @@ uint32_t sluice_response_events_encode_seeded_v1(
 #define SLUICE_CHAT_RESPONSE_MAX_OCCURRENCES 65536u
 #define SLUICE_CHAT_RESPONSE_MAX_RETAINED_BYTES (64u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_REWRITTEN_BYTES (32u * 1024u * 1024u)
+#define SLUICE_CHAT_RESPONSE_MAX_RAW_USAGE_BYTES (32u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_PROJECTION_BYTES \
-    (((64u + 32u) * 1024u * 1024u) + (65536u * 64u) + 128u)
+    (((64u + 32u + 32u) * 1024u * 1024u) + (65536u * 64u) + 128u)
 #define SLUICE_CHAT_RESPONSE_DIAGNOSTIC_BYTES 48u
 #define SLUICE_CHAT_RESPONSE_MAX_FIELD_BYTES 64u
+/* Reasoning-collision diagnostic: u32 format version, u8 model state (0 absent,
+ * 1 declared, 2 invalid), three zero reserved bytes, u32 model length, model. */
+#define SLUICE_CHAT_RESPONSE_COLLISION_BYTES 12u
+#define SLUICE_CHAT_RESPONSE_MAX_COLLISION_BYTES \
+    (SLUICE_CHAT_RESPONSE_COLLISION_BYTES + SLUICE_CHAT_RESPONSE_MAX_MODEL_BYTES)
 
 #define SLUICE_CHAT_RESPONSE_CODE_NONE 0u
 #define SLUICE_CHAT_RESPONSE_CODE_MALFORMED 1u

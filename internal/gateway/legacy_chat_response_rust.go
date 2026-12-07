@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 
@@ -12,11 +13,10 @@ import (
 	"sluice/internal/usage"
 )
 
-// legacyChatResponseCodec is the replaceable typed projection/render boundary
-// for one legacy Chat-to-Chat non-stream relay. The ordinary build never
-// selects it: legacyChatResponseRustFactory stays nil, and the existing Go
-// oracle keeps its exact bytes. The explicit F2b trial tag installs the linked
-// Rust adapter.
+// legacyChatResponseCodec is the typed projection/render boundary for one
+// legacy Chat-to-Chat non-stream relay. Production selects the linked Rust
+// adapter; the shared relay keeps order, observation, restoration, thinking and
+// commit policy.
 //
 // Project validates one complete source body and returns typed facts plus the
 // exact rewritten data payload when normalization or the configured reasoning
@@ -28,49 +28,23 @@ type legacyChatResponseCodec interface {
 	Render(source []byte, edits []decisions.ChatOccurrence) (decisions.ChatRendered, error)
 }
 
-// legacyChatResponseRustFactory is the single temporary F2b selection point for
-// the legacy Chat non-stream path. It is nil in every ordinary build and test.
-// Tests may inject the adapter to compare it with the Go oracle.
-var legacyChatResponseRustFactory func(*relayRun) legacyChatResponseCodec
-
-// The strict-loop evidence contract names the actual Rust projection and render
-// operations with the same decode/encode values the native response seam uses.
-// The wrapper records them only after the linked call returns.
-const (
-	legacyChatResponseRustProjectOperation = "response-events-decode"
-	legacyChatResponseRustRenderOperation  = "response-events-encode"
-)
-
 // rustLegacyChatResponseCodec adapts the linked legacy Chat projection and
 // renderer. It never parses the source body or the rendered body as JSON in Go.
 type rustLegacyChatResponseCodec struct {
 	reasoningField string
-	observe        nativeRustObserver
 }
 
 func (c rustLegacyChatResponseCodec) Project(data []byte) (decisions.ChatProjection, error) {
-	projection, err := decisions.ProjectChatResponse(false, c.reasoningField, data)
-	// The wrapper bounds the source and the reasoning field before the FFI
-	// call. Notify only when the linked boundary was actually entered, matching
-	// the native adapter.
-	if len(data) <= decisions.ChatResponseMaxBodyBytes &&
-		len(c.reasoningField) <= decisions.ChatResponseMaxReasoningFieldBytes {
-		c.observe.notify(legacyChatResponseRustProjectOperation, protocol.OpenAIChat, protocol.OpenAIChat)
-	}
-	return projection, err
+	return decisions.ProjectChatResponse(false, c.reasoningField, data)
 }
 
 func (c rustLegacyChatResponseCodec) Render(source []byte, edits []decisions.ChatOccurrence) (decisions.ChatRendered, error) {
-	rendered, err := decisions.RenderChatResponse(false, c.reasoningField, source, edits)
-	if err == nil {
-		c.observe.notify(legacyChatResponseRustRenderOperation, protocol.OpenAIChat, protocol.OpenAIChat)
-	}
-	return rendered, err
+	return decisions.RenderChatResponse(false, c.reasoningField, source, edits)
 }
 
 var errLegacyChatRenderResult = errors.New("legacy chat render returned an invalid non-stream result")
 
-// nonStreamLegacyChat is the tagged legacy Chat non-stream path. It keeps the
+// nonStreamLegacyChat is the ordinary legacy Chat non-stream path. It keeps the
 // shared relay's order and observations: bounded read, typed projection,
 // error-before-shape, model/semantic/recovery observation, the existing Go
 // restoration policy over typed occurrences, exact rendered output, then the
@@ -94,10 +68,9 @@ func (r *relayRun) nonStreamLegacyChat(codec legacyChatResponseCodec, data []byt
 
 	semantic := projection.Facts.Semantic.Content || projection.Facts.Semantic.Reasoning || projection.Facts.Semantic.Tool
 	if semantic {
-		// Rust's typed facts do not carry the configured provider's recovery
-		// rules. The ordinary candidate coverage every verified business success
-		// proves is still established without reading the body; a vendor-only
-		// recovery addition remains a reported gap of this tagged path.
+		// Production admits no vendor recovery rule, so the ordinary candidate
+		// coverage every verified business success proves is complete here and
+		// requires no body read.
 		r.recordRecovery(nil)
 	}
 
@@ -117,6 +90,9 @@ func (r *relayRun) nonStreamLegacyChat(codec legacyChatResponseCodec, data []byt
 		return r.failPrivacy()
 	}
 
+	if len(projection.Facts.RawUsage) != 0 {
+		r.res.RawUsage = append(json.RawMessage(nil), projection.Facts.RawUsage...)
+	}
 	r.observeNativeFrameUsage(legacyChatUsageObservation(projection.Facts.Usage))
 	r.observeLegacyChatFinish(projection.Facts.Finish)
 	r.thinking.answerOrTool = projection.Facts.Semantic.Content || projection.Facts.Semantic.Tool || projection.Facts.Semantic.Refusal
@@ -154,10 +130,10 @@ func (r *relayRun) nonStreamLegacyChat(codec legacyChatResponseCodec, data []byt
 	return r.complete()
 }
 
-// failLegacyChatProjection maps the typed Rust failure categories to the same
-// local outcomes the Go oracle uses. A normalization failure is not classified
-// as upstream failure evidence because the Go normalizer fails before its
-// validation/classification stage.
+// failLegacyChatProjection maps the typed Rust failure categories to the
+// established local outcomes. A normalization failure is not classified as
+// upstream failure evidence because projection fails before the validation and
+// classification stage.
 func (r *relayRun) failLegacyChatProjection(err error, data []byte) (RelayResult, error) {
 	var codecErr *decisions.ChatCodecError
 	switch {
@@ -174,6 +150,10 @@ func (r *relayRun) failLegacyChatProjection(err error, data []byte) (RelayResult
 			}
 			return r.failChatShape()
 		case decisions.ChatCodecReasoningCollision:
+			// The legacy relay observes the returned model after shape
+			// validation and before the reasoning mapping. Keep that order even
+			// though the mapping itself fails the response.
+			r.observeNativeFrameModel(legacyChatModelObservation(codecErr.Model))
 			return r.failTransform()
 		case decisions.ChatCodecTooLarge:
 			return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
@@ -255,11 +235,9 @@ func restoreLegacyChatOccurrences(occurrences []decisions.ChatOccurrence, restor
 // produced. Unchanged means the caller forwards the projection output, which is
 // the original source when no normalization or mapping changed it.
 //
-// A normalization- or mapping-only rewrite preserves the source's member order;
-// the Go oracle re-marshals those stages from maps and sorts them. That is a
-// documented body-format gap: the JSON value is exact, unchanged bodies keep
-// their exact bytes, and any restored image is sorted by the Rust renderer to
-// match the Go restoration marshal byte for byte.
+// A normalization- or mapping-only rewrite preserves the source's member order.
+// Unchanged bodies keep their exact bytes, and a restored image uses the
+// renderer's established sorted marshal so the value and escaping stay exact.
 func legacyChatRenderedBody(rendered decisions.ChatRendered, projection decisions.ChatProjection, source []byte) ([]byte, error) {
 	if !rendered.Unchanged {
 		if rendered.Body == nil {

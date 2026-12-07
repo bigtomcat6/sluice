@@ -17,16 +17,6 @@ import (
 	"sluice/internal/upstream"
 )
 
-// useNativeFailureProjection installs the same selection the temporary F2b tag
-// installs. It is a narrow test switch: the ordinary build keeps the Go oracle
-// and the untouched default hook.
-func useNativeFailureProjection(t *testing.T) {
-	t.Helper()
-	previous := nativeFailureProjectionFor
-	nativeFailureProjectionFor = withNativeFailureProjection
-	t.Cleanup(func() { nativeFailureProjectionFor = previous })
-}
-
 func nativeFailureProjectionClassifier(t *testing.T, id protocol.ID) upstream.FailureClassifier {
 	t.Helper()
 	api, ok := configured.APIForProtocol(id)
@@ -251,7 +241,6 @@ func TestRustNativeFailureProjectionMatchesGoOracle(t *testing.T) {
 			})
 
 			operations, observe := rustResponseObserver()
-			useNativeFailureProjection(t)
 			candidate := nativeFailureProjectionRelay(t, rustResponseFactory(observe), tc.upstreamID, tc.clientID, []byte(tc.body), func(options *RelayOptions) {
 				options.SentBody = tc.sentBody
 			})
@@ -348,6 +337,70 @@ func assertNativeFailureProjectionParity(
 	}
 }
 
+// Eligible same-protocol raw Responses success keeps the Go validator for the
+// exact success bytes, but a rejected HTTP-200 error body must take the linked
+// Rust typed projection instead of the Go classifier. The spy wraps the real
+// Rust call so a green run proves both the selected path and the resulting Go
+// policy, attempt and transient-message semantics.
+func TestRawResponsesFailureUsesTypedProjection(t *testing.T) {
+	const sentinel = "TEST_ONLY_RAW_RESPONSES_FAILURE_SENTINEL"
+	body := []byte(`{"error":{"code":"context_length_exceeded","message":"` + sentinel + `"}}`)
+
+	var units []decisions.FailureUnit
+	previous := projectNativeFailure
+	projectNativeFailure = func(unit decisions.FailureUnit) (decisions.FailureProjection, error) {
+		units = append(units, unit)
+		return decisions.ProjectFailure(unit)
+	}
+	t.Cleanup(func() { projectNativeFailure = previous })
+
+	var messages []string
+	result, wire, err := responseSeamRelay(t, protocol.OpenAIResponses, protocol.OpenAIResponses, body, func(options *RelayOptions) {
+		options.FailureClassifier = nativeFailureProjectionClassifier(t, protocol.OpenAIResponses)
+		options.OnUpstreamFailure = func(message string) { messages = append(messages, message) }
+	})
+
+	if len(units) != 1 {
+		t.Fatalf("typed projections = %d, want one for the rejected raw HTTP-200 body", len(units))
+	}
+	unit := units[0]
+	if unit.Protocol != protocol.OpenAIResponses || unit.Origin != decisions.FailureOriginSuccessBody ||
+		unit.Status != http.StatusOK || !bytes.Equal(unit.Body, body) {
+		t.Fatalf("projection unit = %+v", unit)
+	}
+
+	if err == nil {
+		t.Fatal("relay accepted an error envelope as a raw Responses success")
+	}
+	var relayErr *RelayError
+	if !errors.As(err, &relayErr) || relayErr.Code != CodeUpstreamProtocolMismatch {
+		t.Fatalf("relay error = %v, want %s", err, CodeUpstreamProtocolMismatch)
+	}
+	wantFailure := upstream.ApplyProjectedFailure(
+		upstream.FailureContext, upstream.EvidenceNativeProtocol, false,
+		upstream.EnvelopeResponses, http.StatusOK,
+	)
+	if result.Failure != wantFailure || result.ErrorCode != CodeUpstreamProtocolMismatch ||
+		result.TerminalState != TerminalFailed || result.BusinessSuccess ||
+		result.DownstreamStatus != http.StatusBadGateway || result.CommitState != CommitYes {
+		t.Fatalf("result = %+v, want failure %+v", result, wantFailure)
+	}
+	if !result.declaredUpstreamFailure || !result.UpstreamFailure() {
+		t.Fatalf("declared=%t upstreamFailure=%t, want a declared context veto",
+			result.declaredUpstreamFailure, result.UpstreamFailure())
+	}
+	if result.QuotaEvidence() || result.QuotaSignal() || result.InsufficientCredits() {
+		t.Fatalf("raw rejection invented quota evidence: %+v", result)
+	}
+	if !reflect.DeepEqual(messages, []string{sentinel}) {
+		t.Fatalf("transient messages = %v, want the typed projection-owned message", messages)
+	}
+	if strings.Contains(err.Error(), sentinel) || bytes.Contains(wire, []byte(sentinel)) ||
+		strings.Contains(fmt.Sprintf("%+v", result), sentinel) {
+		t.Fatalf("upstream text escaped: err=%v wire=%s result=%+v", err, wire, result)
+	}
+}
+
 // A 2xx other than 200 is still a success body. The actual HTTP status stays
 // audit evidence while the local rejection and the typed failure match.
 func TestRustNativeFailureProjectionKeepsActualSuccessStatus(t *testing.T) {
@@ -370,7 +423,6 @@ func TestRustNativeFailureProjectionKeepsActualSuccessStatus(t *testing.T) {
 
 	baseline, baselineWire, baselineErr := run(t, frozenGoResponseFactory)
 	operations, observe := rustResponseObserver()
-	useNativeFailureProjection(t)
 	candidate, candidateWire, candidateErr := run(t, rustResponseFactory(observe))
 
 	if len(*operations) != 1 {
@@ -413,7 +465,6 @@ func TestRustNativeFailureProjectionDownstreamWriteFailure(t *testing.T) {
 
 	baseline, baselineErr, baselineMessages := run(t, frozenGoResponseFactory)
 	operations, observe := rustResponseObserver()
-	useNativeFailureProjection(t)
 	candidate, candidateErr, candidateMessages := run(t, rustResponseFactory(observe))
 
 	if len(*operations) != 1 || (*operations)[0] != "response-events-decode anthropic-messages->openai-chat" {
@@ -460,7 +511,6 @@ func TestRustNativeFailureProjectionSensitiveCarrySuppressesMessage(t *testing.T
 
 	baseline, baselineWire, baselineErr, baselineMessages := run(t, frozenGoResponseFactory)
 	operations, observe := rustResponseObserver()
-	useNativeFailureProjection(t)
 	candidate, candidateWire, candidateErr, candidateMessages := run(t, rustResponseFactory(observe))
 
 	if len(*operations) != 1 {
@@ -516,7 +566,6 @@ func TestRustNativeFailureProjectionFailureStaysUnproven(t *testing.T) {
 	responseSeamWithFactory(t, func(r *relayRun) nativeResponseCodec {
 		return projectionErrorCodec{inner: rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, observe: observe}}
 	})
-	useNativeFailureProjection(t)
 	messages := []string{}
 	result, wire, err := responseSeamRelay(t, protocol.AnthropicMessages, protocol.OpenAIChat, body, func(options *RelayOptions) {
 		options.FailureClassifier = nativeFailureProjectionClassifier(t, protocol.AnthropicMessages)
@@ -598,7 +647,6 @@ func TestRustNativeFailureProjectionOwnsTheMessage(t *testing.T) {
 			message: projectionMessage,
 		}
 	})
-	useNativeFailureProjection(t)
 	var messages []string
 	result, wire, err := responseSeamRelay(t, protocol.AnthropicMessages, protocol.OpenAIChat, body, func(options *RelayOptions) {
 		options.FailureClassifier = nativeFailureProjectionClassifier(t, protocol.AnthropicMessages)
@@ -623,6 +671,18 @@ func TestNativeFailureProjectionSelection(t *testing.T) {
 	goCodec := withNativeFailureProjection(goNativeResponseCodec{})
 	if _, ok := goCodec.(goNativeResponseCodec); !ok {
 		t.Fatalf("Go oracle was wrapped: %T", goCodec)
+	}
+	rawResponses := withNativeFailureProjection(rawResponsesNativeResponseCodec{
+		goNativeResponseCodec: goNativeResponseCodec{
+			upstream: protocol.OpenAIResponses,
+			client:   protocol.OpenAIResponses,
+		},
+	})
+	if rawResponses.AllowsGoErrorClassification() {
+		t.Fatal("raw Responses success validator enabled the Go error parse")
+	}
+	if _, ok := rawResponses.(nativeFailureProjector); !ok {
+		t.Fatalf("raw Responses success validator has no projection capability: %T", rawResponses)
 	}
 	wrapped := withNativeFailureProjection(rustNativeResponseCodec{})
 	if _, ok := wrapped.(nativeFailureProjector); !ok {
