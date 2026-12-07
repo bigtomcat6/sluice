@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 use sluice_protocol::cross_events::{
-    DecodeOutcome, DecodedFrame, EncodeStep, EventCodecError, EventCodecIssue, EventRecord,
-    EventStream, IndexedRecord, EVENT_DETAIL_ERROR_EVENT, EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING,
+    DecodeOutcome, DecodedFrame, DecodedFrameFacts, DecodedPayload, DecodedTerminalReasoning,
+    EncodeStep, EventCodecError, EventCodecIssue, EventRecord, EventStream, IndexedRecord,
+    EVENT_DETAIL_ERROR_EVENT, EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_TARGET,
     EVENT_DETAIL_UPSTREAM_ERROR, EVENT_DETAIL_UPSTREAM_FAILED, EVENT_STREAM_MAX_STEP_BYTES,
+};
+use sluice_protocol::usage::native::{
+    NativeModelObservation, NativeUsage, NativeUsageObservation, NativeUsageState,
 };
 use sluice_protocol::Protocol;
 
@@ -553,4 +557,435 @@ fn output_step_bound_counts_the_header_and_frame_prefixes() {
     assert_eq!(step.envelope_len(), Some(EVENT_STREAM_MAX_STEP_BYTES));
     step.frames[1].push(0);
     assert_eq!(step.envelope_len(), Some(EVENT_STREAM_MAX_STEP_BYTES + 1));
+}
+
+fn native_usage(
+    input: Option<i64>,
+    cached_read: Option<i64>,
+    output: Option<i64>,
+    reasoning: Option<i64>,
+) -> NativeUsage {
+    NativeUsage {
+        input,
+        cached_read,
+        output,
+        reasoning,
+    }
+}
+
+fn model(value: Option<&str>, invalid: bool) -> NativeModelObservation {
+    NativeModelObservation {
+        model: value.map(str::to_string),
+        invalid,
+    }
+}
+
+#[test]
+fn chat_json_frame_carries_typed_model_usage_and_answer_facts() {
+    let body = concat!(
+        r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","content":"he"},"finish_reason":null}],"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+        "\n\n",
+        r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let frames = decode_all(&mut stream, body, 5);
+    assert_eq!(frames.len(), 3, "content, finish and the Chat DONE frame");
+
+    let frame = &frames[0];
+    assert_eq!(frame.facts.payload, DecodedPayload::Json);
+    assert_eq!(frame.facts.model, Some(model(Some("wire-a"), false)));
+    assert_eq!(
+        frame.facts.usage,
+        Some(NativeUsageObservation {
+            state: NativeUsageState::Complete,
+            usage: native_usage(Some(7), Some(3), Some(2), None),
+        })
+    );
+    assert_eq!(frame.facts.answer_branch, Some(0));
+    assert!(!frame.facts.dropped_tool);
+    assert!(frame.facts.terminal_reasoning.is_empty());
+    assert!(frame.facts.recovered);
+    // The existing convenience field and record identity are unchanged.
+    assert_eq!(frame.observed_model.as_deref(), Some("wire-a"));
+    assert_eq!(frame.frame_index, 0);
+    assert!(frame
+        .records
+        .iter()
+        .enumerate()
+        .all(|(position, record)| record.index == position as u64));
+
+    let done = &frames[2];
+    assert!(done.source_terminal);
+    assert_eq!(done.facts.payload, DecodedPayload::ChatDone);
+    assert_eq!(done.facts.model, Some(NativeModelObservation::default()));
+    assert_eq!(done.facts.usage, None, "Chat DONE has no usage channel");
+    assert!(done.facts.recovered);
+}
+
+#[test]
+fn invalid_and_absent_native_facts_are_not_zero() {
+    let body = concat!(
+        r#"data: {"id":"c1","choices":[{"index":0,"delta":{"content":"a"}}],"model":" padded "}"#,
+        "\n\n",
+        r#"data: {"id":"c1","choices":[{"index":0,"delta":{"content":"b"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+        "\n\n",
+        r#"data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let frames = decode_all(&mut stream, body, body.len());
+    assert_eq!(frames.len(), 4);
+
+    // A declaration the strict observation rejects is invalid, not absent.
+    assert_eq!(frames[0].facts.model, Some(model(None, true)));
+    assert_eq!(
+        frames[0].facts.usage,
+        Some(NativeUsageObservation::missing())
+    );
+
+    // An absent declaration and a malformed counter stay distinct.
+    assert_eq!(frames[1].facts.model, Some(model(None, false)));
+    assert_eq!(
+        frames[1].facts.usage,
+        Some(NativeUsageObservation::invalid())
+    );
+
+    // No usage member is an observed Missing report, never invalid or zero.
+    assert_eq!(frames[2].facts.model, Some(model(None, false)));
+    assert_eq!(
+        frames[2].facts.usage,
+        Some(NativeUsageObservation::missing())
+    );
+
+    assert_eq!(frames[3].facts.payload, DecodedPayload::ChatDone);
+    assert_eq!(frames[3].facts.usage, None);
+}
+
+#[test]
+fn chat_done_is_a_frame_while_synthetic_eof_carries_no_facts() {
+    let body = chat_stream();
+    let mut chat = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let frames = decode_all(&mut chat, &body, body.len());
+    let done = frames.last().expect("Chat DONE frame");
+    assert!(done.source_terminal);
+    assert_eq!(done.facts.payload, DecodedPayload::ChatDone);
+    assert_ne!(
+        done.facts,
+        DecodedFrameFacts::default(),
+        "Chat DONE is an observed terminal payload, not the payloadless zero state"
+    );
+    assert_eq!(done.facts.model, Some(NativeModelObservation::default()));
+    assert_eq!(done.facts.usage, None);
+    assert!(done.facts.recovered);
+
+    // Gemini accepts a bare framed EOF as its genuine terminal. That EOF is an
+    // End outcome, not a synthetic Chat-DONE-like frame with invented facts.
+    let gemini = concat!(
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"index":0,"finishReason":"STOP"}],"modelVersion":"wire-g","usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":1,"cachedContentTokenCount":3}}"#,
+        "\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::Gemini, Protocol::OpenAiChat, "m", "r");
+    let frames = decode_all(&mut stream, gemini, gemini.len());
+    assert_eq!(frames.len(), 1, "EOF must not synthesize a source frame");
+    assert!(!frames[0].source_terminal);
+    assert_eq!(frames[0].facts.payload, DecodedPayload::Json);
+    assert_eq!(frames[0].facts.model, Some(model(Some("wire-g"), false)));
+    assert_eq!(
+        frames[0].facts.usage,
+        Some(NativeUsageObservation {
+            state: NativeUsageState::Complete,
+            usage: native_usage(Some(5), Some(3), Some(3), Some(1)),
+        })
+    );
+    assert_eq!(frames[0].facts.answer_branch, Some(0));
+}
+
+#[test]
+fn terminal_only_sealed_reasoning_is_owned_and_ordered() {
+    let body = concat!(
+        "event: response.created\n",
+        r#"data: {"type":"response.created","response":{"id":"r1","object":"response","model":"wire-r","status":"in_progress","output":[]}}"#,
+        "\n\n",
+        "event: response.completed\n",
+        r#"data: {"type":"response.completed","response":{"id":"r1","status":"completed","model":"wire-r","output":[{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hi","annotations":[]}]},{"type":"reasoning","id":"rs_1","encrypted_content":"sealed-1","summary":[]},{"type":"reasoning","id":"rs_2","encrypted_content":"sealed-2","summary":[]}]}}"#,
+        "\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        "client-model",
+        "resp",
+    );
+    let frames = decode_all(&mut stream, body, 13);
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].facts.terminal_reasoning.is_empty());
+
+    let terminal = &frames[1];
+    assert!(terminal.source_terminal);
+    assert_eq!(
+        terminal.facts.terminal_reasoning,
+        vec![
+            DecodedTerminalReasoning {
+                id: "rs_1".to_string(),
+                item_index: 1,
+                encrypted_content: "sealed-1".to_string(),
+                origin: Protocol::OpenAiResponses,
+            },
+            DecodedTerminalReasoning {
+                id: "rs_2".to_string(),
+                item_index: 2,
+                encrypted_content: "sealed-2".to_string(),
+                origin: Protocol::OpenAiResponses,
+            },
+        ]
+    );
+    assert!(terminal.facts.recovered);
+    assert_eq!(terminal.facts.model, Some(model(Some("wire-r"), false)));
+}
+
+#[test]
+fn raw_lexical_usage_keeps_negative_zero_as_integer_zero() {
+    let body = concat!(
+        r#"data: {"id":"c1","model":"wire-a","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":-0,"completion_tokens":-0,"prompt_tokens_details":{"cached_tokens":-0}}}"#,
+        "\n\n",
+        r#"data: {"id":"c1","model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let frames = decode_all(&mut stream, body, body.len());
+    assert_eq!(
+        frames[0].facts.usage,
+        Some(NativeUsageObservation {
+            state: NativeUsageState::Complete,
+            usage: native_usage(Some(0), Some(0), Some(0), None),
+        })
+    );
+}
+
+#[test]
+fn dropped_tool_facts_are_reported_per_source_frame() {
+    let chat = concat!(
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{\"pa"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let frames = decode_all(&mut stream, chat, chat.len());
+    assert!(frames[0].facts.dropped_tool, "Chat tool call fragment");
+    assert_eq!(frames[0].facts.answer_branch, Some(0));
+    assert!(
+        !frames[1].facts.dropped_tool,
+        "the finish frame has no tool"
+    );
+    assert!(!frames[2].facts.dropped_tool, "Chat DONE has no tool shape");
+
+    let messages = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"m1","model":"wire-b","role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}"#,
+        "\n\nevent: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}"#,
+        "\n\nevent: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}"#,
+        "\n\nevent: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\nevent: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        "\n\nevent: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(Protocol::AnthropicMessages, Protocol::OpenAiChat, "m", "r");
+    let frames = decode_all(&mut stream, messages, 9);
+    assert!(!frames[0].facts.dropped_tool, "message_start is not a tool");
+    assert!(
+        !frames[1].facts.dropped_tool,
+        "tool_use start carries no fragment"
+    );
+    assert!(
+        frames[2].facts.dropped_tool,
+        "Messages input_json_delta fragment"
+    );
+    assert_eq!(frames[2].facts.answer_branch, Some(0));
+    assert!(!frames[4].facts.dropped_tool);
+}
+
+#[test]
+fn frame_facts_are_independent_of_read_partitioning_and_keep_indices() {
+    let body = messages_stream();
+    let mut whole = EventStream::new(Protocol::AnthropicMessages, Protocol::OpenAiChat, "m", "r");
+    let whole_frames = decode_all(&mut whole, &body, body.len());
+    let mut split = EventStream::new(Protocol::AnthropicMessages, Protocol::OpenAiChat, "m", "r");
+    let split_frames = decode_all(&mut split, &body, 1);
+
+    assert_eq!(
+        whole_frames
+            .iter()
+            .map(|frame| frame.facts.clone())
+            .collect::<Vec<_>>(),
+        split_frames
+            .iter()
+            .map(|frame| frame.facts.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        split_frames
+            .iter()
+            .map(|frame| frame.frame_index)
+            .collect::<Vec<_>>(),
+        (0..split_frames.len() as u64).collect::<Vec<_>>()
+    );
+    let indices: Vec<u64> = split_frames
+        .iter()
+        .flat_map(|frame| frame.records.iter().map(|record| record.index))
+        .collect();
+    assert_eq!(
+        indices,
+        (0..indices.len() as u64).collect::<Vec<_>>(),
+        "record identity stays contiguous and in source order"
+    );
+}
+
+// encode_until_error encodes decoded records in stream order and returns the
+// first typed encode failure with the bytes emitted before it.
+fn encode_until_error(
+    stream: &mut EventStream,
+    frames: &[DecodedFrame],
+) -> (Vec<u8>, Option<EventCodecError>) {
+    let mut output = Vec::new();
+    for frame in frames {
+        for indexed in &frame.records {
+            match stream.encode_one(indexed.index, None) {
+                Ok(step) => output.extend(step.frames.concat()),
+                Err(error) => return (output, Some(error)),
+            }
+        }
+    }
+    (output, None)
+}
+
+fn gemini_generated_body() -> String {
+    concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"A0\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"think-0\",\"thought\":true}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"A1\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"synthetic generated upstream failure\"}}\n\n",
+    )
+    .to_string()
+}
+
+fn ollama_generated_body(with_later_text: bool) -> String {
+    let mut body = String::from(concat!(
+        "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"A0\"},\"done\":false}\n",
+        "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"A1\"},\"done\":false}\n",
+        "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_fuzz\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":{\"pa\":\"th\"}}}]},\"done\":false}\n",
+    ));
+    if with_later_text {
+        body.push_str(
+            "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"A2\"},\"done\":false}\n",
+        );
+        body.push_str(
+            "{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+        );
+    } else {
+        body.push_str("{\"error\":\"synthetic generated upstream failure\"}\n");
+    }
+    body
+}
+
+#[test]
+fn gemini_foreign_thinking_precedes_a_later_upstream_error() {
+    // Go's Responses encoder rejects Gemini thinking before it opens or closes
+    // any item. The later native error frame must not become the terminal fact,
+    // and the valid text prefix must not gain a close frame.
+    let body = gemini_generated_body();
+    let mut stream = EventStream::new(
+        Protocol::Gemini,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let (frames, decode_error) = decode_until_error(&mut stream, body.as_bytes());
+    assert_eq!(decode_error.issue, EventCodecIssue::UpstreamFailed);
+    let (output, encode_error) = encode_until_error(&mut stream, &frames);
+    assert_eq!(
+        encode_error.expect("thinking must fail before the later upstream error"),
+        EventCodecError::new(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_TARGET)
+    );
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("\"delta\":\"A0\""),
+        "valid text prefix missing: {text}"
+    );
+    assert!(!text.contains("think-0"), "foreign thinking leaked: {text}");
+    assert!(
+        !text.contains("response.reasoning"),
+        "reasoning item leaked: {text}"
+    );
+    assert!(
+        !text.contains("response.output_text.done")
+            && !text.contains("response.content_part.done")
+            && !text.contains("response.output_item.done"),
+        "a close frame escaped before the typed failure: {text}"
+    );
+    assert_eq!(
+        stream.end_output().unwrap_err().issue,
+        EventCodecIssue::UnsupportedSource
+    );
+}
+
+#[test]
+fn ollama_tool_call_waits_for_the_next_content_record_before_a_gemini_error() {
+    // A Gemini target sends a function call only when a later content record
+    // or end() flushes the buffered call. An upstream error after the call
+    // must not emit a call frame Go would not send.
+    let body = ollama_generated_body(false);
+    let mut stream = EventStream::new(Protocol::Ollama, Protocol::Gemini, "client-model", "resp");
+    let (frames, decode_error) = decode_until_error(&mut stream, body.as_bytes());
+    assert_eq!(decode_error.issue, EventCodecIssue::UpstreamFailed);
+    let (output, encode_error) = encode_until_error(&mut stream, &frames);
+    assert!(encode_error.is_none(), "{encode_error:?}");
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("\"text\":\"A0\""),
+        "prefix A0 missing: {text}"
+    );
+    assert!(
+        text.contains("\"text\":\"A1\""),
+        "prefix A1 missing: {text}"
+    );
+    assert!(
+        !text.contains("functionCall"),
+        "buffered tool call escaped before the upstream error: {text}"
+    );
+    assert_eq!(
+        stream.end_output().unwrap_err().issue,
+        EventCodecIssue::UpstreamFailed
+    );
+
+    // A valid later text record still flushes the buffered call before it.
+    let body = ollama_generated_body(true);
+    let mut stream = EventStream::new(Protocol::Ollama, Protocol::Gemini, "client-model", "resp");
+    let frames = decode_all(&mut stream, body.as_bytes(), 5);
+    let mut output = Vec::new();
+    for frame in &frames {
+        output.extend(encode_frame(&mut stream, frame, &[]).frames.concat());
+    }
+    let end = stream.end_output().expect("valid stream ends");
+    output.extend(end.frames.concat());
+    let text = String::from_utf8_lossy(&output);
+    let call = text.find("functionCall").expect("call frame missing");
+    let later = text.find("\"text\":\"A2\"").expect("later text missing");
+    assert!(call < later, "call did not flush before later text: {text}");
+    assert!(end.terminal);
 }

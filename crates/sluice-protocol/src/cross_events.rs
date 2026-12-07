@@ -14,6 +14,12 @@
 //! encoded, when the stream is aborted, or when the handle is dropped. No Go
 //! pointer or view is ever retained by Rust.
 //!
+//! Each returned frame also carries typed facts projected from the same strict
+//! source parse ([`DecodedFrameFacts`]): the model and usage observation, the
+//! answer branch, the dropped-tool marker, terminal-only sealed reasoning and
+//! recovery coverage. They are attached chronologically and never move record
+//! order or a caller policy decision.
+//!
 //! Terminal ordering: the target terminal frame is produced only by
 //! [`EventStream::end_output`], and only after a clean source EOF. No encode
 //! step before that point can carry a terminal.
@@ -21,8 +27,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use serde_json::value::RawValue;
 use serde_json::Value;
 
+use crate::adapter::{
+    project_native_frame, AdapterConversion, AdapterError, NativeFrameContext, TerminalReasoning,
+};
 use crate::cross_stream::{
     BlockId, BlockKind as CoreBlockKind, Decoder, Encoder, Event, Finish as CoreFinish,
     InFlightByteBudget, Tokens, DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
@@ -30,6 +40,10 @@ use crate::cross_stream::{
 };
 use crate::ndjson::{NdjsonDecoder, NdjsonItem};
 use crate::sse::{SseDecoder, SseItem};
+use crate::usage::native::{
+    model_observation, observe, usage_observation, usage_observation_raw, NativeModelObservation,
+    NativeObservation, NativePayload, NativeUsageObservation,
+};
 use crate::Protocol;
 
 /// Largest source chunk accepted by one decode call. A single SSE frame is
@@ -56,6 +70,11 @@ const EVENT_STREAM_STEP_FRAME_HEADER_BYTES: usize = 4;
 
 /// Bound on target close/backlog steps drained by one `end_output` call.
 pub const EVENT_STREAM_MAX_END_STEPS: usize = 131_072;
+
+/// Bound on Messages target close frames held back for Go's close-at-next-block
+/// or end() ordering. Reaching the bound releases them in the current step
+/// rather than retaining an unbounded count for a long stream.
+pub const EVENT_STREAM_MAX_DEFERRED_CLOSES: usize = 4096;
 
 /// Fixed, non-textual error identity. No upstream value, model, tool name or
 /// diagnostic sentence crosses this boundary.
@@ -421,6 +440,85 @@ pub struct IndexedRecord {
     pub record: EventRecord,
 }
 
+/// The native payload shape of one decoded source frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodedPayload {
+    /// No native JSON payload belongs to this frame. A decoder-synthesized
+    /// terminal or a payloadless frame stays at this zero state; no model,
+    /// usage or recovery fact may be attributed to it.
+    #[default]
+    Absent,
+    /// One frame whose payload passed the strict native JSON parse.
+    Json,
+    /// The exact Chat `[DONE]` terminal marker. It is a validated terminal
+    /// payload with its own observation rules, so it never collapses into
+    /// [`DecodedPayload::Absent`] or a payloadless synthetic EOF.
+    ChatDone,
+}
+
+/// One terminal-only sealed reasoning value, owned by the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTerminalReasoning {
+    /// The original Responses reasoning item id.
+    pub id: String,
+    /// The item's zero-based index in the terminal output array.
+    pub item_index: u64,
+    /// The exact `encrypted_content` value.
+    pub encrypted_content: String,
+    /// The protocol that owns the sealed value. Always
+    /// [`Protocol::OpenAiResponses`] today.
+    pub origin: Protocol,
+}
+
+impl From<TerminalReasoning<'_>> for DecodedTerminalReasoning {
+    fn from(value: TerminalReasoning<'_>) -> Self {
+        Self {
+            id: value.id.to_string(),
+            item_index: value.item_index,
+            encrypted_content: value.encrypted_content.to_string(),
+            origin: value.origin,
+        }
+    }
+}
+
+/// Typed facts the source decoder established for one frame.
+///
+/// These are projections of the exact value the strict native parse already
+/// validated, so there is no second parse or shape check. A channel stays
+/// `None`/`false` when the frame has no native payload; a declaration the
+/// observation rejects keeps its own invalid state instead of collapsing into
+/// absence. The caller still owns answer timing, thinking policy, privacy
+/// restoration, the finite recovery-class mask and every other decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedFrameFacts {
+    /// The native payload shape this frame was projected from.
+    pub payload: DecodedPayload,
+    /// `Some` when the frame's model channel was observed. Inside the value,
+    /// `model.is_none()` with `invalid == false` is an absent declaration and
+    /// `invalid == true` is a declaration the strict observation rejected.
+    pub model: Option<NativeModelObservation>,
+    /// `Some` when the frame's usage channel was observed; `None` for the Chat
+    /// `[DONE]` marker and for a frame without a native payload. `Missing`
+    /// inside the report means no recognized counter was present, never zero.
+    pub usage: Option<NativeUsageObservation>,
+    /// The source answer branch owning non-empty text on this frame. `None`
+    /// mirrors the Go baseline's unknown `-1`; `Some(0)` is the known implicit
+    /// branch zero.
+    pub answer_branch: Option<i64>,
+    /// Tool/non-text output the decoder may have dropped, including an empty
+    /// tool-argument fragment. It is a frame-level marker, not an event.
+    pub dropped_tool: bool,
+    /// Sealed reasoning carried only by a terminal Responses output snapshot,
+    /// in source order. Strings are owned because the parsed source value is
+    /// released when the frame is returned. The caller filters already-seen
+    /// items and decides whether to synthesize an event.
+    pub terminal_reasoning: Vec<DecodedTerminalReasoning>,
+    /// This frame is a strict-decoder-verified success payload. The caller may
+    /// record its ordinary candidate recovery coverage; vendor rule overlays
+    /// and the finite class mask stay caller policy.
+    pub recovered: bool,
+}
+
 /// One decoded source frame. Records are in source order. `source_terminal`
 /// reports that this frame carried the protocol's genuine terminal; it does not
 /// mean downstream output was written.
@@ -430,11 +528,22 @@ pub struct DecodedFrame {
     pub records: Vec<IndexedRecord>,
     pub source_terminal: bool,
     /// The first distinct upstream model observed on this stream, when the
-    /// source frame carries one. It is an observation only, never policy.
+    /// source frame carries one. It is an observation only, never policy. It is
+    /// the legacy convenience channel; [`DecodedFrameFacts::model`] carries the
+    /// typed per-frame declaration, invalid state and absence.
     pub observed_model: Option<String>,
+    /// Typed per-frame native facts. They are derived from the same strict
+    /// source parse as `records` and never move record order or identity.
+    pub facts: DecodedFrameFacts,
 }
 
 /// One bounded decode operation.
+// The frame variant is returned by value through the single-owner FFI handle.
+// Boxing it would keep this enum small but add one allocation per decoded frame
+// and force every existing caller to change its pattern. The typed facts are
+// bounded metadata read from one already-bounded source frame, so passing the
+// larger value on the stack is cheaper than that indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeOutcome {
     Frame(DecodedFrame),
@@ -548,6 +657,19 @@ pub struct EventStream {
     retained_bytes: usize,
     observed_model: Option<String>,
     failure: Option<EventCodecError>,
+    /// Go's Messages encoder emits `content_block_stop` when the next block
+    /// starts or at end(), not when the source block ends. This pilot keeps the
+    /// shared encoder's immediate close for every other caller and buffers a
+    /// Messages target close here until the next content record or `end_output`.
+    /// An error or truncation after the close therefore leaves the same valid
+    /// prefix Go would have delivered.
+    defer_messages_close: bool,
+    /// Go's Responses encoder also closes an item when the next item opens or
+    /// at end(), not at the source block boundary. Its block-end close frames
+    /// are buffered the same way.
+    defer_responses_close: bool,
+    deferred_closes: Vec<Vec<u8>>,
+    deferred_semantic: bool,
 }
 
 impl EventStream {
@@ -586,6 +708,10 @@ impl EventStream {
             retained_bytes: 0,
             observed_model: None,
             failure: None,
+            defer_messages_close: target == Protocol::AnthropicMessages,
+            defer_responses_close: target == Protocol::OpenAiResponses,
+            deferred_closes: Vec::new(),
+            deferred_semantic: false,
         }
     }
 
@@ -677,33 +803,77 @@ impl EventStream {
             Some(record) => Some(record.into_event()),
             None => Some(retained.event),
         };
+        let is_block_end = matches!(event.as_ref(), Some(Event::BlockEnd { .. }));
+        let defer_block_close = self.defer_responses_close && is_block_end;
+        // A target-side incompatibility takes precedence over every buffered
+        // close frame: Go rejects the record before it opens the next item, so
+        // no close may leave first. This is also why the check runs before the
+        // deferred frames are flushed.
+        if let Some(event) = event.as_ref() {
+            if let Err(error) = self.encoder.check(event) {
+                return Err(self.encode_failure(error));
+            }
+        }
+        // Close frames are delayed only across state-only records. Any record
+        // that can start or carry content releases them first, preserving the
+        // target order. Usage/Finish and block boundaries themselves produce no
+        // Go close, so they keep the close pending. A Responses block start
+        // does open an item, so it releases a pending close after the
+        // compatibility check above.
+        let holds_close = matches!(
+            event.as_ref(),
+            Some(Event::Start | Event::BlockEnd { .. } | Event::Usage(_) | Event::Finish { .. })
+        ) || (matches!(event.as_ref(), Some(Event::BlockStart { .. }))
+            && !self.defer_responses_close);
 
         // The combined translator drains older buffered output before it
         // encodes the next event. Mirror that order exactly.
         let mut step = EncodeStep::default();
+        if !holds_close {
+            self.flush_deferred_closes(&mut step)?;
+        }
         let drained = self.encoder.drain();
         match drained {
             Ok(drained) => {
-                if let Err(error) = step.push(view(drained)) {
-                    return Err(self.fail_encode(error.issue, error.detail));
+                let drained = view(drained);
+                if defer_block_close {
+                    self.defer_closes(drained, &mut step)?;
+                } else {
+                    if !drained.frames.is_empty() {
+                        self.flush_deferred_closes(&mut step)?;
+                    }
+                    if let Err(error) = step.push(drained) {
+                        return Err(self.fail_encode(error.issue, error.detail));
+                    }
                 }
             }
-            Err(_) => {
-                return Err(self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET));
+            Err(error) => {
+                return Err(self.encode_failure(error));
             }
         }
         if let Some(event) = event {
             let encoded = self.encoder.encode(event);
             match encoded {
                 Ok(encoded) => {
-                    if let Err(error) = step.push(view(encoded)) {
+                    let encoded = view(encoded);
+                    if self.defer_messages_close && is_block_end {
+                        if encoded.terminal || encoded.semantic {
+                            return Err(
+                                self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL)
+                            );
+                        }
+                        self.deferred_closes.extend(encoded.frames);
+                        if self.deferred_closes.len() >= EVENT_STREAM_MAX_DEFERRED_CLOSES {
+                            self.flush_deferred_closes(&mut step)?;
+                        }
+                    } else if defer_block_close {
+                        self.defer_closes(encoded, &mut step)?;
+                    } else if let Err(error) = step.push(encoded) {
                         return Err(self.fail_encode(error.issue, error.detail));
                     }
                 }
-                Err(_) => {
-                    return Err(
-                        self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET)
-                    );
+                Err(error) => {
+                    return Err(self.encode_failure(error));
                 }
             }
         }
@@ -715,10 +885,8 @@ impl EventStream {
             let drained = self.encoder.drain();
             let drained = match drained {
                 Ok(drained) => view(drained),
-                Err(_) => {
-                    return Err(
-                        self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET)
-                    );
+                Err(error) => {
+                    return Err(self.encode_failure(error));
                 }
             };
             if drained.frames.is_empty() {
@@ -727,11 +895,55 @@ impl EventStream {
             if drained.terminal {
                 return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL));
             }
+            if defer_block_close {
+                self.defer_closes(drained, &mut step)?;
+                continue;
+            }
+            // Promoted content is causally after the close this record emitted.
+            self.flush_deferred_closes(&mut step)?;
             if let Err(error) = step.push(drained) {
                 return Err(self.fail_encode(error.issue, error.detail));
             }
         }
         Ok(step)
+    }
+
+    /// Hold one target close step until the next content record or end().
+    /// The safety bound releases it in the current step rather than retaining
+    /// an unbounded count.
+    fn defer_closes(
+        &mut self,
+        encoded: EncodedView,
+        step: &mut EncodeStep,
+    ) -> Result<(), EventCodecError> {
+        self.deferred_closes.extend(encoded.frames);
+        self.deferred_semantic |= encoded.semantic;
+        if self.deferred_closes.len() >= EVENT_STREAM_MAX_DEFERRED_CLOSES {
+            self.flush_deferred_closes(step)?;
+        }
+        Ok(())
+    }
+
+    fn encode_failure(&mut self, error: AdapterError) -> EventCodecError {
+        if error.conversion() == AdapterConversion::Unsupported {
+            self.fail_encode(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_TARGET)
+        } else {
+            self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET)
+        }
+    }
+
+    fn flush_deferred_closes(&mut self, step: &mut EncodeStep) -> Result<(), EventCodecError> {
+        if self.deferred_closes.is_empty() {
+            return Ok(());
+        }
+        let frames = std::mem::take(&mut self.deferred_closes);
+        let semantic = std::mem::take(&mut self.deferred_semantic);
+        step.push(EncodedView {
+            frames,
+            semantic,
+            terminal: false,
+        })
+        .map_err(|error| self.fail_encode(error.issue, error.detail))
     }
 
     /// After a clean source EOF, flush the target's closes and genuine terminal.
@@ -748,6 +960,7 @@ impl EventStream {
             return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_RETAINED));
         }
         let mut step = EncodeStep::default();
+        self.flush_deferred_closes(&mut step)?;
         let finished = self.encoder.finish();
         match finished {
             Ok(finished) => {
@@ -788,6 +1001,8 @@ impl EventStream {
     pub fn abort(&mut self) {
         self.retained.clear();
         self.retained_bytes = 0;
+        self.deferred_closes.clear();
+        self.deferred_semantic = false;
         self.pending_items.clear();
         self.pending_failure = None;
         self.encoder.abort();
@@ -834,6 +1049,8 @@ impl EventStream {
         self.failure = Some(error);
         self.pending_failure = None;
         self.pending_items.clear();
+        self.deferred_closes.clear();
+        self.deferred_semantic = false;
         // Retained records from frames already returned stay encodable so a
         // caller that processes frames after a feed error can finish the valid
         // prefix. The encoder is not aborted here; abort/drop releases it.
@@ -964,9 +1181,16 @@ impl EventStream {
             return Err(self.fail(EventCodecIssue::Truncated, EVENT_DETAIL_FRAMING));
         }
         if !self.source_terminal {
-            let finished = self.decoder.finish_at_eof();
-            if finished.is_err() {
-                return Err(self.fail(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_TERMINAL));
+            if self.decoder.finish_at_eof().is_err() {
+                // A clean transport EOF without the protocol's genuine terminal
+                // (Chat [DONE], Ollama done line, Messages message_stop,
+                // Responses response.completed/incomplete/failed, or a Gemini
+                // finish reason) is a truncated stream, not an unsupported
+                // source shape. The existing stable `truncated` issue is the
+                // stream_truncated identity; the terminal detail names which
+                // boundary was missing. Framing truncation keeps the framing
+                // detail. No terminal frame is invented.
+                return Err(self.fail(EventCodecIssue::Truncated, EVENT_DETAIL_TERMINAL));
             }
             self.source_terminal = true;
         }
@@ -1005,7 +1229,10 @@ impl EventStream {
                 }
             };
             self.source_terminal = true;
-            return self.build_frame(events, true, None);
+            // Only the Chat decoder accepts an end marker, so this is the one
+            // protocol whose `[DONE]` terminal reaches a returned frame.
+            let facts = chat_done_facts(self.source);
+            return self.build_frame(events, true, None, facts);
         }
         if self.source_terminal {
             return Err(self.fail(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_TERMINAL));
@@ -1037,7 +1264,10 @@ impl EventStream {
             }
             _ => None,
         };
-        self.build_frame(events, terminal, observed)
+        // The strict parse above is the same value the facts projection reads;
+        // a frame the decoder rejected never reaches this point.
+        let facts = json_frame_facts(self.source, event_name.as_deref(), terminal, &value, data);
+        self.build_frame(events, terminal, observed, facts)
     }
 
     fn empty_frame(&mut self, observed: Option<String>) -> DecodedFrame {
@@ -1046,6 +1276,8 @@ impl EventStream {
             records: Vec::new(),
             source_terminal: false,
             observed_model: observed,
+            // A payloadless frame establishes no fact channel.
+            facts: DecodedFrameFacts::default(),
         };
         self.next_frame = self.next_frame.saturating_add(1);
         frame
@@ -1056,6 +1288,7 @@ impl EventStream {
         events: Vec<Event>,
         terminal: bool,
         observed: Option<String>,
+        facts: DecodedFrameFacts,
     ) -> Result<DecodedFrame, EventCodecError> {
         if events.len() > EVENT_STREAM_MAX_FRAME_RECORDS {
             return Err(self.fail(EventCodecIssue::TooLarge, EVENT_DETAIL_RETAINED));
@@ -1094,6 +1327,7 @@ impl EventStream {
             records,
             source_terminal: terminal,
             observed_model: observed,
+            facts,
         };
         self.next_frame = self.next_frame.saturating_add(1);
         Ok(frame)
@@ -1124,6 +1358,66 @@ fn observed_model(source: Protocol, value: &Value) -> Option<&str> {
     }
 }
 
+/// Project the typed facts of one strict-parsed JSON frame.
+///
+/// The model channel reads the validated value. Usage reads the exact accepted
+/// raw bytes through the lexical-faithful entry point, so the JSON token `-0`
+/// keeps Go's `int64` vocabulary instead of the decoded value's spelling. A raw
+/// parse failure is impossible for bytes the strict parse already accepted; the
+/// typed fallback exists only so a future parser limit cannot invent a usage
+/// fact or panic this boundary.
+fn json_frame_facts(
+    source: Protocol,
+    event: Option<&str>,
+    terminal: bool,
+    value: &Value,
+    raw: &str,
+) -> DecodedFrameFacts {
+    let evidence = project_native_frame(
+        value,
+        NativeFrameContext {
+            protocol: source,
+            event,
+            terminal,
+        },
+    );
+    let usage = match RawValue::from_string(raw.to_owned()) {
+        Ok(raw) => usage_observation_raw(source, &raw),
+        Err(_) => usage_observation(source, value),
+    };
+    DecodedFrameFacts {
+        payload: DecodedPayload::Json,
+        model: Some(model_observation(source, value)),
+        usage: Some(usage),
+        answer_branch: evidence.answer_branch,
+        dropped_tool: evidence.dropped_tool,
+        terminal_reasoning: evidence
+            .terminal_reasoning
+            .into_iter()
+            .map(DecodedTerminalReasoning::from)
+            .collect(),
+        recovered: evidence.recovered,
+    }
+}
+
+/// Facts for the validated Chat `[DONE]` marker.
+///
+/// Go's facts adapter treats the non-empty terminal marker as an inspected
+/// payload: its model channel is observed and empty, it has no usage channel at
+/// all (never `Missing`-as-invalid), and its recovery coverage is the ordinary
+/// candidate success. A payloadless synthetic EOF frame stays
+/// [`DecodedFrameFacts::default`] instead and must not be confused with this.
+fn chat_done_facts(source: Protocol) -> DecodedFrameFacts {
+    let NativeObservation { usage, model } = observe(source, NativePayload::ChatDone);
+    DecodedFrameFacts {
+        payload: DecodedPayload::ChatDone,
+        model: Some(model),
+        usage,
+        recovered: true,
+        ..DecodedFrameFacts::default()
+    }
+}
+
 /// Bounded, non-textual evidence for a recognized native upstream failure. It
 /// names only the fixed source shape, never a provider value or sentence.
 fn upstream_failed_detail(source: Protocol, event: Option<&str>, value: &Value) -> u16 {
@@ -1138,5 +1432,168 @@ fn upstream_failed_detail(source: Protocol, event: Option<&str>, value: &Value) 
                 EVENT_DETAIL_ERROR_EVENT
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(
+        source: Protocol,
+        target: Protocol,
+        body: &[u8],
+    ) -> (Vec<u8>, Option<EventCodecError>) {
+        let mut stream =
+            EventStream::new(source, target, "wire-large", "msg_0123456789abcdef01234567");
+        let mut out = Vec::new();
+        let mut input = Some(body);
+        loop {
+            let (chunk, eof) = match input.take() {
+                Some(chunk) => (chunk, false),
+                None => (&[][..], true),
+            };
+            let step = match stream.decode_next(chunk, eof) {
+                Ok(step) => step,
+                Err(error) => return (out, Some(error)),
+            };
+            match step.outcome {
+                DecodeOutcome::Frame(frame) => {
+                    for record in frame.records {
+                        match stream.encode_one(record.index, None) {
+                            Ok(encoded) => {
+                                for frame in encoded.frames {
+                                    out.extend(frame);
+                                }
+                            }
+                            Err(error) => return (out, Some(error)),
+                        }
+                    }
+                }
+                DecodeOutcome::NeedInput => {
+                    assert!(!eof, "the event codec asked for input after EOF");
+                }
+                DecodeOutcome::End => break,
+            }
+        }
+        match stream.end_output() {
+            Ok(encoded) => {
+                for frame in encoded.frames {
+                    out.extend(frame);
+                }
+            }
+            Err(error) => return (out, Some(error)),
+        }
+        (out, None)
+    }
+
+    fn count(haystack: &[u8], needle: &str) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle.as_bytes())
+            .count()
+    }
+
+    const RESPONSES_PREFIX: &str = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: response.content_part.added\n",
+        "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"gen-α\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"-β\"}\n\n",
+        "event: response.output_text.done\n",
+        "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"text\":\"gen-α-β\"}\n\n",
+        "event: response.content_part.done\n",
+        "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"gen-α-β\",\"annotations\":[]}}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"gen-α-β\",\"annotations\":[]}]}}\n\n",
+    );
+
+    #[test]
+    fn missing_source_terminal_is_truncated_not_unsupported() {
+        let cases: &[(Protocol, &[u8])] = &[
+            (
+                Protocol::OpenAiChat,
+                b"data: {\"id\":\"chatcmpl_up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n",
+            ),
+            (
+                Protocol::OpenAiResponses,
+                RESPONSES_PREFIX.as_bytes(),
+            ),
+            (
+                Protocol::AnthropicMessages,
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_up\",\"model\":\"wire-large\",\"role\":\"assistant\",\"content\":[],\"usage\":{}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+            ),
+            (
+                Protocol::Gemini,
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"x\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n".as_bytes(),
+            ),
+            (
+                Protocol::Ollama,
+                b"{\"model\":\"wire-large\",\"created_at\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"done\":false}\n",
+            ),
+        ];
+        for (source, body) in cases {
+            let (_, error) = drive(*source, Protocol::OpenAiChat, body);
+            let error = error.expect("a source without its terminal is truncated");
+            assert_eq!(
+                error.issue,
+                EventCodecIssue::Truncated,
+                "{source:?}: {error:?}"
+            );
+            assert_eq!(
+                error.detail, EVENT_DETAIL_TERMINAL,
+                "{source:?}: missing protocol terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_target_defers_stop_until_a_genuine_terminal() {
+        let truncated = RESPONSES_PREFIX.as_bytes();
+        let (out, error) = drive(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            truncated,
+        );
+        assert_eq!(
+            error
+                .expect("missing response.completed is truncated")
+                .issue,
+            EventCodecIssue::Truncated
+        );
+        assert_eq!(count(&out, "event: message_start"), 1);
+        assert_eq!(count(&out, "event: content_block_start"), 1);
+        assert_eq!(count(&out, "event: content_block_delta"), 2);
+        assert_eq!(
+            count(&out, "event: content_block_stop"),
+            0,
+            "Go stops the block at end(), not at the source block end"
+        );
+
+        let embedded = format!(
+            "{RESPONSES_PREFIX}event: error\ndata: {{\"type\":\"error\",\"code\":\"synthetic_generated_failure\",\"message\":\"synthetic generated upstream failure\"}}\n\n"
+        );
+        let (out, error) = drive(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            embedded.as_bytes(),
+        );
+        assert_eq!(
+            error.expect("embedded upstream failure").issue,
+            EventCodecIssue::UpstreamFailed
+        );
+        assert_eq!(count(&out, "event: message_start"), 1);
+        assert_eq!(count(&out, "event: content_block_start"), 1);
+        assert_eq!(count(&out, "event: content_block_delta"), 2);
+        assert_eq!(
+            count(&out, "event: content_block_stop"),
+            0,
+            "the error prefix keeps the byte-identical valid prefix"
+        );
     }
 }
