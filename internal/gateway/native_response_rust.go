@@ -25,6 +25,7 @@ import (
 type rustNativeResponseCodec struct {
 	upstream protocol.ID
 	client   protocol.ID
+	observe  nativeRustObserver
 }
 
 // The F2b evidence wrapper must mark only an operation that actually entered
@@ -36,11 +37,11 @@ const (
 	nativeResponseRustEncodeOperation = "response-events-encode"
 )
 
-var nativeResponseRustTrialObserved func(operation, source, target string)
+type nativeRustObserver func(operation, source, target string)
 
-func notifyNativeResponseRustTrial(operation string, source, target protocol.ID) {
-	if nativeResponseRustTrialObserved != nil {
-		nativeResponseRustTrialObserved(operation, string(source), string(target))
+func (observe nativeRustObserver) notify(operation string, source, target protocol.ID) {
+	if observe != nil {
+		observe(operation, string(source), string(target))
 	}
 }
 
@@ -55,7 +56,7 @@ var (
 func (c rustNativeResponseCodec) Decode(body []byte) (nativeResponseDecoded, error) {
 	events, err := decisions.DecodeResponseEvents(c.upstream, body)
 	if len(body) <= decisions.ResponseEventMaxBodyBytes {
-		notifyNativeResponseRustTrial(nativeResponseRustDecodeOperation, c.upstream, c.client)
+		c.observe.notify(nativeResponseRustDecodeOperation, c.upstream, c.client)
 	}
 	if err != nil {
 		return nativeResponseDecoded{}, err
@@ -80,7 +81,7 @@ func (c rustNativeResponseCodec) Encode(decoded nativeResponseDecoded) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	notifyNativeResponseRustTrial(nativeResponseRustEncodeOperation, c.upstream, c.client)
+	c.observe.notify(nativeResponseRustEncodeOperation, c.upstream, c.client)
 	return out, nil
 }
 

@@ -153,8 +153,12 @@ func TestRustNativeStreamActualChatToMessages(t *testing.T) {
 	seamWithCodecFactory(t, frozenGoStreamFactory)
 	goResult, goWire := seamRunRelay(t, seamUpstream, seamClient, body, true)
 
-	operations := rustResponseObserver(t)
-	seamWithCodecFactory(t, rustStreamFactory)
+	operations, observe := rustResponseObserver()
+	seamWithCodecFactory(t, func(r *relayRun) nativeStreamCodec {
+		codec := rustStreamFactory(r).(*rustNativeStreamCodec)
+		codec.observe = observe
+		return codec
+	})
 	rustResult, rustWire := seamRunRelay(t, seamUpstream, seamClient, body, true)
 
 	if len(*operations) != 2 ||

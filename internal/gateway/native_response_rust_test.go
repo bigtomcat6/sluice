@@ -23,18 +23,17 @@ import (
 // Known Rust gaps (recovery evidence, Ollama's clock and generated target IDs)
 // are asserted explicitly rather than normalized into parity claims.
 
-func rustResponseObserver(t *testing.T) *[]string {
-	t.Helper()
+func rustResponseObserver() (*[]string, nativeRustObserver) {
 	var operations []string
-	nativeResponseRustTrialObserved = func(operation, source, target string) {
+	return &operations, func(operation, source, target string) {
 		operations = append(operations, operation+" "+source+"->"+target)
 	}
-	t.Cleanup(func() { nativeResponseRustTrialObserved = nil })
-	return &operations
 }
 
-func rustResponseFactory(r *relayRun) nativeResponseCodec {
-	return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID}
+func rustResponseFactory(observe nativeRustObserver) func(*relayRun) nativeResponseCodec {
+	return func(r *relayRun) nativeResponseCodec {
+		return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, observe: observe}
+	}
 }
 
 // frozenGoResponseFactory explicitly selects the frozen Go oracle. These tests
@@ -65,8 +64,8 @@ func TestRustNativeResponseAdapterPreservesResponsesParts(t *testing.T) {
 		],
 		"usage":{"input_tokens":4,"output_tokens":2}
 	}`
-	operations := rustResponseObserver(t)
-	codec := rustNativeResponseCodec{upstream: protocol.OpenAIResponses, client: protocol.OpenAIResponses}
+	operations, observe := rustResponseObserver()
+	codec := rustNativeResponseCodec{upstream: protocol.OpenAIResponses, client: protocol.OpenAIResponses, observe: observe}
 	decoded, err := codec.Decode([]byte(body))
 	if err != nil {
 		t.Fatalf("Rust decode: %v", err)
@@ -179,7 +178,7 @@ func TestRustNativeResponseRelaySupportedDifferential(t *testing.T) {
 			OutputTokens: nativeInt64(3),
 		},
 	})
-	operations := rustResponseObserver(t)
+	operations, observe := rustResponseObserver()
 	responseSeamWithFactory(t, frozenGoResponseFactory)
 	baseline, baselineWire, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, body, nil)
 	if err != nil || baseline.TerminalState != TerminalCompleted || !baseline.BusinessSuccess {
@@ -189,7 +188,7 @@ func TestRustNativeResponseRelaySupportedDifferential(t *testing.T) {
 		t.Fatalf("Go oracle emitted a Rust candidate marker: %v", *operations)
 	}
 
-	responseSeamWithFactory(t, rustResponseFactory)
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	candidate, candidateWire, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, body, nil)
 	if err != nil || candidate.TerminalState != TerminalCompleted || !candidate.BusinessSuccess {
 		t.Fatalf("candidate result=%+v err=%v", candidate, err)
@@ -284,8 +283,8 @@ func TestRustNativeResponseRelayUsageAndModelParity(t *testing.T) {
 			if err != nil || baseline.TerminalState != TerminalCompleted {
 				t.Fatalf("baseline result=%+v err=%v", baseline, err)
 			}
-			operations := rustResponseObserver(t)
-			responseSeamWithFactory(t, rustResponseFactory)
+			operations, observe := rustResponseObserver()
+			responseSeamWithFactory(t, rustResponseFactory(observe))
 			candidate, _, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, body, nil)
 			if err != nil || candidate.TerminalState != TerminalCompleted {
 				t.Fatalf("candidate result=%+v err=%v", candidate, err)
@@ -314,8 +313,8 @@ func TestRustNativeResponseRelayInvalidModelObservation(t *testing.T) {
 	if err != nil || baseline.TerminalState != TerminalCompleted {
 		t.Fatalf("baseline result=%+v err=%v", baseline, err)
 	}
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	candidate, _, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, body, nil)
 	if err != nil || candidate.TerminalState != TerminalCompleted {
 		t.Fatalf("candidate result=%+v err=%v", candidate, err)
@@ -348,8 +347,8 @@ func TestRustNativeResponseRelayPrivacyRestoration(t *testing.T) {
 		},
 		Finish: protocol.FinishToolCalls,
 	})
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	result, wire, err := responseSeamRelay(t, protocol.OpenAIResponses, protocol.OpenAIResponses, body, func(options *RelayOptions) {
 		options.PrivacyRestorer = fixture.restorer
 	})
@@ -401,8 +400,8 @@ func TestRustNativeResponseRelayReasoningCarry(t *testing.T) {
 			CanonicalURL: "https://relay-a.example", WireModel: "synthetic-model",
 		},
 	}}
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	result, wire, err := responseSeamRelay(t, protocol.OpenAIResponses, protocol.OpenAIChat, body, func(options *RelayOptions) {
 		options.Carry = carry
 		options.ThinkingRequirement = upstream.ThinkingSendRequired
@@ -444,8 +443,8 @@ func TestRustNativeResponseRelayThinkingRequirementFailsClosed(t *testing.T) {
 			ReasoningTokens: nativeInt64(0),
 		},
 	})
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	result, wire, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, body, func(options *RelayOptions) {
 		options.ThinkingRequirement = upstream.ThinkingSendRequired
 	})
@@ -466,8 +465,8 @@ func TestRustNativeResponseRelaySameProtocolCleanedBypass(t *testing.T) {
 		t.Fatal("fixture with one masked value reported no restoration potential")
 	}
 	body := responseSeamAddTransformations(t, responseSeamResponsesBody(t))
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	result, wire, err := responseSeamRelay(t, protocol.OpenAIResponses, protocol.OpenAIResponses, body, func(options *RelayOptions) {
 		options.PrivacyRestorer = fixture.restorer
 	})
@@ -492,8 +491,8 @@ func TestRustNativeResponseRelaySameProtocolCleanedBypass(t *testing.T) {
 
 func TestRustNativeResponseRawResponsesBypassDoesNotMark(t *testing.T) {
 	body := responseSeamResponsesBody(t)
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	result, wire, err := responseSeamRelay(t, protocol.OpenAIResponses, protocol.OpenAIResponses, body, nil)
 	if err != nil || result.TerminalState != TerminalCompleted {
 		t.Fatalf("result=%+v err=%v", result, err)
@@ -520,9 +519,9 @@ func TestRustNativeResponseDecodeErrorFailsClosed(t *testing.T) {
 		t.Fatalf("baseline result=%+v messages=%d err=%v", baseline, baselineMessages, err)
 	}
 
-	operations := rustResponseObserver(t)
+	operations, observe := rustResponseObserver()
 	candidateMessages := 0
-	responseSeamWithFactory(t, rustResponseFactory)
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	candidate, wire, err := responseSeamRelay(t, protocol.AnthropicMessages, protocol.OpenAIChat, body, func(options *RelayOptions) {
 		options.FailureClassifier = classifier
 		options.OnUpstreamFailure = func(string) { candidateMessages++ }
@@ -554,8 +553,8 @@ func TestRustNativeResponseKnownOllamaClockGap(t *testing.T) {
 	if err != nil || baseline.TerminalState != TerminalCompleted {
 		t.Fatalf("baseline result=%+v err=%v", baseline, err)
 	}
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	candidate, candidateWire, err := responseSeamRelay(t, protocol.Ollama, protocol.Ollama, body, nil)
 	if err != nil || candidate.TerminalState != TerminalCompleted {
 		t.Fatalf("candidate result=%+v err=%v", candidate, err)
@@ -584,8 +583,8 @@ func TestRustNativeResponseKnownOllamaClockGap(t *testing.T) {
 }
 
 func TestRustNativeResponseOversizeBodySkipsRust(t *testing.T) {
-	operations := rustResponseObserver(t)
-	responseSeamWithFactory(t, rustResponseFactory)
+	operations, observe := rustResponseObserver()
+	responseSeamWithFactory(t, rustResponseFactory(observe))
 	response := jsonResponse(nil)
 	response.Body = io.NopCloser(io.LimitReader(zeroReader{}, MaxNonStreamResponseBytes+1))
 	result, err := Relay(context.Background(), httptest.NewRecorder(), response, RelayOptions{

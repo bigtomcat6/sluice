@@ -707,7 +707,7 @@ func (r *serveRuntime) run(ctx context.Context) int {
 	// The request-cancel root is deliberately independent of ctx: an arriving
 	// signal only starts draining. Active requests keep running until the
 	// shared shutdown deadline expires, at which point cancelRequests runs.
-	requestCtx, cancelRequests := context.WithCancel(context.Background())
+	requestCtx, cancelRequests := context.WithCancel(f2bRequestBase(ctx))
 	defer cancelRequests()
 
 	handler := &dataHandler{
@@ -1899,6 +1899,7 @@ func (h *dataHandler) serveChatContext(w http.ResponseWriter, r *http.Request, r
 			cancel()
 		}()
 	}
+	ctx = f2bBindRequest(ctx, r)
 	var dispatchErr error
 	if managedFrozen != nil {
 		dispatchErr = h.dispatcher.DispatchManaged(ctx, w, *rc, r.Header, json.RawMessage(body), *managedFrozen, h.managed)

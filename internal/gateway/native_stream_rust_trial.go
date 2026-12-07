@@ -26,6 +26,7 @@ func init() {
 			client:     r.clientID,
 			responseID: r.requestID,
 			classifier: r.classifier,
+			observe:    nativeRustObserverFrom(r.ctx),
 		}
 	}
 }

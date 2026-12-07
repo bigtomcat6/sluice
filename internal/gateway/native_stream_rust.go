@@ -46,6 +46,7 @@ type rustNativeStreamCodec struct {
 	model      string
 	responseID string
 	classifier upstream.FailureClassifier
+	observe    nativeRustObserver
 
 	stream  *decisions.EventStream
 	pending []rustNativeStreamPending
@@ -253,7 +254,7 @@ func (c *rustNativeStreamCodec) decodeResults(input []byte, eof bool) ([]decisio
 		result, err := c.stream.DecodeNext(chunk, eof)
 		if !c.decodeNotified {
 			c.decodeNotified = true
-			notifyNativeResponseRustTrial(nativeStreamRustDecodeOperation, c.upstream, c.client)
+			c.observe.notify(nativeStreamRustDecodeOperation, c.upstream, c.client)
 		}
 		if err != nil {
 			return results, false, rustNativeStreamError(err)
@@ -520,7 +521,7 @@ func (c *rustNativeStreamCodec) Encode(event protocol.Event) ([]byte, error) {
 		}
 		if !c.encodeNotified {
 			c.encodeNotified = true
-			notifyNativeResponseRustTrial(nativeStreamRustEncodeOperation, c.upstream, c.client)
+			c.observe.notify(nativeStreamRustEncodeOperation, c.upstream, c.client)
 		}
 		if result.Terminal {
 			return nil, errors.New("rust stream events: terminal escaped before EndOutput")
@@ -556,7 +557,7 @@ func (c *rustNativeStreamCodec) End() ([]byte, error) {
 		}
 		if !c.encodeNotified {
 			c.encodeNotified = true
-			notifyNativeResponseRustTrial(nativeStreamRustEncodeOperation, c.upstream, c.client)
+			c.observe.notify(nativeStreamRustEncodeOperation, c.upstream, c.client)
 		}
 		if result.Terminal {
 			return nil, errors.New("rust stream events: terminal escaped before EndOutput")
@@ -574,7 +575,7 @@ func (c *rustNativeStreamCodec) End() ([]byte, error) {
 	}
 	if !c.encodeNotified {
 		c.encodeNotified = true
-		notifyNativeResponseRustTrial(nativeStreamRustEncodeOperation, c.upstream, c.client)
+		c.observe.notify(nativeStreamRustEncodeOperation, c.upstream, c.client)
 	}
 	for _, frame := range result.Frames {
 		c.out = append(c.out, frame...)

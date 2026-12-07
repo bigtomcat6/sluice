@@ -2,6 +2,8 @@
 
 package gateway
 
+import "context"
+
 // This file is the explicit temporary F2b integration hook. A normal Core and
 // every normal test build keep the Go response oracle; only a wrapper built
 // with -tags sluice_f2b_rust_response selects the linked Rust response event
@@ -10,15 +12,25 @@ package gateway
 
 func init() {
 	nativeResponseCodecFactory = func(r *relayRun) nativeResponseCodec {
-		return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID}
+		return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, observe: nativeRustObserverFrom(r.ctx)}
 	}
 }
 
-// SetNativeResponseRustTrialObserver installs the candidate wrapper's
-// operation observer. It is called only when the Rust boundary was actually
-// entered: after every Decode call, and after a successful Encode call. The
-// wrapper must use this signal, not the build tag alone, before writing F2b
-// evidence.
-func SetNativeResponseRustTrialObserver(observer func(operation, source, target string)) {
-	nativeResponseRustTrialObserved = observer
+type nativeRustObserverKey struct{}
+
+// WithNativeResponseRustTrialObserver binds proof to one inbound request, not
+// to a listener or to the process. Only the linked codec emits operations.
+func WithNativeResponseRustTrialObserver(ctx context.Context, observe func(operation, source, target string)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nativeRustObserverKey{}, nativeRustObserver(observe))
+}
+
+func nativeRustObserverFrom(ctx context.Context) nativeRustObserver {
+	if ctx == nil {
+		return nil
+	}
+	observe, _ := ctx.Value(nativeRustObserverKey{}).(nativeRustObserver)
+	return observe
 }
