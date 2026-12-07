@@ -993,6 +993,13 @@ fn retry_after(headers: &HeaderMap) -> Option<u64> {
     Some((delay.max(0) as u64).saturating_mul(1_000))
 }
 
+#[path = "native_frame_evidence.rs"]
+pub mod native_frame_evidence;
+
+pub use native_frame_evidence::{
+    project_native_frame, NativeFrameContext, NativeFrameEvidence, TerminalReasoning,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

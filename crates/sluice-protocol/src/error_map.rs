@@ -12,6 +12,18 @@
 //!
 //! Callers may implement [`ErrorMapping`] to supply their own policy without
 //! changing the classification.
+//!
+//! [`error_evidence`] is a separate, narrower layer: it projects typed source
+//! evidence from one complete bounded error unit without choosing any client
+//! rendering, fallback, cooldown or configured-provider policy.
+
+#[path = "error_evidence.rs"]
+pub mod error_evidence;
+
+pub use error_evidence::{
+    project_error_unit, ErrorUnit, ErrorUnitError, ErrorUnitEvidence, FailureClass,
+    FailureEvidence, UnknownField, UnknownFieldLocation, UnknownFieldSignal, MAX_ERROR_UNIT_BYTES,
+};
 
 use crate::adapter::Outcome;
 use crate::cross_stream::stream_error_frame;
