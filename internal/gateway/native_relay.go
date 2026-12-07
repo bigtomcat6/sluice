@@ -45,7 +45,7 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 	if rawResponses {
 		codec = goNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, classifier: r.classifier}
 	} else {
-		codec = nativeResponseCodecFactory(r)
+		codec = nativeFailureProjectionFor(nativeResponseCodecFactory(r))
 	}
 	defer codec.Release()
 	decoded, decodeErr := codec.Decode(data)
@@ -54,8 +54,9 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		// HTTP status remains the one the upstream returned. Only a validated
 		// finite envelope sets the continuation fact; malformed, truncated,
 		// unknown or over-bound bodies keep a zero Failure. A backend that
-		// cannot prove the raw error shape fails closed instead of sharing this
-		// Go parse.
+		// cannot prove the raw error shape never shares this Go parse: a
+		// backend with the typed projection capability establishes the same
+		// evidence through its own reader, and one without it fails closed.
 		if codec.AllowsGoErrorClassification() {
 			r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
 			if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
@@ -64,6 +65,8 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 			if r.res.Failure.Class != upstream.FailureNone {
 				r.res.declaredUpstreamFailure = true
 			}
+		} else if projector, ok := codec.(nativeFailureProjector); ok {
+			r.applyProjectedFailure(projector, data)
 		}
 		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported native representation")
 	}

@@ -112,6 +112,9 @@ func Verify() error {
 	if err := verifyChatResponseFormat(ChatResponseFormat()); err != nil {
 		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
 	}
+	if err := verifyFailureEvidenceFormat(FailureEvidenceFormat()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
 	return nil
 }
 

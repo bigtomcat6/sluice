@@ -129,6 +129,118 @@ uint32_t sluice_conversation_request_v1(
     SluiceConversationOutput *out);
 
 
+/* --- F2b bounded typed failure evidence (inactive pilot), independent of
+ * ABI_VERSION ---
+ *
+ * The protocol and transport position are inputs; the payload can never select
+ * them. The projection carries the finite typed evidence the existing Go
+ * failure reader consumes, not health scope, fallback, cooldown or any
+ * configured-provider rule.
+ *
+ * On STATUS_OK the scalar fields carry the typed projection. `message`/`len`
+ * own an optional transient upstream message and `usage`/`usage_len` own the
+ * optional raw top-level usage token of a non-2xx HTTP body, including an
+ * explicit `null`. Both are independent owned copies: the caller copies what
+ * it retains and frees each non-null pair once with sluice_ffi_buffer_free.
+ * The message must never be persisted, logged or returned to a client without
+ * the caller's existing sanitization and transient-sink rules.
+ *
+ * Flags are fixed bits. `chat_status_candidate` is meaningful only when
+ * SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE is set; `message_index` is
+ * meaningful only when SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX is set.
+ * Evidence id 3 is the native-protocol source; the Go wrapper maps it onto the
+ * existing Go value 4.
+ */
+#define SLUICE_FAILURE_EVIDENCE_FORMAT_VERSION 1u
+#define SLUICE_FAILURE_EVIDENCE_MAX_UNIT_BYTES (64u * 1024u)
+
+#define SLUICE_FAILURE_ORIGIN_HTTP_RESPONSE 0u
+#define SLUICE_FAILURE_ORIGIN_SUCCESS_BODY 1u
+#define SLUICE_FAILURE_ORIGIN_STREAM_FRAME 2u
+
+#define SLUICE_FAILURE_EVENT_NONE 0u
+#define SLUICE_FAILURE_EVENT_ERROR 1u
+#define SLUICE_FAILURE_EVENT_RESPONSE_FAILED 2u
+
+#define SLUICE_FAILURE_FLAG_AMBIGUOUS_403 1u
+#define SLUICE_FAILURE_FLAG_DECLARED 2u
+#define SLUICE_FAILURE_FLAG_PROVISIONAL 4u
+#define SLUICE_FAILURE_FLAG_CONTEXT_OVERFLOW 8u
+#define SLUICE_FAILURE_FLAG_RATE_LIMIT_SIGNAL 16u
+#define SLUICE_FAILURE_FLAG_QUOTA_SIGNAL 32u
+#define SLUICE_FAILURE_FLAG_IMAGE_REFUSAL_VETO 64u
+#define SLUICE_FAILURE_FLAG_INVALID_ENCRYPTED_CONTENT 128u
+#define SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE 256u
+#define SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX 512u
+
+#define SLUICE_FAILURE_CLASS_NONE 0u
+#define SLUICE_FAILURE_CLASS_REQUEST 1u
+#define SLUICE_FAILURE_CLASS_CONTEXT 2u
+#define SLUICE_FAILURE_CLASS_CONTENT 3u
+#define SLUICE_FAILURE_CLASS_UNKNOWN_401 4u
+#define SLUICE_FAILURE_CLASS_UNKNOWN_402 5u
+#define SLUICE_FAILURE_CLASS_UNKNOWN_403 6u
+#define SLUICE_FAILURE_CLASS_UNKNOWN_404 7u
+#define SLUICE_FAILURE_CLASS_TEMPORARY 8u
+#define SLUICE_FAILURE_CLASS_RATE_LIMIT 9u
+#define SLUICE_FAILURE_CLASS_MODEL 10u
+#define SLUICE_FAILURE_CLASS_CAPABILITY 11u
+#define SLUICE_FAILURE_CLASS_CREDENTIAL 12u
+#define SLUICE_FAILURE_CLASS_ACCOUNT 13u
+#define SLUICE_FAILURE_CLASS_QUOTA 14u
+
+#define SLUICE_FAILURE_EVIDENCE_NONE 0u
+#define SLUICE_FAILURE_EVIDENCE_HTTP_STATUS 1u
+#define SLUICE_FAILURE_EVIDENCE_CHAT_PROTOCOL 2u
+#define SLUICE_FAILURE_EVIDENCE_NATIVE_PROTOCOL 3u
+
+#define SLUICE_FAILURE_UNKNOWN_FIELD_NONE 0u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_PROMPT_CACHE_KEY 1u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_SAFETY_IDENTIFIER 2u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_STORE 3u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_PROMPT_CACHE_RETENTION 4u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_STREAM_OPTIONS 5u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_THINKING 6u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_REASONING 7u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_REASONING_EFFORT 8u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_CHAT_TEMPLATE_KWARGS 9u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_ENABLE_THINKING 10u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_REASONING_CONTENT 11u
+#define SLUICE_FAILURE_UNKNOWN_FIELD_REASONING_DETAILS 12u
+
+#define SLUICE_FAILURE_UNKNOWN_LOCATION_NONE 0u
+#define SLUICE_FAILURE_UNKNOWN_LOCATION_TOP_LEVEL 1u
+#define SLUICE_FAILURE_UNKNOWN_LOCATION_ASSISTANT_MESSAGE 2u
+#define SLUICE_FAILURE_UNKNOWN_LOCATION_BARE 3u
+
+typedef struct SluiceFailureOutput {
+    uint8_t *message;
+    size_t message_len;
+    uint8_t *usage;
+    size_t usage_len;
+    uint8_t failure_class;
+    uint8_t evidence;
+    uint8_t unknown_field;
+    uint8_t unknown_location;
+    uint16_t chat_status_candidate;
+    uint32_t flags;
+    uint64_t message_index;
+    uint32_t reserved;
+} SluiceFailureOutput;
+
+/* Byte-format version, checked by startup independently. */
+uint32_t sluice_failure_evidence_format_v1(void);
+
+uint32_t sluice_failure_project_v1(
+    const uint8_t *protocol_id, size_t protocol_id_len,
+    uint32_t origin_kind,
+    uint16_t upstream_status,
+    uint32_t event_kind,
+    uint32_t provisional,
+    const uint8_t *body, size_t body_len,
+    SluiceFailureOutput *out);
+
+
 /* --- F2b coupled event codec (inactive pilot), independent of ABI_VERSION ---
  *
  * This additive surface does not change the decision ABI version, the decision

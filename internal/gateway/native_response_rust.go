@@ -94,9 +94,11 @@ func (rustNativeResponseCodec) Release() {}
 func (rustNativeResponseCodec) AllowsGoErrorClassification() bool { return false }
 
 // rustNativeResponse translates the Rust-owned event revision into the shared
-// Go response shape used by the existing restoration and carry policy. IDs,
-// order, phases, signatures, opaque reasoning and exact tool argument forms
-// are retained; the adapter does not regenerate any source identity.
+// Go response shape used by the existing restoration and carry policy. Source
+// IDs, order, phases, signatures, opaque reasoning and exact tool argument forms
+// are retained; the adapter does not regenerate any source identity. The Rust
+// encoder generates target envelope and item identities where Go generates
+// them, in the same prefix and 24-hex-digit shape.
 func rustNativeResponse(source protocol.ID, events decisions.ResponseEvents) (*protocol.Response, error) {
 	response := &protocol.Response{
 		ID:                   events.Facts.ID,

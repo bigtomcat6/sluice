@@ -424,7 +424,9 @@ pub enum ResponsePartKind {
 /// One owned, mutable response part event. `index` is its source order. The
 /// original `id` is a Responses message/reasoning item id or a tool call id.
 /// A missing or empty source ID stays empty; the encoder generates the target
-/// wire identity from [`ResponseEncodeContext::id_seed`].
+/// wire identity in Go's `prefix` plus 24 lowercase hex digit shape. A present
+/// id is preserved where Go preserves one (tool calls and Responses reasoning
+/// items), except for the target's own required sanitization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResponsePart {
     pub kind: ResponsePartKind,
@@ -523,13 +525,21 @@ pub struct ResponseEvents {
 /// caller supplies its own generated identities and observed time instead:
 ///
 /// - `response_id` is the complete target envelope identity. The caller picks
-///   the target's prefix and uniqueness; empty reuses the source identity when
-///   present and otherwise keeps the deterministic per-target fallback.
+///   the target's prefix and uniqueness; empty generates the target's Go-shaped
+///   identity from [`Self::id_seed`], never from the source identity.
 /// - `created_unix` is Chat's `created` and Responses' `created_at`.
 /// - `created_at` is Ollama's RFC 3339 `created_at`; empty uses a fixed valid
 ///   timestamp.
-/// - `id_seed` is embedded in generated message/item and tool-call identities.
-///   Empty uses the deterministic `cross` stem.
+/// - `id_seed` seeds every identity this encoder generates: the target
+///   envelope when `response_id` is empty, Responses message and function-call
+///   item IDs, and a reasoning-item or tool-call ID whose source value is
+///   empty. A non-empty source reasoning-item or tool-call ID is preserved
+///   rather than regenerated (the target's existing sanitization still
+///   applies), while a Responses message item ID is always regenerated even
+///   when the source value already has the generated shape. Generated values
+///   keep Go's target prefix and 24 lowercase hex digits. Empty uses the fixed
+///   default sequence; a production caller that needs fresh identities passes a
+///   per-response seed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResponseEncodeContext {
     pub response_id: String,
@@ -2579,44 +2589,84 @@ fn chat_finish_reason(finish: ResponseFinish) -> &'static str {
     }
 }
 
-fn context_seed(context: &ResponseEncodeContext) -> &str {
-    if context.id_seed.is_empty() {
-        "cross"
+/// Deterministic 24-hex-digit suffix in the same shape as Go's `newID` values.
+/// Generated identities never reuse a source identity: Go always creates a
+/// target identity when it generates one, and this keeps every fixture and
+/// differential replay reproducible without a random source.
+fn generated_id_bytes(seed: u64, index: u64) -> [u8; 12] {
+    let mut state = seed ^ index.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let first = splitmix64(&mut state);
+    let second = splitmix64(&mut state);
+    let mut bytes = [0u8; 12];
+    bytes[..8].copy_from_slice(&first.to_le_bytes());
+    bytes[8..].copy_from_slice(&second.to_le_bytes()[..4]);
+    bytes
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        b'0' + value
     } else {
-        &context.id_seed
+        b'a' + value - 10
     }
 }
 
-fn write_generated_id(
+/// One response's generated-identity sequence. Each identity has a distinct
+/// 24-hex-digit suffix; `id_seed` only changes the deterministic values.
+struct GeneratedIds {
+    seed: u64,
+    next: u64,
+}
+
+impl GeneratedIds {
+    fn new(context: &ResponseEncodeContext) -> Self {
+        let mut seed = 0xcbf2_9ce4_8422_2325u64;
+        for byte in context.id_seed.bytes() {
+            seed ^= u64::from(byte);
+            seed = seed.wrapping_mul(0x100_0000_01b3);
+        }
+        Self { seed, next: 0 }
+    }
+
+    fn next_string(&mut self, prefix: &str) -> String {
+        let index = self.next;
+        self.next = self.next.saturating_add(1);
+        let mut id = String::with_capacity(prefix.len() + 24);
+        id.push_str(prefix);
+        for byte in generated_id_bytes(self.seed, index) {
+            id.push(char::from(hex_digit(byte >> 4)));
+            id.push(char::from(hex_digit(byte & 0x0f)));
+        }
+        id
+    }
+
+    fn write(&mut self, out: &mut ResponseWriter, prefix: &str) -> Result<(), ResponseEventError> {
+        let value = self.next_string(prefix);
+        out.push_string(&value)
+    }
+}
+
+/// Write an envelope identity. A caller-supplied identity is exact; otherwise
+/// the target's Go-shaped identity is generated even when the source carried
+/// one.
+fn write_envelope_id(
     out: &mut ResponseWriter,
-    prefix: &str,
     context: &ResponseEncodeContext,
-    index: u64,
-) -> Result<(), ResponseEventError> {
-    write_generated_id_from_seed(out, prefix, context_seed(context), index)
-}
-
-fn write_generated_id_from_seed(
-    out: &mut ResponseWriter,
+    generated: &mut GeneratedIds,
     prefix: &str,
-    seed: &str,
-    index: u64,
 ) -> Result<(), ResponseEventError> {
-    let suffix = index.to_string();
-    out.push_joined_string([prefix, seed, "_", suffix.as_str()], "")
-}
-
-fn envelope_id<'a>(
-    context: &'a ResponseEncodeContext,
-    events: &'a ResponseEvents,
-    fallback: &'a str,
-) -> &'a str {
-    if !context.response_id.is_empty() {
-        &context.response_id
-    } else if !events.facts.id.is_empty() {
-        &events.facts.id
+    if context.response_id.is_empty() {
+        generated.write(out, prefix)
     } else {
-        fallback
+        out.push_string(&context.response_id)
     }
 }
 
@@ -2647,7 +2697,9 @@ fn encode_chat(
         .any(|part| part.kind == ResponsePartKind::ToolCall);
     let mut out = ResponseWriter::new();
     out.push(b'{')?;
-    out.push_field("id", envelope_id(context, events, "chatcmpl_cross"))?;
+    out.extend(br#""id":"#)?;
+    let mut generated = GeneratedIds::new(context);
+    write_envelope_id(&mut out, context, &mut generated, "chatcmpl-")?;
     out.extend(br#","object":"chat.completion","created":"#)?;
     out.raw_i64(context.created_unix)?;
     out.push(b',')?;
@@ -2764,42 +2816,31 @@ fn tool_ids<'a>(events: &'a ResponseEvents, context: &'a ResponseEncodeContext) 
             .filter(|part| !part.id.is_empty())
             .map(|part| part.id.as_str())
             .collect(),
-        next: 0,
-        seed: context_seed(context),
+        generated: GeneratedIds::new(context),
     }
 }
 
 struct ToolIds<'a> {
     used: HashSet<&'a str>,
-    next: u64,
-    seed: &'a str,
+    generated: GeneratedIds,
 }
 
 impl ToolIds<'_> {
     /// Write a tool identity. A missing source identity is generated in the
-    /// same deterministic sequence as before, but written from the seed
-    /// fragments so a large caller seed is never copied into a candidate.
+    /// Go target shape (`call_` plus 24 hex digits); a present one is exact.
     fn write(&mut self, id: &str, out: &mut ResponseWriter) -> Result<(), ResponseEventError> {
         if !id.is_empty() {
             return out.push_string(id);
         }
-        let index = self.next_generated_index();
-        write_generated_id_from_seed(out, "call_", self.seed, index)
+        let generated = self.next_generated();
+        out.push_string(&generated)
     }
 
-    fn next_generated_index(&mut self) -> u64 {
+    fn next_generated(&mut self) -> String {
         loop {
-            let index = self.next;
-            self.next = self.next.saturating_add(1);
-            let suffix = index.to_string();
-            let collision = self.used.iter().any(|used| {
-                used.strip_prefix("call_")
-                    .and_then(|rest| rest.strip_prefix(self.seed))
-                    .and_then(|rest| rest.strip_prefix('_'))
-                    .is_some_and(|rest| rest == suffix)
-            });
-            if !collision {
-                return index;
+            let value = self.generated.next_string("call_");
+            if !self.used.contains(value.as_str()) {
+                return value;
             }
         }
     }
@@ -2811,25 +2852,10 @@ fn write_anthropic_tool_id(
     out: &mut ResponseWriter,
 ) -> Result<(), ResponseEventError> {
     if id.is_empty() {
-        let index = ids.next_generated_index();
-        return write_anthropic_generated_tool_id(out, ids.seed, index);
+        let generated = ids.next_generated();
+        return write_anthropic_tool_id_text(out, &generated);
     }
     write_anthropic_tool_id_text(out, id)
-}
-
-fn write_anthropic_generated_tool_id(
-    out: &mut ResponseWriter,
-    seed: &str,
-    index: u64,
-) -> Result<(), ResponseEventError> {
-    let suffix = index.to_string();
-    out.push(b'"')?;
-    for fragment in ["call_", seed, "_", suffix.as_str()] {
-        for byte in fragment.bytes() {
-            out.push(anthropic_id_byte(byte))?;
-        }
-    }
-    out.push(b'"')
 }
 
 fn write_anthropic_tool_id_text(
@@ -2863,10 +2889,10 @@ fn encode_responses(
     context: &ResponseEncodeContext,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
-    let mut message_ids = ResponsesMessageIds::new(&events.parts, context_seed(context));
+    let mut generated = GeneratedIds::new(context);
     let mut out = ResponseWriter::new();
     out.extend(br#"{"id":"#)?;
-    out.push_string(envelope_id(context, events, "resp_cross"))?;
+    write_envelope_id(&mut out, context, &mut generated, "resp_")?;
     out.extend(br#","object":"response","created_at":"#)?;
     out.raw_i64(context.created_unix)?;
     out.extend(br#","status":"#)?;
@@ -2882,8 +2908,6 @@ fn encode_responses(
     out.push_string(&events.facts.model)?;
     out.extend(br#","output":["#)?;
     let mut text: Vec<&ResponsePart> = Vec::new();
-    let mut reasoning_index = 0u64;
-    let mut call_index = 0u64;
     let mut first_output = true;
     for part in &events.parts {
         match part.kind {
@@ -2892,7 +2916,7 @@ fn encode_responses(
                     write_responses_message(
                         &mut out,
                         &mut text,
-                        &mut message_ids,
+                        &mut generated,
                         &mut first_output,
                         events.facts.finish,
                     )?;
@@ -2903,23 +2927,17 @@ fn encode_responses(
                 write_responses_message(
                     &mut out,
                     &mut text,
-                    &mut message_ids,
+                    &mut generated,
                     &mut first_output,
                     events.facts.finish,
                 )?;
-                write_responses_reasoning_item(
-                    &mut out,
-                    part,
-                    &mut reasoning_index,
-                    &mut first_output,
-                    context,
-                )?;
+                write_responses_reasoning_item(&mut out, part, &mut generated, &mut first_output)?;
             }
             ResponsePartKind::ToolCall => {
                 write_responses_message(
                     &mut out,
                     &mut text,
-                    &mut message_ids,
+                    &mut generated,
                     &mut first_output,
                     events.facts.finish,
                 )?;
@@ -2928,8 +2946,7 @@ fn encode_responses(
                 }
                 first_output = false;
                 out.extend(br#"{"type":"function_call","id":"#)?;
-                write_generated_id(&mut out, "fc_", context, call_index)?;
-                call_index = call_index.saturating_add(1);
+                generated.write(&mut out, "fc_")?;
                 out.extend(br#","call_id":"#)?;
                 ids.write(&part.id, &mut out)?;
                 out.extend(br#","name":"#)?;
@@ -2948,7 +2965,7 @@ fn encode_responses(
     write_responses_message(
         &mut out,
         &mut text,
-        &mut message_ids,
+        &mut generated,
         &mut first_output,
         events.facts.finish,
     )?;
@@ -2984,54 +3001,10 @@ fn responses_message_continues(current: &ResponsePart, next: &ResponsePart) -> b
         && current.phase.value == next.phase.value
 }
 
-struct ResponsesMessageIds<'a> {
-    reserved: HashSet<u64>,
-    next: u64,
-    seed: &'a str,
-}
-
-impl<'a> ResponsesMessageIds<'a> {
-    fn new(parts: &[ResponsePart], seed: &'a str) -> Self {
-        // Reserve later source IDs, without ever constructing a candidate
-        // from the caller's potentially large seed.
-        let reserved = parts
-            .iter()
-            .filter(|part| part.kind == ResponsePartKind::Text)
-            .filter_map(|part| {
-                let suffix = part
-                    .id
-                    .strip_prefix("msg_")?
-                    .strip_prefix(seed)?
-                    .strip_prefix('_')?;
-                let index = suffix.parse::<u64>().ok()?;
-                (index.to_string() == suffix).then_some(index)
-            })
-            .collect();
-        Self {
-            reserved,
-            next: 0,
-            seed,
-        }
-    }
-
-    fn write(&mut self, out: &mut ResponseWriter, id: &str) -> Result<(), ResponseEventError> {
-        if id.is_empty() {
-            while self.reserved.contains(&self.next) {
-                self.next += 1;
-            }
-            write_generated_id_from_seed(out, "msg_", self.seed, self.next)?;
-        } else {
-            out.push_string(id)?;
-        }
-        self.next += 1;
-        Ok(())
-    }
-}
-
 fn write_responses_message(
     out: &mut ResponseWriter,
     text: &mut Vec<&ResponsePart>,
-    message_ids: &mut ResponsesMessageIds<'_>,
+    generated: &mut GeneratedIds,
     first_output: &mut bool,
     finish: ResponseFinish,
 ) -> Result<(), ResponseEventError> {
@@ -3043,7 +3016,7 @@ fn write_responses_message(
     }
     *first_output = false;
     out.extend(br#"{"type":"message","id":"#)?;
-    message_ids.write(out, &text[0].id)?;
+    generated.write(out, "msg_")?;
     out.extend(br#","status":"completed","role":"assistant""#)?;
     if text[0].phase.present {
         out.extend(br#","phase":"#)?;
@@ -3076,9 +3049,8 @@ fn write_responses_message(
 fn write_responses_reasoning_item(
     out: &mut ResponseWriter,
     part: &ResponsePart,
-    index: &mut u64,
+    generated: &mut GeneratedIds,
     first_output: &mut bool,
-    context: &ResponseEncodeContext,
 ) -> Result<(), ResponseEventError> {
     if !part.signature.is_empty() {
         return Err(unsupported(
@@ -3106,8 +3078,7 @@ fn write_responses_reasoning_item(
     *first_output = false;
     out.extend(br#"{"type":"reasoning","id":"#)?;
     if part.id.is_empty() {
-        write_generated_id(out, "rs_", context, *index)?;
-        *index = index.saturating_add(1);
+        generated.write(out, "rs_")?;
     } else {
         out.push_string(&part.id)?;
     }
@@ -3174,9 +3145,10 @@ fn encode_messages(
     context: &ResponseEncodeContext,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
+    let mut generated = GeneratedIds::new(context);
     let mut out = ResponseWriter::new();
     out.extend(br#"{"id":"#)?;
-    out.push_string(envelope_id(context, events, "msg_cross"))?;
+    write_envelope_id(&mut out, context, &mut generated, "msg_")?;
     out.extend(br#","type":"message","role":"assistant","model":"#)?;
     out.push_string(&events.facts.model)?;
     out.extend(br#","content":["#)?;
@@ -3324,6 +3296,7 @@ fn encode_gemini(
     context: &ResponseEncodeContext,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
+    let mut generated = GeneratedIds::new(context);
     let mut out = ResponseWriter::new();
     out.extend(br#"{"candidates":[{"content":{"role":"model","parts":["#)?;
     let mut first = true;
@@ -3414,7 +3387,7 @@ fn encode_gemini(
         out.push_string(&events.facts.model)?;
     }
     out.extend(br#","responseId":"#)?;
-    out.push_string(envelope_id(context, events, "gemini_cross"))?;
+    write_envelope_id(&mut out, context, &mut generated, "")?;
     out.push(b'}')?;
     Ok(out.into_bytes())
 }

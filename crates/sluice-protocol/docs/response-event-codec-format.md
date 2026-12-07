@@ -1,9 +1,10 @@
 # F2b non-stream response event codec format (v1)
 
-Status: inactive pilot. The decoder and encoder are linked and version-checked
-at startup, and the Go `internal/decisions` boundary is usable from tests, but
-no production gateway path calls it. The existing Go response path is
-untouched.
+Status: linked pilot. The decoder and encoder are linked and version-checked
+at startup, and the Go `internal/decisions` boundary is usable from tests. The
+ordinary gateway factory still selects the Go response codec; only the explicit
+`sluice_f2b_rust_response` build tag selects this Rust event codec. The ordinary
+Go response path is untouched.
 
 ## Shape
 
@@ -17,13 +18,15 @@ Go                                  Rust
 DecodeResponseEvents(source, body) -> fixed envelope: facts + ordered parts
                                       + raw Responses bypass
 mutate parts and facts in Go ------>  (owned Go strings and byte slices)
-EncodeResponseEvents(target, events) -> complete target response body
+EncodeResponseEvents(target, events, seed) -> complete target response body
 ```
 
 The two directions use different Rust protocol functions:
-`decode_response_events` and `encode_response_events`. The FFI surface is
-`sluice_response_events_decode_v1`, `sluice_response_events_encode_v1`, and
-`sluice_response_events_format_v1`.
+`decode_response_events` and `encode_response_events_with_context`. The FFI
+surface is `sluice_response_events_decode_v1`,
+`sluice_response_events_encode_v1` (fixed deterministic context),
+`sluice_response_events_encode_seeded_v1` (caller-supplied per-response identity
+seed), and `sluice_response_events_format_v1`.
 
 ## Ownership and lifetime
 
@@ -190,15 +193,27 @@ field and the cleaned body is bounded separately.
 format. A distinct response format does not rev the decision ABI; adding this
 surface left the existing decision, conversation and stream layouts unchanged.
 
+## Generated and preserved identities
+
+The encoder never reuses a source envelope identity. It generates the target
+envelope identity unless the caller supplies `response_id`, and it always
+regenerates Responses message and function-call item IDs. A source message ID is
+not reused even when it already has the target's `msg_` plus 24-hex-digit shape.
+
+A non-empty source reasoning-item ID is preserved exactly; a non-empty
+tool-call ID is preserved apart from the target's existing sanitization. Only an
+empty source value is generated. Generated values use Go's target prefix and
+24 lowercase hex digits. The deterministic encode export uses a fixed identity
+sequence for fixtures; the seeded export carries the Go caller's per-response
+128-bit seed so independently encoded responses do not repeat the same
+generated identities.
+
 ## Known parity gaps (deliberately not claimed)
 
 This codec is not yet a byte-for-byte replacement for the Go live path. The
 following are documented gaps; tests must not normalize them away or pretend
 they are equal.
 
-- Generated identities: Rust synthesizes `chatcmpl_cross`, `resp_cross`,
-  `msg_cross_*`/`fc_cross_*`, `gemini_cross` and related values. The Go path may
-  generate different IDs and shapes.
 - Ollama timestamp: the Rust encoder emits an empty `created_at`; it does not
   synthesize a wall-clock timestamp.
 - Foreign reasoning: Rust rejects signatures and sealed reasoning that cannot

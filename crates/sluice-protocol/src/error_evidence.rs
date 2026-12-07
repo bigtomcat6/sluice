@@ -52,7 +52,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 
 use super::FailureOrigin;
@@ -799,25 +798,56 @@ fn context_overflow(
     let code = envelope.map_or_else(String::new, |envelope| {
         raw_string(raw_field(envelope, "code"))
     });
-    legacy_context_overflow(unit.status, &code, text)
+    legacy_context_overflow(unit.status, &code, text.as_bytes())
 }
 
 fn legacy_context_status(status: u16) -> bool {
     matches!(status, 400 | 413 | 422)
 }
 
-fn legacy_context_overflow(status: u16, code: &str, text: &str) -> bool {
+fn legacy_context_overflow(status: u16, code: &str, text: &[u8]) -> bool {
     if !legacy_context_status(status) {
         return false;
     }
     if code == "context_length_exceeded" {
         return true;
     }
-    let text = text.to_lowercase();
-    if BODY_SIZE_PROSE.iter().any(|phrase| text.contains(phrase)) {
+    if BODY_SIZE_PROSE
+        .iter()
+        .any(|phrase| contains_go_lowercase_phrase(text, phrase))
+    {
         return false;
     }
-    CONTEXT_PROSE.iter().any(|phrase| text.contains(phrase))
+    CONTEXT_PROSE
+        .iter()
+        .any(|phrase| contains_go_lowercase_phrase(text, phrase))
+}
+
+/// Match only the fixed lowercase ASCII phrases as Go's `strings.ToLower`
+/// followed by `strings.Contains` would, without copying or decoding the body.
+fn contains_go_lowercase_phrase(text: &[u8], phrase: &str) -> bool {
+    let Some(last_start) = text.len().checked_sub(phrase.len()) else {
+        return false;
+    };
+    (0..=last_start).any(|start| {
+        phrase
+            .bytes()
+            .try_fold(&text[start..], |rest, expected| {
+                let (&byte, tail) = rest.split_first()?;
+                if byte.to_ascii_lowercase() == expected {
+                    return Some(tail);
+                }
+                // Go's simple lowercase maps only these two non-ASCII runes
+                // to ASCII. None of the matches can start at a continuation
+                // byte; malformed bytes break a match, just like Go's RuneError.
+                match expected {
+                    b'i' => rest.strip_prefix("İ".as_bytes()),
+                    b'k' => rest.strip_prefix("K".as_bytes()),
+                    _ => None,
+                }
+            })
+            .is_some()
+    })
 }
 
 fn request_body_size_signal(top: &RawObject, envelope: Option<&RawObject>) -> bool {
@@ -1112,7 +1142,8 @@ fn signal_from_location(location: &RawValue) -> UnknownFieldSignal {
     if items.len() != 3 || decoded_string(&items[0]).as_deref() != Some("messages") {
         return UnknownFieldSignal::default();
     }
-    let Some(index) = decoded_i64(&items[1]).and_then(|index| usize::try_from(index).ok()) else {
+    let Some(index) = decoded_go_int(&items[1]).and_then(|index| usize::try_from(index).ok())
+    else {
         return UnknownFieldSignal::default();
     };
     let Some(field) = decoded_string(&items[2]).and_then(|name| UnknownField::from_str(&name))
@@ -1163,8 +1194,35 @@ fn decoded_string(raw: &RawValue) -> Option<String> {
     serde_json::from_str::<String>(raw.get()).ok()
 }
 
-fn decoded_i64(raw: &RawValue) -> Option<i64> {
-    serde_json::from_str::<i64>(raw.get()).ok()
+/// Decode one JSON number exactly as Go's `encoding/json` decodes into `int`:
+/// an optional `-`, decimal digits only, no fraction or exponent, and a value
+/// that fits in `i64`. Go's `strconv.ParseInt("-0", 10, 64)` is integer zero, so
+/// `-0` is accepted as zero; a typed floating parse would reject it.
+fn decoded_go_int(raw: &RawValue) -> Option<i64> {
+    let bytes = raw.get().trim().as_bytes();
+    let (negative, digits) = match bytes {
+        [b'-', digits @ ..] => (true, digits),
+        digits => (false, digits),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut magnitude = 0_u64;
+    for &digit in digits {
+        magnitude = magnitude
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+    }
+    if !negative {
+        return i64::try_from(magnitude).ok();
+    }
+    if magnitude == 0 {
+        return Some(0);
+    }
+    if magnitude == (i64::MAX as u64) + 1 {
+        return Some(i64::MIN);
+    }
+    i64::try_from(magnitude).ok().map(|value| -value)
 }
 
 fn raw_string(value: Option<&RawValue>) -> String {
@@ -1202,41 +1260,279 @@ enum StrictTop<'a> {
     Object(RawObject),
     /// Syntactically invalid JSON, or syntactically valid JSON that is not a
     /// root object. The existing reader keeps this raw text only for the legacy
-    /// Chat context-phrase mapping, never as a message.
-    RawText(&'a str),
+    /// Chat context-phrase mapping, never as a message. It may be invalid UTF-8,
+    /// exactly because Go's strict reader falls back on its byte-level
+    /// `json.Valid` check.
+    RawText(&'a [u8]),
     /// No strict object or applicable legacy raw text.
     Invalid,
 }
 
 fn strict_top(body: &[u8], allow_raw_text: bool) -> StrictTop<'_> {
     let Ok(text) = std::str::from_utf8(body) else {
-        return StrictTop::Invalid;
-    };
-    let raw_text = if allow_raw_text {
-        StrictTop::RawText(text)
-    } else {
-        StrictTop::Invalid
+        // Go's strict reader runs its duplicate/syntax scanner and `json.Valid`
+        // on bytes: an invalid-UTF-8 body that is not valid JSON still reaches
+        // the legacy phrase mapping. A syntactically valid JSON object stays
+        // rejected because it is not valid Unicode, exactly like `ValidUnicode`.
+        return if allow_raw_text && !go_json_valid(body) {
+            StrictTop::RawText(body)
+        } else {
+            StrictTop::Invalid
+        };
     };
     match StrictScanner::new(text).document() {
         Ok(()) => {}
-        Err(ScanFailure::Syntax) => return raw_text,
         Err(_) => {
-            // Go's json.Valid checks the whole body independently of strict
-            // rejection. Ignore values so duplicates and number ranges don't
-            // turn a syntactically valid body into legacy text.
-            if allow_raw_text && serde_json::from_str::<IgnoredAny>(text).is_err() {
-                return raw_text;
-            }
-            return StrictTop::Invalid;
+            // Go's strict reader keeps raw text for any strict rejection only
+            // when the whole body is not valid JSON. Duplicate keys, invalid
+            // Unicode escapes and excessive depth in an otherwise valid
+            // document never become prose evidence.
+            return if allow_raw_text && !go_json_valid(body) {
+                StrictTop::RawText(body)
+            } else {
+                StrictTop::Invalid
+            };
         }
     }
     let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n']);
     if !trimmed.starts_with('{') {
-        return raw_text;
+        return if allow_raw_text {
+            StrictTop::RawText(body)
+        } else {
+            StrictTop::Invalid
+        };
     }
     match serde_json::from_str::<RawObject>(text) {
         Ok(object) => StrictTop::Object(object),
-        Err(_) => StrictTop::Invalid,
+        Err(_) => {
+            if allow_raw_text {
+                StrictTop::RawText(body)
+            } else {
+                StrictTop::Invalid
+            }
+        }
+    }
+}
+
+/// Byte-level JSON syntax check with the same accept/reject result as Go's
+/// `encoding/json.Valid` for the legacy raw-text decision. Unlike the strict
+/// evidence scanner it accepts invalid UTF-8 and unpaired `\u` escapes inside
+/// strings, allows Go's 10000-container nesting bound, and never decodes a
+/// value. Duplicate keys are valid JSON and stay valid here.
+fn go_json_valid(raw: &[u8]) -> bool {
+    let mut scanner = JsonValidity {
+        raw,
+        pos: 0,
+        stack: Vec::new(),
+    };
+    scanner.document()
+}
+
+/// Go's `encoding/json` scanner bound. This is deliberately larger than the
+/// evidence scanner's depth: at this point only syntactic JSON validity decides
+/// whether a strict rejection may be interpreted as prose.
+const GO_JSON_MAX_DEPTH: usize = 10_000;
+
+struct JsonValidity<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    /// Expected closing bytes, innermost last. Only the length is meaningful as
+    /// a depth bound; parsing itself is iterative so a hostile body cannot
+    /// consume the thread stack.
+    stack: Vec<u8>,
+}
+
+enum ValueStep {
+    /// A container opened and its first member/key or element is next.
+    Nested,
+    /// One complete scalar or empty container was consumed.
+    Complete,
+}
+
+impl<'a> JsonValidity<'a> {
+    fn document(&mut self) -> bool {
+        loop {
+            match self.begin_value() {
+                Some(ValueStep::Nested) => continue,
+                Some(ValueStep::Complete) => {}
+                None => return false,
+            }
+            // Close every container this value completed, stopping only for a
+            // comma that introduces the next member or element.
+            loop {
+                self.space();
+                let Some(close) = self.stack.last().copied() else {
+                    return self.pos == self.raw.len();
+                };
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        self.space();
+                        if close == b'}' && !self.key_colon() {
+                            return false;
+                        }
+                        break;
+                    }
+                    Some(byte) if byte == close => {
+                        self.pos += 1;
+                        self.stack.pop();
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    fn begin_value(&mut self) -> Option<ValueStep> {
+        self.space();
+        match self.peek()? {
+            b'{' => {
+                if self.stack.len() >= GO_JSON_MAX_DEPTH {
+                    return None;
+                }
+                self.pos += 1;
+                self.stack.push(b'}');
+                self.space();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.stack.pop();
+                    return Some(ValueStep::Complete);
+                }
+                self.key_colon().then_some(ValueStep::Nested)
+            }
+            b'[' => {
+                if self.stack.len() >= GO_JSON_MAX_DEPTH {
+                    return None;
+                }
+                self.pos += 1;
+                self.stack.push(b']');
+                self.space();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.stack.pop();
+                    return Some(ValueStep::Complete);
+                }
+                Some(ValueStep::Nested)
+            }
+            b'"' => self.string().then_some(ValueStep::Complete),
+            b't' => self.literal(b"true").then_some(ValueStep::Complete),
+            b'f' => self.literal(b"false").then_some(ValueStep::Complete),
+            b'n' => self.literal(b"null").then_some(ValueStep::Complete),
+            b'-' | b'0'..=b'9' => self.number().then_some(ValueStep::Complete),
+            _ => None,
+        }
+    }
+
+    fn key_colon(&mut self) -> bool {
+        self.space();
+        if !self.string() {
+            return false;
+        }
+        self.space();
+        if self.peek() != Some(b':') {
+            return false;
+        }
+        self.pos += 1;
+        true
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.raw.get(self.pos).copied()
+    }
+
+    fn string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return true;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                            self.pos += 1;
+                        }
+                        Some(b'u') => {
+                            self.pos += 1;
+                            for _ in 0..4 {
+                                if !matches!(
+                                    self.peek(),
+                                    Some(b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+                                ) {
+                                    return false;
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                0x00..=0x1f => return false,
+                // Go's scanner accepts any other byte, including invalid UTF-8.
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn literal(&mut self, text: &[u8]) -> bool {
+        let Some(rest) = self.raw.get(self.pos..self.pos + text.len()) else {
+            return false;
+        };
+        if rest != text {
+            return false;
+        }
+        self.pos += text.len();
+        true
+    }
+
+    fn number(&mut self) -> bool {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        true
     }
 }
 
@@ -2138,6 +2434,20 @@ mod tests {
                 UnknownFieldLocation::AssistantMessage,
                 Some(0),
             ),
+            (
+                422,
+                r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",-0,"reasoning_content"]}]}"#,
+                UnknownField::ReasoningContent,
+                UnknownFieldLocation::AssistantMessage,
+                Some(0),
+            ),
+            (
+                422,
+                r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",9223372036854775807,"reasoning_content"]}]}"#,
+                UnknownField::ReasoningContent,
+                UnknownFieldLocation::AssistantMessage,
+                Some(9_223_372_036_854_775_807),
+            ),
         ] {
             let evidence = http(Protocol::OpenAiChat, status, body);
             assert_eq!(
@@ -2158,6 +2468,10 @@ mod tests {
             r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",0,"safety_identifier"]}]}"#,
             r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages","zero","reasoning_content"]}]}"#,
             r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",-1,"reasoning_content"]}]}"#,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",1.0,"reasoning_content"]}]}"#,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",1e2,"reasoning_content"]}]}"#,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",-0.0,"reasoning_content"]}]}"#,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",9223372036854775808,"reasoning_content"]}]}"#,
             r#"{"detail":[{"type":"extra_forbidden","loc":["body","messages",0,"tool_calls",1,"reasoning_content"]}]}"#,
             r#"{"detail":[{"type":"extra_forbidden","loc":["body","body","store"]}]}"#,
             r#"{"detail":[{"type":"extra_forbidden","loc":["body",7]}]}"#,
@@ -2596,6 +2910,20 @@ mod tests {
             assert_eq!(evidence.upstream_message, None, "{body}");
         }
 
+        // A non-JSON body that carries invalid UTF-8 still reaches Go's
+        // byte-level raw-text mapping at every legacy status.
+        for status in [400, 413, 422] {
+            let evidence = project_error_unit(unit(
+                Protocol::OpenAiChat,
+                FailureOrigin::HttpResponse,
+                status,
+                b"maximum context length \xff",
+            ))
+            .expect("bounded body");
+            assert!(evidence.context_overflow, "status {status}");
+            assert_eq!(evidence.upstream_message, None, "status {status}");
+        }
+
         // Strict rejections never scan prompt text, exactly like Go.
         for body in [
             r#"{"error":{"message":"a","message":"b"},"prompt":"maximum context length"}"#,
@@ -2605,17 +2933,71 @@ mod tests {
             assert!(!evidence.context_overflow, "{body}");
             assert_eq!(evidence.upstream_message, None, "{body}");
         }
-        let invalid_utf8 =
-            b"{\"error\":{\"message\":\"a\"},\"prompt\":\"maximum context length \xff\"}";
-        let evidence = project_error_unit(unit(
-            Protocol::OpenAiChat,
-            FailureOrigin::HttpResponse,
-            400,
-            invalid_utf8,
-        ))
-        .expect("bounded body");
-        assert!(!evidence.context_overflow);
-        assert_eq!(evidence.upstream_message, None);
+        // Malformed Unicode inside a syntactically valid JSON object is not
+        // legacy prose evidence even though the raw bytes contain the phrase:
+        // Go's `json.Valid` accepts the syntax, so only `ValidUnicode` rejects
+        // it, and that rejection never becomes raw text.
+        for body in [
+            b"{\"error\":{\"message\":\"a\"},\"prompt\":\"maximum context length \xff\"}"
+                .as_slice(),
+            br#"{"error":{"message":"a"},"prompt":"maximum context length \ud800"}"#.as_slice(),
+        ] {
+            let evidence = project_error_unit(unit(
+                Protocol::OpenAiChat,
+                FailureOrigin::HttpResponse,
+                413,
+                body,
+            ))
+            .expect("bounded body");
+            assert!(!evidence.context_overflow, "{body:?}");
+            assert_eq!(evidence.upstream_message, None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn chat_context_phrases_match_go_simple_lowercase() {
+        // Expectations checked against Go's ReadHTTPFailureMessage.
+        let cases: &[(&[u8], bool, Option<&str>)] = &[
+            (
+                br#"{"error":{"message":"too many to\u212Aens"}}"#,
+                true,
+                Some("too many toKens"),
+            ),
+            ("PROMPT İS TOO LONG".as_bytes(), true, None),
+            (b"\xff TOO MANY TO\xe2\x84\xaaENS", true, None),
+            (b"TOO MANY TO\xff\xe2\x84\xaaENS", false, None),
+            (
+                "request entİty too large: too many toKens".as_bytes(),
+                false,
+                None,
+            ),
+            ("prompt ıs too long".as_bytes(), false, None),
+            ("too many tokenſ".as_bytes(), false, None),
+            (
+                b"{\"error\":{\"message\":\"too many to\xe2\x84\xaaens \xff\"}}",
+                false,
+                None,
+            ),
+        ];
+        for status in [400, 413, 422] {
+            for (case, &(body, overflow, message)) in cases.iter().enumerate() {
+                let evidence = project_error_unit(unit(
+                    Protocol::OpenAiChat,
+                    FailureOrigin::HttpResponse,
+                    status,
+                    body,
+                ))
+                .expect("bounded body");
+                assert_eq!(
+                    evidence.context_overflow, overflow,
+                    "status {status}, case {case}"
+                );
+                assert!(
+                    evidence.upstream_message.as_deref() == message,
+                    "status {status}, case {case}"
+                );
+            }
+        }
     }
 
     #[test]

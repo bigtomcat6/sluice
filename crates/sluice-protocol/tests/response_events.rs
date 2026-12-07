@@ -50,6 +50,23 @@ fn text_parts(events: &ResponseEvents) -> Vec<&ResponsePart> {
         .collect()
 }
 
+/// Assert one Go-shaped generated identity: `prefix` plus 24 lowercase hex
+/// digits. Go's `newID` uses exactly this shape for every generated value.
+fn assert_generated_id(value: &Value, prefix: &str) -> String {
+    let id = value.as_str().expect("generated identity is a string");
+    let suffix = id
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("{id:?} does not carry prefix {prefix:?}"));
+    assert_eq!(suffix.len(), 24, "{id:?} is not prefix plus 24 hex digits");
+    assert!(
+        suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "{id:?} is not lowercase 24-digit hex"
+    );
+    id.to_string()
+}
+
 #[test]
 fn parts_are_owned_ordered_and_mutable() {
     let mut events = decoded(
@@ -182,17 +199,26 @@ fn responses_phase_and_late_reasoning_fields_round_trip() {
     );
 
     let responses = encoded("openai-responses", &events);
-    assert_eq!(responses["id"], "resp_1");
+    assert_generated_id(&responses["id"], "resp_");
     let output = responses["output"].as_array().expect("output array");
     let messages: Vec<&Value> = output
         .iter()
         .filter(|item| item["type"] == "message")
         .collect();
     assert_eq!(messages.len(), 4);
-    assert_eq!(messages[0]["id"], "msg_a");
-    assert_eq!(messages[1]["id"], "msg_b");
-    assert_eq!(messages[2]["id"], "msg_c");
-    assert_eq!(messages[3]["id"], "msg_d");
+    let generated: Vec<String> = messages
+        .iter()
+        .map(|message| assert_generated_id(&message["id"], "msg_"))
+        .collect();
+    for (index, id) in generated.iter().enumerate() {
+        assert!(
+            !generated[..index].contains(id),
+            "generated message identity was reused: {id}"
+        );
+    }
+    for (message, id) in messages.iter().zip(["msg_a", "msg_b", "msg_c", "msg_d"]) {
+        assert_ne!(message["id"], id, "a source message identity was reused");
+    }
     assert_eq!(messages[0]["phase"], "commentary");
     assert_eq!(messages[1]["phase"], Value::Null);
     assert!(
@@ -649,33 +675,33 @@ fn ollama_created_at_is_a_valid_wire_timestamp_without_caller_context() {
 }
 
 #[test]
-fn source_envelope_identity_is_preserved_without_a_context_override() {
+fn source_envelope_identity_is_never_reused_without_a_context_override() {
     let chat = decoded(
         "openai-chat",
         r#"{"id":"chat_up","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}"#,
     );
-    assert_eq!(encoded("openai-chat", &chat)["id"], "chat_up");
-    assert_eq!(encoded("openai-responses", &chat)["id"], "chat_up");
-    assert_eq!(encoded("anthropic-messages", &chat)["id"], "chat_up");
-    assert_eq!(encoded("gemini", &chat)["responseId"], "chat_up");
+    assert_generated_id(&encoded("openai-chat", &chat)["id"], "chatcmpl-");
+    assert_generated_id(&encoded("openai-responses", &chat)["id"], "resp_");
+    assert_generated_id(&encoded("anthropic-messages", &chat)["id"], "msg_");
+    assert_generated_id(&encoded("gemini", &chat)["responseId"], "");
 
     let responses = decoded(
         "openai-responses",
         r#"{"id":"resp_up","status":"completed","model":"m","output":[]}"#,
     );
-    assert_eq!(encoded("openai-responses", &responses)["id"], "resp_up");
+    assert_generated_id(&encoded("openai-responses", &responses)["id"], "resp_");
 
     let messages = decoded(
         "anthropic-messages",
         r#"{"id":"msg_up","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"end_turn"}"#,
     );
-    assert_eq!(encoded("anthropic-messages", &messages)["id"], "msg_up");
+    assert_generated_id(&encoded("anthropic-messages", &messages)["id"], "msg_");
 
     let gemini = decoded(
         "gemini",
         r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"x"}]},"finishReason":"STOP"}],"responseId":"gem_up"}"#,
     );
-    assert_eq!(encoded("gemini", &gemini)["responseId"], "gem_up");
+    assert_generated_id(&encoded("gemini", &gemini)["responseId"], "");
 }
 
 #[test]
@@ -697,32 +723,32 @@ fn caller_context_supplies_generated_identities_and_the_clock() {
     let responses = encoded_with_context("openai-responses", &events, &context);
     assert_eq!(responses["id"], "resp_context");
     assert_eq!(responses["created_at"], 1_735_689_600);
-    assert_eq!(responses["output"][0]["id"], "msg_seed_0");
-    assert_eq!(responses["output"][1]["id"], "fc_seed_0");
-    assert_eq!(responses["output"][1]["call_id"], "call_seed_0");
+    assert_generated_id(&responses["output"][0]["id"], "msg_");
+    assert_generated_id(&responses["output"][1]["id"], "fc_");
+    assert_generated_id(&responses["output"][1]["call_id"], "call_");
 
     let chat = encoded_with_context("openai-chat", &events, &context);
     assert_eq!(chat["id"], "resp_context");
     assert_eq!(chat["created"], 1_735_689_600);
-    assert_eq!(
-        chat["choices"][0]["message"]["tool_calls"][0]["id"],
-        "call_seed_0"
+    assert_generated_id(
+        &chat["choices"][0]["message"]["tool_calls"][0]["id"],
+        "call_",
     );
 
     let messages = encoded_with_context("anthropic-messages", &events, &context);
     assert_eq!(messages["id"], "resp_context");
-    assert_eq!(messages["content"][1]["id"], "call_seed_0");
+    assert_generated_id(&messages["content"][1]["id"], "call_");
 
     let gemini = encoded_with_context("gemini", &events, &context);
     assert_eq!(gemini["responseId"], "resp_context");
-    assert_eq!(
-        gemini["candidates"][0]["content"]["parts"][1]["functionCall"]["id"],
-        "call_seed_0"
+    assert_generated_id(
+        &gemini["candidates"][0]["content"]["parts"][1]["functionCall"]["id"],
+        "call_",
     );
 
     let ollama = encoded_with_context("ollama", &events, &context);
     assert_eq!(ollama["created_at"], "2026-01-01T00:00:00Z");
-    assert_eq!(ollama["message"]["tool_calls"][0]["id"], "call_seed_0");
+    assert_generated_id(&ollama["message"]["tool_calls"][0]["id"], "call_");
 
     // A Responses reasoning item without a source id uses the same seed.
     let reasoning = decoded(
@@ -732,7 +758,7 @@ fn caller_context_supplies_generated_identities_and_the_clock() {
         ]}"#,
     );
     let responses = encoded_with_context("openai-responses", &reasoning, &context);
-    assert_eq!(responses["output"][0]["id"], "rs_seed_0");
+    assert_generated_id(&responses["output"][0]["id"], "rs_");
 }
 
 #[test]
@@ -870,11 +896,47 @@ fn missing_tool_ids_are_generated_at_encode_from_the_caller_context() {
             "{source} generated a missing ID during decode"
         );
         let chat = encoded_with_context("openai-chat", &events, &context);
-        assert_eq!(
-            chat["choices"][0]["message"]["tool_calls"][0]["id"], "call_seed_0",
-            "{source}"
+        assert_generated_id(
+            &chat["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_",
         );
     }
+}
+
+#[test]
+fn generated_identities_are_deterministic_per_seed_and_distinct_within_one_response() {
+    let events = decoded(
+        "openai-chat",
+        r#"{"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,
+            "tool_calls":[
+                {"id":"","type":"function","function":{"name":"a","arguments":"{}"}},
+                {"id":"","type":"function","function":{"name":"b","arguments":"{}"}}
+            ]},"finish_reason":"tool_calls"}]}"#,
+    );
+    let context = ResponseEncodeContext {
+        id_seed: "seed".into(),
+        ..ResponseEncodeContext::default()
+    };
+    let first = encoded_with_context("openai-chat", &events, &context);
+    let again = encoded_with_context("openai-chat", &events, &context);
+    assert_eq!(first, again, "same context must be reproducible");
+    let calls = first["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("tool calls");
+    assert_eq!(calls.len(), 2);
+    let first_id = assert_generated_id(&calls[0]["id"], "call_");
+    let second_id = assert_generated_id(&calls[1]["id"], "call_");
+    assert_ne!(first_id, second_id, "generated identities must be distinct");
+
+    let other = ResponseEncodeContext {
+        id_seed: "other".into(),
+        ..ResponseEncodeContext::default()
+    };
+    let different = encoded_with_context("openai-chat", &events, &other);
+    assert_ne!(
+        calls[0]["id"], different["choices"][0]["message"]["tool_calls"][0]["id"],
+        "a different seed must produce different identities"
+    );
 }
 
 #[test]
@@ -886,13 +948,13 @@ fn an_empty_messages_tool_id_is_generated_only_at_encode() {
         ],"stop_reason":"tool_use"}"#,
     );
     assert_eq!(messages.parts[0].id, "");
-    assert_eq!(
-        encoded("anthropic-messages", &messages)["content"][0]["id"],
-        "call_cross_0"
+    assert_generated_id(
+        &encoded("anthropic-messages", &messages)["content"][0]["id"],
+        "call_",
     );
-    assert_eq!(
-        encoded("openai-chat", &messages)["choices"][0]["message"]["tool_calls"][0]["id"],
-        "call_cross_0"
+    assert_generated_id(
+        &encoded("openai-chat", &messages)["choices"][0]["message"]["tool_calls"][0]["id"],
+        "call_",
     );
 }
 
@@ -1003,9 +1065,9 @@ fn non_chat_null_members_keep_the_native_absent_shape() {
     );
     assert_eq!(gemini.parts[0].id, "");
     let own = encoded("gemini", &gemini);
-    assert_eq!(
-        own["candidates"][0]["content"]["parts"][0]["functionCall"]["id"],
-        "call_cross_0"
+    assert_generated_id(
+        &own["candidates"][0]["content"]["parts"][0]["functionCall"]["id"],
+        "call_",
     );
     assert_eq!(
         own["candidates"][0]["content"]["parts"][0]["functionCall"]["args"],
@@ -1019,7 +1081,7 @@ fn non_chat_null_members_keep_the_native_absent_shape() {
     );
     assert_eq!(ollama.parts[0].id, "");
     let own = encoded("ollama", &ollama);
-    assert_eq!(own["message"]["tool_calls"][0]["id"], "call_cross_0");
+    assert_generated_id(&own["message"]["tool_calls"][0]["id"], "call_");
     assert_eq!(
         own["message"]["tool_calls"][0]["function"]["arguments"],
         json!({})
@@ -1529,14 +1591,18 @@ fn responses_adjacent_message_items_keep_their_id_boundary_on_rewrite() {
     let responses = encoded("openai-responses", &events);
     let output = responses["output"].as_array().expect("output array");
     assert_eq!(output.len(), 3);
-    assert_eq!(output[0]["id"], "msg_a");
+    let ids: Vec<String> = output
+        .iter()
+        .map(|item| assert_generated_id(&item["id"], "msg_"))
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
     assert_eq!(output[0]["phase"], "commentary");
     assert_eq!(output[0]["content"].as_array().expect("content").len(), 2);
-    assert_eq!(output[1]["id"], "msg_b");
-    assert_eq!(output[2]["id"], "msg_c");
 
     // A source item without an id is still a different item from the next
-    // named one, so the named item must not absorb the earlier text.
+    // named one, so the named item must not absorb the earlier text. Every
+    // emitted message gets its own generated identity.
     let mixed = decoded(
         "openai-responses",
         r#"{"id":"r","status":"completed","model":"m","output":[
@@ -1549,14 +1615,17 @@ fn responses_adjacent_message_items_keep_their_id_boundary_on_rewrite() {
     let responses = encoded("openai-responses", &mixed);
     let output = responses["output"].as_array().expect("output array");
     assert_eq!(output.len(), 2);
-    assert_eq!(output[0]["id"], "msg_cross_0");
+    let first = assert_generated_id(&output[0]["id"], "msg_");
+    let second = assert_generated_id(&output[1]["id"], "msg_");
+    assert_ne!(first, "msg_named");
+    assert_ne!(second, "msg_named");
+    assert_ne!(first, second);
     assert_eq!(output[0]["content"][0]["text"], "first");
-    assert_eq!(output[1]["id"], "msg_named");
     assert_eq!(output[1]["content"][0]["text"], "second");
 }
 
 #[test]
-fn responses_generated_message_id_skips_a_later_source_message_id() {
+fn responses_message_ids_are_generated_per_item_and_never_source_ids() {
     let events = decoded(
         "openai-responses",
         r#"{"status":"completed","output":[
@@ -1575,15 +1644,20 @@ fn responses_generated_message_id_skips_a_later_source_message_id() {
     let wire = encoded_with_context("openai-responses", &events, &context);
     let items = wire["output"].as_array().unwrap();
     assert_eq!(items.len(), 4);
-    assert_eq!(items[0]["id"], "msg_seed_2");
-    assert_eq!(items[1]["id"], "msg_seed_0");
-    assert_eq!(items[2]["id"], "msg_seed_1");
-    assert_ne!(items[3]["id"], items[0]["id"]);
-    let round_trip = decoded("openai-responses", &wire.to_string());
-    assert_eq!(
-        encoded("openai-responses", &round_trip)["output"],
-        wire["output"]
-    );
+    let ids: Vec<String> = items
+        .iter()
+        .map(|item| assert_generated_id(&item["id"], "msg_"))
+        .collect();
+    assert_ne!(ids[0], "msg_seed_0");
+    assert_ne!(ids[1], "msg_seed_0");
+    assert_ne!(ids[2], "msg_seed_1");
+    assert_ne!(ids[3], "msg_seed_0");
+    for (index, id) in ids.iter().enumerate() {
+        assert!(
+            !ids[..index].contains(id),
+            "generated message identity was reused: {id}"
+        );
+    }
 }
 
 #[test]
@@ -1613,17 +1687,28 @@ fn fragment_writer_keeps_the_exact_json_string_escaping() {
 }
 
 #[test]
-fn oversized_generated_id_seed_is_refused_by_the_output_bound() {
+fn large_generated_id_seed_is_hashed_not_copied_into_the_output() {
     let events = decoded(
         "openai-responses",
         r#"{"id":"r","status":"completed","model":"m","output":[
             {"type":"function_call","call_id":"","name":"lookup","arguments":"{}"}]}"#,
     );
+    let seed = "s".repeat(sluice_protocol::response_events::RESPONSE_EVENT_MAX_ENCODED_BYTES + 1);
     let context = ResponseEncodeContext {
-        id_seed: "s".repeat(sluice_protocol::response_events::RESPONSE_EVENT_MAX_ENCODED_BYTES + 1),
+        id_seed: seed.clone(),
         ..ResponseEncodeContext::default()
     };
-    let error =
-        encode_response_events_with_context(Protocol::OpenAiChat, &events, &context).unwrap_err();
-    assert_eq!(error.issue, ResponseEventIssue::TooLarge);
+    let bytes =
+        encode_response_events_with_context(Protocol::OpenAiChat, &events, &context).unwrap();
+    assert!(
+        !bytes
+            .windows(seed.len())
+            .any(|window| window == seed.as_bytes()),
+        "caller seed was copied into the encoded response"
+    );
+    let chat = encoded_with_context("openai-chat", &events, &context);
+    assert_generated_id(
+        &chat["choices"][0]["message"]["tool_calls"][0]["id"],
+        "call_",
+    );
 }

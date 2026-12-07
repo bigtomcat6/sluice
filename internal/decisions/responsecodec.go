@@ -2,10 +2,12 @@ package decisions
 
 /*
 #include "ffi.h"
+#include "responseeventsseed.h"
 */
 import "C"
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -389,9 +391,22 @@ func DecodeResponseEvents(source protocol.ID, body []byte) (ResponseEvents, erro
 	return parseResponseEvents(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
 }
 
+// responseEncodeSeed returns one fixed 128-bit identity seed. Randomness stays
+// in Go, matching newID's per-response behavior; Rust never reads a random
+// source or the system clock.
+func responseEncodeSeed() (uint64, uint64, error) {
+	var seed [16]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return 0, 0, fmt.Errorf("response events seed: %w", err)
+	}
+	return binary.LittleEndian.Uint64(seed[:8]), binary.LittleEndian.Uint64(seed[8:]), nil
+}
+
 // EncodeResponseEvents encodes one Go-owned response event revision for the
-// selected target. The raw Responses bypass metadata is accepted and ignored
-// by the encoder; it exists so a decode result can be sent back unchanged.
+// selected target. Every call supplies a fresh identity seed so independently
+// encoded responses do not repeat generated envelope, item or tool-call IDs.
+// The raw Responses bypass metadata is accepted and ignored by the encoder; it
+// exists so a decode result can be sent back unchanged.
 func EncodeResponseEvents(target protocol.ID, events ResponseEvents) ([]byte, error) {
 	if len(events.Parts) > ResponseEventMaxParts {
 		return nil, ErrResponseEventsTooLarge
@@ -400,11 +415,16 @@ func EncodeResponseEvents(target protocol.ID, events ResponseEvents) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	seedHigh, seedLow, err := responseEncodeSeed()
+	if err != nil {
+		return nil, err
+	}
 	targetText := string(target)
 	var out C.SluiceResponseEventsOutput
-	transport := C.sluice_response_events_encode_v1(
+	transport := C.sluice_response_events_encode_seeded_v1(
 		stringPointer(targetText), C.size_t(len(targetText)),
 		bytePointer(envelope), C.size_t(len(envelope)),
+		C.uint64_t(seedHigh), C.uint64_t(seedLow),
 		&out,
 	)
 	runtime.KeepAlive(targetText)

@@ -390,8 +390,23 @@ mod tests {
             &empty_messages,
         )
         .unwrap();
+        let generated_id = responses["output"][0]["id"]
+            .as_str()
+            .expect("generated message id");
+        let hex = generated_id
+            .strip_prefix("msg_")
+            .expect("generated message id keeps Go's target prefix");
+        assert!(
+            hex.len() == 24
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "generated message id is Go's msg_ plus 24 lowercase hex digits: {generated_id}"
+        );
+        let mut output = responses["output"].clone();
+        output[0]["id"] = json!("msg_cross_0");
         assert_eq!(
-            responses["output"],
+            output,
             json!([{
                 "type": "message",
                 "id": "msg_cross_0",

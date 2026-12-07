@@ -40,10 +40,13 @@ use sluice_protocol::cross_request::{
 use sluice_protocol::cross_stream::chat_response_events::{ChatCodecError, ChatResponseCodec};
 use sluice_protocol::response_events::RESPONSE_EVENT_MAX_BODY_BYTES;
 use sluice_protocol::snapshot::{RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
+use sluice_protocol::FailureOrigin;
 use sluice_protocol::Protocol as ConversationProtocol;
 
 #[doc(hidden)]
 pub mod chat_response_events_codec;
+#[doc(hidden)]
+pub mod failure_codec;
 #[doc(hidden)]
 pub mod response_events_codec;
 
@@ -910,6 +913,190 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
                 conversation_error(out, failure.error)
             }
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// F2b bounded typed failure evidence (inactive pilot)
+// ---------------------------------------------------------------------------
+//
+// This ABI is additive. It does not change the decision codec layout, the
+// conversation request schema, or ABI_VERSION. The projection carries only the
+// finite typed evidence the existing Go failure reader consumes; it carries no
+// health scope, penalty, fallback, cooldown or configured-provider rule.
+
+/// One bounded error-unit projection. `message` and `usage` own independent
+/// optional byte pairs; every non-null pair is freed once with
+/// `sluice_ffi_buffer_free`. Flags are fixed [`failure_codec::FLAG_*`] bits.
+#[repr(C)]
+pub struct SluiceFailureOutput {
+    pub message: *mut u8,
+    pub message_len: usize,
+    pub usage: *mut u8,
+    pub usage_len: usize,
+    pub failure_class: u8,
+    pub evidence: u8,
+    pub unknown_field: u8,
+    pub unknown_location: u8,
+    pub chat_status_candidate: u16,
+    pub flags: u32,
+    pub message_index: u64,
+    pub reserved: u32,
+}
+
+impl SluiceFailureOutput {
+    fn empty() -> Self {
+        Self {
+            message: ptr::null_mut(),
+            message_len: 0,
+            usage: ptr::null_mut(),
+            usage_len: 0,
+            failure_class: 0,
+            evidence: 0,
+            unknown_field: 0,
+            unknown_location: 0,
+            chat_status_candidate: 0,
+            flags: 0,
+            message_index: 0,
+            reserved: 0,
+        }
+    }
+}
+
+fn set_failure_pair(pointer: &mut *mut u8, length: &mut usize, body: Vec<u8>) {
+    if body.is_empty() {
+        return;
+    }
+    let boxed = body.into_boxed_slice();
+    *length = boxed.len();
+    *pointer = Box::into_raw(boxed) as *mut u8;
+}
+
+fn guard_failure<F>(out: *mut SluiceFailureOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceFailureOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceFailureOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; discard any partially written pairs.
+            unsafe {
+                if !(*out).message.is_null() {
+                    let len = (*out).message_len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).message,
+                        len,
+                    )));
+                }
+                if !(*out).usage.is_null() {
+                    let len = (*out).usage_len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).usage,
+                        len,
+                    )));
+                }
+                *out = SluiceFailureOutput::empty();
+            }
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+/// Byte-format version of the fixed failure-evidence projection. Startup
+/// compares it independently from the decision ABI and every other codec.
+#[no_mangle]
+pub extern "C" fn sluice_failure_evidence_format_v1() -> u32 {
+    failure_codec::FAILURE_EVIDENCE_FORMAT_VERSION
+}
+
+/// Project one complete bounded error unit into fixed typed failure evidence.
+///
+/// # Safety
+/// The protocol and body pointer pairs must describe readable ranges for this
+/// call, and `out` must be null or point to a writable [`SluiceFailureOutput`].
+#[no_mangle]
+pub unsafe extern "C" fn sluice_failure_project_v1(
+    protocol_id: *const u8,
+    protocol_id_len: usize,
+    origin_kind: u32,
+    upstream_status: u16,
+    event_kind: u32,
+    provisional: u32,
+    body: *const u8,
+    body_len: usize,
+    out: *mut SluiceFailureOutput,
+) -> u32 {
+    guard_failure(out, |out| {
+        if origin_kind > failure_codec::ORIGIN_MAX
+            || event_kind > failure_codec::EVENT_MAX
+            || provisional > 1
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if protocol_id_len > failure_codec::MAX_ID_BYTES || body_len > failure_codec::MAX_UNIT_BYTES
+        {
+            return STATUS_TOO_LARGE;
+        }
+        if (protocol_id_len != 0 && protocol_id.is_null()) || (body_len != 0 && body.is_null()) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let protocol = match unsafe { text(protocol_id as usize, protocol_id_len) } {
+            Ok(protocol) => protocol,
+            Err(status) => return status,
+        };
+        let protocol = match ConversationProtocol::from_id(protocol) {
+            Some(protocol) => protocol,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let origin = match origin_kind {
+            failure_codec::ORIGIN_HTTP_RESPONSE => FailureOrigin::HttpResponse,
+            failure_codec::ORIGIN_SUCCESS_BODY => FailureOrigin::SuccessBody,
+            failure_codec::ORIGIN_STREAM_FRAME => FailureOrigin::StreamFrame,
+            _ => return STATUS_INVALID_ARGUMENT,
+        };
+        let event = match event_kind {
+            failure_codec::EVENT_NONE => None,
+            failure_codec::EVENT_ERROR => Some("error"),
+            failure_codec::EVENT_RESPONSE_FAILED => Some("response.failed"),
+            _ => return STATUS_INVALID_ARGUMENT,
+        };
+        let body = unsafe { bytes(body as usize, body_len) };
+        let projection = match failure_codec::project(
+            protocol,
+            origin,
+            upstream_status,
+            event,
+            provisional == 1,
+            body,
+        ) {
+            Ok(projection) => projection,
+            Err(sluice_protocol::error_map::error_evidence::ErrorUnitError::TooLarge) => {
+                return STATUS_TOO_LARGE
+            }
+        };
+        out.failure_class = projection.class;
+        out.evidence = projection.evidence;
+        out.flags = projection.flags;
+        out.chat_status_candidate = projection.chat_status_candidate;
+        out.unknown_field = projection.unknown_field;
+        out.unknown_location = projection.unknown_location;
+        out.message_index = projection.message_index;
+        if let Some(message) = projection.message {
+            set_failure_pair(&mut out.message, &mut out.message_len, message);
+        }
+        if let Some(usage) = projection.usage {
+            set_failure_pair(&mut out.usage, &mut out.usage_len, usage);
+        }
+        STATUS_OK
     })
 }
 

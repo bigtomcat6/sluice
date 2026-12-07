@@ -1,6 +1,8 @@
 use std::ptr;
 
-use sluice_ffi::response_events_codec::{decode_envelope, encode_envelope, ResponseCodecIssue};
+use sluice_ffi::response_events_codec::{
+    decode_envelope, encode_envelope, sluice_response_events_encode_seeded_v1, ResponseCodecIssue,
+};
 use sluice_ffi::{
     sluice_ffi_buffer_free, sluice_response_events_decode_v1, sluice_response_events_encode_v1,
     sluice_response_events_format_v1, SluiceResponseEventsOutput, STATUS_INVALID_ARGUMENT,
@@ -53,6 +55,39 @@ fn encode(target: &str, blob: &[u8]) -> (u32, SluiceResponseEventsOutput, Vec<u8
             target.len(),
             blob.as_ptr(),
             blob.len(),
+            &mut out,
+        )
+    };
+    let data = if out.data.is_null() || out.len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the export wrote this exact view; copy before freeing.
+        unsafe { std::slice::from_raw_parts(out.data, out.len).to_vec() }
+    };
+    (status, out, data)
+}
+
+fn encode_seeded(
+    target: &str,
+    blob: &[u8],
+    seed_hi: u64,
+    seed_lo: u64,
+) -> (u32, SluiceResponseEventsOutput, Vec<u8>) {
+    let mut out = SluiceResponseEventsOutput {
+        data: ptr::null_mut(),
+        len: 0,
+        code: 0,
+        reserved: 0,
+    };
+    // SAFETY: the target and blob are live for this call and `out` is writable.
+    let status = unsafe {
+        sluice_response_events_encode_seeded_v1(
+            target.as_ptr(),
+            target.len(),
+            blob.as_ptr(),
+            blob.len(),
+            seed_hi,
+            seed_lo,
             &mut out,
         )
     };
@@ -412,4 +447,43 @@ fn envelope_round_trips_every_typed_fact() {
     let blob = encode_envelope(&events).expect("facts envelope");
     let parsed = decode_envelope(&blob).expect("facts parse");
     assert_eq!(parsed, events);
+}
+
+#[test]
+fn seeded_encode_is_deterministic_per_seed_and_preserves_semantic_ids() {
+    let mut events = minimal_events();
+    events.parts.push(ResponsePart {
+        kind: ResponsePartKind::ToolCall,
+        index: 1,
+        id: "call_keep".into(),
+        name: "lookup".into(),
+        arguments: ResponseArguments {
+            text: Some("{}".into()),
+            json: Some("{}".into()),
+        },
+        ..ResponsePart::default()
+    });
+    let blob = encode_envelope(&events).expect("seeded envelope");
+
+    let (status, mut first, first_body) = encode_seeded("openai-chat", &blob, 1, 2);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(first.code, 0);
+    let (status, mut again, again_body) = encode_seeded("openai-chat", &blob, 1, 2);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(again.code, 0);
+    assert_eq!(first_body, again_body, "same seed must be reproducible");
+
+    let (status, mut other, other_body) = encode_seeded("openai-chat", &blob, 3, 4);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(other.code, 0);
+    assert_ne!(
+        first_body, other_body,
+        "a different seed must generate different identities"
+    );
+    let text = String::from_utf8(first_body).expect("UTF-8 body");
+    assert!(text.contains("\"call_keep\""), "{text}");
+
+    release(&mut first);
+    release(&mut again);
+    release(&mut other);
 }

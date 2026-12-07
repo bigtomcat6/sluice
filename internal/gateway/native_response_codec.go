@@ -23,8 +23,9 @@ type nativeResponseCodec interface {
 	Encode(decoded nativeResponseDecoded) ([]byte, error)
 	// AllowsGoErrorClassification reports whether the relay may parse the raw
 	// source body after Decode fails. Only the Go oracle, whose decoder owns
-	// that same raw shape validation, may do so. Another backend returns false
-	// so the relay fails closed with no failure classification instead of
+	// that same raw shape validation, may do so. Another backend returns false;
+	// it may still establish the same finite evidence through the optional
+	// nativeFailureProjector capability, and otherwise fails closed rather than
 	// reusing a Go parse it cannot prove.
 	AllowsGoErrorClassification() bool
 	// Release releases any single-owner backend handle after decoder and

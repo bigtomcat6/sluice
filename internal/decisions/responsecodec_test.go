@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -37,6 +40,306 @@ func responseJSON(t *testing.T, body []byte) map[string]any {
 		t.Fatalf("response is not JSON: %v\n%s", err, body)
 	}
 	return document
+}
+
+func TestResponseEventsNonStreamIdentifierParityWithGo(t *testing.T) {
+	const chatSource = `{
+		"id":"chat_up","model":"wire-large",
+		"choices":[{"index":0,"message":{
+			"role":"assistant","content":"answer",
+			"tool_calls":[{"id":"call_keep","type":"function",
+				"function":{"name":"lookup","arguments":"{\"city\":\"A\"}"}}]
+		},"finish_reason":"tool_calls"}],
+		"usage":{"prompt_tokens":7,"completion_tokens":3}
+	}`
+	const missingToolIDSource = `{
+		"id":"chat_missing","model":"wire-large",
+		"choices":[{"index":0,"message":{
+			"role":"assistant","content":null,
+			"tool_calls":[{"id":"","type":"function",
+				"function":{"name":"lookup","arguments":"{}"}}]
+		},"finish_reason":"tool_calls"}]
+	}`
+	const responsesReasoningSource = `{
+		"id":"resp_up","status":"completed","model":"wire-large",
+		"output":[
+			{"type":"reasoning","id":"rs_keep","summary":[{"type":"summary_text","text":"plan"}],
+			 "encrypted_content":"sealed"},
+			{"type":"message","id":"msg_source","content":[{"type":"output_text","text":"answer"}]},
+			{"type":"function_call","id":"fc_source","call_id":"call_keep","name":"lookup",
+			 "arguments":"{\"city\":\"A\"}","status":"completed"}
+		]
+	}`
+	allTargets := []protocol.ID{
+		protocol.OpenAIChat,
+		protocol.OpenAIResponses,
+		protocol.AnthropicMessages,
+		protocol.Gemini,
+		protocol.Ollama,
+	}
+	cases := []struct {
+		name                 string
+		source               protocol.ID
+		body                 string
+		targets              []protocol.ID
+		preservedCallID      string
+		preservedReasoningID string
+	}{
+		{
+			name: "chat source", source: protocol.OpenAIChat, body: chatSource,
+			targets: allTargets, preservedCallID: "call_keep",
+		},
+		{
+			name: "responses reasoning source", source: protocol.OpenAIResponses,
+			body: responsesReasoningSource, targets: []protocol.ID{protocol.OpenAIResponses},
+			preservedCallID: "call_keep", preservedReasoningID: "rs_keep",
+		},
+		{
+			name: "missing tool id", source: protocol.OpenAIChat, body: missingToolIDSource,
+			targets: allTargets,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goSource, _, err := protocol.DecodeResponse(tc.source, []byte(tc.body), protocol.ResponseOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("Go decode %s: %v", tc.source, err)
+			}
+			events := mustDecodeResponseEvents(t, tc.source, tc.body)
+			for _, target := range tc.targets {
+				t.Run(string(target), func(t *testing.T) {
+					goWire, _, err := protocol.EncodeResponse(target, goSource, protocol.ResponseOptions{Strict: true})
+					if err != nil {
+						t.Fatalf("Go encode %s: %v", target, err)
+					}
+					rustWire := mustEncodeResponseEvents(t, target, events)
+					goDocument := responseJSON(t, goWire)
+					rustDocument := responseJSON(t, rustWire)
+					assertResponseIdentifierPolicy(t, target, rustDocument, tc.preservedCallID, tc.preservedReasoningID)
+					normalizeGeneratedResponseIDs(t, target, goDocument, map[string]string{})
+					normalizeGeneratedResponseIDs(t, target, rustDocument, map[string]string{})
+					if !reflect.DeepEqual(goDocument, rustDocument) {
+						got, _ := json.MarshalIndent(rustDocument, "", "  ")
+						want, _ := json.MarshalIndent(goDocument, "", "  ")
+						t.Fatalf("%s -> %s identifier parity differs:\nGo:\n%s\nRust:\n%s\nraw Go: %s\nraw Rust: %s",
+							tc.source, target, want, got, goWire, rustWire)
+					}
+				})
+			}
+		})
+	}
+}
+
+var (
+	generatedChatEnvelopeID    = regexp.MustCompile(`^chatcmpl-[0-9a-f]{24}$`)
+	generatedResponsesEnvelope = regexp.MustCompile(`^resp_[0-9a-f]{24}$`)
+	generatedMessageItemID     = regexp.MustCompile(`^msg_[0-9a-f]{24}$`)
+	generatedFunctionItemID    = regexp.MustCompile(`^fc_[0-9a-f]{24}$`)
+	generatedReasoningItemID   = regexp.MustCompile(`^rs_[0-9a-f]{24}$`)
+	generatedToolIdentity      = regexp.MustCompile(`^call_[0-9a-f]{24}$`)
+	generatedGeminiResponseID  = regexp.MustCompile(`^[0-9a-f]{24}$`)
+)
+
+// normalizeGeneratedResponseIDs replaces only the target's Go-generated
+// envelope and part identities, so preserved fixtures and every non-ID field
+// remain exact. A preserved source ID that Go would regenerate therefore stays
+// visible as a difference.
+func normalizeGeneratedResponseIDs(t *testing.T, target protocol.ID, document map[string]any, seen map[string]string) {
+	t.Helper()
+	marker := func(raw string) string {
+		if value, ok := seen[raw]; ok {
+			return value
+		}
+		value := fmt.Sprintf("<generated:%d>", len(seen)+1)
+		seen[raw] = value
+		return value
+	}
+	replace := func(object map[string]any, key string, pattern *regexp.Regexp) {
+		if object == nil {
+			return
+		}
+		raw, ok := object[key].(string)
+		if ok && pattern.MatchString(raw) {
+			object[key] = marker(raw)
+		}
+	}
+	object := func(value any) map[string]any {
+		out, _ := value.(map[string]any)
+		return out
+	}
+	array := func(value any) []any {
+		out, _ := value.([]any)
+		return out
+	}
+	toolCalls := func(message map[string]any) {
+		for _, rawCall := range array(message["tool_calls"]) {
+			replace(object(rawCall), "id", generatedToolIdentity)
+		}
+	}
+	markClock := func(key string) {
+		switch document[key].(type) {
+		case float64:
+			document[key] = "<clock:number>"
+		case string:
+			document[key] = "<clock:string>"
+		default:
+			t.Fatalf("%s %s = %#v, want a protocol clock value", target, key, document[key])
+		}
+	}
+	switch target {
+	case protocol.OpenAIChat:
+		replace(document, "id", generatedChatEnvelopeID)
+		markClock("created")
+		for _, rawChoice := range array(document["choices"]) {
+			toolCalls(object(object(rawChoice)["message"]))
+		}
+	case protocol.OpenAIResponses:
+		replace(document, "id", generatedResponsesEnvelope)
+		markClock("created_at")
+		for _, rawItem := range array(document["output"]) {
+			item := object(rawItem)
+			switch item["type"] {
+			case "message":
+				replace(item, "id", generatedMessageItemID)
+			case "reasoning":
+				replace(item, "id", generatedReasoningItemID)
+			case "function_call":
+				replace(item, "id", generatedFunctionItemID)
+				replace(item, "call_id", generatedToolIdentity)
+			}
+		}
+	case protocol.AnthropicMessages:
+		replace(document, "id", generatedMessageItemID)
+		for _, rawBlock := range array(document["content"]) {
+			block := object(rawBlock)
+			if block["type"] == "tool_use" {
+				replace(block, "id", generatedToolIdentity)
+			}
+		}
+	case protocol.Gemini:
+		replace(document, "responseId", generatedGeminiResponseID)
+		for _, rawCandidate := range array(document["candidates"]) {
+			content := object(object(rawCandidate)["content"])
+			for _, rawPart := range array(content["parts"]) {
+				call := object(object(rawPart)["functionCall"])
+				if call != nil {
+					replace(call, "id", generatedToolIdentity)
+				}
+			}
+		}
+	case protocol.Ollama:
+		markClock("created_at")
+		toolCalls(object(document["message"]))
+	default:
+		t.Fatalf("unexpected target %s", target)
+	}
+}
+
+// assertResponseIdentifierPolicy pins the target's generated shape and the
+// exact source-supplied values Go passes through.
+func assertResponseIdentifierPolicy(t *testing.T, target protocol.ID, document map[string]any, callID, reasoningID string) {
+	t.Helper()
+	requireGenerated := func(value any, pattern *regexp.Regexp, where string) {
+		raw, ok := value.(string)
+		if !ok || !pattern.MatchString(raw) {
+			t.Fatalf("%s %s = %#v, want the Go generated shape", target, where, value)
+		}
+	}
+	requirePreserved := func(value any, want, where string) {
+		raw, ok := value.(string)
+		if !ok || raw != want {
+			t.Fatalf("%s %s = %#v, want preserved %q", target, where, value, want)
+		}
+	}
+	object := func(value any) map[string]any {
+		out, _ := value.(map[string]any)
+		return out
+	}
+	array := func(value any) []any {
+		out, _ := value.([]any)
+		return out
+	}
+	assertTool := func(call map[string]any) {
+		if callID != "" {
+			requirePreserved(call["id"], callID, "tool id")
+		} else {
+			requireGenerated(call["id"], generatedToolIdentity, "tool id")
+		}
+	}
+	switch target {
+	case protocol.OpenAIChat:
+		requireGenerated(document["id"], generatedChatEnvelopeID, "envelope id")
+		choices := array(document["choices"])
+		if len(choices) == 0 {
+			t.Fatalf("%s has no choices", target)
+		}
+		calls := array(object(object(choices[0])["message"])["tool_calls"])
+		if len(calls) != 1 {
+			t.Fatalf("%s tool calls = %d", target, len(calls))
+		}
+		assertTool(object(calls[0]))
+	case protocol.OpenAIResponses:
+		requireGenerated(document["id"], generatedResponsesEnvelope, "envelope id")
+		for _, rawItem := range array(document["output"]) {
+			item := object(rawItem)
+			switch item["type"] {
+			case "message":
+				requireGenerated(item["id"], generatedMessageItemID, "message id")
+			case "reasoning":
+				if reasoningID != "" {
+					requirePreserved(item["id"], reasoningID, "reasoning id")
+				} else {
+					requireGenerated(item["id"], generatedReasoningItemID, "reasoning id")
+				}
+			case "function_call":
+				requireGenerated(item["id"], generatedFunctionItemID, "function item id")
+				if callID != "" {
+					requirePreserved(item["call_id"], callID, "call id")
+				} else {
+					requireGenerated(item["call_id"], generatedToolIdentity, "call id")
+				}
+			}
+		}
+	case protocol.AnthropicMessages:
+		requireGenerated(document["id"], generatedMessageItemID, "envelope id")
+		found := false
+		for _, rawBlock := range array(document["content"]) {
+			block := object(rawBlock)
+			if block["type"] != "tool_use" {
+				continue
+			}
+			found = true
+			assertTool(block)
+		}
+		if !found {
+			t.Fatalf("%s has no tool_use block", target)
+		}
+	case protocol.Gemini:
+		requireGenerated(document["responseId"], generatedGeminiResponseID, "responseId")
+		found := false
+		for _, rawCandidate := range array(document["candidates"]) {
+			content := object(object(rawCandidate)["content"])
+			for _, rawPart := range array(content["parts"]) {
+				call := object(object(rawPart)["functionCall"])
+				if call == nil {
+					continue
+				}
+				found = true
+				assertTool(call)
+			}
+		}
+		if !found {
+			t.Fatalf("%s has no functionCall", target)
+		}
+	case protocol.Ollama:
+		calls := array(object(document["message"])["tool_calls"])
+		if len(calls) != 1 {
+			t.Fatalf("%s tool calls = %d", target, len(calls))
+		}
+		assertTool(object(calls[0]))
+	default:
+		t.Fatalf("unexpected target %s", target)
+	}
 }
 
 func TestResponseEventsDecodeRewriteEncode(t *testing.T) {

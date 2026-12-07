@@ -20,8 +20,8 @@ import (
 // These tests run the ordinary nativeNonStream policy with the linked Rust
 // response event codec injected through the existing seam. They are not a
 // production switch: the untouched factory still resolves to the Go oracle.
-// Known Rust gaps (recovery evidence, Ollama's clock and generated target IDs)
-// are asserted explicitly rather than normalized into parity claims.
+// Known Rust gaps (recovery evidence and Ollama's clock) are asserted
+// explicitly rather than normalized into parity claims.
 
 func rustResponseObserver() (*[]string, nativeRustObserver) {
 	var operations []string
@@ -41,6 +41,20 @@ func rustResponseFactory(observe nativeRustObserver) func(*relayRun) nativeRespo
 // not inherit the build-tag trial factory selected by native_response_rust_trial.go.
 func frozenGoResponseFactory(r *relayRun) nativeResponseCodec {
 	return goNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, classifier: r.classifier}
+}
+
+func rustResponseGeneratedID(t *testing.T, value, prefix string) string {
+	t.Helper()
+	suffix := strings.TrimPrefix(value, prefix)
+	if suffix == value || len(suffix) != 24 {
+		t.Fatalf("generated identity %q does not have prefix %q plus 24 hex digits", value, prefix)
+	}
+	for _, char := range suffix {
+		if !strings.ContainsRune("0123456789abcdef", char) {
+			t.Fatalf("generated identity %q is not lowercase 24-digit hex", value)
+		}
+	}
+	return value
 }
 
 func rustResponseDecode(t *testing.T, id protocol.ID, body []byte) *protocol.Response {
@@ -125,17 +139,26 @@ func TestRustNativeResponseAdapterPreservesResponsesParts(t *testing.T) {
 	if err := json.Unmarshal(encoded, &document); err != nil {
 		t.Fatalf("decode encoded response: %v", err)
 	}
-	if document.ID != "resp_source" || len(document.Output) != 4 {
+	if len(document.Output) != 4 {
 		t.Fatalf("encoded envelope = %+v", document)
+	}
+	rustResponseGeneratedID(t, document.ID, "resp_")
+	if document.ID == "resp_source" {
+		t.Fatalf("source envelope identity was reused: %q", document.ID)
 	}
 	if got := document.Output[0]; got.Type != "reasoning" || got.ID != "rs_1" || got.Encrypted != "sealed" {
 		t.Fatalf("encoded reasoning = %+v", got)
 	}
-	if got := document.Output[1]; got.Type != "message" || got.ID != "msg_1" || got.Phase != "commentary" ||
+	firstMessage := rustResponseGeneratedID(t, document.Output[1].ID, "msg_")
+	secondMessage := rustResponseGeneratedID(t, document.Output[2].ID, "msg_")
+	if firstMessage == secondMessage || firstMessage == "msg_1" || secondMessage == "msg_2" {
+		t.Fatalf("message identities were reused: %q %q", firstMessage, secondMessage)
+	}
+	if got := document.Output[1]; got.Type != "message" || got.Phase != "commentary" ||
 		len(got.Content) != 1 || got.Content[0].Text != "alpha" {
 		t.Fatalf("encoded first message = %+v", got)
 	}
-	if got := document.Output[2]; got.Type != "message" || got.ID != "msg_2" || len(got.Content) != 1 || got.Content[0].Text != "beta" {
+	if got := document.Output[2]; got.Type != "message" || len(got.Content) != 1 || got.Content[0].Text != "beta" {
 		t.Fatalf("encoded second message = %+v", got)
 	}
 	var envelope map[string]json.RawMessage
@@ -155,12 +178,126 @@ func TestRustNativeResponseAdapterPreservesResponsesParts(t *testing.T) {
 	if got := document.Output[3]; got.Type != "function_call" || got.CallID != "call_1" ||
 		got.Name != "look" || got.Arguments != `{"city":"A"}` {
 		t.Fatalf("encoded tool call = %+v", got)
+	} else {
+		rustResponseGeneratedID(t, got.ID, "fc_")
 	}
 	if len(*operations) != 2 ||
 		(*operations)[0] != "response-events-decode openai-responses->openai-responses" ||
 		(*operations)[1] != "response-events-encode openai-responses->openai-responses" {
 		t.Fatalf("candidate operations = %v", *operations)
 	}
+}
+
+func TestRustNativeResponseRelayGeneratesFreshToolIDsPerCandidate(t *testing.T) {
+	const body = `{
+		"id":"chat_missing","model":"synthetic-model",
+		"choices":[{"index":0,"message":{
+			"role":"assistant","content":null,
+			"tool_calls":[{"id":"","type":"function",
+				"function":{"name":"lookup","arguments":"{}"}}]
+		},"finish_reason":"tool_calls"}]
+	}`
+	responseSeamWithFactory(t, rustResponseFactory(nil))
+	firstResult, firstWire, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, []byte(body), nil)
+	if err != nil || firstResult.TerminalState != TerminalCompleted || !firstResult.BusinessSuccess {
+		t.Fatalf("first candidate result=%+v err=%v", firstResult, err)
+	}
+	secondResult, secondWire, err := responseSeamRelay(t, protocol.OpenAIChat, protocol.AnthropicMessages, []byte(body), nil)
+	if err != nil || secondResult.TerminalState != TerminalCompleted || !secondResult.BusinessSuccess {
+		t.Fatalf("second candidate result=%+v err=%v", secondResult, err)
+	}
+	first := rustResponseDecode(t, protocol.AnthropicMessages, firstWire)
+	second := rustResponseDecode(t, protocol.AnthropicMessages, secondWire)
+	if len(first.Parts) != 1 || first.Parts[0].Kind != protocol.PartToolCall ||
+		len(second.Parts) != 1 || second.Parts[0].Kind != protocol.PartToolCall {
+		t.Fatalf("candidate parts are not one tool call: first=%+v second=%+v", first.Parts, second.Parts)
+	}
+	firstEnvelope := rustResponseGeneratedID(t, first.ID, "msg_")
+	secondEnvelope := rustResponseGeneratedID(t, second.ID, "msg_")
+	if firstEnvelope == secondEnvelope {
+		t.Fatalf("independent candidate relays reused generated envelope id %q", firstEnvelope)
+	}
+	firstID := rustResponseGeneratedID(t, first.Parts[0].ID, "call_")
+	secondID := rustResponseGeneratedID(t, second.Parts[0].ID, "call_")
+	if firstID == secondID {
+		t.Fatalf("independent candidate relays reused generated tool id %q", firstID)
+	}
+}
+
+// A source identity that already has the target's generated shape is still a
+// source identity: encode regenerates the envelope and Responses message item
+// IDs, while the semantic tool-call ID passes through exactly. The Go oracle
+// establishes the same policy.
+func TestRustNativeResponseAdapterRegeneratesGoShapedSourceIDs(t *testing.T) {
+	const (
+		sourceID        = "resp_0123456789abcdef01234567"
+		sourceMessageID = "msg_0123456789abcdef01234567"
+		semanticCallID  = "call_0123456789abcdef01234567"
+		body            = `{
+			"id":"` + sourceID + `","object":"response","status":"completed","model":"synthetic-model",
+			"output":[
+				{"type":"message","id":"` + sourceMessageID + `","status":"completed","role":"assistant",
+				 "content":[{"type":"output_text","text":"answer","annotations":[]}]},
+				{"type":"function_call","id":"fc_0123456789abcdef01234567",
+				 "call_id":"` + semanticCallID + `","name":"lookup","arguments":"{}","status":"completed"}
+			]
+		}`
+	)
+	check := func(name string, wire []byte) {
+		t.Helper()
+		var document struct {
+			ID     string `json:"id"`
+			Output []struct {
+				Type   string `json:"type"`
+				ID     string `json:"id"`
+				CallID string `json:"call_id"`
+			} `json:"output"`
+		}
+		if err := json.Unmarshal(wire, &document); err != nil {
+			t.Fatalf("%s client response is not JSON: %v", name, err)
+		}
+		rustResponseGeneratedID(t, document.ID, "resp_")
+		if document.ID == sourceID {
+			t.Fatalf("%s reused the source envelope identity %q", name, document.ID)
+		}
+		var messageID, callID string
+		for _, item := range document.Output {
+			switch item.Type {
+			case "message":
+				messageID = item.ID
+			case "function_call":
+				callID = item.CallID
+			}
+		}
+		rustResponseGeneratedID(t, messageID, "msg_")
+		if messageID == sourceMessageID {
+			t.Fatalf("%s reused the source message identity %q", name, messageID)
+		}
+		if callID != semanticCallID {
+			t.Fatalf("%s tool id = %q, want preserved %q", name, callID, semanticCallID)
+		}
+	}
+
+	goSource, _, err := protocol.DecodeResponse(protocol.OpenAIResponses, []byte(body), protocol.ResponseOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Go decode: %v", err)
+	}
+	goWire, _, err := protocol.EncodeResponse(protocol.OpenAIResponses, goSource, protocol.ResponseOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Go encode: %v", err)
+	}
+	check("Go oracle", goWire)
+
+	codec := rustNativeResponseCodec{upstream: protocol.OpenAIResponses, client: protocol.OpenAIResponses}
+	decoded, err := codec.Decode([]byte(body))
+	if err != nil {
+		t.Fatalf("Rust decode: %v", err)
+	}
+	rustWire, err := codec.Encode(decoded)
+	if err != nil {
+		t.Fatalf("Rust encode: %v", err)
+	}
+	check("Rust candidate", rustWire)
 }
 
 func TestRustNativeResponseRelaySupportedDifferential(t *testing.T) {
@@ -201,12 +338,16 @@ func TestRustNativeResponseRelaySupportedDifferential(t *testing.T) {
 
 	baselineResponse := rustResponseDecode(t, protocol.AnthropicMessages, baselineWire)
 	candidateResponse := rustResponseDecode(t, protocol.AnthropicMessages, candidateWire)
-	// Known generated-envelope gap: Rust reuses the source response ID when
-	// one exists, while the Go oracle always generates a target-prefixed ID.
-	// The differential therefore compares every source-supplied identity and
-	// all ordered parts, not this generated envelope value.
-	if baselineResponse.ID == candidateResponse.ID || !strings.HasPrefix(candidateResponse.ID, "chatcmpl-") {
-		t.Fatalf("generated envelope IDs baseline=%q candidate=%q", baselineResponse.ID, candidateResponse.ID)
+	// Both backends generate a fresh Messages envelope identity. The values are
+	// opaque, but both use Go's target prefix and 24-digit hex shape and never
+	// reuse the Chat source identity.
+	baselineID := rustResponseGeneratedID(t, baselineResponse.ID, "msg_")
+	candidateID := rustResponseGeneratedID(t, candidateResponse.ID, "msg_")
+	if baselineID == candidateID {
+		t.Fatalf("generated envelope IDs collided: %q", baselineID)
+	}
+	if baselineResponse.ID == "chat_source" || candidateResponse.ID == "chat_source" {
+		t.Fatalf("source envelope identity was reused: baseline=%q candidate=%q", baselineResponse.ID, candidateResponse.ID)
 	}
 	if candidateResponse.Model != baselineResponse.Model ||
 		candidateResponse.Finish != baselineResponse.Finish ||
@@ -506,6 +647,13 @@ func TestRustNativeResponseRawResponsesBypassDoesNotMark(t *testing.T) {
 }
 
 func TestRustNativeResponseDecodeErrorFailsClosed(t *testing.T) {
+	// This historical case measures the injected adapter with no projector.
+	// Select that explicitly so the tagged trial's global typed projection does
+	// not add evidence, health state or a transient message to its assertions.
+	previousProjection := nativeFailureProjectionFor
+	nativeFailureProjectionFor = func(codec nativeResponseCodec) nativeResponseCodec { return codec }
+	t.Cleanup(func() { nativeFailureProjectionFor = previousProjection })
+
 	const sentinel = "TEST_ONLY_RUST_RESPONSE_ERROR_SENTINEL"
 	body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"` + sentinel + `"}}`)
 	classifier := upstream.NewFailureClassifier(configured.ProviderSpec{API: "anthropic-messages"})
