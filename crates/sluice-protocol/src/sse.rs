@@ -93,54 +93,95 @@ impl SseDecoder {
         if self.bom_rejected {
             return Vec::new();
         }
+        match self.bom_checked {
+            true => self.feed_checked(chunk),
+            false => self.feed_unchecked_bom(chunk),
+        }
+    }
+
+    /// Resolve a possible leading BOM before framing any line. The bytes stay
+    /// buffered until the prefix is decided, because a chunk split inside the
+    /// mark must not be mistaken for ordinary field bytes.
+    fn feed_unchecked_bom(&mut self, chunk: &[u8]) -> Vec<SseItem> {
         self.pending.extend_from_slice(chunk);
-        // A leading BOM is resolved before any line is framed. Wait for a
-        // partial prefix so a chunk split inside the mark is not mistaken for
-        // ordinary bytes.
-        if !self.bom_checked {
-            if self.pending.len() >= BYTE_ORDER_MARK.len() {
-                self.bom_checked = true;
-                if self.pending.starts_with(BYTE_ORDER_MARK) {
-                    self.pending.clear();
-                    self.bom_rejected = true;
-                    return vec![SseItem::LeadingBom];
-                }
-            } else if !self.pending.is_empty() && !BYTE_ORDER_MARK.starts_with(&self.pending) {
-                self.bom_checked = true;
-            } else {
-                return Vec::new();
+        if self.pending.len() >= BYTE_ORDER_MARK.len() {
+            self.bom_checked = true;
+            if self.pending.starts_with(BYTE_ORDER_MARK) {
+                self.pending.clear();
+                self.bom_rejected = true;
+                return vec![SseItem::LeadingBom];
             }
+        } else if !self.pending.is_empty() && !BYTE_ORDER_MARK.starts_with(&self.pending) {
+            self.bom_checked = true;
+        } else {
+            return Vec::new();
         }
         let mut out = Vec::new();
-        loop {
-            let Some(pos) = self.pending.iter().position(|b| *b == b'\n' || *b == b'\r') else {
-                if self.pending.len() > MAX_SSE_LINE_BYTES {
-                    self.pending.clear();
-                    self.skip_line = true;
-                    self.truncated_events += 1;
-                    self.discard_current_event();
-                    out.push(SseItem::Truncated);
-                }
+        self.frame_pending(&mut out);
+        self.finish_partial_line(&mut out);
+        out
+    }
+
+    fn feed_checked(&mut self, chunk: &[u8]) -> Vec<SseItem> {
+        let mut out = Vec::new();
+        if self.pending.is_empty() {
+            // The common relay case hands over a complete record. Frame it in
+            // place and copy only an incomplete trailing line into `pending`.
+            let consumed = self.frame_buffer(chunk, &mut out);
+            self.pending.extend_from_slice(&chunk[consumed..]);
+        } else {
+            self.pending.extend_from_slice(chunk);
+            self.frame_pending(&mut out);
+        }
+        self.finish_partial_line(&mut out);
+        out
+    }
+
+    fn frame_pending(&mut self, out: &mut Vec<SseItem>) {
+        let pending = std::mem::take(&mut self.pending);
+        let consumed = self.frame_buffer(&pending, out);
+        if consumed == 0 {
+            self.pending = pending;
+        } else if consumed == pending.len() {
+            // Reuse the buffer for the next complete record rather than
+            // allocating a fresh one.
+            let mut pending = pending;
+            pending.clear();
+            self.pending = pending;
+        } else {
+            let mut pending = pending;
+            pending.drain(..consumed);
+            self.pending = pending;
+        }
+    }
+
+    /// Frame every complete line in `buffer` without copying it. Returns the
+    /// number of bytes consumed; the remainder is an incomplete line or a
+    /// trailing CR that may still become CRLF.
+    fn frame_buffer(&mut self, buffer: &[u8], out: &mut Vec<SseItem>) -> usize {
+        let mut start = 0;
+        while start < buffer.len() {
+            let Some(rel) = buffer[start..]
+                .iter()
+                .position(|b| *b == b'\n' || *b == b'\r')
+            else {
                 break;
             };
+            let pos = start + rel;
             // A trailing CR may be the first half of CRLF; wait for the next byte.
-            if self.pending[pos] == b'\r' && pos + 1 == self.pending.len() {
+            if buffer[pos] == b'\r' && pos + 1 == buffer.len() {
                 break;
             }
             // Enforce the line bound on complete lines too, not only on a line
             // still growing in `pending`. Otherwise one large chunk would be
             // accepted while the same bytes split across chunks would not.
-            let over_line_bound = pos > MAX_SSE_LINE_BYTES;
-            let line: Vec<u8> = if over_line_bound {
-                Vec::new()
-            } else {
-                self.pending[..pos].to_vec()
-            };
+            let over_line_bound = pos - start > MAX_SSE_LINE_BYTES;
+            let line = &buffer[start..pos];
             let mut consumed = pos + 1;
-            if self.pending[pos] == b'\r' && self.pending.get(pos + 1) == Some(&b'\n') {
+            if buffer[pos] == b'\r' && buffer.get(pos + 1) == Some(&b'\n') {
                 consumed += 1;
             }
-            self.pending.drain(..consumed);
+            start = consumed;
             if self.skip_line {
                 self.skip_line = false;
                 continue;
@@ -151,11 +192,23 @@ impl SseDecoder {
                 out.push(SseItem::Truncated);
                 continue;
             }
-            if let Some(item) = self.process_line(&line) {
+            // The line is processed directly from the read buffer; only the
+            // retained event data is copied.
+            if let Some(item) = self.process_line(line) {
                 out.push(item);
             }
         }
-        out
+        start
+    }
+
+    fn finish_partial_line(&mut self, out: &mut Vec<SseItem>) {
+        if self.pending.len() > MAX_SSE_LINE_BYTES {
+            self.pending.clear();
+            self.skip_line = true;
+            self.truncated_events += 1;
+            self.discard_current_event();
+            out.push(SseItem::Truncated);
+        }
     }
 
     /// Number of over-bound lines/events discarded. Read by the same-protocol

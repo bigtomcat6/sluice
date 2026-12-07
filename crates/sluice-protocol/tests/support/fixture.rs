@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 use sluice_protocol::cross_request::{decode_request, encode_request_value};
-use sluice_protocol::snapshot::BodyOverrides;
+use sluice_protocol::snapshot::{BodyOverrides, SELECTED_REQUEST_MAX_BYTES};
 use sluice_protocol::{Protocol, RequestSnapshot};
 
 pub const MODEL: &str = "wire-large";
@@ -21,11 +21,12 @@ pub const TOOL_COUNT: usize = 4;
 pub const TOOL_CALL_COUNT: usize = 220;
 pub const STREAM_DELTAS: usize = 160;
 pub const DELTA_BYTES: usize = 96;
-pub const RESULT_BYTES: usize = 692;
+pub const RESULT_BYTES: usize = 664;
+pub const RESULT_BYTES_LONG: usize = 694;
 pub const INPUT_TOKENS: u64 = 100;
 pub const OUTPUT_TOKENS: u64 = 1600;
 
-const TOOL_NAMES: [&str; TOOL_COUNT] = ["read_file", "list_dir", "run_check", "write_note"];
+const TOOL_NAMES: [&str; TOOL_COUNT] = ["read_file", "grep", "run_check", "edit_file"];
 
 pub fn protocols() -> [Protocol; 5] {
     [
@@ -65,39 +66,39 @@ fn tool_name(call: usize) -> &'static str {
 }
 
 fn tool_arguments(call: usize) -> String {
-    match call % TOOL_COUNT {
-        0 => format!(
-            r#"{{"path":"crates/core/src/module_{call:03}.rs","limit":{}}}"#,
-            40 + call % 20
-        ),
-        1 => format!(
-            r#"{{"directory":"crates","depth":{},"include_hidden":false}}"#,
-            1 + call % 3
-        ),
-        2 => format!(
-            r#"{{"command":"cargo check -p module_{:03}","timeout_seconds":120}}"#,
-            call % 100
-        ),
-        _ => format!(r#"{{"path":"docs/note_{call:03}.md","summary":"synthetic note {call}"}}"#),
-    }
+    // Aggregate shape of a private local agent request: every call carries a
+    // 70-byte stringified JSON object with a 42-byte path and a 4-byte pattern.
+    // On the Chat wire this field is itself a JSON string, so every member
+    // quote is escaped.
+    let path = format!("crates/sluice-protocol/src/module_{:05}.rs", call % 100_000);
+    debug_assert_eq!(path.len(), 42);
+    let pattern = format!("p{:03}", call % 1000);
+    debug_assert_eq!(pattern.len(), 4);
+    let arguments = format!(r#"{{"path":"{path}","pattern":"{pattern}"}}"#);
+    debug_assert_eq!(arguments.len(), 70);
+    arguments
 }
 
-/// Exactly `RESULT_BYTES` ASCII bytes of synthetic tool output.
+/// Synthetic multiline tool output. The aggregate local fixture has 192 results
+/// of 664 bytes / 13 newlines and 28 of 694 bytes / 14 newlines.
 fn tool_result(call: usize) -> String {
-    let mut out = String::with_capacity(RESULT_BYTES);
-    let mut line = 0;
-    while out.len() < RESULT_BYTES {
-        let row =
-            format!("line {line:04}: tool call {call:03} produced synthetic output status=ok\n");
-        let remaining = RESULT_BYTES - out.len();
-        if row.len() <= remaining {
-            out.push_str(&row);
-        } else {
-            out.extend(std::iter::repeat_n('.', remaining));
-        }
-        line += 1;
+    let (bytes, lines) = if call % 8 == 0 {
+        (RESULT_BYTES_LONG, 14)
+    } else {
+        (RESULT_BYTES, 13)
+    };
+    let mut out = String::with_capacity(bytes);
+    for line in 0..lines {
+        let remaining_lines = lines - line;
+        let row_len = (bytes - out.len()) / remaining_lines;
+        let mut row = format!("line {line:02} call {call:03} synthetic output ");
+        let padding = row_len.saturating_sub(row.len() + 1);
+        row.extend(std::iter::repeat_n('x', padding));
+        row.push('\n');
+        debug_assert_eq!(row.len(), row_len);
+        out.push_str(&row);
     }
-    debug_assert_eq!(out.len(), RESULT_BYTES);
+    debug_assert_eq!(out.len(), bytes);
     out
 }
 
@@ -115,17 +116,16 @@ fn tool_schema(name: &str) -> Value {
                 "required": ["path"]
             }
         }),
-        "list_dir" => json!({
+        "grep" => json!({
             "name": name,
-            "description": "List a directory tree with a bounded depth.",
+            "description": "Search the repository for a bounded pattern.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "directory": {"type": "string"},
-                    "depth": {"type": "integer"},
-                    "include_hidden": {"type": "boolean"}
+                    "path": {"type": "string"},
+                    "pattern": {"type": "string"}
                 },
-                "required": ["directory"]
+                "required": ["path", "pattern"]
             }
         }),
         "run_check" => json!({
@@ -142,14 +142,14 @@ fn tool_schema(name: &str) -> Value {
         }),
         _ => json!({
             "name": name,
-            "description": "Write a short synthetic maintenance note.",
+            "description": "Apply a small synthetic edit to one repository file.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "summary": {"type": "string"}
+                    "pattern": {"type": "string"}
                 },
-                "required": ["path", "summary"]
+                "required": ["path", "pattern"]
             }
         }),
     }
@@ -168,9 +168,9 @@ fn chat_body() -> Vec<u8> {
     for call in 0..TOOL_CALL_COUNT {
         messages.push(json!({
             "role": "assistant",
-            "content": Value::Null,
+            "content": "",
             "tool_calls": [{
-                "id": format!("call_{call:03}"),
+                "id": format!("call_{call:06}"),
                 "type": "function",
                 "function": {
                     "name": tool_name(call),
@@ -180,7 +180,7 @@ fn chat_body() -> Vec<u8> {
         }));
         messages.push(json!({
             "role": "tool",
-            "tool_call_id": format!("call_{call:03}"),
+            "tool_call_id": format!("call_{call:06}"),
             "content": tool_result(call),
         }));
     }
@@ -213,6 +213,66 @@ fn chat_body() -> Vec<u8> {
 pub fn chat_request_body() -> &'static [u8] {
     static BODY: OnceLock<Vec<u8>> = OnceLock::new();
     BODY.get_or_init(chat_body)
+}
+
+/// Optional real request body for a local-only comparison. Set
+/// `SLUICE_PROTOCOL_BENCH_REQUEST` to a Chat request path when running the
+/// ignored `report_external_request_cost` harness. No path is built in.
+///
+/// An unset variable skips the comparison. A set variable must name a readable,
+/// Unicode path containing a valid Chat request; every failure is reported
+/// without the path or the captured content.
+pub fn external_request_body() -> Option<&'static [u8]> {
+    static BODY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    BODY.get_or_init(|| {
+        std::env::var_os("SLUICE_PROTOCOL_BENCH_REQUEST")?;
+        let path = std::env::var("SLUICE_PROTOCOL_BENCH_REQUEST")
+            .unwrap_or_else(|_| panic!("SLUICE_PROTOCOL_BENCH_REQUEST is not valid Unicode"));
+        let body = std::fs::read(path)
+            .unwrap_or_else(|error| panic!("SLUICE_PROTOCOL_BENCH_REQUEST is unreadable: {error}"));
+        let (snapshot, _, stream) = RequestSnapshot::parse_selected(
+            &body,
+            Protocol::OpenAiChat,
+            SELECTED_REQUEST_MAX_BYTES,
+        )
+        .unwrap_or_else(|error| {
+            panic!("SLUICE_PROTOCOL_BENCH_REQUEST is not a valid selected Chat request: {error}")
+        });
+        decode_request(Protocol::OpenAiChat, &snapshot, stream).unwrap_or_else(|error| {
+            panic!("SLUICE_PROTOCOL_BENCH_REQUEST does not decode as Chat: {error}")
+        });
+        Some(body)
+    })
+    .as_deref()
+}
+
+/// Index range of the text-delta burst inside `stream_frames`. The frames
+/// before it are lifecycle setup; the frames after it are terminal/usage.
+pub fn stream_delta_scope(protocol: Protocol) -> (usize, usize) {
+    let start = match protocol {
+        Protocol::OpenAiChat => 1,
+        Protocol::OpenAiResponses => 3,
+        Protocol::AnthropicMessages => 2,
+        Protocol::Gemini | Protocol::Ollama => 0,
+    };
+    (start, STREAM_DELTAS)
+}
+
+/// Compact JSON bytes represented by one decoded source frame, excluding SSE
+/// framing. The runtime already parsed this payload; it is an input-volume
+/// reference for the per-increment report, not part of the measured path.
+pub fn source_frame_bytes(frame: &Frame) -> usize {
+    match frame {
+        Frame::Json(frame) => {
+            let event = frame
+                .event
+                .map(|event| "event: ".len() + event.len() + 1)
+                .unwrap_or(0);
+            event + frame.value.to_string().len()
+        }
+        Frame::Done => "[DONE]".len(),
+        Frame::CleanEof => 0,
+    }
 }
 
 /// A request body in the protocol's own native shape. Chat is the canonical
@@ -607,21 +667,21 @@ pub fn stream_frame_count(protocol: Protocol) -> usize {
 /// codec change cannot shrink or replace the probe workload without an
 /// explicit recalibration.
 pub const FROZEN_INPUTS: [(Protocol, usize, u64, usize); 5] = [
-    (Protocol::OpenAiChat, 211_569, 0x08b0_78fb_8b67_7a89, 164),
+    (Protocol::OpenAiChat, 210_566, 0xf132_0ee6_5e50_fe0b, 164),
     (
         Protocol::OpenAiResponses,
-        201_850,
-        0x81cf_e54e_e492_d5a1,
+        219_547,
+        0x1669_8b78_a546_5e63,
         167,
     ),
     (
         Protocol::AnthropicMessages,
-        209_219,
-        0xea1f_3594_c2f8_60c1,
+        208_436,
+        0x6bea_4158_cdfa_706d,
         165,
     ),
-    (Protocol::Gemini, 211_925, 0xacc4_caf0_5dad_c7c8, 162),
-    (Protocol::Ollama, 210_442, 0x4114_e9de_38d4_1772, 161),
+    (Protocol::Gemini, 210_867, 0xebba_042d_ad7a_a8f1, 162),
+    (Protocol::Ollama, 209_384, 0xa306_d880_fc34_8671, 161),
 ];
 
 pub fn assert_frozen_inputs() {

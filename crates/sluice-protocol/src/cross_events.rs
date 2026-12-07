@@ -35,7 +35,7 @@ use crate::adapter::{
     project_native_frame, AdapterConversion, AdapterError, NativeFrameContext, TerminalReasoning,
 };
 use crate::cross_stream::{
-    BlockId, BlockKind as CoreBlockKind, Decoder, Encoder, Event, Finish as CoreFinish,
+    BlockId, BlockKind as CoreBlockKind, Decoder, Encoder, Event, EventList, Finish as CoreFinish,
     InFlightByteBudget, Tokens, DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
     MAX_IN_FLIGHT_WAITING_BYTES,
 };
@@ -1357,7 +1357,7 @@ impl EventStream {
 
     fn build_frame(
         &mut self,
-        events: Vec<Event>,
+        events: EventList,
         terminal: bool,
         observed: Option<String>,
         mut facts: DecodedFrameFacts,
