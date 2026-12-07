@@ -24,6 +24,33 @@
 //! Terminal ordering: the target terminal frame is produced only by
 //! [`EventStream::end_output`], and only after a clean source EOF. No encode
 //! step before that point can carry a terminal.
+//!
+//! # Session emission
+//!
+//! [`EventStream::decode_frame`] is the cutover-oriented companion to
+//! [`EventStream::decode_next`]. It returns one frame whose record indices are
+//! handle-local references, and it refuses to decode another frame until
+//! [`EventStream::finish_frame`] releases every reference from the current one.
+//!
+//! Go processes its own output in order and calls [`EventStream::emit`] for a
+//! live reference. `emit` never consumes the reference: one source record may
+//! be dropped (no call), emitted once, or — for a delta-shaped record (text,
+//! thinking or tool arguments) — emitted many times as a split target
+//! sequence until the caller advances to a later reference or finishes the
+//! frame. A structural record (start, block start/end, tool start, signature,
+//! sealed reasoning, usage or finish) owns an identity or lifecycle transition
+//! and may be emitted only once; a repeat is rejected before any byte or
+//! encoder state changes. Its finite edit mask replaces only fields the target
+//! record kind owns; stale references, unknown mask bits and mismatched edit
+//! values fail before any byte is produced. [`EventStream::emit_value`] encodes a
+//! synthesized record with no source reference, including a detached tail
+//! between a clean EOF and [`EventStream::end_output`]. `finish_frame` only
+//! releases the frame's bounded references: it never emits, never flushes the
+//! target's deferred closes, and never reports a downstream commit. Each
+//! emission returns its frames immediately; the target's deferred close order
+//! is preserved, and a pending phase is applied before the next emission or
+//! terminal but never rewrites an already encoded tail. [`EventStream::abort`]
+//! drops all such state without flushing.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -113,6 +140,12 @@ pub const EVENT_DETAIL_UPSTREAM_FAILED: u16 = 11;
 /// A recognized native upstream failure whose protocol shape is a typed
 /// `error` stream event (openai-responses, anthropic-messages).
 pub const EVENT_DETAIL_ERROR_EVENT: u16 = 12;
+/// A session emission named a reference that is not live: it was already
+/// released, belongs to another frame, or is outside the decoded frame.
+pub const EVENT_DETAIL_REFERENCE: u16 = 13;
+/// A session emission carried an edit mask or value set that does not match
+/// the target record's finite editable fields.
+pub const EVENT_DETAIL_EDIT: u16 = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCodecError {
@@ -439,8 +472,218 @@ impl EventRecord {
     }
 }
 
+/// Finite set of record fields a session emission may replace.
+///
+/// The mask is deliberately independent of [`EventRecord`]: the same bits are
+/// later carried across the FFI boundary as one integer. A bit is valid only
+/// where the record kind owns that field, and a set bit requires exactly its
+/// value in [`EventEdits`]. Unknown bits, a missing value, a value without its
+/// bit, and a field that does not belong to the emitted record kind are all
+/// rejected before any downstream byte is produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventEditMask(u16);
+
+impl EventEditMask {
+    pub const NONE: Self = Self(0);
+    pub const TEXT: Self = Self(1 << 0);
+    pub const SIGNATURE: Self = Self(1 << 1);
+    pub const SIGNATURE_CLEAR: Self = Self(1 << 2);
+    pub const ID: Self = Self(1 << 3);
+    pub const NAME: Self = Self(1 << 4);
+    pub const STOP_SEQUENCE: Self = Self(1 << 5);
+    pub const STOP_SEQUENCE_CLEAR: Self = Self(1 << 6);
+    /// Every bit this version defines. A higher bit is an invalid mask.
+    pub const ALL: Self = Self((1 << 7) - 1);
+
+    /// Wrap one caller-supplied integer. Validation happens at `emit`, so an
+    /// unknown bit fails there instead of being silently dropped.
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// `other` is fully contained in this mask. The empty mask is contained in
+    /// every mask.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for EventEditMask {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+impl std::ops::BitOrAssign for EventEditMask {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// Replacement values selected by [`EventEditMask`]. An absent value for a set
+/// bit (or a value with no bit) makes the emission invalid.
+///
+/// `SIGNATURE_CLEAR` and `STOP_SEQUENCE_CLEAR` need no value: they clear the
+/// optional member and must not be combined with the corresponding set bit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventEdits {
+    pub text: Option<String>,
+    pub signature: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub stop_sequence: Option<String>,
+}
+
+fn edit_failure() -> EventCodecError {
+    EventCodecError::new(EventCodecIssue::State, EVENT_DETAIL_EDIT)
+}
+
+/// A live reference may be emitted again only when the target wire shape is a
+/// delta that can be split. Structural records own an identity, an open/close
+/// transition or a one-shot value; a repeat would allocate or emit them twice.
+fn repeatable_record(record: &EventRecord) -> bool {
+    matches!(
+        record,
+        EventRecord::Text { .. } | EventRecord::Thinking { .. } | EventRecord::ToolArgs { .. }
+    )
+}
+
+/// The fields one record kind owns. Everything else is a mask mismatch.
+fn editable_mask(record: &EventRecord) -> EventEditMask {
+    match record {
+        EventRecord::Text { .. } => {
+            EventEditMask::TEXT | EventEditMask::SIGNATURE | EventEditMask::SIGNATURE_CLEAR
+        }
+        EventRecord::Thinking { .. } => EventEditMask::TEXT,
+        EventRecord::Signature { .. } => EventEditMask::SIGNATURE,
+        EventRecord::ToolStart { .. } => {
+            EventEditMask::ID
+                | EventEditMask::NAME
+                | EventEditMask::SIGNATURE
+                | EventEditMask::SIGNATURE_CLEAR
+        }
+        EventRecord::ToolArgs { .. } => EventEditMask::TEXT,
+        EventRecord::Finish { .. } => {
+            EventEditMask::STOP_SEQUENCE | EventEditMask::STOP_SEQUENCE_CLEAR
+        }
+        EventRecord::Start
+        | EventRecord::BlockStart { .. }
+        | EventRecord::Opaque { .. }
+        | EventRecord::BlockEnd { .. }
+        | EventRecord::Usage(_) => EventEditMask::NONE,
+    }
+}
+
+fn validate_edits(
+    record: &EventRecord,
+    mask: EventEditMask,
+    edits: &EventEdits,
+) -> Result<(), EventCodecError> {
+    if mask.bits() & !EventEditMask::ALL.bits() != 0 {
+        return Err(edit_failure());
+    }
+    if mask.bits() & !editable_mask(record).bits() != 0 {
+        return Err(edit_failure());
+    }
+    if mask.contains(EventEditMask::SIGNATURE) && mask.contains(EventEditMask::SIGNATURE_CLEAR) {
+        return Err(edit_failure());
+    }
+    if mask.contains(EventEditMask::STOP_SEQUENCE)
+        && mask.contains(EventEditMask::STOP_SEQUENCE_CLEAR)
+    {
+        return Err(edit_failure());
+    }
+    for (bit, value) in [
+        (EventEditMask::TEXT, edits.text.is_some()),
+        (EventEditMask::SIGNATURE, edits.signature.is_some()),
+        (EventEditMask::ID, edits.id.is_some()),
+        (EventEditMask::NAME, edits.name.is_some()),
+        (EventEditMask::STOP_SEQUENCE, edits.stop_sequence.is_some()),
+    ] {
+        if mask.contains(bit) != value {
+            return Err(edit_failure());
+        }
+    }
+    Ok(())
+}
+
+/// Apply a mask that already passed [`validate_edits`].
+fn apply_edits(record: &mut EventRecord, mask: EventEditMask, edits: EventEdits) {
+    match record {
+        EventRecord::Text {
+            text, signature, ..
+        } => {
+            if mask.contains(EventEditMask::TEXT) {
+                *text = edits.text.expect("validated text edit");
+            }
+            if mask.contains(EventEditMask::SIGNATURE) {
+                *signature = edits.signature;
+            } else if mask.contains(EventEditMask::SIGNATURE_CLEAR) {
+                *signature = None;
+            }
+        }
+        EventRecord::Thinking { text, .. } => {
+            if mask.contains(EventEditMask::TEXT) {
+                *text = edits.text.expect("validated text edit");
+            }
+        }
+        EventRecord::Signature { signature, .. } => {
+            if mask.contains(EventEditMask::SIGNATURE) {
+                *signature = edits.signature.expect("validated signature edit");
+            }
+        }
+        EventRecord::ToolStart {
+            id,
+            name,
+            signature,
+            ..
+        } => {
+            if mask.contains(EventEditMask::ID) {
+                *id = edits.id.expect("validated id edit");
+            }
+            if mask.contains(EventEditMask::NAME) {
+                *name = edits.name.expect("validated name edit");
+            }
+            if mask.contains(EventEditMask::SIGNATURE) {
+                *signature = edits.signature;
+            } else if mask.contains(EventEditMask::SIGNATURE_CLEAR) {
+                *signature = None;
+            }
+        }
+        EventRecord::ToolArgs { text, .. } => {
+            if mask.contains(EventEditMask::TEXT) {
+                *text = edits.text.expect("validated text edit");
+            }
+        }
+        EventRecord::Finish { stop_sequence, .. } => {
+            if mask.contains(EventEditMask::STOP_SEQUENCE) {
+                *stop_sequence = edits.stop_sequence;
+            } else if mask.contains(EventEditMask::STOP_SEQUENCE_CLEAR) {
+                *stop_sequence = None;
+            }
+        }
+        EventRecord::Start
+        | EventRecord::BlockStart { .. }
+        | EventRecord::Opaque { .. }
+        | EventRecord::BlockEnd { .. }
+        | EventRecord::Usage(_) => {}
+    }
+}
+
 /// One record plus its stable stream-order index. `index` is the identity a
-/// caller passes to [`EventStream::encode_one`] when the record is untouched.
+/// caller passes to [`EventStream::encode_one`] when the record is untouched,
+/// and the handle-local reference [`EventStream::emit`] accepts until
+/// [`EventStream::finish_frame`] releases the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedRecord {
     pub index: u64,
@@ -667,10 +910,33 @@ struct RetainedRecord {
     bytes: usize,
 }
 
+/// The single decoded frame whose handle-local refs are still live.
+#[derive(Clone, Copy, Debug)]
+struct SessionFrame {
+    /// First record index this frame produced.
+    first: u64,
+    /// One past this frame's last record index.
+    end: u64,
+    /// Next ref not yet emitted or dropped. It equals the front retained index
+    /// while this frame is live.
+    cursor: u64,
+}
+
+/// The ref whose split emission is in progress. Its preludes have already been
+/// applied; repeats clone `event` so the retained source record is never
+/// consumed by a first partial emission.
+struct SessionCurrent {
+    index: u64,
+    record: EventRecord,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamState {
     Open,
     EofClean,
+    /// `end_output` began. The target's close/terminal tail is drained one
+    /// bounded step per call until the terminal step is returned.
+    Ending,
     Ended,
     Failed,
 }
@@ -693,6 +959,13 @@ pub struct EventStream {
     next_encode: u64,
     retained: VecDeque<RetainedRecord>,
     retained_bytes: usize,
+    /// Sticky session-emission mode. Existing FIFO callers never set it.
+    session_mode: bool,
+    /// The one frame whose refs are live; a new frame may not be decoded until
+    /// `finish_frame` releases this one.
+    session_frame: Option<SessionFrame>,
+    /// The ref whose split emission is in progress.
+    session_current: Option<SessionCurrent>,
     /// Trailing phase updates from the last decoded frame. They apply before
     /// the next encoded record or before `end_output`'s closes.
     pending_phases: Vec<Event>,
@@ -711,6 +984,13 @@ pub struct EventStream {
     defer_responses_close: bool,
     deferred_closes: Vec<Vec<u8>>,
     deferred_semantic: bool,
+    /// All deferred target closes have moved into an end step.
+    end_deferred_flushed: bool,
+    /// The target's `finish` step was already pulled.
+    end_finished: bool,
+    /// A drained close/terminal batch that did not fit the step returned by
+    /// the previous `end_output` call. It is returned first on the next call.
+    end_pending: Option<EncodedView>,
 }
 
 impl EventStream {
@@ -747,6 +1027,9 @@ impl EventStream {
             next_encode: 0,
             retained: VecDeque::new(),
             retained_bytes: 0,
+            session_mode: false,
+            session_frame: None,
+            session_current: None,
             pending_phases: Vec::new(),
             observed_model: None,
             failure: None,
@@ -754,6 +1037,9 @@ impl EventStream {
             defer_responses_close: target == Protocol::OpenAiResponses,
             deferred_closes: Vec::new(),
             deferred_semantic: false,
+            end_deferred_flushed: false,
+            end_finished: false,
+            end_pending: None,
         }
     }
 
@@ -766,6 +1052,9 @@ impl EventStream {
     /// `End` is returned.
     pub fn decode_next(&mut self, chunk: &[u8], eof: bool) -> Result<DecodeStep, EventCodecError> {
         self.ensure_decoding()?;
+        if self.session_frame.is_some() {
+            return Err(self.fail(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
         if eof {
             self.eof_seen = true;
         }
@@ -821,6 +1110,166 @@ impl EventStream {
         })
     }
 
+    /// Session-mode decode: return at most one frame whose record indices are
+    /// the handle-local references [`EventStream::emit`] accepts.
+    ///
+    /// Unlike [`EventStream::decode_next`], a second frame may not be decoded
+    /// until [`EventStream::finish_frame`] releases every ref from the previous
+    /// one. That keeps live refs bounded to one source frame and makes the
+    /// phase and deferred-close ordering deterministic. This method and the
+    /// FIFO `encode_one` path cannot be mixed on one handle.
+    pub fn decode_frame(&mut self, chunk: &[u8], eof: bool) -> Result<DecodeStep, EventCodecError> {
+        if self.session_frame.is_some() {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
+        // A partially consumed FIFO frame would make the live range's position
+        // ambiguous. Start session decoding only at a clean record boundary.
+        if !self.retained.is_empty() {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
+        self.session_mode = true;
+        let step = self.decode_next(chunk, eof)?;
+        if let DecodeOutcome::Frame(frame) = &step.outcome {
+            // A frame's records were appended by the decode call just made, so
+            // the live range ends at the current record cursor. A payloadless
+            // frame owns an empty range and still needs its finish call.
+            let end = self.next_record;
+            let first = end.saturating_sub(frame.records.len() as u64);
+            self.session_frame = Some(SessionFrame {
+                first,
+                end,
+                cursor: first,
+            });
+        }
+        Ok(step)
+    }
+
+    /// Session-mode emission: encode one retained source record by its
+    /// handle-local reference.
+    ///
+    /// The reference is not consumed. The same ref may be emitted again while
+    /// it is the current live ref only for a delta-shaped record (text,
+    /// thinking or tool arguments), which is how one source record becomes a
+    /// split target sequence. A structural record may be emitted exactly once;
+    /// repeating it fails before any byte or encoder state is produced.
+    /// Emitting a later ref (or calling `finish_frame`) drops every skipped
+    /// record without opening it; a ref older than the current one is stale
+    /// and fails. Each call returns that emission's frames immediately; the
+    /// handle never buffers caller-visible output across calls. `edit_mask`/`edits` replace only fields the record kind owns;
+    /// an unknown bit, a field that does not belong to this kind, a set bit
+    /// without its value, or a value without its bit fails before encoding.
+    pub fn emit(
+        &mut self,
+        reference: u64,
+        edit_mask: EventEditMask,
+        edits: EventEdits,
+    ) -> Result<EncodeStep, EventCodecError> {
+        self.ensure_session_encoding()?;
+        self.session_mode = true;
+        let Some(frame) = self.session_frame else {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        };
+        let repeat = self
+            .session_current
+            .as_ref()
+            .is_some_and(|current| current.index == reference);
+        if !repeat && (reference < frame.cursor || reference >= frame.end) {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
+        // A structural record may be emitted only once. Reject the repeat
+        // before any pending phase, skipped ref or encoder state changes, so a
+        // repeated tool start cannot allocate a second identity.
+        if repeat
+            && self
+                .session_current
+                .as_ref()
+                .is_some_and(|current| !repeatable_record(&current.record))
+        {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
+        // Validate the whole edit set before releasing a skipped ref or
+        // producing any byte, so a bad mask cannot leave a partial emission.
+        let mut selected = None;
+        let edit_check = if repeat {
+            let current = self
+                .session_current
+                .as_ref()
+                .expect("repeat implies a current ref");
+            validate_edits(&current.record, edit_mask, &edits)
+        } else {
+            let offset = (reference - frame.cursor) as usize;
+            let Some(retained) = self.retained.get(offset) else {
+                return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+            };
+            let record = EventRecord::from_event(&retained.event)
+                .expect("a retained non-phase event owns a public record");
+            let check = validate_edits(&record, edit_mask, &edits);
+            selected = Some(record);
+            check
+        };
+        if edit_check.is_err() {
+            return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_EDIT));
+        }
+
+        self.apply_pending_phases()?;
+        if let Some(record) = selected {
+            self.select_session_ref(reference, record)?;
+        }
+        let mut record = self
+            .session_current
+            .as_ref()
+            .expect("the selected ref owns its record")
+            .record
+            .clone();
+        apply_edits(&mut record, edit_mask, edits);
+        self.encode_event(Vec::new(), record.into_event())
+    }
+
+    /// Release the remaining refs of the live frame without emitting anything.
+    ///
+    /// Skipped refs still apply their phase preludes so the target keeps the
+    /// source item state, but no downstream frame is produced, the deferred
+    /// target closes stay buffered, and this never reports or implies a
+    /// downstream commit. After this call the frame's refs are stale.
+    pub fn finish_frame(&mut self) -> Result<(), EventCodecError> {
+        self.ensure_session_encoding()?;
+        let Some(frame) = self.session_frame else {
+            return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_REFERENCE));
+        };
+        self.session_current = None;
+        while let Some(record) = self.retained.front() {
+            if record.index >= frame.end {
+                break;
+            }
+            let record = self
+                .retained
+                .pop_front()
+                .expect("the front record was just observed");
+            debug_assert!(record.index >= frame.first, "released before its frame");
+            self.retained_bytes = self.retained_bytes.saturating_sub(record.bytes);
+            self.apply_preludes(record.preludes)?;
+        }
+        self.session_frame = None;
+        Ok(())
+    }
+
+    /// Encode a caller-supplied record with no source reference.
+    ///
+    /// This is for a synthesized record and for a detached tail after
+    /// [`EventStream::finish_frame`] released a source frame. A live frame must
+    /// be finished first so the value cannot overtake that frame's ordered
+    /// emissions. After a clean source EOF it may be called any number of times
+    /// before [`EventStream::end_output`].
+    pub fn emit_value(&mut self, record: EventRecord) -> Result<EncodeStep, EventCodecError> {
+        self.ensure_session_encoding()?;
+        self.session_mode = true;
+        if self.session_frame.is_some() || self.session_current.is_some() {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
+        self.apply_pending_phases()?;
+        self.encode_event(Vec::new(), record.into_event())
+    }
+
     /// Encode one stream-order record. `index` must equal the handle's next
     /// unencoded record. With `record == None` the decoded record is encoded
     /// untouched; with `Some(record)` the caller's materialized rewrite is used
@@ -831,6 +1280,9 @@ impl EventStream {
         record: Option<EventRecord>,
     ) -> Result<EncodeStep, EventCodecError> {
         self.ensure_encoding()?;
+        if self.session_mode {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        }
         if index != self.next_encode {
             return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_ORDER));
         }
@@ -843,26 +1295,74 @@ impl EventStream {
         debug_assert_eq!(retained.index, index);
         self.retained_bytes = self.retained_bytes.saturating_sub(retained.bytes);
         self.next_encode = self.next_encode.saturating_add(1);
-        for prelude in retained.preludes {
+        let event = match record {
+            Some(record) => record.into_event(),
+            None => retained.event,
+        };
+        self.encode_event(retained.preludes, event)
+    }
+
+    /// Advance the live session frame to `reference`, releasing every skipped
+    /// ref. A skipped record's phase prelude still reaches the encoder so it
+    /// cannot lose item state without producing a frame.
+    fn select_session_ref(
+        &mut self,
+        reference: u64,
+        checked: EventRecord,
+    ) -> Result<(), EventCodecError> {
+        let mut frame = self
+            .session_frame
+            .expect("emit checked the live session frame");
+        while frame.cursor < reference {
+            let Some(record) = self.retained.pop_front() else {
+                return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+            };
+            debug_assert_eq!(record.index, frame.cursor);
+            self.retained_bytes = self.retained_bytes.saturating_sub(record.bytes);
+            self.apply_preludes(record.preludes)?;
+            frame.cursor = frame.cursor.saturating_add(1);
+        }
+        let Some(record) = self.retained.pop_front() else {
+            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+        };
+        debug_assert_eq!(record.index, reference);
+        self.retained_bytes = self.retained_bytes.saturating_sub(record.bytes);
+        self.apply_preludes(record.preludes)?;
+        frame.cursor = reference.saturating_add(1);
+        self.session_current = Some(SessionCurrent {
+            index: reference,
+            record: checked,
+        });
+        self.session_frame = Some(frame);
+        Ok(())
+    }
+
+    fn apply_preludes(&mut self, preludes: Vec<Event>) -> Result<(), EventCodecError> {
+        for prelude in preludes {
             if let Err(error) = self.encoder.encode(prelude) {
                 return Err(self.encode_failure(error));
             }
         }
+        Ok(())
+    }
 
-        let event = match record {
-            Some(record) => Some(record.into_event()),
-            None => Some(retained.event),
-        };
-        let is_block_end = matches!(event.as_ref(), Some(Event::BlockEnd { .. }));
+    /// Encode one already-selected event with the exact close-buffering and
+    /// drain order the FIFO path established. Session emission and
+    /// `EmitValue` share this body so the two paths cannot diverge.
+    fn encode_event(
+        &mut self,
+        preludes: Vec<Event>,
+        event: Event,
+    ) -> Result<EncodeStep, EventCodecError> {
+        self.apply_preludes(preludes)?;
+        let is_block_end = matches!(&event, Event::BlockEnd { .. });
         let defer_block_close = self.defer_responses_close && is_block_end;
         // A target-side incompatibility takes precedence over every buffered
         // close frame: Go rejects the record before it opens the next item, so
         // no close may leave first. This is also why the check runs before the
         // deferred frames are flushed.
-        if let Some(event) = event.as_ref() {
-            if let Err(error) = self.encoder.check(event) {
-                return Err(self.encode_failure(error));
-            }
+        if let Err(error) = self.encoder.check(&event) {
+            return Err(self.encode_failure(error));
         }
         // Close frames are delayed only across state-only records. Any record
         // that can start or carry content releases them first, preserving the
@@ -871,15 +1371,13 @@ impl EventStream {
         // does open an item, so it releases a pending close after the
         // compatibility check above.
         let holds_close = matches!(
-            event.as_ref(),
-            Some(
-                Event::Start
-                    | Event::BlockEnd { .. }
-                    | Event::Phase { .. }
-                    | Event::Usage(_)
-                    | Event::Finish { .. }
-            )
-        ) || (matches!(event.as_ref(), Some(Event::BlockStart { .. }))
+            &event,
+            Event::Start
+                | Event::BlockEnd { .. }
+                | Event::Phase { .. }
+                | Event::Usage(_)
+                | Event::Finish { .. }
+        ) || (matches!(&event, Event::BlockStart { .. })
             && !self.defer_responses_close);
 
         // The combined translator drains older buffered output before it
@@ -907,30 +1405,26 @@ impl EventStream {
                 return Err(self.encode_failure(error));
             }
         }
-        if let Some(event) = event {
-            let encoded = self.encoder.encode(event);
-            match encoded {
-                Ok(encoded) => {
-                    let encoded = view(encoded);
-                    if self.defer_messages_close && is_block_end {
-                        if encoded.terminal || encoded.semantic {
-                            return Err(
-                                self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL)
-                            );
-                        }
-                        self.deferred_closes.extend(encoded.frames);
-                        if self.deferred_closes.len() >= EVENT_STREAM_MAX_DEFERRED_CLOSES {
-                            self.flush_deferred_closes(&mut step)?;
-                        }
-                    } else if defer_block_close {
-                        self.defer_closes(encoded, &mut step)?;
-                    } else if let Err(error) = step.push(encoded) {
-                        return Err(self.fail_encode(error.issue, error.detail));
+        let encoded = self.encoder.encode(event);
+        match encoded {
+            Ok(encoded) => {
+                let encoded = view(encoded);
+                if self.defer_messages_close && is_block_end {
+                    if encoded.terminal || encoded.semantic {
+                        return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL));
                     }
+                    self.deferred_closes.extend(encoded.frames);
+                    if self.deferred_closes.len() >= EVENT_STREAM_MAX_DEFERRED_CLOSES {
+                        self.flush_deferred_closes(&mut step)?;
+                    }
+                } else if defer_block_close {
+                    self.defer_closes(encoded, &mut step)?;
+                } else if let Err(error) = step.push(encoded) {
+                    return Err(self.fail_encode(error.issue, error.detail));
                 }
-                Err(error) => {
-                    return Err(self.encode_failure(error));
-                }
+            }
+            Err(error) => {
+                return Err(self.encode_failure(error));
             }
         }
         // The combined translator drains after a source frame so a buffered
@@ -1018,33 +1512,83 @@ impl EventStream {
     /// After a clean source EOF, flush the target's closes and genuine terminal.
     /// Every decoded record must be encoded first; the target's finish step
     /// requires the source finish event that the caller may rewrite.
+    ///
+    /// # Bounded drain iteration
+    ///
+    /// One returned envelope never exceeds [`EVENT_STREAM_MAX_STEP_BYTES`]. A
+    /// final tail may contain several independently valid close/done records
+    /// plus a large terminal snapshot whose total crosses that bound. In that
+    /// case this method returns an earlier non-terminal step and retains the
+    /// remaining frames; the caller must call `end_output` again until the
+    /// returned step reports `terminal == true`, concatenating the steps in
+    /// order. Only that last step carries the success terminal flag. A tail
+    /// that fits returns in one call, so the existing single-call FIFO path is
+    /// unchanged. The Go FFI entry point still calls this method once; it must
+    /// add the equivalent loop before a stream with an over-bound tail can be
+    /// delivered completely.
     pub fn end_output(&mut self) -> Result<EncodeStep, EventCodecError> {
         if let Some(failure) = self.failure {
             return Err(failure);
         }
-        if self.state != StreamState::EofClean {
-            return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL));
+        match self.state {
+            StreamState::EofClean => {
+                if self.session_frame.is_some() || self.session_current.is_some() {
+                    return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE));
+                }
+                if !self.retained.is_empty() {
+                    return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_RETAINED));
+                }
+                self.state = StreamState::Ending;
+                self.apply_pending_phases()?;
+            }
+            StreamState::Ending => {}
+            StreamState::Open | StreamState::Ended | StreamState::Failed => {
+                return Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_TERMINAL));
+            }
         }
-        if !self.retained.is_empty() {
-            return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_RETAINED));
-        }
+        self.drain_end()
+    }
+
+    /// Pull the bounded end tail one step at a time. Normal tails reach their
+    /// terminal in this call; an over-bound tail leaves `end_pending` and its
+    /// not-yet-finished encoder state for the next call.
+    fn drain_end(&mut self) -> Result<EncodeStep, EventCodecError> {
         let mut step = EncodeStep::default();
-        self.apply_pending_phases()?;
-        self.flush_deferred_closes(&mut step)?;
-        let finished = self.encoder.finish();
-        match finished {
-            Ok(finished) => {
-                if let Err(error) = step.push(view(finished)) {
-                    return Err(self.fail_encode(error.issue, error.detail));
+        let mut drains = 0usize;
+        loop {
+            if let Some(pending) = self.end_pending.take() {
+                if !self.push_end_view(&mut step, pending)? {
+                    return Ok(step);
+                }
+                if step.terminal {
+                    return Ok(self.finish_end(step));
                 }
             }
-            Err(_) => {
-                return Err(self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET));
+            if !self.end_deferred_flushed {
+                if !self.drain_end_deferred(&mut step)? {
+                    return Ok(step);
+                }
+                self.end_deferred_flushed = true;
+                continue;
             }
-        }
-        for _ in 0..EVENT_STREAM_MAX_END_STEPS {
-            let drained = self.encoder.drain();
-            let drained = match drained {
+            if !self.end_finished {
+                self.end_finished = true;
+                let finished = match self.encoder.finish() {
+                    Ok(finished) => view(finished),
+                    Err(_) => {
+                        return Err(
+                            self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET)
+                        );
+                    }
+                };
+                if !self.push_end_view(&mut step, finished)? {
+                    return Ok(step);
+                }
+                if step.terminal {
+                    return Ok(self.finish_end(step));
+                }
+            }
+            let drained = match self.encoder.drain() {
                 Ok(drained) => view(drained),
                 Err(_) => {
                     return Err(
@@ -1053,26 +1597,98 @@ impl EventStream {
                 }
             };
             if drained.frames.is_empty() {
-                break;
+                // A finished target always ends in its genuine terminal. An
+                // empty drain here means the target cannot represent the tail.
+                return Err(self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET));
             }
-            if let Err(error) = step.push(drained) {
-                return Err(self.fail_encode(error.issue, error.detail));
+            let terminal = drained.terminal;
+            if !self.push_end_view(&mut step, drained)? {
+                return Ok(step);
+            }
+            drains += 1;
+            if drains > EVENT_STREAM_MAX_END_STEPS {
+                return Err(self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET));
+            }
+            if terminal || step.terminal {
+                return Ok(self.finish_end(step));
             }
         }
-        if !step.terminal {
-            return Err(self.fail_encode(EventCodecIssue::Unrepresentable, EVENT_DETAIL_TARGET));
-        }
+    }
+
+    /// Finish the end sequence and release the target. A step that reported
+    /// the terminal is the last one; no further output is pending.
+    fn finish_end(&mut self, step: EncodeStep) -> EncodeStep {
         self.state = StreamState::Ended;
+        self.end_pending = None;
+        self.end_deferred_flushed = true;
+        self.end_finished = true;
         self.encoder.abort();
-        Ok(step)
+        step
+    }
+
+    /// Move deferred close frames into the bounded end step in order. Unlike
+    /// `flush_deferred_closes`, this keeps the frames that do not fit for the
+    /// next call instead of failing the whole tail.
+    fn drain_end_deferred(&mut self, step: &mut EncodeStep) -> Result<bool, EventCodecError> {
+        let semantic = self.deferred_semantic;
+        let mut frames = std::mem::take(&mut self.deferred_closes).into_iter();
+        while let Some(frame) = frames.next() {
+            if !frame_fits_end_step(step, frame.len())? {
+                self.deferred_closes.push(frame);
+                self.deferred_closes.extend(frames);
+                self.deferred_semantic = semantic;
+                return Ok(false);
+            }
+            step.frames.push(frame);
+            step.semantic |= semantic;
+        }
+        self.deferred_semantic = false;
+        Ok(true)
+    }
+
+    /// Add one drained encoder batch to the bounded end step. When the batch
+    /// does not fit, its remaining frames (with the batch's flags) are retained
+    /// for the next call; only an individually oversized frame is an error.
+    fn push_end_view(
+        &mut self,
+        step: &mut EncodeStep,
+        encoded: EncodedView,
+    ) -> Result<bool, EventCodecError> {
+        let EncodedView {
+            frames,
+            semantic,
+            terminal,
+        } = encoded;
+        let mut frames = frames.into_iter();
+        while let Some(frame) = frames.next() {
+            if !frame_fits_end_step(step, frame.len())? {
+                let mut remaining = vec![frame];
+                remaining.extend(frames);
+                self.end_pending = Some(EncodedView {
+                    frames: remaining,
+                    semantic,
+                    terminal,
+                });
+                return Ok(false);
+            }
+            step.frames.push(frame);
+        }
+        step.semantic |= semantic;
+        step.terminal |= terminal;
+        Ok(true)
     }
 
     /// Release any retained state immediately. Safe to call more than once.
     pub fn abort(&mut self) {
         self.retained.clear();
         self.retained_bytes = 0;
+        self.session_frame = None;
+        self.session_current = None;
         self.deferred_closes.clear();
         self.deferred_semantic = false;
+        self.end_deferred_flushed = false;
+        self.end_finished = false;
+        self.end_pending = None;
         self.pending_items.clear();
         self.pending_phases.clear();
         self.pending_failure = None;
@@ -1089,10 +1705,10 @@ impl EventStream {
             return Err(failure);
         }
         match self.state {
-            StreamState::Open => Ok(()),
-            StreamState::EofClean => Ok(()),
-            StreamState::Ended => Err(self.fail(EventCodecIssue::State, EVENT_DETAIL_TERMINAL)),
-            StreamState::Failed => Err(self.fail(EventCodecIssue::State, EVENT_DETAIL_TERMINAL)),
+            StreamState::Open | StreamState::EofClean => Ok(()),
+            StreamState::Ending | StreamState::Ended | StreamState::Failed => {
+                Err(self.fail(EventCodecIssue::State, EVENT_DETAIL_TERMINAL))
+            }
         }
     }
 
@@ -1108,7 +1724,21 @@ impl EventStream {
         }
         match self.state {
             StreamState::Open | StreamState::EofClean => Ok(()),
-            StreamState::Ended | StreamState::Failed => {
+            StreamState::Ending | StreamState::Ended | StreamState::Failed => {
+                Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_ORDER))
+            }
+        }
+    }
+
+    /// Session emissions never continue a FIFO prefix after a failure: the
+    /// stored failure is always returned instead of a misleading ref error.
+    fn ensure_session_encoding(&mut self) -> Result<(), EventCodecError> {
+        if let Some(failure) = self.failure {
+            return Err(failure);
+        }
+        match self.state {
+            StreamState::Open | StreamState::EofClean => Ok(()),
+            StreamState::Ending | StreamState::Ended | StreamState::Failed => {
                 Err(self.fail_encode(EventCodecIssue::State, EVENT_DETAIL_ORDER))
             }
         }
@@ -1120,8 +1750,13 @@ impl EventStream {
         self.failure = Some(error);
         self.pending_failure = None;
         self.pending_items.clear();
+        self.session_frame = None;
+        self.session_current = None;
         self.deferred_closes.clear();
         self.deferred_semantic = false;
+        self.end_deferred_flushed = false;
+        self.end_finished = false;
+        self.end_pending = None;
         // Retained records from frames already returned stay encodable so a
         // caller that processes frames after a feed error can finish the valid
         // prefix. The encoder is not aborted here; abort/drop releases it.
@@ -1469,6 +2104,36 @@ fn view(encoded: crate::cross_stream::Encoded) -> EncodedView {
         frames: encoded.frames,
         semantic: encoded.semantic,
         terminal: encoded.terminal,
+    }
+}
+
+/// Whether one frame can join `step` without crossing the step envelope bound.
+/// A frame that cannot fit even in an empty step is a typed oversize error.
+fn frame_fits_end_step(step: &EncodeStep, frame_len: usize) -> Result<bool, EventCodecError> {
+    let alone = EVENT_STREAM_STEP_HEADER_BYTES
+        .checked_add(EVENT_STREAM_STEP_FRAME_HEADER_BYTES)
+        .and_then(|bytes| bytes.checked_add(frame_len));
+    if alone.is_none_or(|bytes| bytes > EVENT_STREAM_MAX_STEP_BYTES) {
+        return Err(EventCodecError::new(
+            EventCodecIssue::TooLarge,
+            EVENT_DETAIL_OUTPUT,
+        ));
+    }
+    let total = step
+        .frames
+        .len()
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(EVENT_STREAM_STEP_FRAME_HEADER_BYTES))
+        .and_then(|bytes| bytes.checked_add(EVENT_STREAM_STEP_HEADER_BYTES))
+        .and_then(|bytes| bytes.checked_add(step.wire_len()))
+        .and_then(|bytes| bytes.checked_add(frame_len));
+    match total {
+        Some(total) if total <= EVENT_STREAM_MAX_STEP_BYTES => Ok(true),
+        Some(_) => Ok(false),
+        None => Err(EventCodecError::new(
+            EventCodecIssue::TooLarge,
+            EVENT_DETAIL_OUTPUT,
+        )),
     }
 }
 

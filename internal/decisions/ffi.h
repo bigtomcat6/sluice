@@ -251,10 +251,13 @@ uint32_t sluice_failure_project_v1(
  * next call writing the same arena, or until the handle is freed. Materialized
  * records and encode-step frames use a little-endian, versioned byte format.
  */
-#define SLUICE_EVENT_CODEC_FORMAT_VERSION 1u
+#define SLUICE_EVENT_CODEC_FORMAT_VERSION 3u
 #define SLUICE_EVENT_CODEC_MAX_CHUNK_BYTES (8u * 1024u * 1024u)
 #define SLUICE_EVENT_CODEC_MAX_RECORDS_BLOB_BYTES (8u * 1024u * 1024u)
 #define SLUICE_EVENT_CODEC_MAX_STEP_BYTES (32u * 1024u * 1024u)
+#define SLUICE_EVENT_CODEC_MAX_EDIT_BYTES (8u * 1024u * 1024u)
+#define SLUICE_EVENT_CODEC_MAX_PHASE_RECORDS 4096u
+#define SLUICE_EVENT_CODEC_MAX_TRANSFORMATIONS 4096u
 
 #define SLUICE_EVENT_DECODE_FRAME 1u
 #define SLUICE_EVENT_DECODE_NEED_INPUT 2u
@@ -263,6 +266,19 @@ uint32_t sluice_failure_project_v1(
 #define SLUICE_EVENT_FLAG_SOURCE_TERMINAL 1u
 #define SLUICE_EVENT_ENCODE_SEMANTIC 1u
 #define SLUICE_EVENT_ENCODE_TERMINAL 2u
+
+/* Finite fields a session emission may replace. A set bit requires its value
+ * in the edit envelope and a value without its bit is rejected before any
+ * downstream byte is produced. The two CLEAR bits need no value and may not be
+ * combined with their corresponding value bit. */
+#define SLUICE_EVENT_EDIT_TEXT 1u
+#define SLUICE_EVENT_EDIT_SIGNATURE 2u
+#define SLUICE_EVENT_EDIT_SIGNATURE_CLEAR 4u
+#define SLUICE_EVENT_EDIT_ID 8u
+#define SLUICE_EVENT_EDIT_NAME 16u
+#define SLUICE_EVENT_EDIT_STOP_SEQUENCE 32u
+#define SLUICE_EVENT_EDIT_STOP_SEQUENCE_CLEAR 64u
+#define SLUICE_EVENT_EDIT_ALL 127u
 
 #define SLUICE_EVENT_CODE_NONE 0u
 #define SLUICE_EVENT_CODE_MALFORMED 1u
@@ -298,6 +314,12 @@ typedef struct SluiceEventEncodeOutput {
     uint32_t reserved;
 } SluiceEventEncodeOutput;
 
+typedef struct SluiceEventFrameStatus {
+    uint32_t code;
+    uint32_t detail;
+    uint32_t reserved;
+} SluiceEventFrameStatus;
+
 /* Byte-format version, checked by startup Verify independently of the ABI. */
 uint32_t sluice_event_codec_format_v1(void);
 
@@ -319,6 +341,15 @@ uint32_t sluice_event_decode_next_v1(
     uint32_t eof,
     SluiceEventDecodeOutput *out);
 
+/* Session-mode decode: return at most one frame whose record indices are live
+ * handle-local references. No second frame may be decoded until
+ * sluice_event_finish_frame_v1 releases the current one. */
+uint32_t sluice_event_decode_frame_v1(
+    SluiceEventStream *stream,
+    const uint8_t *chunk, size_t chunk_len,
+    uint32_t eof,
+    SluiceEventDecodeOutput *out);
+
 /* Pass records=NULL for the retained decoded record, or one versioned record
  * envelope to encode a materialized rewrite. */
 uint32_t sluice_event_encode_one_v1(
@@ -327,10 +358,37 @@ uint32_t sluice_event_encode_one_v1(
     const uint8_t *records, size_t records_len,
     SluiceEventEncodeOutput *out);
 
-/* Flush the target terminal after a clean EOF. */
+/* Flush one bounded end step after a clean EOF. Only a step with
+ * SLUICE_EVENT_ENCODE_TERMINAL completes the target; a non-terminal step is a
+ * prefix and the caller must call again with the same handle. */
 uint32_t sluice_event_end_output_v1(
     SluiceEventStream *stream,
     SluiceEventEncodeOutput *out);
+
+/* Emit one live session reference with a finite edit set. `edits` is NULL only
+ * when `edit_mask` is zero; otherwise it is one versioned edit envelope: a
+ * 48-byte little-endian header (format_version, presence, reserved, then five
+ * offset/length pairs for text, signature, id, name and stop sequence) followed
+ * by the UTF-8 string section. The reference is not consumed. */
+uint32_t sluice_event_emit_v1(
+    SluiceEventStream *stream,
+    uint64_t reference,
+    uint32_t edit_mask,
+    const uint8_t *edits, size_t edits_len,
+    SluiceEventEncodeOutput *out);
+
+/* Encode one caller-supplied record envelope with no source reference, for a
+ * synthesized record or a detached tail after a clean EOF. */
+uint32_t sluice_event_emit_value_v1(
+    SluiceEventStream *stream,
+    const uint8_t *records, size_t records_len,
+    SluiceEventEncodeOutput *out);
+
+/* Release the remaining refs of the live session frame without emitting. The
+ * returned code is zero on success or one fixed typed error code. */
+uint32_t sluice_event_finish_frame_v1(
+    SluiceEventStream *stream,
+    SluiceEventFrameStatus *out);
 
 
 /* --- F2b non-stream response events (inactive pilot), independent of both

@@ -4017,6 +4017,12 @@ pub(crate) struct ResponsesEncoder {
     /// Output slot of every message already closed into `outputs`. A later
     /// phase update still reaches the terminal snapshot through this map.
     message_indices: BTreeMap<BlockId, usize>,
+    /// Done records that are ready but not released yet. A native message waits
+    /// for the genuine terminal so its phase can still change; a record behind
+    /// it waits too, preserving output-slot order.
+    ready_done: BTreeMap<usize, ResponsesDone>,
+    /// First output slot whose `response.output_item.done` has not been sent.
+    next_done: usize,
     /// A phase observed before its item's first content record. It is applied
     /// when that message opens.
     pending_phases: BTreeMap<BlockId, ResponsePhase>,
@@ -4038,6 +4044,14 @@ struct ResponsesClose {
     kind: ResponsesCloseKind,
     phase: u8,
     semantic: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ResponsesDone {
+    semantic: bool,
+    /// A native message done record waits for the genuine terminal so the
+    /// terminal snapshot's phase can still update it.
+    terminal_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -4092,6 +4106,8 @@ impl ResponsesEncoder {
             outputs: Vec::new(),
             messages: BTreeMap::new(),
             message_indices: BTreeMap::new(),
+            ready_done: BTreeMap::new(),
+            next_done: 0,
             pending_phases: BTreeMap::new(),
             reasonings: BTreeMap::new(),
             tools: BTreeMap::new(),
@@ -4464,7 +4480,11 @@ impl ResponsesEncoder {
             phase,
             semantic,
         });
-        self.drain_close().expect("just staged a close")
+        // A done record may be staged without an immediate frame: a native
+        // message waits for the genuine terminal, and a later item waits
+        // behind an earlier not-yet-released slot. The staged state lives in
+        // `ready_done`; the close itself made non-emitting progress.
+        self.drain_close().unwrap_or_default()
     }
 
     /// Format at most one copy of an item's potentially large payload per
@@ -4472,15 +4492,24 @@ impl ResponsesEncoder {
     fn drain_close(&mut self) -> Option<Encoded> {
         let mut close = self.close.take()?;
         let index = close.index;
+        // A native message's done record is withheld until the genuine
+        // terminal. The terminal snapshot is authoritative for its phase, so
+        // the record must not be serialized before that snapshot is decoded.
+        // Go emits it at end(), just before the terminal, and never invents it
+        // for an aborted or truncated source. Any later done record waits
+        // behind it so item closes keep their output-slot order.
+        if close.phase == 2 {
+            return self.stage_done(
+                index,
+                close.semantic,
+                self.from == Protocol::OpenAiResponses
+                    && matches!(close.kind, ResponsesCloseKind::Message),
+            );
+        }
         let item = self.outputs[index]
             .as_ref()
             .expect("staged close owns an item");
         let (kind, fields, payload) = match (close.kind, close.phase) {
-            (_, 2) => (
-                "response.output_item.done",
-                json!({"output_index": index}),
-                ("item", item),
-            ),
             (ResponsesCloseKind::Tool, _) => (
                 "response.function_call_arguments.done",
                 json!({"item_id": item["id"], "output_index": index}),
@@ -4577,13 +4606,10 @@ impl ResponsesEncoder {
                 },
             }),
         ));
-        frames.push(Self::event_with_payload(
-            &mut self.seq,
-            "response.output_item.done",
-            &json!({"output_index": index}),
-            ("item", &item),
-        ));
         self.outputs[index] = Some(item);
+        if let Some(done) = self.stage_done(index, true, false) {
+            frames.extend(done.frames);
+        }
         Ok(())
     }
 
@@ -4699,13 +4725,10 @@ impl ResponsesEncoder {
                             "summary": [],
                         });
                         item["encrypted_content"] = Value::String(data);
-                        frames.push(Self::event_with_payload(
-                            &mut self.seq,
-                            "response.output_item.done",
-                            &json!({"output_index": reasoning.output_index}),
-                            ("item", &item),
-                        ));
                         self.outputs[reasoning.output_index] = Some(item);
+                        if let Some(done) = self.stage_done(reasoning.output_index, true, false) {
+                            frames.extend(done.frames);
+                        }
                     } else {
                         let closed = self.close_reasoning(reasoning);
                         frames.extend(closed.frames);
@@ -4865,13 +4888,23 @@ impl ResponsesEncoder {
             self.emit_sealed_reasoning(data, &mut frames)?;
             return Ok(Encoded::new(frames, true));
         }
+        // A close may have made an earlier queued done record ready. Release
+        // it before the stream waits for more source input.
+        if let Some(step) = self.drain_ready_done() {
+            return Ok(step);
+        }
         if !self.finishing {
             return Ok(Encoded::default());
         }
         while let Some((_, block, reasoning)) = self.open_at_finish.pop_front() {
             if reasoning {
                 if let Some(reasoning) = self.reasonings.remove(&block) {
-                    return Ok(self.close_reasoning(reasoning));
+                    let step = self.close_reasoning(reasoning);
+                    // Empty reasoning can stage a done record without emitting it.
+                    // Keep consuming the queue, which is capped by MAX_RETAINED_ITEMS.
+                    if !step.frames.is_empty() {
+                        return Ok(step);
+                    }
                 }
             } else if let Some(message) = self.messages.remove(&block) {
                 return Ok(self.close_message(block, message));
@@ -4882,12 +4915,68 @@ impl ResponsesEncoder {
                 return Ok(self.close_tool(tool));
             }
         }
+        if let Some(step) = self.drain_ready_done() {
+            return Ok(step);
+        }
         self.finishing = false;
         self.emit_terminal()
     }
 
+    /// Stage one ready item close and release it only when every earlier
+    /// output slot has already emitted its done record. Native message slots
+    /// additionally wait for `finish`, after the terminal snapshot has updated
+    /// their phase.
+    fn stage_done(&mut self, index: usize, semantic: bool, terminal_only: bool) -> Option<Encoded> {
+        self.ready_done.insert(
+            index,
+            ResponsesDone {
+                semantic,
+                terminal_only,
+            },
+        );
+        self.drain_ready_done()
+    }
+
+    /// Emit one ready done record in output-slot order. A slot after a pending
+    /// earlier close stays withheld; a native message stays withheld until the
+    /// genuine terminal, which is when its phase becomes final.
+    fn drain_ready_done(&mut self) -> Option<Encoded> {
+        let done = *self.ready_done.get(&self.next_done)?;
+        if done.terminal_only && !self.finishing {
+            return None;
+        }
+        // End() finishes every open item and tool first, then releases the
+        // withheld done records in output-slot order. Keep that boundary even
+        // though the shared encoder closes each item as it is pulled.
+        if self.finishing
+            && (self.close.is_some()
+                || !self.open_at_finish.is_empty()
+                || !self.tool_order.is_empty())
+        {
+            return None;
+        }
+        self.ready_done.remove(&self.next_done);
+        let index = self.next_done;
+        self.next_done = self.next_done.saturating_add(1);
+        let item = self.outputs[index]
+            .as_ref()
+            .expect("ready done owns an item");
+        let frame = Self::event_with_payload(
+            &mut self.seq,
+            "response.output_item.done",
+            &json!({"output_index": index}),
+            ("item", item),
+        );
+        Some(Encoded::new(vec![frame], done.semantic))
+    }
+
     fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
         let finish = self.finish.expect("finish accepted before terminal drain");
+        if !self.ready_done.is_empty() || self.next_done != self.outputs.len() {
+            return Err(AdapterError::new(
+                "openai-responses output item was not completed",
+            ));
+        }
         let mut output = Vec::with_capacity(self.outputs.len());
         // Move the retained items into the final snapshot. Cloning here would
         // briefly double every byte of bounded stream state at completion.
@@ -4924,6 +5013,9 @@ impl ResponsesEncoder {
     fn abort(&mut self) {
         self.outputs = Vec::new();
         self.messages.clear();
+        self.message_indices.clear();
+        self.ready_done.clear();
+        self.next_done = 0;
         self.reasonings.clear();
         self.tools.clear();
         self.tool_order = VecDeque::new();
@@ -8141,19 +8233,23 @@ mod tests {
         assert_eq!(step.frames.len(), 1);
         let closes = translated_events(&frames);
         assert_eq!(closes.len(), 60);
-        for (index, group) in closes.chunks_exact(3).enumerate() {
-            for ((name, value), expected) in group.iter().zip([
-                "response.output_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-            ]) {
+        // The text and part closes follow their output slot immediately. The
+        // done records are withheld until the terminal snapshot (Go's end()),
+        // then released in output-slot order just before the terminal.
+        for (index, group) in closes[..40].chunks_exact(2).enumerate() {
+            for ((name, value), expected) in group
+                .iter()
+                .zip(["response.output_text.done", "response.content_part.done"])
+            {
                 assert_eq!(name.as_deref(), Some(expected));
                 assert_eq!(value["output_index"], index);
             }
-            assert_eq!(
-                group[2].1["item"]["content"][0]["text"],
-                format!("text {index}")
-            );
+            assert_eq!(group[0].1["text"], format!("text {index}"));
+        }
+        for (index, (name, value)) in closes[40..].iter().enumerate() {
+            assert_eq!(name.as_deref(), Some("response.output_item.done"));
+            assert_eq!(value["output_index"], index);
+            assert_eq!(value["item"]["content"][0]["text"], format!("text {index}"));
         }
         assert!(translator.drain().unwrap().is_none());
     }

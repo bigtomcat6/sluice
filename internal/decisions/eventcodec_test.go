@@ -3,7 +3,9 @@ package decisions
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -640,5 +642,591 @@ func TestEventCodecFrameFactsMatchNativeObservationOracle(t *testing.T) {
 		if !reflect.DeepEqual(result.Facts.Usage, wantUsage) {
 			t.Fatalf("%s: usage facts = %+v, oracle %+v", raw, result.Facts.Usage, wantUsage)
 		}
+	}
+}
+
+// sessionFrames decodes a complete body through the session API. The caller's
+// consume function must emit or drop every record and then release the frame.
+func sessionFrames(t *testing.T, stream *EventStream, body []byte, split int, consume func(EventDecodeResult)) {
+	t.Helper()
+	offset := 0
+	eof := len(body) == 0
+	for {
+		end := len(body)
+		if !eof {
+			end = offset + split
+			if end > len(body) {
+				end = len(body)
+			}
+		}
+		chunk := body[offset:end]
+		if end == len(body) {
+			eof = true
+		}
+		result, err := stream.DecodeFrame(chunk, eof)
+		if err != nil {
+			t.Fatalf("decode frame: %v", err)
+		}
+		offset += result.Consumed
+		if offset > len(body) {
+			t.Fatalf("consumed past body: %d > %d", offset, len(body))
+		}
+		switch result.Status {
+		case EventDecodeFrame:
+			consume(result)
+			if err := stream.FinishFrame(); err != nil {
+				t.Fatalf("finish frame: %v", err)
+			}
+		case EventDecodeNeedInput:
+		case EventDecodeEnd:
+			if offset != len(body) {
+				t.Fatalf("ended at %d of %d", offset, len(body))
+			}
+			return
+		default:
+			t.Fatalf("unknown status %d", result.Status)
+		}
+	}
+}
+
+func TestEventCodecSessionSplitDropAndDetachedTail(t *testing.T) {
+	stream, err := NewEventStream(protocol.OpenAIChat, protocol.AnthropicMessages, "client-model", "resp")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer stream.Close()
+
+	var output [][]byte
+	frame := 0
+	sessionFrames(t, stream, chatEventStream(), 5, func(result EventDecodeResult) {
+		frame++
+		for _, record := range result.Records {
+			switch {
+			case frame == 1 && record.Kind == EventText:
+				for _, piece := range []string{"HE", "Y"} {
+					encoded, err := stream.Emit(record.Index, EventEditText, EventEdits{Text: piece})
+					if err != nil {
+						t.Fatalf("split emit: %v", err)
+					}
+					if encoded.Terminal {
+						t.Fatal("terminal escaped a split emit")
+					}
+					output = append(output, encoded.Frames...)
+				}
+			case frame == 2 && record.Kind == EventText:
+				// Drop this delta by never emitting its live reference.
+			default:
+				encoded, err := stream.Emit(record.Index, EventEditNone, EventEdits{})
+				if err != nil {
+					t.Fatalf("emit %d: %v", record.Index, err)
+				}
+				if encoded.Terminal {
+					t.Fatal("terminal escaped an emission")
+				}
+				output = append(output, encoded.Frames...)
+			}
+		}
+	})
+
+	detached, err := stream.EmitValue(EventRecord{
+		Kind:  EventUsageEvent,
+		Usage: EventUsage{Input: eventFactPointer(4), Output: eventFactPointer(7)},
+	})
+	if err != nil {
+		t.Fatalf("detached usage: %v", err)
+	}
+	if detached.Terminal {
+		t.Fatal("detached usage escaped a terminal")
+	}
+	output = append(output, detached.Frames...)
+
+	end, done, err := stream.EndOutputStep()
+	if err != nil {
+		t.Fatalf("end output: %v", err)
+	}
+	if !done || !end.Terminal {
+		t.Fatal("the ordinary end step did not report its terminal")
+	}
+	output = append(output, end.Frames...)
+
+	text := joined(output)
+	if !strings.Contains(text, `"text":"HE"`) || !strings.Contains(text, `"text":"Y"`) {
+		t.Fatalf("split pieces missing: %s", text)
+	}
+	if strings.Contains(text, "llo") {
+		t.Fatalf("dropped delta was emitted: %s", text)
+	}
+	if got := strings.Count(text, "event: content_block_delta"); got != 2 {
+		t.Fatalf("content deltas = %d, want 2: %s", got, text)
+	}
+	usageAt := strings.Index(text, `"usage"`)
+	doneAt := strings.Index(text, "message_stop")
+	if usageAt < 0 || doneAt < 0 || usageAt > doneAt {
+		t.Fatalf("detached usage did not precede the terminal: %s", text)
+	}
+}
+
+func TestEventCodecSessionRejectionsAreTypedBeforeBytes(t *testing.T) {
+	newStream := func() *EventStream {
+		t.Helper()
+		stream, err := NewEventStream(protocol.OpenAIChat, protocol.AnthropicMessages, "client-model", "resp")
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		return stream
+	}
+	firstFrame := func(stream *EventStream) EventDecodeResult {
+		t.Helper()
+		result, err := stream.DecodeFrame(chatEventStream(), true)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if result.Status != EventDecodeFrame {
+			t.Fatalf("status = %d, want frame", result.Status)
+		}
+		return result
+	}
+	expect := func(name string, err error, issue EventCodecIssue, detail uint16) {
+		t.Helper()
+		var failure *EventCodecError
+		if !errors.As(err, &failure) || failure.Issue != issue || failure.Detail != detail {
+			t.Fatalf("%s: err = %v, want %s/%d", name, err, issue, detail)
+		}
+	}
+
+	t.Run("repeated structural ref", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		start := result.Records[0]
+		if start.Kind != EventStart {
+			t.Fatalf("first record = %d, want Start", start.Kind)
+		}
+		if encoded, err := stream.Emit(start.Index, EventEditNone, EventEdits{}); err != nil || encoded.Terminal {
+			t.Fatalf("first structural emit = %+v, %v", encoded, err)
+		}
+		encoded, err := stream.Emit(start.Index, EventEditNone, EventEdits{})
+		expect("repeat", err, EventCodecOrder, eventDetailReference)
+		if len(encoded.Frames) != 0 {
+			t.Fatalf("the rejected repeat emitted %d frames", len(encoded.Frames))
+		}
+	})
+
+	t.Run("stale ref after finish frame", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		index := result.Records[0].Index
+		if err := stream.FinishFrame(); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		_, err := stream.Emit(index, EventEditNone, EventEdits{})
+		expect("stale emit", err, EventCodecOrder, eventDetailReference)
+	})
+
+	t.Run("second frame before finish", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		_ = firstFrame(stream)
+		_, err := stream.DecodeFrame(nil, false)
+		expect("second frame", err, EventCodecOrder, eventDetailReference)
+	})
+
+	t.Run("detached value before finish", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		_ = firstFrame(stream)
+		_, err := stream.EmitValue(EventRecord{Kind: EventStart})
+		expect("detached value", err, EventCodecOrder, eventDetailReference)
+	})
+
+	t.Run("finish without a live frame", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		err := stream.FinishFrame()
+		expect("finish", err, EventCodecState, eventDetailReference)
+	})
+
+	t.Run("unknown edit bit", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		text := eventRecordOfKind(t, result, EventText)
+		_, err := stream.Emit(text.Index, EventEditMask(1<<15), EventEdits{})
+		expect("unknown bit", err, EventCodecState, eventDetailEdit)
+	})
+
+	t.Run("value without its bit", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		text := eventRecordOfKind(t, result, EventText)
+		_, err := stream.Emit(text.Index, EventEditNone, EventEdits{Text: "x"})
+		expect("value without bit", err, EventCodecState, eventDetailEdit)
+	})
+
+	t.Run("field does not belong to the record", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		text := eventRecordOfKind(t, result, EventText)
+		_, err := stream.Emit(text.Index, EventEditID, EventEdits{ID: "call_x"})
+		expect("field mismatch", err, EventCodecState, eventDetailEdit)
+	})
+
+	t.Run("both set and clear", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		text := eventRecordOfKind(t, result, EventText)
+		_, err := stream.Emit(text.Index, EventEditSignature|EventEditSignatureClear, EventEdits{})
+		expect("set and clear", err, EventCodecState, eventDetailEdit)
+	})
+
+	t.Run("clear bits carry no value", func(t *testing.T) {
+		stream := newStream()
+		defer stream.Close()
+		result := firstFrame(stream)
+		text := eventRecordOfKind(t, result, EventText)
+		encoded, err := stream.Emit(text.Index, EventEditSignatureClear, EventEdits{})
+		if err != nil || encoded.Terminal {
+			t.Fatalf("signature clear = %+v, %v", encoded, err)
+		}
+	})
+}
+
+func eventRecordOfKind(t *testing.T, result EventDecodeResult, kind EventKind) EventRecord {
+	t.Helper()
+	for _, record := range result.Records {
+		if record.Kind == kind {
+			return record
+		}
+	}
+	t.Fatalf("no record of kind %d in %+v", kind, result.Records)
+	return EventRecord{}
+}
+
+func pushResponsesEvent(body *bytes.Buffer, event string, value any) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(body, "event: %s\ndata: %s\n\n", event, raw)
+}
+
+func responsesPhaseStream() []byte {
+	message := func(id, phase any, text string) map[string]any {
+		item := map[string]any{
+			"type":   "message",
+			"id":     id,
+			"status": "completed",
+			"role":   "assistant",
+			"content": []any{
+				map[string]any{"type": "output_text", "text": text, "annotations": []any{}},
+			},
+		}
+		if phase != nil {
+			item["phase"] = phase
+		}
+		return item
+	}
+	var body bytes.Buffer
+	pushResponsesEvent(&body, "response.created", map[string]any{
+		"type":     "response.created",
+		"response": map[string]any{"id": "resp_up", "object": "response", "model": "wire-r", "status": "in_progress", "output": []any{}},
+	})
+	pushResponsesEvent(&body, "response.output_item.added", map[string]any{
+		"type":         "response.output_item.added",
+		"output_index": 0,
+		"item":         map[string]any{"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "phase": nil, "content": []any{}},
+	})
+	pushResponsesEvent(&body, "response.content_part.added", map[string]any{
+		"type": "response.content_part.added", "item_id": "msg_1", "output_index": 0, "content_index": 0,
+		"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+	})
+	pushResponsesEvent(&body, "response.output_text.delta", map[string]any{
+		"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hi",
+	})
+	pushResponsesEvent(&body, "response.output_item.done", map[string]any{
+		"type": "response.output_item.done", "output_index": 0, "item": message("msg_1", "", "hi"),
+	})
+	pushResponsesEvent(&body, "response.output_item.added", map[string]any{
+		"type": "response.output_item.added", "output_index": 1,
+		"item": map[string]any{"type": "message", "id": "msg_2", "status": "in_progress", "role": "assistant", "content": []any{}},
+	})
+	pushResponsesEvent(&body, "response.content_part.added", map[string]any{
+		"type": "response.content_part.added", "item_id": "msg_2", "output_index": 1, "content_index": 0,
+		"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+	})
+	pushResponsesEvent(&body, "response.output_text.delta", map[string]any{
+		"type": "response.output_text.delta", "item_id": "msg_2", "output_index": 1, "content_index": 0, "delta": "there",
+	})
+	pushResponsesEvent(&body, "response.output_item.done", map[string]any{
+		"type": "response.output_item.done", "output_index": 1, "item": message("msg_2", nil, "there"),
+	})
+	pushResponsesEvent(&body, "response.completed", map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"id": "resp_up", "object": "response", "model": "wire-r", "status": "completed",
+			"output": []any{message("msg_1", "commentary", "hi"), message("msg_2", nil, "there")},
+			"input_transformations": []any{
+				map[string]any{"id": "private", "action": "removed", "reason": "organization_mismatch"},
+				map[string]any{"id": "private", "action": "removed", "reason": "not_a_known_reason"},
+				map[string]any{"id": "private", "action": "removed", "reason": "turn_boundary"},
+			},
+		},
+	})
+	return body.Bytes()
+}
+
+func TestEventCodecResponsesPhaseAndTransformationFacts(t *testing.T) {
+	stream, err := NewEventStream(protocol.OpenAIResponses, protocol.OpenAIResponses, "client-model", "resp")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer stream.Close()
+	frames := decodeEventFrames(t, stream, responsesPhaseStream(), 7)
+	if len(frames) == 0 {
+		t.Fatal("no frames")
+	}
+	var sawNull, sawEmpty, sawCommentary, sawAbsent bool
+	for _, frame := range frames {
+		for _, phase := range frame.Facts.Phases {
+			switch phase.Phase.State {
+			case ResponsePhaseNull:
+				sawNull = true
+				if phase.Before == nil {
+					t.Fatal("an explicit null phase lost its apply-before record")
+				}
+			case ResponsePhaseValue:
+				switch phase.Phase.Value {
+				case "":
+					sawEmpty = true
+				case "commentary":
+					sawCommentary = true
+				}
+			case ResponsePhaseAbsent:
+				sawAbsent = true
+			}
+		}
+		for _, transformation := range frame.Facts.InputTransformations {
+			if transformation == ResponseInputTransformationUnknown {
+				// The finite unknown reason is expected only on the terminal.
+				if !frame.SourceTerminal {
+					t.Fatalf("an unknown transformation reached a non-terminal frame: %+v", frame.Facts)
+				}
+			}
+		}
+	}
+	if !sawNull || !sawEmpty || !sawCommentary {
+		t.Fatalf("phase states null=%v empty=%v commentary=%v", sawNull, sawEmpty, sawCommentary)
+	}
+	if sawAbsent {
+		t.Fatal("an absent source phase became a fact")
+	}
+	terminal := frames[len(frames)-1]
+	if !terminal.SourceTerminal {
+		t.Fatal("the last frame is not the source terminal")
+	}
+	want := []ResponseInputTransformation{
+		ResponseInputTransformationOrganizationMismatch,
+		ResponseInputTransformationUnknown,
+		ResponseInputTransformationTurnBoundary,
+	}
+	if !reflect.DeepEqual(terminal.Facts.InputTransformations, want) {
+		t.Fatalf("transformations = %+v, want %+v", terminal.Facts.InputTransformations, want)
+	}
+	if !sawCommentary {
+		t.Fatal("the terminal phase update was not exposed")
+	}
+}
+
+func messagesToolArgsBody(args []string) []byte {
+	var body bytes.Buffer
+	pushResponsesEvent(&body, "message_start", map[string]any{
+		"type": "message_start", "message": map[string]any{
+			"id": "msg_tools", "model": "wire-m", "role": "assistant", "content": []any{}, "usage": map[string]any{},
+		},
+	})
+	for index, argument := range args {
+		pushResponsesEvent(&body, "content_block_start", map[string]any{
+			"type": "content_block_start", "index": index,
+			"content_block": map[string]any{"type": "tool_use", "id": fmt.Sprintf("call_%d", index), "name": "lookup", "input": map[string]any{}},
+		})
+		for offset := 0; offset < len(argument); offset += 64 * 1024 {
+			end := offset + 64*1024
+			if end > len(argument) {
+				end = len(argument)
+			}
+			pushResponsesEvent(&body, "content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": index,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": argument[offset:end]},
+			})
+		}
+		pushResponsesEvent(&body, "content_block_stop", map[string]any{
+			"type": "content_block_stop", "index": index,
+		})
+	}
+	pushResponsesEvent(&body, "message_delta", map[string]any{
+		"type": "message_delta", "delta": map[string]any{"stop_reason": "tool_use"}, "usage": map[string]any{"output_tokens": 1},
+	})
+	pushResponsesEvent(&body, "message_stop", map[string]any{"type": "message_stop"})
+	return body.Bytes()
+}
+
+func parseEncodedSSE(t *testing.T, output []byte) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, block := range strings.Split(string(output), "\n\n") {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+		for _, line := range strings.Split(block, "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var value map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &value); err != nil {
+				t.Fatalf("encoded event is not JSON: %v\n%s", err, line)
+			}
+			events = append(events, value)
+		}
+	}
+	return events
+}
+
+func TestEventCodecEndOutputStepDrainsLargeTail(t *testing.T) {
+	fiveMiB := strings.Repeat("\\", 5*1024*1024)
+	fourMiB := strings.Repeat("\\", 4*1024*1024)
+	body := messagesToolArgsBody([]string{fiveMiB, fourMiB})
+	stream, err := NewEventStream(protocol.AnthropicMessages, protocol.OpenAIResponses, "client-model", "resp")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer stream.Close()
+	frames := decodeEventFrames(t, stream, body, 1024*1024)
+	var output [][]byte
+	for _, frame := range frames {
+		encoded, _ := encodeEventFrame(t, stream, frame, nil)
+		output = append(output, encoded...)
+	}
+
+	var endBytes int
+	steps := 0
+	for {
+		step, done, err := stream.EndOutputStep()
+		if err != nil {
+			t.Fatalf("end step %d: %v", steps, err)
+		}
+		steps++
+		if step.Terminal != done {
+			t.Fatalf("step %d terminal=%v done=%v", steps, step.Terminal, done)
+		}
+		endBytes += len(bytes.Join(step.Frames, nil))
+		output = append(output, step.Frames...)
+		if done {
+			break
+		}
+		if steps >= 8 {
+			t.Fatal("end steps did not reach the terminal")
+		}
+	}
+	if steps < 2 {
+		t.Fatalf("end steps = %d, want a tail split across bounded steps", steps)
+	}
+	if endBytes <= eventMaxStepBytes {
+		t.Fatalf("combined end tail = %d, want above one step", endBytes)
+	}
+	events := parseEncodedSSE(t, bytes.Join(output, nil))
+	var done int
+	var completed map[string]any
+	for _, event := range events {
+		switch event["type"] {
+		case "response.output_item.done":
+			done++
+		case "response.completed":
+			completed = event
+		}
+	}
+	if done != 2 {
+		t.Fatalf("response.output_item.done count = %d, want 2", done)
+	}
+	if completed == nil {
+		t.Fatal("the terminal snapshot was not encoded")
+	}
+	response, _ := completed["response"].(map[string]any)
+	items, _ := response["output"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("terminal output items = %d, want 2", len(items))
+	}
+	for index, want := range []string{fiveMiB, fourMiB} {
+		item, _ := items[index].(map[string]any)
+		if got, _ := item["arguments"].(string); got != want {
+			t.Fatalf("terminal arguments %d changed: %d bytes", index, len(got))
+		}
+	}
+}
+
+func TestEventRecordEnvelopeValidatesV3FactSections(t *testing.T) {
+	valid, err := encodeEventRecord(EventRecord{Kind: EventStart})
+	if err != nil {
+		t.Fatalf("encode record: %v", err)
+	}
+	// Append one explicit-null phase fact and one transformation entry.
+	withFacts := append([]byte(nil), valid...)
+	withFacts = append(withFacts, make([]byte, eventPhaseBytes+eventTransformationBytes)...)
+	factsOffset := int(binary.LittleEndian.Uint32(withFacts[20:24]))
+	factsLen := eventFactsBytes + eventPhaseBytes + eventTransformationBytes
+	binary.LittleEndian.PutUint32(withFacts[24:28], uint32(factsLen))
+	binary.LittleEndian.PutUint16(withFacts[factsOffset+6:factsOffset+8], 1)
+	binary.LittleEndian.PutUint32(withFacts[factsOffset+60:factsOffset+64], 1)
+	phase := withFacts[factsOffset+eventFactsBytes : factsOffset+eventFactsBytes+eventPhaseBytes]
+	phase[24] = responsePhaseNull
+	withFacts[len(withFacts)-1] = 6 // unknown transformation
+	if _, _, _, err := parseEventRecords(withFacts); err != nil {
+		t.Fatalf("valid v3 facts rejected: %v", err)
+	}
+
+	mutate := func(change func([]byte)) []byte {
+		blob := append([]byte(nil), withFacts...)
+		change(blob)
+		return blob
+	}
+	cases := []struct {
+		name string
+		blob []byte
+	}{
+		{
+			name: "phase count does not match the section size",
+			blob: mutate(func(blob []byte) {
+				binary.LittleEndian.PutUint16(blob[factsOffset+6:factsOffset+8], 2)
+			}),
+		},
+		{
+			name: "absent phase state",
+			blob: mutate(func(blob []byte) {
+				blob[factsOffset+eventFactsBytes+24] = responsePhaseAbsent
+			}),
+		},
+		{
+			name: "before value without its presence",
+			blob: mutate(func(blob []byte) {
+				binary.LittleEndian.PutUint64(blob[factsOffset+eventFactsBytes+8:factsOffset+eventFactsBytes+16], 1)
+			}),
+		},
+		{
+			name: "unknown transformation tag",
+			blob: mutate(func(blob []byte) {
+				blob[len(blob)-1] = 7
+			}),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := parseEventRecords(tc.blob); !errors.As(err, new(*EventCodecError)) {
+				t.Fatalf("malformed v3 facts accepted or wrong error: %v", err)
+			}
+		})
 	}
 }

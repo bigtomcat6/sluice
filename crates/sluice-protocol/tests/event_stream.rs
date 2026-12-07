@@ -2,8 +2,9 @@
 use serde_json::{json, Value};
 use sluice_protocol::cross_events::{
     DecodeOutcome, DecodedFrame, DecodedFrameFacts, DecodedPayload, DecodedTerminalReasoning,
-    EncodeStep, EventCodecError, EventCodecIssue, EventRecord, EventStream, IndexedRecord,
-    EVENT_DETAIL_ERROR_EVENT, EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_TARGET,
+    EncodeStep, EventCodecError, EventCodecIssue, EventEditMask, EventEdits, EventRecord,
+    EventStream, EventUsage, IndexedRecord, EVENT_DETAIL_EDIT, EVENT_DETAIL_ERROR_EVENT,
+    EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_REFERENCE, EVENT_DETAIL_TARGET,
     EVENT_DETAIL_UPSTREAM_ERROR, EVENT_DETAIL_UPSTREAM_FAILED, EVENT_STREAM_MAX_STEP_BYTES,
 };
 use sluice_protocol::response_events::{InputTransformation, ResponsePhase};
@@ -1622,5 +1623,908 @@ fn responses_malformed_phase_and_transformations_fail_at_their_frame() {
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("\"delta\":\"Hi\""), "{name}: {text}");
         assert!(!text.contains("response.completed"), "{name}: {text}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session emission primitives: handle-local refs, split/drop, detached tails
+// ---------------------------------------------------------------------------
+
+// session_drive consumes one whole source body at transport EOF. Each returned
+// frame must be consumed (and released) before the next frame is decoded, which
+// is the retention bound the session API exists to enforce.
+fn session_drive(
+    stream: &mut EventStream,
+    body: &[u8],
+    mut consume: impl FnMut(&mut EventStream, &DecodedFrame),
+) {
+    let mut step = stream.decode_frame(body, true).expect("decode");
+    assert_eq!(step.consumed, body.len(), "the body was not consumed");
+    loop {
+        match step.outcome {
+            DecodeOutcome::Frame(frame) => {
+                consume(stream, &frame);
+                stream.finish_frame().expect("finish frame");
+            }
+            DecodeOutcome::NeedInput => panic!("the session decoder asked for input after EOF"),
+            DecodeOutcome::End => return,
+        }
+        step = stream.decode_frame(&[], true).expect("decode queued frame");
+        assert_eq!(step.consumed, 0, "a queued frame consumed input");
+    }
+}
+
+fn emit_untouched(stream: &mut EventStream, indexed: &IndexedRecord) -> Vec<Vec<u8>> {
+    let step = stream
+        .emit(indexed.index, EventEditMask::NONE, EventEdits::default())
+        .expect("untouched emit");
+    assert!(!step.terminal, "a terminal escaped an emission");
+    step.frames
+}
+
+#[test]
+fn session_split_emits_one_ref_many_times_without_consuming_it() {
+    let body = chat_stream();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let mut output = Vec::new();
+    session_drive(&mut stream, &body, |stream, frame| {
+        for indexed in &frame.records {
+            match &indexed.record {
+                EventRecord::Text { text, .. } if text == "he" => {
+                    // One source record, two target deltas. The same handle ref
+                    // stays live until the frame is finished.
+                    for piece in ["HE", "Y"] {
+                        let step = stream
+                            .emit(
+                                indexed.index,
+                                EventEditMask::TEXT,
+                                EventEdits {
+                                    text: Some(piece.to_string()),
+                                    ..EventEdits::default()
+                                },
+                            )
+                            .expect("split emit");
+                        assert!(!step.terminal);
+                        output.extend(step.frames);
+                    }
+                }
+                _ => output.extend(emit_untouched(stream, indexed)),
+            }
+        }
+    });
+    let end = stream.end_output().expect("end output");
+    assert!(end.terminal);
+    output.extend(end.frames);
+
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    let first = text.find("\"text\":\"HE\"").expect("first split piece");
+    let second = text.find("\"text\":\"Y\"").expect("second split piece");
+    assert!(first < second, "split pieces were reordered: {text}");
+    assert!(
+        !text.contains("\"text\":\"he\""),
+        "the retained source copy was used instead of the split edits: {text}"
+    );
+    assert_eq!(
+        text.matches("event: content_block_delta").count(),
+        3,
+        "{text}"
+    );
+}
+
+fn responses_two_message_body() -> Vec<u8> {
+    let message = |id: &str, text: &str| {
+        json!({
+            "type": "message",
+            "id": id,
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    };
+    let events = vec![
+        (
+            "response.created".to_string(),
+            json!({"type": "response.created", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "in_progress", "output": []}}).to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}}).to_string(),
+        ),
+        (
+            "response.content_part.added".to_string(),
+            json!({"type": "response.content_part.added", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}).to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "drop"}).to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message("msg_1", "drop")}).to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_2", "status": "in_progress", "role": "assistant", "content": []}}).to_string(),
+        ),
+        (
+            "response.content_part.added".to_string(),
+            json!({"type": "response.content_part.added", "item_id": "msg_2", "output_index": 1, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}).to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_2", "output_index": 1, "content_index": 0, "delta": "keep"}).to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": message("msg_2", "keep")}).to_string(),
+        ),
+        (
+            "response.completed".to_string(),
+            json!({"type": "response.completed", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "completed", "output": [message("msg_1", "drop"), message("msg_2", "keep")]}}).to_string(),
+        ),
+    ];
+    responses_wire(&events)
+}
+
+#[test]
+fn session_drop_emits_nothing_and_never_opens_that_item() {
+    let body = responses_two_message_body();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let mut dropped = None;
+    let mut output = Vec::new();
+    session_drive(&mut stream, &body, |stream, frame| {
+        for indexed in &frame.records {
+            if dropped.is_none() {
+                if let EventRecord::BlockStart { block, .. } = indexed.record {
+                    dropped = Some(block);
+                }
+            }
+            let in_dropped_item = match &indexed.record {
+                EventRecord::BlockStart { block, .. }
+                | EventRecord::Text { block, .. }
+                | EventRecord::Thinking { block, .. }
+                | EventRecord::Signature { block, .. }
+                | EventRecord::Opaque { block, .. }
+                | EventRecord::BlockEnd { block } => Some(*block) == dropped,
+                _ => false,
+            };
+            if !in_dropped_item {
+                output.extend(emit_untouched(stream, indexed));
+            }
+        }
+    });
+    let end = stream.end_output().expect("end output");
+    assert!(end.terminal);
+    output.extend(end.frames);
+
+    let events = encoded_json(&output);
+    let added: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event.get("type").and_then(Value::as_str) == Some("response.output_item.added")
+        })
+        .collect();
+    assert_eq!(added.len(), 1, "the dropped item was opened: {events:?}");
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    assert!(text.contains("\"text\":\"keep\""), "{text}");
+    assert!(!text.contains("drop"), "the dropped item leaked: {text}");
+    let completed = typed_event(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"]
+            .as_array()
+            .expect("output array")
+            .len(),
+        1,
+        "the dropped item reached the terminal snapshot: {completed}"
+    );
+}
+
+#[test]
+fn session_stale_and_out_of_range_refs_fail_typed() {
+    let body = chat_stream();
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let step = stream
+        .decode_frame(&body, false)
+        .expect("decode first frame");
+    let DecodeOutcome::Frame(frame) = step.outcome else {
+        panic!("no first frame");
+    };
+    let stale = frame.records[0].index;
+    stream
+        .emit(stale, EventEditMask::NONE, EventEdits::default())
+        .expect("first emit");
+    stream.finish_frame().expect("finish frame");
+    assert_eq!(
+        stream
+            .emit(stale, EventEditMask::NONE, EventEdits::default())
+            .unwrap_err(),
+        EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+        "a released ref must not be reusable"
+    );
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let step = stream
+        .decode_frame(&body, false)
+        .expect("decode first frame");
+    let DecodeOutcome::Frame(frame) = step.outcome else {
+        panic!("no first frame");
+    };
+    let beyond = frame.records.last().expect("records").index + 1;
+    assert_eq!(
+        stream
+            .emit(beyond, EventEditMask::NONE, EventEdits::default())
+            .unwrap_err(),
+        EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+        "a ref outside the live frame must not be emitted"
+    );
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    assert_eq!(
+        stream
+            .emit(0, EventEditMask::NONE, EventEdits::default())
+            .unwrap_err(),
+        EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+        "an emit before any decoded frame must fail"
+    );
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    assert_eq!(
+        stream.finish_frame().unwrap_err(),
+        EventCodecError::new(EventCodecIssue::State, EVENT_DETAIL_REFERENCE),
+        "a finish without a live frame must fail"
+    );
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let _ = stream
+        .decode_frame(&body, false)
+        .expect("decode first frame");
+    assert_eq!(
+        stream.emit_value(EventRecord::Start).unwrap_err(),
+        EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+        "a detached value must not overtake a live frame"
+    );
+
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let _ = stream
+        .decode_frame(&body, false)
+        .expect("decode first frame");
+    assert_eq!(
+        stream.decode_frame(&[], false).unwrap_err(),
+        EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+        "a second frame must not arrive before the first is finished"
+    );
+}
+
+#[test]
+fn session_rewrites_a_durable_tool_id_and_name() {
+    let mut body = [
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_up","type":"function","function":{"name":"lookup_up","arguments":"{\"pa"}}]}}]}"#,
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"x\"}"}}]}}]}"#,
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "data: [DONE]",
+    ]
+    .join("\n\n")
+    .into_bytes();
+    body.extend_from_slice(b"\n\n");
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let mut output = Vec::new();
+    session_drive(&mut stream, &body, |stream, frame| {
+        for indexed in &frame.records {
+            if matches!(indexed.record, EventRecord::ToolStart { .. }) {
+                let step = stream
+                    .emit(
+                        indexed.index,
+                        EventEditMask::ID | EventEditMask::NAME,
+                        EventEdits {
+                            id: Some("call_durable".to_string()),
+                            name: Some("lookup_durable".to_string()),
+                            ..EventEdits::default()
+                        },
+                    )
+                    .expect("durable tool rewrite");
+                assert!(!step.terminal);
+                output.extend(step.frames);
+            } else {
+                output.extend(emit_untouched(stream, indexed));
+            }
+        }
+    });
+    let end = stream.end_output().expect("end output");
+    output.extend(end.frames);
+
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    assert!(text.contains("\"id\":\"call_durable\""), "{text}");
+    assert!(text.contains("\"name\":\"lookup_durable\""), "{text}");
+    assert!(!text.contains("call_up"), "the source id leaked: {text}");
+    assert!(
+        !text.contains("lookup_up"),
+        "the source name leaked: {text}"
+    );
+}
+
+fn chat_tool_stream_body() -> Vec<u8> {
+    let mut body = [
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{\"pa"}}]}}]}"#,
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"x\"}"}}]}}]}"#,
+        r#"data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "data: [DONE]",
+    ]
+    .join("\n\n")
+    .into_bytes();
+    body.extend_from_slice(b"\n\n");
+    body
+}
+
+/// Decode session frames until one carries a record selected by `matcher`,
+/// emit it once, then emit the same live reference again. Returns the first
+/// emission and the rejection. Repeating a structural record must fail before
+/// it can allocate a second identity or emit a second structural frame.
+fn repeat_session_record(
+    mut stream: EventStream,
+    body: &[u8],
+    matcher: impl Fn(&EventRecord) -> bool,
+) -> (EncodeStep, EventCodecError) {
+    let mut step = stream.decode_frame(body, true).expect("decode");
+    loop {
+        match step.outcome {
+            DecodeOutcome::Frame(frame) => {
+                if let Some(indexed) = frame
+                    .records
+                    .iter()
+                    .find(|indexed| matcher(&indexed.record))
+                {
+                    let first = stream
+                        .emit(indexed.index, EventEditMask::NONE, EventEdits::default())
+                        .expect("the first structural emission is valid");
+                    let error = stream
+                        .emit(indexed.index, EventEditMask::NONE, EventEdits::default())
+                        .expect_err("a repeated structural ref must fail");
+                    return (first, error);
+                }
+                stream.finish_frame().expect("finish frame");
+            }
+            DecodeOutcome::NeedInput => panic!("the session decoder asked for input after EOF"),
+            DecodeOutcome::End => panic!("the wanted record was never decoded"),
+        }
+        step = stream.decode_frame(&[], true).expect("decode queued frame");
+    }
+}
+
+#[test]
+fn session_repeat_rejects_structural_refs_and_allows_delta_splits() {
+    type Matcher = fn(&EventRecord) -> bool;
+    let body = chat_tool_stream_body();
+    let structural: [(&str, Matcher); 4] = [
+        ("start", |record| matches!(record, EventRecord::Start)),
+        ("tool start", |record| {
+            matches!(record, EventRecord::ToolStart { .. })
+        }),
+        ("block end", |record| {
+            matches!(record, EventRecord::BlockEnd { .. })
+        }),
+        ("finish", |record| {
+            matches!(record, EventRecord::Finish { .. })
+        }),
+    ];
+    for (name, matcher) in structural {
+        let stream = EventStream::new(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            "client-model",
+            "resp",
+        );
+        let (first, error) = repeat_session_record(stream, &body, matcher);
+        assert_eq!(
+            error,
+            EventCodecError::new(EventCodecIssue::Order, EVENT_DETAIL_REFERENCE),
+            "{name}: a repeated structural ref is not a split delta"
+        );
+        if name == "tool start" {
+            let events = encoded_json(&first.frames);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] == "response.output_item.added")
+                    .count(),
+                1,
+                "{name}: the rejected repeat emitted a second tool identity: {events:?}"
+            );
+        }
+    }
+
+    // A delta record is the one repeatable kind: the same live ref still
+    // becomes two target deltas, and neither call consumes it.
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let step = stream.decode_frame(&body, true).expect("decode");
+    let DecodeOutcome::Frame(frame) = step.outcome else {
+        panic!("no first frame");
+    };
+    let mut output = Vec::new();
+    for indexed in &frame.records {
+        match &indexed.record {
+            EventRecord::Start | EventRecord::ToolStart { .. } => {
+                let encoded = stream
+                    .emit(indexed.index, EventEditMask::NONE, EventEdits::default())
+                    .expect("structural record emitted once");
+                output.extend(encoded.frames);
+            }
+            EventRecord::ToolArgs { .. } => {
+                for piece in ["A", "B"] {
+                    let encoded = stream
+                        .emit(
+                            indexed.index,
+                            EventEditMask::TEXT,
+                            EventEdits {
+                                text: Some(piece.to_string()),
+                                ..EventEdits::default()
+                            },
+                        )
+                        .expect("split tool-argument delta");
+                    assert!(!encoded.terminal);
+                    output.extend(encoded.frames);
+                }
+            }
+            _ => {}
+        }
+    }
+    let events = encoded_json(&output);
+    let deltas: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.function_call_arguments.delta")
+        .collect();
+    assert_eq!(deltas.len(), 2, "the delta ref was not split: {deltas:?}");
+    assert_eq!(deltas[0]["delta"], "A");
+    assert_eq!(deltas[1]["delta"], "B");
+}
+
+#[test]
+fn session_clean_eof_emits_a_detached_tail_before_the_terminal() {
+    let body = chat_stream();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        "client-model",
+        "resp",
+    );
+    let mut output = Vec::new();
+    session_drive(&mut stream, &body, |stream, frame| {
+        for indexed in &frame.records {
+            output.extend(emit_untouched(stream, indexed));
+        }
+    });
+    let detached = stream
+        .emit_value(EventRecord::Usage(EventUsage {
+            input: Some(4),
+            output: Some(9),
+            ..EventUsage::default()
+        }))
+        .expect("detached usage tail");
+    assert!(!detached.terminal, "a detached tail escaped a terminal");
+    output.extend(detached.frames);
+    let end = stream.end_output().expect("end output");
+    assert!(end.terminal);
+    output.extend(end.frames);
+
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    let usage = text.find("\"usage\"").expect("detached usage tail");
+    let done = text.find("[DONE]").expect("terminal");
+    assert!(
+        usage < done,
+        "the detached tail did not precede the terminal: {text}"
+    );
+}
+
+#[test]
+fn session_abort_does_not_flush_a_deferred_tail() {
+    let body = concat!(
+        r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}"#,
+        "\n\n",
+        r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: {\"error\":{\"message\":\"synthetic\",\"type\":\"api_error\"}}\n\n",
+    )
+    .as_bytes();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let mut output = Vec::new();
+    let mut step = stream.decode_frame(body, false).expect("decode");
+    loop {
+        match step.outcome {
+            DecodeOutcome::Frame(frame) => {
+                for indexed in &frame.records {
+                    output.extend(emit_untouched(&mut stream, indexed));
+                }
+                stream.finish_frame().expect("finish frame");
+            }
+            DecodeOutcome::NeedInput => panic!("decoder asked for input"),
+            DecodeOutcome::End => panic!("decoder ended without the upstream error"),
+        }
+        match stream.decode_frame(&[], false) {
+            Ok(next) => step = next,
+            Err(error) => {
+                assert_eq!(error.issue, EventCodecIssue::UpstreamFailed);
+                break;
+            }
+        }
+    }
+
+    let prefix = String::from_utf8_lossy(&output.concat()).into_owned();
+    assert!(prefix.contains("content_block_delta"), "{prefix}");
+    assert!(
+        !prefix.contains("content_block_stop"),
+        "the failure flushed a deferred close: {prefix}"
+    );
+    stream.abort();
+    assert_eq!(
+        stream.emit_value(EventRecord::Start).unwrap_err().issue,
+        EventCodecIssue::UpstreamFailed
+    );
+    assert_eq!(
+        stream.end_output().unwrap_err().issue,
+        EventCodecIssue::UpstreamFailed
+    );
+    let after = String::from_utf8_lossy(&output.concat()).into_owned();
+    assert!(
+        !after.contains("content_block_stop"),
+        "abort flushed a deferred close: {after}"
+    );
+}
+
+fn responses_phase_tail_body() -> Vec<u8> {
+    let message = |phase: &str| {
+        json!({
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
+        })
+    };
+    let events = vec![
+        (
+            "response.created".to_string(),
+            json!({"type": "response.created", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "in_progress", "output": []}}).to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}}).to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hi"}).to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message("final_answer")}).to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message("commentary")}).to_string(),
+        ),
+        (
+            "response.completed".to_string(),
+            json!({"type": "response.completed", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "completed", "output": [message("commentary")]}}).to_string(),
+        ),
+    ];
+    responses_wire(&events)
+}
+
+#[test]
+fn session_late_phase_does_not_overtake_an_emitted_tail() {
+    let body = responses_phase_tail_body();
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let mut emitted = Vec::new();
+    session_drive(&mut stream, &body, |stream, frame| {
+        for indexed in &frame.records {
+            emitted.extend(emit_untouched(stream, indexed));
+        }
+    });
+    // The source's message text was emitted before the late phase. The native
+    // done record is a terminal-owned tail and must not appear in this prefix.
+    let prefix = String::from_utf8_lossy(&emitted.concat()).into_owned();
+    assert!(prefix.contains("\"delta\":\"Hi\""), "{prefix}");
+    assert!(
+        !prefix.contains("response.output_item.done"),
+        "the terminal-owned done tail was emitted early: {prefix}"
+    );
+
+    let end = stream.end_output().expect("end output");
+    assert!(end.terminal);
+    emitted.extend(end.frames);
+
+    let events = encoded_json(&emitted);
+    let done = typed_event(&events, "response.output_item.done");
+    assert_eq!(
+        done["item"].get("phase"),
+        Some(&json!("commentary")),
+        "the late phase did not reach the terminal-owned done tail"
+    );
+    let completed = typed_event(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0].get("phase"),
+        Some(&json!("commentary")),
+        "the authoritative terminal snapshot lost the late phase"
+    );
+
+    let text = String::from_utf8_lossy(&emitted.concat()).into_owned();
+    let delta = text.find("\"delta\":\"Hi\"").expect("emitted delta");
+    let done = text
+        .find("response.output_item.done")
+        .expect("withheld done");
+    let completed = text.find("response.completed").expect("terminal");
+    assert!(
+        delta < done && done < completed,
+        "the late phase overtook prior output: {text}"
+    );
+}
+
+fn push_sse_json(body: &mut Vec<u8>, event: &str, value: &Value) {
+    body.extend_from_slice(b"event: ");
+    body.extend_from_slice(event.as_bytes());
+    body.extend_from_slice(b"\ndata: ");
+    body.extend_from_slice(
+        serde_json::to_string(value)
+            .expect("a test event serializes")
+            .as_bytes(),
+    );
+    body.extend_from_slice(b"\n\n");
+}
+
+/// Messages source with one tool block per argument string. Each argument is
+/// split across small `input_json_delta` events so every source event stays
+/// inside the existing SSE event bound; the target Responses encoder still
+/// retains the complete arguments for its done record and terminal snapshot.
+fn messages_tool_args_body(args: &[&str]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_sse_json(
+        &mut body,
+        "message_start",
+        &json!({"type": "message_start", "message": {"id": "msg_tools", "model": "wire-m", "role": "assistant", "content": [], "usage": {}}}),
+    );
+    for (index, args) in args.iter().enumerate() {
+        push_sse_json(
+            &mut body,
+            "content_block_start",
+            &json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("call_{index}"), "name": "lookup", "input": {}}}),
+        );
+        for chunk in args.as_bytes().chunks(64 * 1024) {
+            let partial = std::str::from_utf8(chunk).expect("the test argument is ASCII");
+            push_sse_json(
+                &mut body,
+                "content_block_delta",
+                &json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": partial}}),
+            );
+        }
+        push_sse_json(
+            &mut body,
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": index}),
+        );
+    }
+    push_sse_json(
+        &mut body,
+        "message_delta",
+        &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}}),
+    );
+    push_sse_json(&mut body, "message_stop", &json!({"type": "message_stop"}));
+    body
+}
+
+/// EOF with several staged target done records and a terminal snapshot whose
+/// combined size exceeds one 32 MiB step must drain in bounded steps instead of
+/// failing the whole tail. Each piece is a valid step on its own; only the
+/// accumulated tail crosses the cap. The success terminal flag belongs to the
+/// last step, and no recorded frame may be dropped.
+#[test]
+fn end_output_splits_staged_done_records_from_a_large_terminal_snapshot() {
+    // A raw backslash is two bytes on both JSON wires, so the complete
+    // arguments retain 5 + 4 MiB while the done records and terminal snapshot
+    // approach twice that size.
+    let five_mib = "\\".repeat(5 * 1024 * 1024);
+    let four_mib = "\\".repeat(4 * 1024 * 1024);
+    let body = messages_tool_args_body(&[&five_mib, &four_mib]);
+    let mut stream = EventStream::new(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let frames = decode_all(&mut stream, &body, 1024 * 1024);
+    let mut output = Vec::new();
+    for frame in &frames {
+        output.extend(encode_frame(&mut stream, frame, &[]).frames);
+    }
+
+    let mut end_steps = Vec::new();
+    loop {
+        let step = stream
+            .end_output()
+            .expect("a bounded final drain must not reject an independent valid step");
+        assert!(
+            step.envelope_len()
+                .is_some_and(|len| len <= EVENT_STREAM_MAX_STEP_BYTES),
+            "an end step exceeded the bounded envelope: {:?}",
+            step.envelope_len()
+        );
+        let terminal = step.terminal;
+        end_steps.push(step);
+        if terminal {
+            break;
+        }
+        assert!(end_steps.len() < 8, "end_output did not reach its terminal");
+    }
+
+    assert!(
+        end_steps.len() > 1,
+        "the staged tail must be split across bounded steps"
+    );
+    assert!(
+        end_steps[..end_steps.len() - 1]
+            .iter()
+            .all(|step| !step.terminal),
+        "the success terminal flag leaked onto a non-final step"
+    );
+    assert!(end_steps.last().expect("the final step").terminal);
+    let end_bytes: usize = end_steps.iter().map(EncodeStep::wire_len).sum();
+    assert!(
+        end_bytes > EVENT_STREAM_MAX_STEP_BYTES,
+        "the regression needs a combined tail above one step, got {end_bytes}"
+    );
+    assert!(
+        end_steps[0].semantic,
+        "staged done records are real downstream content"
+    );
+
+    for step in end_steps {
+        output.extend(step.frames);
+    }
+    let events = encoded_json(&output);
+    let completed = events.last().expect("the terminal snapshot is encoded");
+    assert_eq!(completed["type"], "response.completed");
+    let items = completed["response"]["output"]
+        .as_array()
+        .expect("the terminal snapshot carries its output array");
+    assert_eq!(items.len(), 2, "an item was dropped from the terminal");
+    assert!(
+        items[0]["arguments"].as_str() == Some(five_mib.as_str()),
+        "the first tool arguments changed"
+    );
+    assert!(
+        items[1]["arguments"].as_str() == Some(four_mib.as_str()),
+        "the second tool arguments changed"
+    );
+
+    let done: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .collect();
+    assert_eq!(
+        done.len(),
+        2,
+        "each staged done record must appear exactly once"
+    );
+    assert_eq!(done[0]["output_index"], 0);
+    assert_eq!(done[1]["output_index"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.concat()).contains("response.function_call_arguments.done"),
+        "the staged argument-complete records were dropped"
+    );
+}
+
+#[test]
+fn session_invalid_edit_masks_fail_before_emitting() {
+    let cases: Vec<(&str, EventEditMask, EventEdits)> = vec![
+        (
+            "unknown mask bit",
+            EventEditMask::from_bits(1 << 15),
+            EventEdits::default(),
+        ),
+        (
+            "field does not belong to the record",
+            EventEditMask::ID,
+            EventEdits::default(),
+        ),
+        (
+            "set bit without a value",
+            EventEditMask::TEXT,
+            EventEdits::default(),
+        ),
+        (
+            "value without its bit",
+            EventEditMask::NONE,
+            EventEdits {
+                text: Some("x".to_string()),
+                ..EventEdits::default()
+            },
+        ),
+        (
+            "both set and clear",
+            EventEditMask::SIGNATURE | EventEditMask::SIGNATURE_CLEAR,
+            EventEdits::default(),
+        ),
+    ];
+    for (name, mask, edits) in cases {
+        let body = chat_stream();
+        let mut stream = EventStream::new(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "client-model",
+            "resp",
+        );
+        let step = stream.decode_frame(&body, false).expect("decode");
+        let DecodeOutcome::Frame(frame) = step.outcome else {
+            panic!("no frame");
+        };
+        let text = frame
+            .records
+            .iter()
+            .find(|indexed| matches!(indexed.record, EventRecord::Text { .. }))
+            .expect("text record");
+        assert_eq!(
+            stream.emit(text.index, mask, edits).unwrap_err(),
+            EventCodecError::new(EventCodecIssue::State, EVENT_DETAIL_EDIT),
+            "{name}"
+        );
     }
 }

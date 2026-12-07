@@ -18,8 +18,9 @@ import (
 
 // EventCodecFormatVersion is the byte-format version this Go wrapper and the
 // Rust event codec agree on. It is independent of ABIVersion and of the
-// conversation request schema.
-const EventCodecFormatVersion uint32 = 2
+// conversation request schema. Version 3 adds the bounded Responses phase and
+// finite input-transformation fact sections after terminal sealed reasoning.
+const EventCodecFormatVersion uint32 = 3
 
 const (
 	eventRecordsHeaderBytes     = 32
@@ -27,11 +28,31 @@ const (
 	eventFactsBytes             = 64
 	eventTerminalReasoningBytes = 32
 	eventMaxTerminalReasoning   = 4096
+	eventPhaseBytes             = 32
+	eventMaxPhases              = 4096
+	eventTransformationBytes    = 1
+	eventMaxTransformations     = 4096
+	eventEditHeaderBytes        = 48
+	eventMaxEditBytes           = 8 << 20
 	eventMaxRecordsBlob         = 8 << 20
 	eventMaxStepBytes           = 32 << 20
 	eventMaxFrameRecords        = 4096
 	eventMaxChunkBytes          = 8 << 20
 	eventDetailVersion          = 9
+	eventDetailReference        = 13
+	eventDetailEdit             = 14
+)
+
+// Edit-envelope string presence bits. They select the optional values carried
+// by EventEdits; the mask itself is EventEditMask.
+const (
+	eventEditText uint16 = 1 << iota
+	eventEditSignature
+	eventEditID
+	eventEditName
+	eventEditStopSequence
+	eventEditPresenceMask = eventEditText | eventEditSignature | eventEditID |
+		eventEditName | eventEditStopSequence
 )
 
 // Frame-fact flags in the fixed facts block.
@@ -195,6 +216,18 @@ type EventTerminalReasoning struct {
 	Origin           protocol.ID
 }
 
+// EventMessagePhase is one Responses assistant-message phase a decoded frame
+// established or changed. Block is the stable item identity shared with the
+// frame's Text/BlockStart records. Before is the record index the phase applies
+// before; nil means the phase arrived after the frame's last record and is
+// carried to the next emission. Phase is always explicit: an absent source
+// member never produces a fact.
+type EventMessagePhase struct {
+	Block  uint64
+	Before *uint64
+	Phase  ResponsePhase
+}
+
 // EventFrameFacts are the typed facts the Rust decoder established for one
 // frame. They are derived from the same strict source parse as Records and
 // never move record order or identity. The caller still owns answer timing,
@@ -210,7 +243,16 @@ type EventFrameFacts struct {
 	AnswerBranch      int64
 	DroppedTool       bool
 	TerminalReasoning []EventTerminalReasoning
-	Recovered         bool
+	// Phases are the Responses assistant-message phase updates this frame
+	// established, in source order. The caller replays them on the identified
+	// block and decides whether a late change is its own event.
+	Phases []EventMessagePhase
+	// InputTransformations are the finite Responses input_transformations
+	// reasons from the frame's finish record, in source order. Ids, actions and
+	// free text never cross this boundary; an unrecognized reason is
+	// ResponseInputTransformationUnknown.
+	InputTransformations []ResponseInputTransformation
+	Recovered            bool
 }
 
 // EventKind is one decoded record tag.
@@ -252,6 +294,45 @@ type EventRecord struct {
 	Finish          EventFinishReason
 
 	Usage EventUsage
+}
+
+// EventEditMask is the finite set of record fields a session emission may
+// replace. A bit is valid only where the emitted record kind owns that field; a
+// set bit requires its value in EventEdits, and an editable value with no bit
+// is rejected before any downstream byte is produced.
+type EventEditMask uint16
+
+const (
+	EventEditNone EventEditMask = 0
+	// EventEditText replaces Text on a text, thinking or tool-argument record.
+	EventEditText EventEditMask = 1 << 0
+	// EventEditSignature replaces the optional signature on a text or tool-start
+	// record.
+	EventEditSignature EventEditMask = 1 << 1
+	// EventEditSignatureClear removes the optional signature from a text or
+	// tool-start record. It may not be combined with EventEditSignature.
+	EventEditSignatureClear EventEditMask = 1 << 2
+	// EventEditID replaces the durable tool call id on a tool-start record.
+	EventEditID EventEditMask = 1 << 3
+	// EventEditName replaces the durable tool name on a tool-start record.
+	EventEditName EventEditMask = 1 << 4
+	// EventEditStopSequence replaces the stop sequence on a finish record.
+	EventEditStopSequence EventEditMask = 1 << 5
+	// EventEditStopSequenceClear removes the stop sequence from a finish record.
+	// It may not be combined with EventEditStopSequence.
+	EventEditStopSequenceClear EventEditMask = 1 << 6
+	// EventEditMaskAll is every bit this version defines.
+	EventEditMaskAll EventEditMask = (1 << 7) - 1
+)
+
+// EventEdits carries the replacement values selected by an EventEditMask.
+// Fields whose bit is not set must be empty; a clear bit needs no value.
+type EventEdits struct {
+	Text         string
+	Signature    string
+	ID           string
+	Name         string
+	StopSequence string
 }
 
 // EventDecodeStatus is one decode step outcome.
@@ -350,6 +431,18 @@ func (s *EventStream) available() bool {
 // non-empty chunk is consumed in full; the caller passes each read chunk once.
 // eof reports transport EOF and is remembered until the clean End is returned.
 func (s *EventStream) DecodeNext(chunk []byte, eof bool) (EventDecodeResult, error) {
+	return s.decodeEvent(chunk, eof, false)
+}
+
+// DecodeFrame is the session-mode decode. It returns one frame whose record
+// indices are handle-local references accepted by Emit until FinishFrame
+// releases them. No second frame may be decoded before that release. It must
+// not be mixed with EncodeOne on the same handle.
+func (s *EventStream) DecodeFrame(chunk []byte, eof bool) (EventDecodeResult, error) {
+	return s.decodeEvent(chunk, eof, true)
+}
+
+func (s *EventStream) decodeEvent(chunk []byte, eof bool, session bool) (EventDecodeResult, error) {
 	if !s.available() {
 		return EventDecodeResult{}, ErrInvalidArgument
 	}
@@ -361,12 +454,22 @@ func (s *EventStream) DecodeNext(chunk []byte, eof bool) (EventDecodeResult, err
 		eofFlag = 1
 	}
 	var out C.SluiceEventDecodeOutput
-	transport := C.sluice_event_decode_next_v1(
-		s.handle,
-		bytePointer(chunk), C.size_t(len(chunk)),
-		eofFlag,
-		&out,
-	)
+	var transport C.uint32_t
+	if session {
+		transport = C.sluice_event_decode_frame_v1(
+			s.handle,
+			bytePointer(chunk), C.size_t(len(chunk)),
+			eofFlag,
+			&out,
+		)
+	} else {
+		transport = C.sluice_event_decode_next_v1(
+			s.handle,
+			bytePointer(chunk), C.size_t(len(chunk)),
+			eofFlag,
+			&out,
+		)
+	}
 	runtime.KeepAlive(chunk)
 	if err := classifyEventTransport(transport); err != nil {
 		return EventDecodeResult{}, err
@@ -435,9 +538,101 @@ func (s *EventStream) EncodeOne(index uint64, record *EventRecord) (EventEncodeR
 	return classifyEventEncode(out)
 }
 
-// EndOutput flushes the target terminal after a clean source EOF. Every decoded
-// record must have been encoded first.
+// Emit encodes one live session reference with a finite edit set. The reference
+// is not consumed; a delta-shaped record (text, thinking or tool arguments) may
+// be emitted again with a new value while it is current, which is how one
+// source record becomes a split target sequence. A structural record may be
+// emitted exactly once. Emitting a later reference drops every skipped record;
+// a stale reference fails before any byte is produced.
+func (s *EventStream) Emit(reference uint64, mask EventEditMask, edits EventEdits) (EventEncodeResult, error) {
+	if !s.available() {
+		return EventEncodeResult{}, ErrInvalidArgument
+	}
+	encoded, err := encodeEventEdits(mask, edits)
+	if err != nil {
+		return EventEncodeResult{}, err
+	}
+	var out C.SluiceEventEncodeOutput
+	transport := C.sluice_event_emit_v1(
+		s.handle,
+		C.uint64_t(reference),
+		C.uint32_t(mask),
+		bytePointer(encoded), C.size_t(len(encoded)),
+		&out,
+	)
+	runtime.KeepAlive(encoded)
+	if err := classifyEventTransport(transport); err != nil {
+		return EventEncodeResult{}, err
+	}
+	return classifyEventEncode(out)
+}
+
+// EmitValue encodes a caller-supplied record with no source reference. It is
+// the synthesized-record and detached-tail path after a clean EOF. A live
+// session frame must be finished first.
+func (s *EventStream) EmitValue(record EventRecord) (EventEncodeResult, error) {
+	if !s.available() {
+		return EventEncodeResult{}, ErrInvalidArgument
+	}
+	encoded, err := encodeEventRecord(record)
+	if err != nil {
+		return EventEncodeResult{}, err
+	}
+	var out C.SluiceEventEncodeOutput
+	transport := C.sluice_event_emit_value_v1(
+		s.handle,
+		bytePointer(encoded), C.size_t(len(encoded)),
+		&out,
+	)
+	runtime.KeepAlive(encoded)
+	if err := classifyEventTransport(transport); err != nil {
+		return EventEncodeResult{}, err
+	}
+	return classifyEventEncode(out)
+}
+
+// FinishFrame releases the live session frame's remaining references without
+// emitting them. It never flushes deferred closes and never reports a commit.
+// After it returns, every reference from that frame is stale.
+func (s *EventStream) FinishFrame() error {
+	if !s.available() {
+		return ErrInvalidArgument
+	}
+	var out C.SluiceEventFrameStatus
+	transport := C.sluice_event_finish_frame_v1(s.handle, &out)
+	if err := classifyEventTransport(transport); err != nil {
+		return err
+	}
+	if out.code != 0 {
+		return eventCodecFailure(out.code, out.detail)
+	}
+	if out.reserved != 0 {
+		return ErrInvalidArgument
+	}
+	return nil
+}
+
+// EndOutput flushes one bounded target-terminal step after a clean source EOF.
+// An ordinary tail completes in one call. A tail larger than one step returns a
+// non-terminal prefix; use EndOutputStep to drain it and do not treat that
+// prefix as success.
 func (s *EventStream) EndOutput() (EventEncodeResult, error) {
+	return s.endOutputOnce()
+}
+
+// EndOutputStep performs exactly one bounded end-output call. done is true only
+// when the returned step carried the genuine terminal; a non-terminal step is a
+// prefix, not success. While done is false, concatenate the step's frames in
+// order and call again. The stream is complete only after a done step.
+func (s *EventStream) EndOutputStep() (result EventEncodeResult, done bool, err error) {
+	result, err = s.endOutputOnce()
+	if err != nil {
+		return EventEncodeResult{}, false, err
+	}
+	return result, result.Terminal, nil
+}
+
+func (s *EventStream) endOutputOnce() (EventEncodeResult, error) {
 	if !s.available() {
 		return EventEncodeResult{}, ErrInvalidArgument
 	}
@@ -708,13 +903,22 @@ func parseEventFrameFacts(blob, strings []byte, copied *int) (EventFrameFacts, b
 	modelTag := blob[3]
 	usageState := EventUsageState(blob[4])
 	usageFlags := blob[5]
+	phaseCount := int(binary.LittleEndian.Uint16(blob[6:8]))
+	terminalCount := int(binary.LittleEndian.Uint32(blob[56:60]))
+	transformationCount := int(binary.LittleEndian.Uint32(blob[60:64]))
 	if flags&^uint16(0x1f) != 0 ||
-		binary.LittleEndian.Uint16(blob[6:8]) != 0 ||
 		payload > EventPayloadChatDone ||
 		modelTag > 2 ||
 		usageState > EventUsageInvalid ||
 		usageFlags&^uint8(0x0f) != 0 ||
-		binary.LittleEndian.Uint32(blob[60:64]) != 0 {
+		terminalCount > eventMaxTerminalReasoning ||
+		phaseCount > eventMaxPhases ||
+		transformationCount > eventMaxTransformations {
+		return EventFrameFacts{}, false
+	}
+	expected := eventFactsBytes + terminalCount*eventTerminalReasoningBytes +
+		phaseCount*eventPhaseBytes + transformationCount*eventTransformationBytes
+	if expected < eventFactsBytes || expected != len(blob) {
 		return EventFrameFacts{}, false
 	}
 	facts := EventFrameFacts{Payload: payload}
@@ -812,11 +1016,6 @@ func parseEventFrameFacts(blob, strings []byte, copied *int) (EventFrameFacts, b
 		facts.Model.Invalid = true
 	}
 
-	terminalCount := int(binary.LittleEndian.Uint32(blob[56:60]))
-	if terminalCount > eventMaxTerminalReasoning ||
-		len(blob) != eventFactsBytes+terminalCount*eventTerminalReasoningBytes {
-		return EventFrameFacts{}, false
-	}
 	if terminalCount > 0 {
 		facts.TerminalReasoning = make([]EventTerminalReasoning, 0, terminalCount)
 	}
@@ -857,6 +1056,56 @@ func parseEventFrameFacts(blob, strings []byte, copied *int) (EventFrameFacts, b
 			EncryptedContent: encrypted,
 			Origin:           origin,
 		})
+	}
+	if phaseCount > 0 {
+		facts.Phases = make([]EventMessagePhase, 0, phaseCount)
+	}
+	for position := 0; position < phaseCount; position++ {
+		base := eventFactsBytes + terminalCount*eventTerminalReasoningBytes + position*eventPhaseBytes
+		phaseBlob := blob[base : base+eventPhaseBytes]
+		state := phaseBlob[24]
+		beforePresent := phaseBlob[25]
+		if state < responsePhaseNull || state > responsePhaseValue || beforePresent > 1 ||
+			phaseBlob[26] != 0 || phaseBlob[27] != 0 || phaseBlob[28] != 0 ||
+			phaseBlob[29] != 0 || phaseBlob[30] != 0 || phaseBlob[31] != 0 {
+			return EventFrameFacts{}, false
+		}
+		beforeValue := binary.LittleEndian.Uint64(phaseBlob[8:16])
+		if beforePresent == 0 && beforeValue != 0 {
+			return EventFrameFacts{}, false
+		}
+		phase := EventMessagePhase{Block: binary.LittleEndian.Uint64(phaseBlob[0:8])}
+		if beforePresent != 0 {
+			before := beforeValue
+			phase.Before = &before
+		}
+		valueOffset := int(binary.LittleEndian.Uint32(phaseBlob[16:20]))
+		valueLen := int(binary.LittleEndian.Uint32(phaseBlob[20:24]))
+		switch state {
+		case responsePhaseNull:
+			if valueOffset != 0 || valueLen != 0 {
+				return EventFrameFacts{}, false
+			}
+			phase.Phase = ResponsePhase{State: ResponsePhaseNull}
+		case responsePhaseValue:
+			value, ok := eventRecordString(strings, valueOffset, valueLen, true, copied)
+			if !ok {
+				return EventFrameFacts{}, false
+			}
+			phase.Phase = ResponsePhase{State: ResponsePhaseValue, Value: value}
+		}
+		facts.Phases = append(facts.Phases, phase)
+	}
+	if transformationCount > 0 {
+		base := eventFactsBytes + terminalCount*eventTerminalReasoningBytes + phaseCount*eventPhaseBytes
+		facts.InputTransformations = make([]ResponseInputTransformation, 0, transformationCount)
+		for position := 0; position < transformationCount; position++ {
+			transformation, ok := responseTransformationFromTag(blob[base+position])
+			if !ok {
+				return EventFrameFacts{}, false
+			}
+			facts.InputTransformations = append(facts.InputTransformations, transformation)
+		}
 	}
 	facts.DroppedTool = flags&eventFactDroppedTool != 0
 	facts.Recovered = flags&eventFactRecovered != 0
@@ -915,6 +1164,67 @@ func eventCounter(value uint64) *int64 {
 
 func malformedEvent() error {
 	return &EventCodecError{Issue: EventCodecMalformed}
+}
+
+func editEvent() error {
+	return &EventCodecError{Issue: EventCodecState, Detail: eventDetailEdit}
+}
+
+// encodeEventEdits materializes the finite edit envelope. The mask selects the
+// presence bits; a value without its bit, a missing value, a field that cannot
+// belong to any record kind, or both set and clear bits fails locally before
+// the FFI call.
+func encodeEventEdits(mask EventEditMask, edits EventEdits) ([]byte, error) {
+	if mask&^EventEditMaskAll != 0 {
+		return nil, editEvent()
+	}
+	if mask&EventEditSignature != 0 && mask&EventEditSignatureClear != 0 {
+		return nil, editEvent()
+	}
+	if mask&EventEditStopSequence != 0 && mask&EventEditStopSequenceClear != 0 {
+		return nil, editEvent()
+	}
+	if mask&EventEditText == 0 && edits.Text != "" ||
+		mask&EventEditSignature == 0 && edits.Signature != "" ||
+		mask&EventEditID == 0 && edits.ID != "" ||
+		mask&EventEditName == 0 && edits.Name != "" ||
+		mask&EventEditStopSequence == 0 && edits.StopSequence != "" {
+		return nil, editEvent()
+	}
+	if mask&EventEditSignatureClear != 0 && edits.Signature != "" ||
+		mask&EventEditStopSequenceClear != 0 && edits.StopSequence != "" {
+		return nil, editEvent()
+	}
+	fixed := make([]byte, eventEditHeaderBytes)
+	binary.LittleEndian.PutUint32(fixed[0:4], EventCodecFormatVersion)
+	var presence uint16
+	var strings []byte
+	put := func(bit uint16, value string, offsetAt int) {
+		presence |= bit
+		binary.LittleEndian.PutUint32(fixed[offsetAt:offsetAt+4], uint32(len(strings)))
+		binary.LittleEndian.PutUint32(fixed[offsetAt+4:offsetAt+8], uint32(len(value)))
+		strings = append(strings, value...)
+	}
+	if mask&EventEditText != 0 {
+		put(eventEditText, edits.Text, 8)
+	}
+	if mask&EventEditSignature != 0 {
+		put(eventEditSignature, edits.Signature, 16)
+	}
+	if mask&EventEditID != 0 {
+		put(eventEditID, edits.ID, 24)
+	}
+	if mask&EventEditName != 0 {
+		put(eventEditName, edits.Name, 32)
+	}
+	if mask&EventEditStopSequence != 0 {
+		put(eventEditStopSequence, edits.StopSequence, 40)
+	}
+	if len(fixed)+len(strings) > eventMaxEditBytes {
+		return nil, ErrEventTooLarge
+	}
+	binary.LittleEndian.PutUint16(fixed[4:6], presence)
+	return append(fixed, strings...), nil
 }
 
 // encodeEventRecord materializes one Go-owned record into the versioned
