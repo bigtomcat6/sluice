@@ -7266,6 +7266,9 @@ pub fn convert_request(
     if !options.strict || options.model.is_empty() {
         return Err(RequestConversionError::InvalidBody.into());
     }
+    if let Some(result) = convert_request_borrowed(source, target, snapshot, options) {
+        return result;
+    }
     let numbers = RequestNumbers::exact();
     let fields = RequestFields {
         snapshot,
@@ -7608,6 +7611,1966 @@ fn hint_dropped(target: Protocol, ir: &RequestIr) -> bool {
         }
         Protocol::OpenAiResponses => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Borrowed one-shot conversion
+//
+// The gateway's selected request path reaches `convert_request` with the body
+// already indexed by one `RequestSnapshot`. For the common directed pairs
+// below, this section forwards the exact spans of text, stringified tool
+// arguments, tool results and tool schemas into a pre-sized output buffer. The
+// shared IR and its owned strings are skipped entirely. Every shape outside the
+// carefully checked subset returns `None`, so the general decoder remains the
+// single authority for every refusal and for every less common representation.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawField<'a> {
+    Missing,
+    Null,
+    String(&'a str),
+    Array(&'a str),
+    Object(&'a str),
+    Other,
+}
+
+impl<'a> RawField<'a> {
+    fn parse(raw: Option<&'a str>) -> Self {
+        match raw {
+            None => Self::Missing,
+            Some("null") => Self::Null,
+            Some(raw) if raw.starts_with('"') => Self::String(raw),
+            Some(raw) if raw.starts_with('[') => Self::Array(raw),
+            Some(raw) if raw.starts_with('{') => Self::Object(raw),
+            Some(_) => Self::Other,
+        }
+    }
+
+    fn present(self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+}
+
+/// Bounds-safe scanner for one already-validated JSON value. It never decodes
+/// a string: the returned spans stay borrowed from the admitted body.
+struct RawJsonCursor<'a> {
+    rest: &'a str,
+}
+
+impl<'a> RawJsonCursor<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self { rest: raw }
+    }
+
+    fn skip_space(&mut self) {
+        let bytes = self.rest.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+            index += 1;
+        }
+        self.rest = &self.rest[index..];
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.rest.as_bytes().first().copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.rest = &self.rest[1..];
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        self.eat(byte).then_some(())
+    }
+
+    fn at_end(&mut self) -> bool {
+        self.skip_space();
+        self.rest.is_empty()
+    }
+
+    fn take_string(&mut self) -> Option<&'a str> {
+        self.skip_space();
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let start = self.rest;
+        let bytes = start.as_bytes();
+        let mut index = 1;
+        while let Some(&byte) = bytes.get(index) {
+            index += 1;
+            match byte {
+                b'"' => {
+                    self.rest = &start[index..];
+                    return Some(&start[..index]);
+                }
+                b'\\' => match bytes.get(index)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' if bytes
+                        .get(index + 1..index + 5)
+                        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+                    {
+                        index += 5
+                    }
+                    _ => return None,
+                },
+                0..=0x1f => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn parse_value(&mut self) -> Option<&'a str> {
+        self.skip_space();
+        let start = self.rest;
+        self.skip_value()?;
+        Some(&start[..start.len() - self.rest.len()])
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        self.skip_space();
+        match self.peek()? {
+            b'{' => self.skip_container(b'}'),
+            b'[' => self.skip_container(b']'),
+            b'"' => {
+                self.take_string()?;
+                Some(())
+            }
+            b't' => self.skip_word("true"),
+            b'f' => self.skip_word("false"),
+            b'n' => self.skip_word("null"),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+
+    fn skip_container(&mut self, end: u8) -> Option<()> {
+        self.expect(if end == b'}' { b'{' } else { b'[' })?;
+        self.skip_space();
+        if self.eat(end) {
+            return Some(());
+        }
+        loop {
+            self.skip_space();
+            if end == b'}' {
+                self.take_string()?;
+                self.skip_space();
+                self.expect(b':')?;
+            }
+            self.skip_value()?;
+            self.skip_space();
+            if self.eat(b',') {
+                continue;
+            }
+            self.expect(end)?;
+            return Some(());
+        }
+    }
+
+    fn skip_word(&mut self, word: &str) -> Option<()> {
+        self.rest = self.rest.strip_prefix(word)?;
+        Some(())
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        self.eat(b'-');
+        if !self.eat(b'0') {
+            self.skip_digits()?;
+        }
+        if self.eat(b'.') {
+            self.skip_digits()?;
+        }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'+') {
+                self.eat(b'-');
+            }
+            self.skip_digits()?;
+        }
+        Some(())
+    }
+
+    fn skip_digits(&mut self) -> Option<()> {
+        let end = self.rest.bytes().take_while(u8::is_ascii_digit).count();
+        if end == 0 {
+            return None;
+        }
+        self.rest = &self.rest[end..];
+        Some(())
+    }
+}
+
+const INLINE_OBJECT_MEMBERS: usize = 16;
+
+fn for_each_member<'a>(
+    raw: &'a str,
+    mut member: impl FnMut(&'a str, &'a str) -> Option<()>,
+) -> Option<()> {
+    let mut cursor = RawJsonCursor::new(raw);
+    let mut seen = [""; INLINE_OBJECT_MEMBERS];
+    let mut count = 0usize;
+    cursor.skip_space();
+    cursor.expect(b'{')?;
+    cursor.skip_space();
+    if cursor.eat(b'}') {
+        return cursor.at_end().then_some(());
+    }
+    loop {
+        cursor.skip_space();
+        let key = cursor.take_string()?;
+        // An escaped key has to be decoded before comparison. The common agent
+        // shape has no escaped member names, and the general decoder owns the
+        // rarer form.
+        if key.contains('\\') || seen[..count].contains(&key) {
+            return None;
+        }
+        if count == INLINE_OBJECT_MEMBERS {
+            return None;
+        }
+        seen[count] = key;
+        count += 1;
+        cursor.skip_space();
+        cursor.expect(b':')?;
+        let value = cursor.parse_value()?;
+        member(key, value)?;
+        cursor.skip_space();
+        if cursor.eat(b',') {
+            continue;
+        }
+        cursor.expect(b'}')?;
+        break;
+    }
+    cursor.at_end().then_some(())
+}
+
+fn for_each_element<'a>(
+    raw: &'a str,
+    mut element: impl FnMut(&'a str) -> Option<()>,
+) -> Option<()> {
+    let mut cursor = RawJsonCursor::new(raw);
+    cursor.skip_space();
+    cursor.expect(b'[')?;
+    cursor.skip_space();
+    if cursor.eat(b']') {
+        return cursor.at_end().then_some(());
+    }
+    loop {
+        let value = cursor.parse_value()?;
+        element(value)?;
+        cursor.skip_space();
+        if cursor.eat(b',') {
+            continue;
+        }
+        cursor.expect(b']')?;
+        break;
+    }
+    cursor.at_end().then_some(())
+}
+
+fn hex_digit(byte: u8) -> Option<u16> {
+    match byte {
+        b'0'..=b'9' => Some(u16::from(byte - b'0')),
+        b'a'..=b'f' => Some(u16::from(byte - b'a') + 10),
+        b'A'..=b'F' => Some(u16::from(byte - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn hex4(bytes: &[u8], start: usize, end: usize) -> Option<u16> {
+    let digits = bytes.get(start..start + 4)?;
+    if start + 4 > end {
+        return None;
+    }
+    let mut value = 0u16;
+    for &digit in digits {
+        value = value.checked_mul(16)?.checked_add(hex_digit(digit)?)?;
+    }
+    Some(value)
+}
+
+/// Whether a raw string literal decodes to a valid Rust/JSON string. The
+/// selected index validates escape syntax but leaves surrogate pairing to the
+/// codec; forwarding an unpaired surrogate would emit a value the general
+/// decoder refuses, so the borrowed path falls back for it.
+fn json_string_literal_valid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(end) = bytes.len().checked_sub(1) else {
+        return false;
+    };
+    if bytes.first() != Some(&b'"') || bytes.get(end) != Some(&b'"') {
+        return false;
+    }
+    let mut index = 1;
+    while index < end {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index >= end {
+                    return false;
+                }
+                match bytes[index] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' => {
+                        let Some(code) = hex4(bytes, index + 1, end) else {
+                            return false;
+                        };
+                        index += 5;
+                        if (0xd800..=0xdbff).contains(&code) {
+                            if index + 1 >= end || bytes[index] != b'\\' || bytes[index + 1] != b'u'
+                            {
+                                return false;
+                            }
+                            let Some(low) = hex4(bytes, index + 2, end) else {
+                                return false;
+                            };
+                            if !(0xdc00..=0xdfff).contains(&low) {
+                                return false;
+                            }
+                            index += 6;
+                        } else if (0xdc00..=0xdfff).contains(&code) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            0..=0x1f => return false,
+            _ => index += 1,
+        }
+    }
+    index == end
+}
+
+fn simple_string_value(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    (!inner.contains('\\')).then_some(inner)
+}
+
+/// Validate the string values anywhere inside one raw JSON value. Numeric,
+/// boolean and null tokens are already bounded by the selected index; this
+/// only catches unpaired surrogate escapes before their bytes are forwarded.
+fn validate_json_strings(raw: &str) -> bool {
+    let mut cursor = RawJsonCursor::new(raw);
+    if validate_json_strings_value(&mut cursor).is_none() {
+        return false;
+    }
+    cursor.at_end()
+}
+
+fn validate_json_strings_value(cursor: &mut RawJsonCursor<'_>) -> Option<()> {
+    cursor.skip_space();
+    match cursor.peek()? {
+        b'{' => {
+            cursor.eat(b'{');
+            cursor.skip_space();
+            if cursor.eat(b'}') {
+                return Some(());
+            }
+            let mut seen = [""; INLINE_OBJECT_MEMBERS];
+            let mut count = 0usize;
+            loop {
+                cursor.skip_space();
+                let key = cursor.take_string()?;
+                if !json_string_literal_valid(key)
+                    || key.contains('\\')
+                    || seen[..count].contains(&key)
+                    || count == INLINE_OBJECT_MEMBERS
+                {
+                    return None;
+                }
+                seen[count] = key;
+                count += 1;
+                cursor.skip_space();
+                cursor.expect(b':')?;
+                validate_json_strings_value(cursor)?;
+                cursor.skip_space();
+                if cursor.eat(b',') {
+                    continue;
+                }
+                cursor.expect(b'}')?;
+                return Some(());
+            }
+        }
+        b'[' => {
+            cursor.eat(b'[');
+            cursor.skip_space();
+            if cursor.eat(b']') {
+                return Some(());
+            }
+            loop {
+                validate_json_strings_value(cursor)?;
+                cursor.skip_space();
+                if cursor.eat(b',') {
+                    continue;
+                }
+                cursor.expect(b']')?;
+                return Some(());
+            }
+        }
+        b'"' => {
+            let raw = cursor.take_string()?;
+            json_string_literal_valid(raw).then_some(())
+        }
+        _ => cursor.skip_value(),
+    }
+}
+
+fn raw_i64(raw: Option<&str>) -> Result<Option<i64>, ()> {
+    match raw {
+        None | Some("null") => Ok(None),
+        Some(raw) => raw.parse::<i64>().map(Some).map_err(|_| ()),
+    }
+}
+
+fn raw_number(raw: Option<&str>) -> Result<Option<&str>, ()> {
+    match raw {
+        None | Some("null") => Ok(None),
+        Some(raw)
+            if raw
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| *byte == b'-' || byte.is_ascii_digit()) =>
+        {
+            Ok(Some(raw))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+fn raw_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Preallocate the output to the admitted input size, then grow with a small
+/// headroom instead of doubling. A slightly larger target therefore needs one
+/// reservation, and the cumulative positive growth stays near the final size.
+struct RawOutput {
+    out: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl RawOutput {
+    fn new(input_len: usize, limit: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(input_len.min(limit)),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.exceeded).then_some(self.out)
+    }
+}
+
+impl std::io::Write for RawOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.exceeded || bytes.len() > self.limit - self.out.len() {
+            self.exceeded = true;
+            return Ok(bytes.len());
+        }
+        let needed = self.out.len() + bytes.len();
+        if needed > self.out.capacity() {
+            // Grow with headroom so a slightly larger target needs one exact
+            // reservation instead of a reallocation per small write. The cap
+            // still bounds both growth and a runaway output.
+            let headroom = (self.out.capacity() / 16).max(4096);
+            let reserve_to = needed.max(self.out.capacity() + headroom).min(self.limit);
+            self.out.reserve_exact(reserve_to - self.out.len());
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_key<W: std::io::Write>(out: &mut W, first: &mut bool, key: &str) -> Option<()> {
+    if !*first {
+        out.write_all(b",").ok()?;
+    }
+    *first = false;
+    out.write_all(b"\"").ok()?;
+    out.write_all(key.as_bytes()).ok()?;
+    out.write_all(b"\":").ok()?;
+    Some(())
+}
+
+fn write_i64<W: std::io::Write>(out: &mut W, value: i64) -> Option<()> {
+    write!(out, "{value}").ok()
+}
+
+fn write_bool<W: std::io::Write>(out: &mut W, value: bool) -> Option<()> {
+    out.write_all(if value { b"true" } else { b"false" }).ok()
+}
+
+fn write_escaped_object_string<W: std::io::Write>(out: &mut W, raw: &str) -> Option<()> {
+    out.write_all(b"\"").ok()?;
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escape = match byte {
+            b'"' | b'\\' => Some(([b'\\', byte, 0, 0, 0, 0], 2)),
+            b'\n' => Some(([b'\\', b'n', 0, 0, 0, 0], 2)),
+            b'\r' => Some(([b'\\', b'r', 0, 0, 0, 0], 2)),
+            b'\t' => Some(([b'\\', b't', 0, 0, 0, 0], 2)),
+            0x08 => Some(([b'\\', b'b', 0, 0, 0, 0], 2)),
+            0x0c => Some(([b'\\', b'f', 0, 0, 0, 0], 2)),
+            0x00..=0x1f => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                Some((
+                    [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[usize::from(byte >> 4)],
+                        HEX[usize::from(byte & 0x0f)],
+                    ],
+                    6,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((escape, len)) = escape {
+            out.write_all(&bytes[start..index]).ok()?;
+            out.write_all(&escape[..len]).ok()?;
+            start = index + 1;
+        }
+    }
+    out.write_all(&bytes[start..]).ok()?;
+    out.write_all(b"\"").ok()
+}
+
+const EMPTY_SCHEMA: &[u8] = b"{\"type\":\"object\",\"properties\":{}}";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatMessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Clone, Copy)]
+struct ChatMessageView<'a> {
+    role: ChatMessageRole,
+    content: Option<&'a str>,
+    content_other: bool,
+    tool_calls: Option<&'a str>,
+    tool_calls_present: bool,
+    tool_calls_other: bool,
+    tool_call_id: Option<&'a str>,
+    tool_call_id_present: bool,
+    tool_call_id_other: bool,
+}
+
+struct ChatCallView<'a> {
+    id: &'a str,
+    name: &'a str,
+    arguments: Option<&'a str>,
+}
+
+fn parse_chat_message(raw: &str) -> Option<ChatMessageView<'_>> {
+    let mut role = None;
+    let mut content = RawField::Missing;
+    let mut tool_calls = RawField::Missing;
+    let mut tool_call_id = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"role\"" => {
+                let RawField::String(raw_role) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                role = Some(match simple_string_value(raw_role)? {
+                    "system" | "developer" => ChatMessageRole::System,
+                    "user" => ChatMessageRole::User,
+                    "assistant" => ChatMessageRole::Assistant,
+                    "tool" => ChatMessageRole::Tool,
+                    _ => return None,
+                });
+            }
+            "\"content\"" => content = RawField::parse(Some(value)),
+            "\"tool_calls\"" => tool_calls = RawField::parse(Some(value)),
+            "\"tool_call_id\"" => tool_call_id = RawField::parse(Some(value)),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let (content, content_other) = match content {
+        RawField::String(raw) => (Some(raw), false),
+        RawField::Missing | RawField::Null => (None, false),
+        RawField::Array(_) | RawField::Object(_) | RawField::Other => (None, true),
+    };
+    let tool_calls_present = tool_calls.present();
+    let (tool_calls, tool_calls_other) = match tool_calls {
+        RawField::Array(raw) => (Some(raw), false),
+        RawField::Other | RawField::String(_) | RawField::Object(_) => (None, true),
+        RawField::Missing | RawField::Null => (None, false),
+    };
+    let tool_call_id_present = tool_call_id.present();
+    let (tool_call_id, tool_call_id_other) = match tool_call_id {
+        RawField::String(raw) => (Some(raw), false),
+        RawField::Other | RawField::Array(_) | RawField::Object(_) => (None, true),
+        RawField::Missing | RawField::Null => (None, false),
+    };
+    Some(ChatMessageView {
+        role: role?,
+        content,
+        content_other,
+        tool_calls,
+        tool_calls_present,
+        tool_calls_other,
+        tool_call_id,
+        tool_call_id_present,
+        tool_call_id_other,
+    })
+}
+
+fn for_each_chat_message<'a>(
+    raw: &'a str,
+    mut message: impl FnMut(ChatMessageView<'a>) -> Option<()>,
+) -> Option<()> {
+    let mut any = false;
+    for_each_element(raw, |element| {
+        any = true;
+        message(parse_chat_message(element)?)
+    })?;
+    any.then_some(())
+}
+
+fn parse_chat_call(raw: &str) -> Option<ChatCallView<'_>> {
+    let mut id = None;
+    let mut kind = None;
+    let mut function = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"id\"" => {
+                let RawField::String(raw_id) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                let id_value = simple_string_value(raw_id)?;
+                if id_value.is_empty() {
+                    return None;
+                }
+                id = Some(id_value);
+            }
+            "\"type\"" => kind = Some(value),
+            "\"function\"" => {
+                if !value.starts_with('{') {
+                    return None;
+                }
+                function = Some(value);
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if let Some(kind) = kind {
+        if kind != "null" {
+            let value = simple_string_value(kind)?;
+            if !value.is_empty() && value != "function" {
+                return None;
+            }
+        }
+    }
+    let mut name = None;
+    let mut arguments = None;
+    for_each_member(function?, |key, value| {
+        match key {
+            "\"name\"" => {
+                let RawField::String(raw_name) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                if raw_name.len() <= 2 {
+                    return None;
+                }
+                name = Some(raw_name);
+            }
+            "\"arguments\"" => match RawField::parse(Some(value)) {
+                RawField::Missing | RawField::Null => arguments = None,
+                RawField::String(raw) => arguments = Some(raw),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some(ChatCallView {
+        id: id?,
+        name: name?,
+        arguments,
+    })
+}
+
+fn for_each_chat_call<'a>(
+    raw: &'a str,
+    mut call: impl FnMut(ChatCallView<'a>) -> Option<()>,
+) -> Option<()> {
+    for_each_element(raw, |element| call(parse_chat_call(element)?))
+}
+
+struct ChatResponsesShape<'a> {
+    messages: Vec<ChatMessageView<'a>>,
+    input_items: usize,
+    system_parts: usize,
+    has_tools: bool,
+    max_tokens: Option<i64>,
+    temperature: Option<&'a str>,
+    top_p: Option<&'a str>,
+}
+
+fn validate_chat_messages(raw: &str) -> Option<(Vec<ChatMessageView<'_>>, usize, usize)> {
+    let mut messages = Vec::new();
+    let mut calls: Vec<(&str, bool)> = Vec::new();
+    let mut conversation = false;
+    let mut input_items = 0usize;
+    let mut system_parts = 0usize;
+    for_each_chat_message(raw, |message| {
+        messages.push(message);
+        match message.role {
+            ChatMessageRole::System => {
+                if conversation || message.tool_calls_present || message.tool_call_id_present {
+                    return None;
+                }
+                if message.content_other {
+                    return None;
+                }
+                let raw = message.content?;
+                if !json_string_literal_valid(raw) {
+                    return None;
+                }
+                system_parts += 1;
+            }
+            ChatMessageRole::User => {
+                if message.tool_calls_present || message.tool_call_id_present {
+                    return None;
+                }
+                if message.content_other {
+                    return None;
+                }
+                let raw = message.content?;
+                if !json_string_literal_valid(raw) {
+                    return None;
+                }
+                conversation = true;
+                input_items += 1;
+            }
+            ChatMessageRole::Assistant => {
+                if message.tool_call_id_present {
+                    return None;
+                }
+                if message.content_other || message.tool_calls_other {
+                    return None;
+                }
+                if let Some(raw) = message.content {
+                    if !json_string_literal_valid(raw) {
+                        return None;
+                    }
+                    conversation = true;
+                    input_items += 1;
+                }
+                if let Some(raw) = message.tool_calls {
+                    for_each_chat_call(raw, |call| {
+                        if !json_string_literal_valid(call.name)
+                            || call
+                                .arguments
+                                .is_some_and(|raw| !json_string_literal_valid(raw))
+                        {
+                            return None;
+                        }
+                        if calls.iter().any(|(id, _)| *id == call.id) {
+                            return None;
+                        }
+                        calls.push((call.id, false));
+                        conversation = true;
+                        input_items += 1;
+                        Some(())
+                    })?;
+                }
+            }
+            ChatMessageRole::Tool => {
+                if message.tool_calls_present || message.tool_call_id_other {
+                    return None;
+                }
+                let raw_id = message.tool_call_id?;
+                let id = simple_string_value(raw_id)?;
+                if id.is_empty() || message.content_other {
+                    return None;
+                }
+                if let Some(raw) = message.content {
+                    if !json_string_literal_valid(raw) {
+                        return None;
+                    }
+                }
+                let position = calls
+                    .iter()
+                    .position(|(call_id, answered)| *call_id == id && !*answered)?;
+                calls[position].1 = true;
+                conversation = true;
+                input_items += 1;
+            }
+        }
+        Some(())
+    })?;
+    Some((messages, input_items, system_parts))
+}
+
+fn validate_chat_stream_options(raw: &str) -> Option<()> {
+    for_each_member(raw, |key, value| {
+        if key != "\"include_usage\"" {
+            return None;
+        }
+        raw_bool(value)?;
+        Some(())
+    })
+}
+
+fn validate_chat_tools(raw: &str) -> Option<usize> {
+    let mut count = 0usize;
+    for_each_element(raw, |element| {
+        let mut kind = RawField::Missing;
+        let mut function = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => kind = RawField::parse(Some(value)),
+                "\"function\"" => {
+                    if !value.starts_with('{') {
+                        return None;
+                    }
+                    function = Some(value);
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(raw_kind) = kind else {
+            return None;
+        };
+        if simple_string_value(raw_kind)? != "function" {
+            return None;
+        }
+        let mut name = None;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(function?, |key, value| {
+            match key {
+                "\"name\"" => {
+                    let RawField::String(raw_name) = RawField::parse(Some(value)) else {
+                        return None;
+                    };
+                    if raw_name.len() <= 2 || !json_string_literal_valid(raw_name) {
+                        return None;
+                    }
+                    name = Some(raw_name);
+                }
+                "\"description\"" => {
+                    description = RawField::parse(Some(value));
+                    if let RawField::String(raw) = description {
+                        if !json_string_literal_valid(raw) {
+                            return None;
+                        }
+                    }
+                }
+                "\"parameters\"" => {
+                    parameters = RawField::parse(Some(value));
+                }
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        name?;
+        if !matches!(description, RawField::Missing | RawField::String(_)) {
+            return None;
+        }
+        match parameters {
+            RawField::Missing => {}
+            RawField::Object(raw) => {
+                if !validate_json_strings(raw) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        count += 1;
+        Some(())
+    })?;
+    Some(count)
+}
+
+fn validate_chat_responses<'a>(
+    snapshot: &'a RequestSnapshot<'_>,
+) -> Option<ChatResponsesShape<'a>> {
+    if !snapshot.field_names().all(|key| {
+        matches!(
+            key,
+            "model"
+                | "stream"
+                | "stream_options"
+                | "messages"
+                | "tools"
+                | "max_tokens"
+                | "max_completion_tokens"
+                | "temperature"
+                | "top_p"
+        )
+    }) {
+        return None;
+    }
+    if snapshot.raw_field("max_tokens").is_some()
+        && snapshot.raw_field("max_completion_tokens").is_some()
+    {
+        return None;
+    }
+    let max_tokens = raw_i64(
+        snapshot
+            .raw_field("max_tokens")
+            .or_else(|| snapshot.raw_field("max_completion_tokens")),
+    )
+    .ok()?;
+    if max_tokens.is_some_and(|value| value < 0) {
+        return None;
+    }
+    if let Some(raw) = snapshot.raw_field("stream_options") {
+        if raw != "null" {
+            validate_chat_stream_options(raw)?;
+        }
+    }
+    let temperature = raw_number(snapshot.raw_field("temperature")).ok()?;
+    let top_p = raw_number(snapshot.raw_field("top_p")).ok()?;
+    let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
+        RawField::Missing | RawField::Null => false,
+        RawField::Array(raw) => validate_chat_tools(raw)? > 0,
+        _ => return None,
+    };
+    let (messages, input_items, system_parts) =
+        validate_chat_messages(snapshot.raw_field("messages")?)?;
+    Some(ChatResponsesShape {
+        messages,
+        input_items,
+        system_parts,
+        has_tools,
+        max_tokens,
+        temperature,
+        top_p,
+    })
+}
+
+fn write_chat_system_instructions<W: std::io::Write>(
+    out: &mut W,
+    messages: &[ChatMessageView<'_>],
+) -> Option<()> {
+    let mut first = true;
+    out.write_all(b"\"").ok()?;
+    for message in messages {
+        if message.role != ChatMessageRole::System {
+            break;
+        }
+        let raw = message.content?;
+        if !first {
+            out.write_all(b"\\n\\n").ok()?;
+        }
+        first = false;
+        out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+    }
+    out.write_all(b"\"").ok()
+}
+
+fn write_chat_response_items<W: std::io::Write>(
+    out: &mut W,
+    messages: &[ChatMessageView<'_>],
+) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first_item = true;
+    for message in messages {
+        match message.role {
+            ChatMessageRole::System => {}
+            ChatMessageRole::User => {
+                let raw = message.content?;
+                if !first_item {
+                    out.write_all(b",").ok()?;
+                }
+                first_item = false;
+                out.write_all(
+                    b"{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":",
+                )
+                .ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+                out.write_all(b"}]}").ok()?;
+            }
+            ChatMessageRole::Assistant => {
+                if let Some(raw) = message.content {
+                    if !first_item {
+                        out.write_all(b",").ok()?;
+                    }
+                    first_item = false;
+                    out.write_all(
+                        b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+                    )
+                    .ok()?;
+                    out.write_all(raw.as_bytes()).ok()?;
+                    out.write_all(b"}]}").ok()?;
+                }
+                if let Some(raw) = message.tool_calls {
+                    for_each_chat_call(raw, |call| {
+                        if !first_item {
+                            out.write_all(b",").ok()?;
+                        }
+                        first_item = false;
+                        out.write_all(b"{\"type\":\"function_call\",\"call_id\":\"")
+                            .ok()?;
+                        out.write_all(call.id.as_bytes()).ok()?;
+                        out.write_all(b"\",\"name\":").ok()?;
+                        out.write_all(call.name.as_bytes()).ok()?;
+                        out.write_all(b",\"arguments\":").ok()?;
+                        match call.arguments {
+                            Some(raw) => out.write_all(raw.as_bytes()).ok()?,
+                            None => out.write_all(b"\"\"").ok()?,
+                        }
+                        out.write_all(b"}").ok()?;
+                        Some(())
+                    })?;
+                }
+            }
+            ChatMessageRole::Tool => {
+                let raw_id = message.tool_call_id?;
+                if !first_item {
+                    out.write_all(b",").ok()?;
+                }
+                first_item = false;
+                out.write_all(b"{\"type\":\"function_call_output\",\"call_id\":")
+                    .ok()?;
+                out.write_all(raw_id.as_bytes()).ok()?;
+                out.write_all(b",\"output\":").ok()?;
+                match message.content {
+                    None => out.write_all(b"\"\"").ok()?,
+                    Some(raw) => out.write_all(raw.as_bytes()).ok()?,
+                }
+                out.write_all(b"}").ok()?;
+            }
+        }
+    }
+    out.write_all(b"]").ok()
+}
+
+fn write_chat_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut kind = RawField::Missing;
+        let mut function = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => kind = RawField::parse(Some(value)),
+                "\"function\"" => {
+                    if !value.starts_with('{') {
+                        return None;
+                    }
+                    function = Some(value);
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(raw_kind) = kind else {
+            return None;
+        };
+        if simple_string_value(raw_kind)? != "function" {
+            return None;
+        }
+        let mut name = None;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(function?, |key, value| {
+            match key {
+                "\"name\"" => {
+                    let RawField::String(raw_name) = RawField::parse(Some(value)) else {
+                        return None;
+                    };
+                    name = Some(raw_name);
+                }
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"parameters\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"type\":\"function\",\"name\":").ok()?;
+        out.write_all(name?.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"parameters\":").ok()?;
+        match parameters {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => out.write_all(raw.as_bytes()).ok()?,
+            _ => return None,
+        }
+        if let Some(strict) = strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+        out.write_all(b"}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn write_chat_responses<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    model: &str,
+    stream: bool,
+    shape: &ChatResponsesShape<'_>,
+) -> Option<()> {
+    out.write_all(b"{").ok()?;
+    let mut first = true;
+    write_key(out, &mut first, "model")?;
+    serde_json::to_writer(&mut *out, model).ok()?;
+    if shape.system_parts > 0 {
+        write_key(out, &mut first, "instructions")?;
+        write_chat_system_instructions(out, &shape.messages)?;
+    }
+    write_key(out, &mut first, "input")?;
+    if shape.input_items == 0 {
+        out.write_all(b"null").ok()?;
+    } else {
+        write_chat_response_items(out, &shape.messages)?;
+    }
+    if shape.has_tools {
+        write_key(out, &mut first, "tools")?;
+        write_chat_tools(out, snapshot.raw_field("tools")?)?;
+    }
+    if let Some(max_tokens) = shape.max_tokens {
+        write_key(out, &mut first, "max_output_tokens")?;
+        write_i64(out, max_tokens)?;
+    }
+    if let Some(raw) = shape.temperature {
+        write_key(out, &mut first, "temperature")?;
+        out.write_all(raw.as_bytes()).ok()?;
+    }
+    if let Some(raw) = shape.top_p {
+        write_key(out, &mut first, "top_p")?;
+        out.write_all(raw.as_bytes()).ok()?;
+    }
+    write_key(out, &mut first, "stream")?;
+    write_bool(out, stream)?;
+    write_key(out, &mut first, "store")?;
+    out.write_all(b"false").ok()?;
+    out.write_all(b"}").ok()
+}
+
+fn convert_chat_to_responses_raw(
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    let shape = validate_chat_responses(snapshot)?;
+    if options.body_stream != options.stream {
+        return Some(Err(RequestConversionError::StreamChanged.into()));
+    }
+    if let Some(max_tokens) = shape.max_tokens {
+        if max_tokens < 1 || options.output_limit.is_some_and(|limit| max_tokens > limit) {
+            return Some(Err(RequestConversionError::MissingMaxTokens.into()));
+        }
+    }
+    let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
+    write_chat_responses(&mut body, snapshot, options.model, options.stream, &shape)?;
+    let body = match body.finish() {
+        Some(body) => body,
+        None => return Some(Err(RequestConversionError::TooLarge.into())),
+    };
+    Some(Ok(ConvertedRequest {
+        body,
+        dropped_hints: false,
+        losses: RequestLosses::default(),
+    }))
+}
+
+fn convert_request_borrowed(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    if !options.carry.is_empty()
+        || options.intent.is_some()
+        || options.max_tokens_override.is_some()
+    {
+        return None;
+    }
+    match (source, target) {
+        (Protocol::OpenAiChat, Protocol::OpenAiResponses) => {
+            convert_chat_to_responses_raw(snapshot, options)
+        }
+        (Protocol::AnthropicMessages, Protocol::OpenAiChat) => {
+            convert_messages_to_chat_raw(snapshot, options)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessagesRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Copy)]
+struct MessagesMessageView<'a> {
+    role: MessagesRole,
+    content: RawField<'a>,
+}
+
+enum MessagesBlockKind<'a> {
+    Text(&'a str),
+    ToolCall {
+        id: &'a str,
+        name: &'a str,
+        input: &'a str,
+    },
+    ToolResult {
+        id: &'a str,
+        content: RawField<'a>,
+        is_error: bool,
+    },
+}
+
+struct MessagesBlockView<'a> {
+    kind: MessagesBlockKind<'a>,
+}
+
+fn parse_messages_text_block(raw: &str) -> Option<&str> {
+    let mut kind = None;
+    let mut text = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => {
+                let RawField::String(raw_kind) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                kind = Some(raw_kind);
+            }
+            "\"text\"" => text = RawField::parse(Some(value)),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if simple_string_value(kind?)? != "text" {
+        return None;
+    }
+    let RawField::String(text) = text else {
+        return None;
+    };
+    Some(text)
+}
+
+fn validate_messages_text_blocks(raw: &str) -> Option<()> {
+    for_each_element(raw, |element| {
+        let text = parse_messages_text_block(element)?;
+        json_string_literal_valid(text).then_some(())
+    })
+}
+
+fn parse_messages_message(raw: &str) -> Option<MessagesMessageView<'_>> {
+    let mut role = None;
+    let mut content = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"role\"" => {
+                let RawField::String(raw_role) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                role = Some(match simple_string_value(raw_role)? {
+                    "user" => MessagesRole::User,
+                    "assistant" => MessagesRole::Assistant,
+                    _ => return None,
+                });
+            }
+            "\"content\"" => content = RawField::parse(Some(value)),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if matches!(content, RawField::Missing | RawField::Null) {
+        return None;
+    }
+    Some(MessagesMessageView {
+        role: role?,
+        content,
+    })
+}
+
+fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
+    let mut kind = None;
+    let mut text = RawField::Missing;
+    let mut id = RawField::Missing;
+    let mut name = RawField::Missing;
+    let mut input = RawField::Missing;
+    let mut tool_use_id = RawField::Missing;
+    let mut content = RawField::Missing;
+    let mut is_error = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => {
+                let RawField::String(raw_kind) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                kind = Some(raw_kind);
+            }
+            "\"text\"" => text = RawField::parse(Some(value)),
+            "\"id\"" => id = RawField::parse(Some(value)),
+            "\"name\"" => name = RawField::parse(Some(value)),
+            "\"input\"" => input = RawField::parse(Some(value)),
+            "\"tool_use_id\"" => tool_use_id = RawField::parse(Some(value)),
+            "\"content\"" => content = RawField::parse(Some(value)),
+            "\"is_error\"" => is_error = Some(raw_bool(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let kind = simple_string_value(kind?)?;
+    match kind {
+        "text" => {
+            if id.present()
+                || name.present()
+                || input.present()
+                || tool_use_id.present()
+                || content.present()
+                || is_error.is_some()
+            {
+                return None;
+            }
+            let RawField::String(text) = text else {
+                return None;
+            };
+            Some(MessagesBlockView {
+                kind: MessagesBlockKind::Text(text),
+            })
+        }
+        "tool_use" => {
+            if text.present() || tool_use_id.present() || content.present() || is_error.is_some() {
+                return None;
+            }
+            let RawField::String(raw_id) = id else {
+                return None;
+            };
+            if simple_string_value(raw_id)?.is_empty() {
+                return None;
+            }
+            let RawField::String(name) = name else {
+                return None;
+            };
+            let RawField::Object(input) = input else {
+                return None;
+            };
+            Some(MessagesBlockView {
+                kind: MessagesBlockKind::ToolCall {
+                    id: raw_id,
+                    name,
+                    input,
+                },
+            })
+        }
+        "tool_result" => {
+            if text.present() || id.present() || name.present() || input.present() {
+                return None;
+            }
+            let RawField::String(raw_id) = tool_use_id else {
+                return None;
+            };
+            if simple_string_value(raw_id)?.is_empty() {
+                return None;
+            }
+            match content {
+                RawField::Missing | RawField::String(_) => {}
+                RawField::Array(raw) => validate_messages_text_blocks(raw)?,
+                _ => return None,
+            }
+            Some(MessagesBlockView {
+                kind: MessagesBlockKind::ToolResult {
+                    id: raw_id,
+                    content,
+                    is_error: is_error.unwrap_or(false),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+fn for_each_messages_block<'a>(
+    content: RawField<'a>,
+    mut block: impl FnMut(MessagesBlockView<'a>) -> Option<()>,
+) -> Option<()> {
+    match content {
+        RawField::String(raw) => {
+            if !json_string_literal_valid(raw) {
+                return None;
+            }
+            block(MessagesBlockView {
+                kind: MessagesBlockKind::Text(raw),
+            })
+        }
+        RawField::Array(raw) => {
+            let mut any = false;
+            for_each_element(raw, |element| {
+                any = true;
+                block(parse_messages_block(element)?)
+            })?;
+            any.then_some(())
+        }
+        _ => None,
+    }
+}
+
+fn validate_messages_system(raw: Option<&str>) -> Option<usize> {
+    match raw {
+        None | Some("null") => Some(0),
+        Some(raw) if raw.starts_with('"') => json_string_literal_valid(raw).then_some(1),
+        Some(raw) if raw.starts_with('[') => {
+            let mut count = 0usize;
+            for_each_element(raw, |element| {
+                let text = parse_messages_text_block(element)?;
+                if !json_string_literal_valid(text) {
+                    return None;
+                }
+                count += 1;
+                Some(())
+            })?;
+            Some(count)
+        }
+        Some(_) => None,
+    }
+}
+
+fn validate_messages_tools(raw: &str) -> Option<bool> {
+    let mut count = 0usize;
+    for_each_element(raw, |element| {
+        let mut kind = RawField::Missing;
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut input_schema = RawField::Missing;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => kind = RawField::parse(Some(value)),
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"input_schema\"" => input_schema = RawField::parse(Some(value)),
+                "\"strict\"" => {
+                    raw_bool(value)?;
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        match kind {
+            RawField::Missing => {}
+            RawField::String(raw_kind) => {
+                let kind = simple_string_value(raw_kind)?;
+                if !kind.is_empty() && kind != "custom" {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let RawField::String(raw_name) = name else {
+            return None;
+        };
+        if raw_name.len() <= 2 || !json_string_literal_valid(raw_name) {
+            return None;
+        }
+        match description {
+            RawField::Missing => {}
+            RawField::String(raw) if json_string_literal_valid(raw) => {}
+            _ => return None,
+        }
+        match input_schema {
+            RawField::Missing => {}
+            RawField::Object(raw) => {
+                if !validate_json_strings(raw) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        count += 1;
+        Some(())
+    })?;
+    Some(count > 0)
+}
+
+struct MessagesChatShape<'a> {
+    messages: Vec<MessagesMessageView<'a>>,
+    system_parts: usize,
+    has_tools: bool,
+    max_tokens: i64,
+    temperature: Option<&'a str>,
+    top_p: Option<&'a str>,
+}
+
+fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<MessagesChatShape<'a>> {
+    if !snapshot.field_names().all(|key| {
+        matches!(
+            key,
+            "model"
+                | "stream"
+                | "max_tokens"
+                | "system"
+                | "messages"
+                | "tools"
+                | "temperature"
+                | "top_p"
+        )
+    }) {
+        return None;
+    }
+    let max_tokens = raw_i64(snapshot.raw_field("max_tokens")).ok()??;
+    if max_tokens <= 0 {
+        return None;
+    }
+    let system_parts = validate_messages_system(snapshot.raw_field("system"))?;
+    let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
+        RawField::Missing | RawField::Null => false,
+        RawField::Array(raw) => validate_messages_tools(raw)?,
+        _ => return None,
+    };
+    if let Some(raw) = snapshot.raw_field("top_k") {
+        if raw != "null" {
+            return None;
+        }
+    }
+    let temperature = raw_number(snapshot.raw_field("temperature")).ok()?;
+    let top_p = raw_number(snapshot.raw_field("top_p")).ok()?;
+    let raw_messages = snapshot.raw_field("messages")?;
+    let mut seen_calls: Vec<&str> = Vec::new();
+    let mut open_calls: Vec<&str> = Vec::new();
+    let mut messages = Vec::new();
+    let mut any = false;
+    for_each_element(raw_messages, |element| {
+        any = true;
+        let message = parse_messages_message(element)?;
+        messages.push(message);
+        match message.role {
+            MessagesRole::User => {
+                for_each_messages_block(message.content, |block| {
+                    match block.kind {
+                        MessagesBlockKind::Text(raw) => {
+                            if !json_string_literal_valid(raw) {
+                                return None;
+                            }
+                        }
+                        MessagesBlockKind::ToolResult {
+                            id,
+                            content,
+                            is_error,
+                        } => {
+                            if is_error {
+                                return None;
+                            }
+                            let id = simple_string_value(id)?;
+                            let position = open_calls.iter().position(|open| *open == id)?;
+                            open_calls.remove(position);
+                            match content {
+                                RawField::Missing => {}
+                                RawField::String(raw) => {
+                                    if !json_string_literal_valid(raw) {
+                                        return None;
+                                    }
+                                }
+                                RawField::Array(raw) => validate_messages_text_blocks(raw)?,
+                                _ => return None,
+                            }
+                        }
+                        MessagesBlockKind::ToolCall { .. } => return None,
+                    }
+                    Some(())
+                })?;
+            }
+            MessagesRole::Assistant => {
+                let mut parts = 0usize;
+                for_each_messages_block(message.content, |block| {
+                    match block.kind {
+                        MessagesBlockKind::Text(raw) => {
+                            if !json_string_literal_valid(raw) {
+                                return None;
+                            }
+                            parts += 1;
+                        }
+                        MessagesBlockKind::ToolCall { id, name, input } => {
+                            if !json_string_literal_valid(name) || !validate_json_strings(input) {
+                                return None;
+                            }
+                            let id = simple_string_value(id)?;
+                            if seen_calls.contains(&id) {
+                                return None;
+                            }
+                            seen_calls.push(id);
+                            open_calls.push(id);
+                            parts += 1;
+                        }
+                        MessagesBlockKind::ToolResult { .. } => return None,
+                    }
+                    Some(())
+                })?;
+                if parts == 0 {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    })?;
+    if !any {
+        return None;
+    }
+    Some(MessagesChatShape {
+        messages,
+        system_parts,
+        has_tools,
+        max_tokens,
+        temperature,
+        top_p,
+    })
+}
+
+fn write_messages_text_value<W: std::io::Write>(out: &mut W, raw: &str) -> Option<()> {
+    out.write_all(raw.as_bytes()).ok()
+}
+
+fn write_messages_text_blocks_joined<W: std::io::Write>(
+    out: &mut W,
+    raw: &str,
+    separator: &[u8],
+) -> Option<()> {
+    out.write_all(b"\"").ok()?;
+    let mut first = true;
+    for_each_element(raw, |element| {
+        let raw = parse_messages_text_block(element)?;
+        if !first {
+            out.write_all(separator).ok()?;
+        }
+        first = false;
+        out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+        Some(())
+    })?;
+    out.write_all(b"\"").ok()
+}
+
+fn write_messages_tool_result_content<W: std::io::Write>(
+    out: &mut W,
+    content: RawField<'_>,
+) -> Option<()> {
+    match content {
+        RawField::Missing => out.write_all(b"\"\"").ok(),
+        RawField::String(raw) => write_messages_text_value(out, raw),
+        RawField::Array(raw) => write_messages_text_blocks_joined(out, raw, b"\\n"),
+        _ => None,
+    }
+}
+
+fn write_messages_system<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    shape: &MessagesChatShape<'_>,
+    first_message: &mut bool,
+) -> Option<()> {
+    if shape.system_parts == 0 {
+        return Some(());
+    }
+    match RawField::parse(snapshot.raw_field("system")) {
+        RawField::String(raw) => {
+            if !*first_message {
+                out.write_all(b",").ok()?;
+            }
+            *first_message = false;
+            out.write_all(b"{\"role\":\"system\",\"content\":").ok()?;
+            write_messages_text_value(out, raw)?;
+            out.write_all(b"}").ok()?;
+        }
+        RawField::Array(raw) => {
+            if !*first_message {
+                out.write_all(b",").ok()?;
+            }
+            *first_message = false;
+            out.write_all(b"{\"role\":\"system\",\"content\":").ok()?;
+            write_messages_text_blocks_joined(out, raw, b"\\n\\n")?;
+            out.write_all(b"}").ok()?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn write_messages_user<W: std::io::Write>(
+    out: &mut W,
+    content: RawField<'_>,
+    first_message: &mut bool,
+) -> Option<()> {
+    let mut has_text = false;
+    for_each_messages_block(content, |block| match block.kind {
+        MessagesBlockKind::ToolResult {
+            id,
+            content,
+            is_error,
+        } => {
+            if is_error {
+                return None;
+            }
+            if !*first_message {
+                out.write_all(b",").ok()?;
+            }
+            *first_message = false;
+            out.write_all(b"{\"role\":\"tool\",\"tool_call_id\":")
+                .ok()?;
+            out.write_all(id.as_bytes()).ok()?;
+            out.write_all(b",\"content\":").ok()?;
+            write_messages_tool_result_content(out, content)?;
+            out.write_all(b"}").ok()?;
+            Some(())
+        }
+        MessagesBlockKind::ToolCall { .. } => None,
+        MessagesBlockKind::Text(_) => {
+            has_text = true;
+            Some(())
+        }
+    })?;
+    if has_text {
+        if !*first_message {
+            out.write_all(b",").ok()?;
+        }
+        *first_message = false;
+        out.write_all(b"{\"role\":\"user\",\"content\":\"").ok()?;
+        for_each_messages_block(content, |block| {
+            if let MessagesBlockKind::Text(raw) = block.kind {
+                out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+            }
+            Some(())
+        })?;
+        out.write_all(b"\"}").ok()?;
+    }
+    Some(())
+}
+
+fn write_messages_assistant<W: std::io::Write>(
+    out: &mut W,
+    content: RawField<'_>,
+    first_message: &mut bool,
+) -> Option<()> {
+    let mut has_text = false;
+    let mut has_calls = false;
+    for_each_messages_block(content, |block| {
+        match block.kind {
+            MessagesBlockKind::Text(_) => has_text = true,
+            MessagesBlockKind::ToolCall { .. } => has_calls = true,
+            MessagesBlockKind::ToolResult { .. } => return None,
+        }
+        Some(())
+    })?;
+    if !has_text && !has_calls {
+        return None;
+    }
+    if !*first_message {
+        out.write_all(b",").ok()?;
+    }
+    *first_message = false;
+    out.write_all(b"{\"role\":\"assistant\",\"content\":")
+        .ok()?;
+    if has_text {
+        out.write_all(b"\"").ok()?;
+        for_each_messages_block(content, |block| {
+            if let MessagesBlockKind::Text(raw) = block.kind {
+                out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+            }
+            Some(())
+        })?;
+        out.write_all(b"\"").ok()?;
+    } else {
+        out.write_all(b"null").ok()?;
+    }
+    if has_calls {
+        out.write_all(b",\"tool_calls\":[").ok()?;
+        let mut first_call = true;
+        for_each_messages_block(content, |block| {
+            let MessagesBlockKind::ToolCall { id, name, input } = block.kind else {
+                return Some(());
+            };
+            if !first_call {
+                out.write_all(b",").ok()?;
+            }
+            first_call = false;
+            out.write_all(b"{\"id\":").ok()?;
+            out.write_all(id.as_bytes()).ok()?;
+            out.write_all(b",\"type\":\"function\",\"function\":{\"name\":")
+                .ok()?;
+            out.write_all(name.as_bytes()).ok()?;
+            out.write_all(b",\"arguments\":").ok()?;
+            write_escaped_object_string(out, input)?;
+            out.write_all(b"}}").ok()?;
+            Some(())
+        })?;
+        out.write_all(b"]").ok()?;
+    }
+    out.write_all(b"}").ok()
+}
+
+fn write_messages_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut input_schema = RawField::Missing;
+        let mut strict = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => {
+                    let RawField::String(raw_kind) = RawField::parse(Some(value)) else {
+                        return None;
+                    };
+                    let kind = simple_string_value(raw_kind)?;
+                    if !kind.is_empty() && kind != "custom" {
+                        return None;
+                    }
+                }
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"input_schema\"" => input_schema = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(name) = name else {
+            return None;
+        };
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"type\":\"function\",\"function\":{\"name\":")
+            .ok()?;
+        out.write_all(name.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"parameters\":").ok()?;
+        match input_schema {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => out.write_all(raw.as_bytes()).ok()?,
+            _ => return None,
+        }
+        if let Some(strict) = strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+        out.write_all(b"}}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn write_messages_chat<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    model: &str,
+    stream: bool,
+    shape: &MessagesChatShape<'_>,
+) -> Option<()> {
+    out.write_all(b"{").ok()?;
+    let mut first = true;
+    write_key(out, &mut first, "model")?;
+    serde_json::to_writer(&mut *out, model).ok()?;
+    write_key(out, &mut first, "messages")?;
+    out.write_all(b"[").ok()?;
+    let mut first_message = true;
+    write_messages_system(out, snapshot, shape, &mut first_message)?;
+    for message in &shape.messages {
+        match message.role {
+            MessagesRole::User => {
+                write_messages_user(out, message.content, &mut first_message)?;
+            }
+            MessagesRole::Assistant => {
+                write_messages_assistant(out, message.content, &mut first_message)?;
+            }
+        }
+    }
+    out.write_all(b"]").ok()?;
+    if shape.has_tools {
+        write_key(out, &mut first, "tools")?;
+        write_messages_tools(out, snapshot.raw_field("tools")?)?;
+    }
+    write_key(out, &mut first, "max_tokens")?;
+    write_i64(out, shape.max_tokens)?;
+    if let Some(raw) = shape.temperature {
+        write_key(out, &mut first, "temperature")?;
+        out.write_all(raw.as_bytes()).ok()?;
+    }
+    if let Some(raw) = shape.top_p {
+        write_key(out, &mut first, "top_p")?;
+        out.write_all(raw.as_bytes()).ok()?;
+    }
+    write_key(out, &mut first, "stream")?;
+    write_bool(out, stream)?;
+    if stream {
+        write_key(out, &mut first, "stream_options")?;
+        out.write_all(b"{\"include_usage\":true}").ok()?;
+    }
+    out.write_all(b"}").ok()
+}
+
+fn convert_messages_to_chat_raw(
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    let shape = validate_messages_chat(snapshot)?;
+    if options.body_stream != options.stream {
+        return Some(Err(RequestConversionError::StreamChanged.into()));
+    }
+    if options
+        .output_limit
+        .is_some_and(|limit| shape.max_tokens > limit)
+    {
+        return Some(Err(RequestConversionError::MissingMaxTokens.into()));
+    }
+    let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
+    write_messages_chat(&mut body, snapshot, options.model, options.stream, &shape)?;
+    let body = match body.finish() {
+        Some(body) => body,
+        None => return Some(Err(RequestConversionError::TooLarge.into())),
+    };
+    Some(Ok(ConvertedRequest {
+        body,
+        dropped_hints: false,
+        losses: RequestLosses::default(),
+    }))
 }
 
 #[cfg(test)]
