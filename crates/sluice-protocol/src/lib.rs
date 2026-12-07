@@ -15,6 +15,7 @@ pub mod media;
 pub mod ndjson;
 pub mod observer;
 pub mod protocol;
+pub mod response_events;
 pub mod responses_relay;
 pub mod snapshot;
 pub mod sse;
