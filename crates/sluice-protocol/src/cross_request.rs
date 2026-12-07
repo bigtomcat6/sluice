@@ -7618,9 +7618,11 @@ fn hint_dropped(target: Protocol, ir: &RequestIr) -> bool {
 //
 // The gateway's selected request path reaches `convert_request` with the body
 // already indexed by one `RequestSnapshot`. For the common directed pairs
-// below, this section forwards the exact spans of text, stringified tool
-// arguments, tool results and tool schemas into a pre-sized output buffer. The
-// shared IR and its owned strings are skipped entirely. Every shape outside the
+// below, this section forwards the exact spans of text, tool results and tool
+// schemas into a pre-sized output buffer. Stringified Messages tool inputs are
+// canonicalized through the exact-number decoder so the embedded string keeps
+// the general encoder's key order, escaping and number tokens. The shared IR
+// and its owned strings are skipped entirely. Every shape outside the
 // carefully checked subset returns `None`, so the general decoder remains the
 // single authority for every refusal and for every less common representation.
 
@@ -8119,44 +8121,6 @@ fn write_bool<W: std::io::Write>(out: &mut W, value: bool) -> Option<()> {
     out.write_all(if value { b"true" } else { b"false" }).ok()
 }
 
-fn write_escaped_object_string<W: std::io::Write>(out: &mut W, raw: &str) -> Option<()> {
-    out.write_all(b"\"").ok()?;
-    let bytes = raw.as_bytes();
-    let mut start = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let escape = match byte {
-            b'"' | b'\\' => Some(([b'\\', byte, 0, 0, 0, 0], 2)),
-            b'\n' => Some(([b'\\', b'n', 0, 0, 0, 0], 2)),
-            b'\r' => Some(([b'\\', b'r', 0, 0, 0, 0], 2)),
-            b'\t' => Some(([b'\\', b't', 0, 0, 0, 0], 2)),
-            0x08 => Some(([b'\\', b'b', 0, 0, 0, 0], 2)),
-            0x0c => Some(([b'\\', b'f', 0, 0, 0, 0], 2)),
-            0x00..=0x1f => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                Some((
-                    [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[usize::from(byte >> 4)],
-                        HEX[usize::from(byte & 0x0f)],
-                    ],
-                    6,
-                ))
-            }
-            _ => None,
-        };
-        if let Some((escape, len)) = escape {
-            out.write_all(&bytes[start..index]).ok()?;
-            out.write_all(&escape[..len]).ok()?;
-            start = index + 1;
-        }
-    }
-    out.write_all(&bytes[start..]).ok()?;
-    out.write_all(b"\"").ok()
-}
-
 const EMPTY_SCHEMA: &[u8] = b"{\"type\":\"object\",\"properties\":{}}";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8167,7 +8131,6 @@ enum ChatMessageRole {
     Tool,
 }
 
-#[derive(Clone, Copy)]
 struct ChatMessageView<'a> {
     role: ChatMessageRole,
     content: Option<&'a str>,
@@ -8178,8 +8141,10 @@ struct ChatMessageView<'a> {
     tool_call_id: Option<&'a str>,
     tool_call_id_present: bool,
     tool_call_id_other: bool,
+    calls: std::ops::Range<usize>,
 }
 
+#[derive(Clone, Copy)]
 struct ChatCallView<'a> {
     id: &'a str,
     name: &'a str,
@@ -8239,6 +8204,7 @@ fn parse_chat_message(raw: &str) -> Option<ChatMessageView<'_>> {
         tool_call_id,
         tool_call_id_present,
         tool_call_id_other,
+        calls: 0..0,
     })
 }
 
@@ -8327,6 +8293,7 @@ fn for_each_chat_call<'a>(
 
 struct ChatResponsesShape<'a> {
     messages: Vec<ChatMessageView<'a>>,
+    calls: Vec<ChatCallView<'a>>,
     input_items: usize,
     system_parts: usize,
     has_tools: bool,
@@ -8335,14 +8302,22 @@ struct ChatResponsesShape<'a> {
     top_p: Option<&'a str>,
 }
 
-fn validate_chat_messages(raw: &str) -> Option<(Vec<ChatMessageView<'_>>, usize, usize)> {
+fn validate_chat_messages<'a>(
+    raw: &'a str,
+) -> Option<(
+    Vec<ChatMessageView<'a>>,
+    Vec<ChatCallView<'a>>,
+    usize,
+    usize,
+)> {
     let mut messages = Vec::new();
+    let mut call_views = Vec::new();
     let mut calls: Vec<(&str, bool)> = Vec::new();
     let mut conversation = false;
     let mut input_items = 0usize;
     let mut system_parts = 0usize;
     for_each_chat_message(raw, |message| {
-        messages.push(message);
+        let call_start = call_views.len();
         match message.role {
             ChatMessageRole::System => {
                 if conversation || message.tool_calls_present || message.tool_call_id_present {
@@ -8397,6 +8372,7 @@ fn validate_chat_messages(raw: &str) -> Option<(Vec<ChatMessageView<'_>>, usize,
                         if calls.iter().any(|(id, _)| *id == call.id) {
                             return None;
                         }
+                        call_views.push(call);
                         calls.push((call.id, false));
                         conversation = true;
                         input_items += 1;
@@ -8426,9 +8402,14 @@ fn validate_chat_messages(raw: &str) -> Option<(Vec<ChatMessageView<'_>>, usize,
                 input_items += 1;
             }
         }
+        let message = ChatMessageView {
+            calls: call_start..call_views.len(),
+            ..message
+        };
+        messages.push(message);
         Some(())
     })?;
-    Some((messages, input_items, system_parts))
+    Some((messages, call_views, input_items, system_parts))
 }
 
 fn validate_chat_stream_options(raw: &str) -> Option<()> {
@@ -8560,10 +8541,11 @@ fn validate_chat_responses<'a>(
         RawField::Array(raw) => validate_chat_tools(raw)? > 0,
         _ => return None,
     };
-    let (messages, input_items, system_parts) =
+    let (messages, calls, input_items, system_parts) =
         validate_chat_messages(snapshot.raw_field("messages")?)?;
     Some(ChatResponsesShape {
         messages,
+        calls,
         input_items,
         system_parts,
         has_tools,
@@ -8596,6 +8578,7 @@ fn write_chat_system_instructions<W: std::io::Write>(
 fn write_chat_response_items<W: std::io::Write>(
     out: &mut W,
     messages: &[ChatMessageView<'_>],
+    calls: &[ChatCallView<'_>],
 ) -> Option<()> {
     out.write_all(b"[").ok()?;
     let mut first_item = true;
@@ -8628,8 +8611,8 @@ fn write_chat_response_items<W: std::io::Write>(
                     out.write_all(raw.as_bytes()).ok()?;
                     out.write_all(b"}]}").ok()?;
                 }
-                if let Some(raw) = message.tool_calls {
-                    for_each_chat_call(raw, |call| {
+                if message.tool_calls.is_some() {
+                    for call in &calls[message.calls.clone()] {
                         if !first_item {
                             out.write_all(b",").ok()?;
                         }
@@ -8645,8 +8628,7 @@ fn write_chat_response_items<W: std::io::Write>(
                             None => out.write_all(b"\"\"").ok()?,
                         }
                         out.write_all(b"}").ok()?;
-                        Some(())
-                    })?;
+                    }
                 }
             }
             ChatMessageRole::Tool => {
@@ -8761,7 +8743,7 @@ fn write_chat_responses<W: std::io::Write>(
     if shape.input_items == 0 {
         out.write_all(b"null").ok()?;
     } else {
-        write_chat_response_items(out, &shape.messages)?;
+        write_chat_response_items(out, &shape.messages, &shape.calls)?;
     }
     if shape.has_tools {
         write_key(out, &mut first, "tools")?;
@@ -8801,10 +8783,10 @@ fn convert_chat_to_responses_raw(
     }
     let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
     write_chat_responses(&mut body, snapshot, options.model, options.stream, &shape)?;
-    let body = match body.finish() {
-        Some(body) => body,
-        None => return Some(Err(RequestConversionError::TooLarge.into())),
-    };
+    // The borrowed writer forwards escapes and padded schemas verbatim, so it
+    // can be longer than the canonical encoder. Let the general converter
+    // decide whether the encoded output actually exceeds the cap.
+    let body = body.finish()?;
     Some(Ok(ConvertedRequest {
         body,
         dropped_hints: false,
@@ -8841,12 +8823,12 @@ enum MessagesRole {
     Assistant,
 }
 
-#[derive(Clone, Copy)]
-struct MessagesMessageView<'a> {
+struct MessagesMessageView {
     role: MessagesRole,
-    content: RawField<'a>,
+    blocks: std::ops::Range<usize>,
 }
 
+#[derive(Clone, Copy)]
 enum MessagesBlockKind<'a> {
     Text(&'a str),
     ToolCall {
@@ -8861,6 +8843,7 @@ enum MessagesBlockKind<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
 struct MessagesBlockView<'a> {
     kind: MessagesBlockKind<'a>,
 }
@@ -8897,7 +8880,7 @@ fn validate_messages_text_blocks(raw: &str) -> Option<()> {
     })
 }
 
-fn parse_messages_message(raw: &str) -> Option<MessagesMessageView<'_>> {
+fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
     let mut role = None;
     let mut content = RawField::Missing;
     for_each_member(raw, |key, value| {
@@ -8920,10 +8903,7 @@ fn parse_messages_message(raw: &str) -> Option<MessagesMessageView<'_>> {
     if matches!(content, RawField::Missing | RawField::Null) {
         return None;
     }
-    Some(MessagesMessageView {
-        role: role?,
-        content,
-    })
+    Some((role?, content))
 }
 
 fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
@@ -9126,7 +9106,8 @@ fn validate_messages_tools(raw: &str) -> Option<bool> {
 }
 
 struct MessagesChatShape<'a> {
-    messages: Vec<MessagesMessageView<'a>>,
+    messages: Vec<MessagesMessageView>,
+    blocks: Vec<MessagesBlockView<'a>>,
     system_parts: usize,
     has_tools: bool,
     max_tokens: i64,
@@ -9171,14 +9152,16 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
     let mut seen_calls: Vec<&str> = Vec::new();
     let mut open_calls: Vec<&str> = Vec::new();
     let mut messages = Vec::new();
+    let mut blocks = Vec::new();
     let mut any = false;
     for_each_element(raw_messages, |element| {
         any = true;
-        let message = parse_messages_message(element)?;
-        messages.push(message);
-        match message.role {
+        let (role, content) = parse_messages_message(element)?;
+        let block_start = blocks.len();
+        match role {
             MessagesRole::User => {
-                for_each_messages_block(message.content, |block| {
+                for_each_messages_block(content, |block| {
+                    blocks.push(block);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -9214,7 +9197,8 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
             }
             MessagesRole::Assistant => {
                 let mut parts = 0usize;
-                for_each_messages_block(message.content, |block| {
+                for_each_messages_block(content, |block| {
+                    blocks.push(block);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -9243,6 +9227,10 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                 }
             }
         }
+        messages.push(MessagesMessageView {
+            role,
+            blocks: block_start..blocks.len(),
+        });
         Some(())
     })?;
     if !any {
@@ -9250,6 +9238,7 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
     }
     Some(MessagesChatShape {
         messages,
+        blocks,
         system_parts,
         has_tools,
         max_tokens,
@@ -9328,49 +9317,46 @@ fn write_messages_system<W: std::io::Write>(
 
 fn write_messages_user<W: std::io::Write>(
     out: &mut W,
-    content: RawField<'_>,
+    blocks: &[MessagesBlockView<'_>],
     first_message: &mut bool,
 ) -> Option<()> {
     let mut has_text = false;
-    for_each_messages_block(content, |block| match block.kind {
-        MessagesBlockKind::ToolResult {
-            id,
-            content,
-            is_error,
-        } => {
-            if is_error {
-                return None;
+    for block in blocks {
+        match block.kind {
+            MessagesBlockKind::ToolResult {
+                id,
+                content,
+                is_error,
+            } => {
+                if is_error {
+                    return None;
+                }
+                if !*first_message {
+                    out.write_all(b",").ok()?;
+                }
+                *first_message = false;
+                out.write_all(b"{\"role\":\"tool\",\"tool_call_id\":")
+                    .ok()?;
+                out.write_all(id.as_bytes()).ok()?;
+                out.write_all(b",\"content\":").ok()?;
+                write_messages_tool_result_content(out, content)?;
+                out.write_all(b"}").ok()?;
             }
-            if !*first_message {
-                out.write_all(b",").ok()?;
-            }
-            *first_message = false;
-            out.write_all(b"{\"role\":\"tool\",\"tool_call_id\":")
-                .ok()?;
-            out.write_all(id.as_bytes()).ok()?;
-            out.write_all(b",\"content\":").ok()?;
-            write_messages_tool_result_content(out, content)?;
-            out.write_all(b"}").ok()?;
-            Some(())
+            MessagesBlockKind::ToolCall { .. } => return None,
+            MessagesBlockKind::Text(_) => has_text = true,
         }
-        MessagesBlockKind::ToolCall { .. } => None,
-        MessagesBlockKind::Text(_) => {
-            has_text = true;
-            Some(())
-        }
-    })?;
+    }
     if has_text {
         if !*first_message {
             out.write_all(b",").ok()?;
         }
         *first_message = false;
         out.write_all(b"{\"role\":\"user\",\"content\":\"").ok()?;
-        for_each_messages_block(content, |block| {
+        for block in blocks {
             if let MessagesBlockKind::Text(raw) = block.kind {
                 out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
             }
-            Some(())
-        })?;
+        }
         out.write_all(b"\"}").ok()?;
     }
     Some(())
@@ -9378,19 +9364,19 @@ fn write_messages_user<W: std::io::Write>(
 
 fn write_messages_assistant<W: std::io::Write>(
     out: &mut W,
-    content: RawField<'_>,
+    blocks: &[MessagesBlockView<'_>],
+    numbers: &RequestNumbers,
     first_message: &mut bool,
 ) -> Option<()> {
     let mut has_text = false;
     let mut has_calls = false;
-    for_each_messages_block(content, |block| {
+    for block in blocks {
         match block.kind {
             MessagesBlockKind::Text(_) => has_text = true,
             MessagesBlockKind::ToolCall { .. } => has_calls = true,
             MessagesBlockKind::ToolResult { .. } => return None,
         }
-        Some(())
-    })?;
+    }
     if !has_text && !has_calls {
         return None;
     }
@@ -9402,12 +9388,11 @@ fn write_messages_assistant<W: std::io::Write>(
         .ok()?;
     if has_text {
         out.write_all(b"\"").ok()?;
-        for_each_messages_block(content, |block| {
+        for block in blocks {
             if let MessagesBlockKind::Text(raw) = block.kind {
                 out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
             }
-            Some(())
-        })?;
+        }
         out.write_all(b"\"").ok()?;
     } else {
         out.write_all(b"null").ok()?;
@@ -9415,9 +9400,9 @@ fn write_messages_assistant<W: std::io::Write>(
     if has_calls {
         out.write_all(b",\"tool_calls\":[").ok()?;
         let mut first_call = true;
-        for_each_messages_block(content, |block| {
+        for block in blocks {
             let MessagesBlockKind::ToolCall { id, name, input } = block.kind else {
-                return Some(());
+                continue;
             };
             if !first_call {
                 out.write_all(b",").ok()?;
@@ -9429,10 +9414,16 @@ fn write_messages_assistant<W: std::io::Write>(
                 .ok()?;
             out.write_all(name.as_bytes()).ok()?;
             out.write_all(b",\"arguments\":").ok()?;
-            write_escaped_object_string(out, input)?;
+            // The Chat shape carries arguments as a JSON string, and the
+            // general encoder canonicalizes the source object through the
+            // exact-number decoder. Reuse that decode here only for tool
+            // inputs, so key order, escapes and number tokens stay identical
+            // without giving up the borrowed path for the rest of the request.
+            let input = numbers.decode(input).ok()?;
+            let input = numbers.json_text(&input).ok()?;
+            serde_json::to_writer(&mut *out, &input).ok()?;
             out.write_all(b"}}").ok()?;
-            Some(())
-        })?;
+        }
         out.write_all(b"]").ok()?;
     }
     out.write_all(b"}").ok()
@@ -9502,6 +9493,7 @@ fn write_messages_chat<W: std::io::Write>(
     snapshot: &RequestSnapshot<'_>,
     model: &str,
     stream: bool,
+    numbers: &RequestNumbers,
     shape: &MessagesChatShape<'_>,
 ) -> Option<()> {
     out.write_all(b"{").ok()?;
@@ -9513,12 +9505,13 @@ fn write_messages_chat<W: std::io::Write>(
     let mut first_message = true;
     write_messages_system(out, snapshot, shape, &mut first_message)?;
     for message in &shape.messages {
+        let blocks = &shape.blocks[message.blocks.clone()];
         match message.role {
             MessagesRole::User => {
-                write_messages_user(out, message.content, &mut first_message)?;
+                write_messages_user(out, blocks, &mut first_message)?;
             }
             MessagesRole::Assistant => {
-                write_messages_assistant(out, message.content, &mut first_message)?;
+                write_messages_assistant(out, blocks, numbers, &mut first_message)?;
             }
         }
     }
@@ -9560,12 +9553,19 @@ fn convert_messages_to_chat_raw(
     {
         return Some(Err(RequestConversionError::MissingMaxTokens.into()));
     }
+    let numbers = RequestNumbers::exact();
     let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
-    write_messages_chat(&mut body, snapshot, options.model, options.stream, &shape)?;
-    let body = match body.finish() {
-        Some(body) => body,
-        None => return Some(Err(RequestConversionError::TooLarge.into())),
-    };
+    write_messages_chat(
+        &mut body,
+        snapshot,
+        options.model,
+        options.stream,
+        &numbers,
+        &shape,
+    )?;
+    // See the Chat writer: only the general encoder may decide TooLarge once
+    // the canonical form is shorter than the borrowed spans.
+    let body = body.finish()?;
     Some(Ok(ConvertedRequest {
         body,
         dropped_hints: false,

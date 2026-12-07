@@ -75,6 +75,21 @@ fn convert(
         .map_err(|failure| failure.error)
 }
 
+fn convert_at_cap(
+    source: Protocol,
+    target: Protocol,
+    body: &[u8],
+    hard_cap: usize,
+) -> Result<Vec<u8>, RequestConversionError> {
+    let (snapshot, _, stream) =
+        RequestSnapshot::parse_selected(body, source, SELECTED_REQUEST_MAX_BYTES)
+            .map_err(|_| RequestConversionError::InvalidBody)?;
+    let options = options(stream, hard_cap);
+    convert_request(source, target, &snapshot, &options)
+        .map(|converted| converted.body)
+        .map_err(|failure| failure.error)
+}
+
 /// The conformance path is the reference shape: decode into the owned IR and
 /// encode it with the value encoder. Both direct writers and the borrowed path
 /// are required to stay equivalent to it.
@@ -566,7 +581,7 @@ fn borrowed_stream_mode_and_bounds_keep_the_existing_errors() {
 }
 
 #[test]
-fn messages_object_arguments_keep_the_source_object_text() {
+fn messages_object_arguments_use_the_canonical_string() {
     let body = "{\"model\":\"wire\",\"stream\":false,\"max_tokens\":7,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"f\",\"input\":{\n  \"b\" : 2,\n\t\"a\" : 1\n}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c\",\"content\":\"ok\"}]}]}";
     let converted = convert_body(
         Protocol::AnthropicMessages,
@@ -578,9 +593,110 @@ fn messages_object_arguments_keep_the_source_object_text() {
     let arguments = value["messages"][0]["tool_calls"][0]["function"]["arguments"]
         .as_str()
         .expect("arguments string");
-    let parsed: Value = serde_json::from_str(arguments).expect("argument JSON");
-    assert_eq!(parsed, serde_json::json!({"b":2,"a":1}));
-    assert!(arguments.contains(" \"b\" : 2"));
+    assert_eq!(arguments, r#"{"a":1,"b":2}"#);
+    assert_equivalent(Protocol::AnthropicMessages, Protocol::OpenAiChat, body);
+}
+
+#[test]
+fn messages_object_arguments_keep_escapes_nested_keys_and_exact_tokens() {
+    // The embedded arguments string is canonical JSON: sorted keys, JSON
+    // string escaping, and the source number tokens, matching the general
+    // encoder instead of forwarding the whitespace from the source object.
+    let body = r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{"z":{"b": 2, "a":"q\"\\\n"},"n":-0,"e":1E+309,"a":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]}]}"#;
+    let converted = convert_body(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        body.as_bytes(),
+    )
+    .expect("conversion succeeds");
+    let value: Value = serde_json::from_slice(&converted).expect("JSON");
+    let arguments = value["messages"][0]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .expect("arguments string");
+    assert_eq!(
+        arguments,
+        r#"{"a":1,"e":1E+309,"n":-0,"z":{"a":"q\"\\\n","b":2}}"#
+    );
+}
+
+#[test]
+fn borrowed_overflow_falls_back_to_the_canonical_bounded_encoder() {
+    // The borrowed writer forwards escaped text and padded schemas verbatim,
+    // so its size can exceed the canonical encoder's output. A borrowed
+    // overflow must fall back and let the canonical encoder decide TooLarge.
+    let cases: &[(Protocol, Protocol, &str)] = &[
+        (
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","stream":false,"messages":[{"role":"user","content":"\u0061"}]}"#,
+        ),
+        (
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","stream":false,"messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":{"name":"f","parameters":{ "type" : "object" , "properties" : { } }}}]}"#,
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"\u0061"}]}"#,
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"q"}],"tools":[{"name":"f","input_schema":{ "type" : "object" }}]}"#,
+        ),
+    ];
+    for (source, target, body) in cases {
+        let canonical = serde_json::to_vec(
+            &reference_model(*source, *target, body.as_bytes(), MODEL).unwrap_or_else(|error| {
+                panic!(
+                    "{}->{} reference failed for {body}: {error:?}",
+                    source.as_str(),
+                    target.as_str()
+                )
+            }),
+        )
+        .expect("canonical JSON");
+        let borrowed = convert_at_cap(
+            *source,
+            *target,
+            body.as_bytes(),
+            SELECTED_REQUEST_MAX_BYTES,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}->{} baseline failed for {body}: {error:?}",
+                source.as_str(),
+                target.as_str()
+            )
+        });
+        assert!(
+            borrowed.len() > canonical.len(),
+            "{}->{} no longer exercises an overflowing borrowed span for {body}",
+            source.as_str(),
+            target.as_str()
+        );
+        let at_cap = convert_at_cap(*source, *target, body.as_bytes(), canonical.len())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}->{} rejected its canonical output at the exact cap for {body}: {error:?}",
+                    source.as_str(),
+                    target.as_str()
+                )
+            });
+        assert_eq!(at_cap.len(), canonical.len());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&at_cap).expect("converted JSON"),
+            serde_json::from_slice::<Value>(&canonical).expect("canonical JSON")
+        );
+        assert_eq!(
+            convert_at_cap(*source, *target, body.as_bytes(), canonical.len() - 1),
+            Err(RequestConversionError::TooLarge),
+            "{}->{} cap-1 must stay TooLarge for {body}",
+            source.as_str(),
+            target.as_str()
+        );
+    }
 }
 
 #[test]
