@@ -3861,42 +3861,14 @@ enum ResponsesCloseKind {
 struct ResponsesMessage {
     output_index: usize,
     id: String,
-    text: ResponsesText,
-}
-
-/// Message text kept as delta-sized pieces until the item closes. The pieces
-/// are the decoder's already-owned strings, so the incremental path does not
-/// copy them again into one growing string. A linked list gives one small,
-/// bounded node per delta instead of a `Vec` whose occasional growth would
-/// concentrate many bytes into a single incremental event. The terminal close
-/// joins the pieces once, outside the per-delta path.
-#[derive(Default)]
-struct ResponsesText {
-    pieces: std::collections::LinkedList<String>,
-}
-
-/// Approximate allocator bytes for one linked-list node holding a `String`.
-/// Charged with the text so a stream of tiny deltas cannot accumulate
-/// unbounded node overhead outside the retained-state budget.
-const RESPONSES_TEXT_PIECE_OVERHEAD: usize = 40;
-
-impl ResponsesText {
-    fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
-    }
-
-    fn push(&mut self, text: String) {
-        self.pieces.push_back(text);
-    }
-
-    fn into_string(self) -> String {
-        let total: usize = self.pieces.iter().map(String::len).sum();
-        let mut out = String::with_capacity(total);
-        for piece in self.pieces {
-            out.push_str(&piece);
-        }
-        out
-    }
+    /// Exact payload retained until the item closes. The ledger charges the
+    /// bytes, never a per-delta fragment, so the accepted ceiling is the same
+    /// for every source partition. Growth is geometric: a push that doubles
+    /// capacity reallocates and copies the retained text so far. That transient
+    /// copy is not charged to the ledger, so the measured worst-case allocation
+    /// can exceed the retained payload by roughly the current capacity; the
+    /// semantic ceiling still counts only exact bytes.
+    text: String,
 }
 
 struct ResponsesReasoning {
@@ -4091,7 +4063,7 @@ impl ResponsesEncoder {
             ResponsesMessage {
                 output_index,
                 id,
-                text: ResponsesText::default(),
+                text: String::new(),
             },
         );
         Ok(vec![
@@ -4189,7 +4161,7 @@ impl ResponsesEncoder {
             "role": "assistant",
             "content": [{"type": "output_text", "annotations": []}],
         });
-        item["content"][0]["text"] = Value::String(message.text.into_string());
+        item["content"][0]["text"] = Value::String(message.text);
         self.begin_close(
             message.output_index,
             item,
@@ -4363,8 +4335,9 @@ impl ResponsesEncoder {
                 }
                 let mut semantic = false;
                 if !text.is_empty() {
-                    self.retained
-                        .reserve(text.len().saturating_add(RESPONSES_TEXT_PIECE_OVERHEAD))?;
+                    // Charge the exact payload: the retained ceiling must not
+                    // depend on how the source partitioned its text deltas.
+                    self.retained.reserve(text.len())?;
                     let message = self.messages.get_mut(&block).ok_or_else(|| {
                         AdapterError::new("openai-responses message state disappeared")
                     })?;
@@ -4374,7 +4347,7 @@ impl ResponsesEncoder {
                         message.output_index,
                         &text,
                     );
-                    message.text.push(text);
+                    message.text.push_str(&text);
                     frames.push(frame);
                     semantic = true;
                 }
