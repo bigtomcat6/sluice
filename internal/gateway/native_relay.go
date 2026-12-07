@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 
+	"sluice/internal/decisions"
 	"sluice/internal/protocol"
 	"sluice/internal/upstream"
 )
@@ -21,7 +23,7 @@ func (r *relayRun) rawResponsesRelay() bool {
 }
 
 // nativeNonStream relays one complete native response through the audited
-// codecs: native shape validation, raw model/usage observation, event-based
+// codecs: native shape validation and typed source observation, event-based
 // restoration, client encoding (unless the validated wire body can be kept),
 // then the ordinary single commit/write.
 // The answer classification is read from the decoded upstream events before
@@ -37,48 +39,79 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
 	}
 
-	decoded, _, decodeErr := protocol.DecodeResponse(r.upstreamID, data, protocol.ResponseOptions{Strict: true})
+	rawResponses := r.rawResponsesRelay()
+	// The raw bypass forwards the exact upstream wire, including the
+	// diagnostic stripping of validated Responses bytes. Its Go adapter proves
+	// success bytes without conversion but never classifies a rejected body:
+	// the projection wrapper supplies the linked Rust failure evidence. Every
+	// other native non-stream body uses the linked Rust backend and its typed
+	// failure projection, never the Go raw parse.
+	var codec nativeResponseCodec
+	if rawResponses {
+		codec = withNativeFailureProjection(rawResponsesNativeResponseCodec{
+			goNativeResponseCodec: goNativeResponseCodec{
+				upstream:   r.upstreamID,
+				client:     r.clientID,
+				classifier: r.classifier,
+			},
+		})
+	} else {
+		codec = withNativeFailureProjection(nativeResponseCodecFactory(r))
+	}
+	defer codec.Release()
+	decoded, decodeErr := codec.Decode(data)
 	if decodeErr != nil {
 		// A native error envelope is finite health evidence, but the actual
 		// HTTP status remains the one the upstream returned. Only a validated
 		// finite envelope sets the continuation fact; malformed, truncated,
-		// unknown or over-bound bodies keep a zero Failure.
-		r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
-		if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
-			r.reportUpstreamFailure(message)
-		}
-		if r.res.Failure.Class != upstream.FailureNone {
-			r.res.declaredUpstreamFailure = true
+		// unknown or over-bound bodies keep a zero Failure. A backend that
+		// refuses this Go parse establishes the same evidence through the typed
+		// projection capability, and one without it fails closed.
+		if codec.AllowsGoErrorClassification() {
+			r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
+			if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
+				r.reportUpstreamFailure(message)
+			}
+			if r.res.Failure.Class != upstream.FailureNone {
+				r.res.declaredUpstreamFailure = true
+			}
+		} else if projector, ok := codec.(nativeFailureProjector); ok {
+			r.applyProjectedFailure(projector, data)
 		}
 		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported native representation")
 	}
-	// Observation happens on the shape-validated native bytes, before any
+	// Observation happens on the shape-validated native facts, before any
 	// conversion or local identifier generation. Missing/invalid usage never
 	// fails an otherwise valid body.
-	r.observeResponseModel(data)
-	r.observeNativeUsage(data)
-	r.observeNativeFinish(decoded.Finish)
-	r.res.InputTransformations = decoded.InputTransformations
-	if r.replayedCarry && len(decoded.InputTransformations) != 0 {
+	if decoded.Facts.ModelObserved {
+		r.observeNativeFrameModel(decoded.Facts.Model)
+	}
+	if decoded.Facts.UsageObserved {
+		r.observeNativeFrameUsage(decoded.Facts.Usage)
+	}
+	r.observeNativeFinish(decoded.Response.Finish)
+	r.res.InputTransformations = decoded.Response.InputTransformations
+	if r.replayedCarry && len(decoded.Response.InputTransformations) != 0 {
 		return r.failResponseLocally(CodeCarryRejected, carryRejectDetail)
 	}
-	semantic := nativeResponseSemantic(decoded)
+	semantic := nativeResponseSemantic(decoded.Response)
 	if r.carry != nil {
-		r.observeNativeThinking(decoded)
-		decoded, err = r.carry.parts(decoded)
-		if err != nil {
+		r.observeNativeThinking(decoded.Response)
+		carried, carryErr := r.carry.parts(decoded.Response)
+		if carryErr != nil {
 			return r.failResponseLocally(CodeCarryUnavailable, carryWriteDetail)
 		}
+		decoded.Response = carried
 	}
 
 	out := data
 	var restoredCounts map[string]uint64
-	if r.rawResponsesRelay() {
-		if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+	if rawResponses {
+		if clean := decoded.Facts.CleanedResponses; clean != nil {
 			out = clean
 		}
 	} else {
-		restored, counts, restoreErr := r.restoreNativeResponse(decoded)
+		restored, counts, restoreErr := r.restoreNativeResponse(decoded.Response)
 		if restoreErr != nil {
 			return r.failPrivacy()
 		}
@@ -87,13 +120,18 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 			// validated upstream bytes already are the exact client
 			// representation. Keep them instead of rebuilding equivalent JSON
 			// with new identifiers.
-			if clean := withoutResponsesDiagnostics(data, false); clean != nil {
+			if clean := decoded.Facts.CleanedResponses; clean != nil {
 				out = clean
 			}
 		} else {
+			toEncode := decoded
+			toEncode.Response = restored
 			var encodeErr error
-			out, _, encodeErr = protocol.EncodeResponse(r.clientID, restored, protocol.ResponseOptions{Strict: true})
+			out, encodeErr = codec.Encode(toEncode)
 			if encodeErr != nil {
+				if nativeResponseOutputTooLarge(encodeErr) {
+					return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
+				}
 				return r.failResponseLocally(CodeTransformFailed, "upstream response cannot be represented in the client protocol")
 			}
 			restoredCounts = counts
@@ -103,7 +141,7 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		return r.failResponseLocally(CodeResponseTooLarge, "restored response exceeds the fixed limit")
 	}
 	if r.carry == nil {
-		r.observeNativeThinking(decoded)
+		r.observeNativeThinking(decoded.Response)
 	}
 	r.thinking.answerOrTool = semantic
 	if r.rejectThinkingTerminal() {
@@ -112,8 +150,8 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 
 	// Eligibility is read from the validated native response, but TTFT and
 	// business success are recorded only after the complete downstream write.
-	if semantic {
-		r.recordRecovery(data)
+	if semantic && decoded.Facts.Recovered {
+		r.recordNativeFrameRecovery(decoded.Facts.Recovery)
 	}
 	if err := r.write(out); err != nil {
 		return r.writeFailure()
@@ -410,6 +448,20 @@ func (r *relayRun) observeNativeFinish(finish protocol.Finish) {
 	}
 	value := string(finish)
 	r.res.FinishReason = &value
+}
+
+// nativeResponseOutputTooLarge reports whether a backend encoder refused only
+// because the encoded target body exceeded the fixed response bound. The Rust
+// writer checks that bound per append, so a source under the upstream limit can
+// fail while escaping expands its output; the Go oracle returns the larger body
+// and the caller's post-encode check refuses it. Both are the same
+// nonstream_response_too_large terminal, never a transformation failure.
+func nativeResponseOutputTooLarge(err error) bool {
+	if errors.Is(err, decisions.ErrResponseEventsTooLarge) {
+		return true
+	}
+	var codecErr *decisions.ResponseCodecError
+	return errors.As(err, &codecErr) && codecErr.Issue == decisions.ResponseCodecTooLarge
 }
 
 func nativeEnvelopeKind(id protocol.ID) upstream.ErrorEnvelopeKind {

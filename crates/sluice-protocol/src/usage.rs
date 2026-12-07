@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::protocol::Protocol;
 
+pub mod native;
+
 /// Per-field validity flags. A field may be absent (`false` here and `None` in
 /// [`Usage`]), valid (`Some` here and a value in [`Usage`]), or invalid (`true`
 /// here and no usable value).

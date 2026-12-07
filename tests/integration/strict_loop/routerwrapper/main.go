@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,12 +14,20 @@ import (
 )
 
 func main() {
+	// os.Exit skips every pending defer, so all cleanup runs in run() before
+	// main exits with its code.
+	os.Exit(run())
+}
+
+func run() (code int) {
 	container, err := os.OpenRoot(os.Getenv("STRICT_LOOP_CONTAINER"))
 	if err != nil {
-		os.Exit(app.ExitUnavailable)
+		fmt.Fprintf(os.Stderr, "routerwrapper: open privacy container: %v\n", err)
+		return app.ExitUnavailable
 	}
 	defer container.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(app.RunWithPrivacyContainer(ctx, os.Args[1:], os.Stdout, os.Stderr, container))
+	args := os.Args[1:]
+	return app.RunWithPrivacyContainer(ctx, args, os.Stdout, os.Stderr, container)
 }

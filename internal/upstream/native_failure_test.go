@@ -613,9 +613,20 @@ func TestSystemOneHTTPStatusOnlyFailure(t *testing.T) {
 
 func TestCloudflareSystemOneHTTPFailureDiscardsEnvelope(t *testing.T) {
 	classifier := NewFailureClassifier(configured.ProviderSpec{API: "system-one", SystemOneUpstreamFormat: "cloudflare-workers-ai"})
-	body := strings.NewReader(`{"success":false,"errors":[{"message":"private"}],"error":{"message":"private"},"usage":{"input_tokens":7}}`)
-	got, message, err := ReadHTTPFailureMessage(body, 503, classifier)
+	const body = `{"success":false,"errors":[{"message":"private"}],"error":{"message":"private"},"usage":{"input_tokens":7}}`
+	got, message, err := ReadHTTPFailureMessage(strings.NewReader(body), 503, classifier)
 	if err != nil || message != "" || got.RawUsage != nil || got.Failure.Class != FailureTemporary || !got.Failure.CanFallback {
 		t.Fatalf("HTTP failure should retain status-only classification: %+v, message=%q, err=%v", got, message, err)
 	}
+	projected, projectedMessage, projectedErr := ReadHTTPFailureMessageProjected(
+		strings.NewReader(body), 503, classifier,
+		func([]byte) (ProjectedFailureEvidence, error) {
+			t.Fatal("opaque edge response reached the projector")
+			return ProjectedFailureEvidence{}, nil
+		},
+	)
+	if projectedErr != nil {
+		t.Fatalf("projected reader error = %v, want nil", projectedErr)
+	}
+	assertProjectedObservationMatches(t, got, projected, message, projectedMessage)
 }

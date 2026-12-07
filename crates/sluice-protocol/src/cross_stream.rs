@@ -41,7 +41,11 @@ use serde_json::{json, Map, Value};
 use crate::adapter::AdapterError;
 use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
+use crate::response_events::{InputTransformation, ResponsePhase};
 use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
+
+#[path = "chat_response_events.rs"]
+pub mod chat_response_events;
 
 fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -286,10 +290,10 @@ pub enum ParsedFrame<'a> {
 /// frames carry actual downstream content (or the genuine terminal); a FIFO
 /// placeholder or a usage-only observation is not safe to commit.
 #[derive(Debug, Default)]
-struct Encoded {
-    frames: Vec<Vec<u8>>,
-    semantic: bool,
-    terminal: bool,
+pub(crate) struct Encoded {
+    pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) semantic: bool,
+    pub(crate) terminal: bool,
 }
 
 impl Encoded {
@@ -538,7 +542,7 @@ pub fn stream_error_frame(to: Protocol, code: &str, message: &str) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Finish {
+pub(crate) enum Finish {
     Stop,
     Length,
     ToolCalls,
@@ -568,12 +572,12 @@ impl Finish {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Tokens {
-    input: Option<u64>,
-    output: Option<u64>,
-    cached_read: Option<u64>,
-    cache_write: Option<u64>,
-    reasoning: Option<u64>,
+pub(crate) struct Tokens {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) cached_read: Option<u64>,
+    pub(crate) cache_write: Option<u64>,
+    pub(crate) reasoning: Option<u64>,
 }
 
 impl Tokens {
@@ -607,17 +611,17 @@ impl Tokens {
 /// A source-visible streaming block. IDs are monotonic within one response, so
 /// ordering by ID is ordering by source block start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct BlockId(u64);
+pub(crate) struct BlockId(pub(crate) u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockKind {
+pub(crate) enum BlockKind {
     Text,
     Thinking,
     Tool,
 }
 
 #[derive(Debug)]
-enum Event {
+pub(crate) enum Event {
     Start,
     /// A source block has genuinely started. It carries no content yet, so a
     /// target may install a FIFO placeholder without committing the stream.
@@ -661,17 +665,27 @@ enum Event {
     BlockEnd {
         block: BlockId,
     },
+    /// A Responses assistant-message phase was observed or changed. It carries
+    /// no content and never opens an item; the target applies it to the item
+    /// identified by `block`. Protocols without an assistant phase ignore it.
+    Phase {
+        block: BlockId,
+        phase: ResponsePhase,
+    },
     Usage(Tokens),
     Finish {
         finish: Finish,
         stop_sequence: Option<String>,
+        /// Finite Responses `input_transformations` reasons from the source
+        /// finish record, in source order. Ids and free text are never kept.
+        input_transformations: Vec<InputTransformation>,
     },
 }
 
 /// A decoder's ordered events for one source frame. Text deltas are by far the
 /// common case, so one or two events stay inline and avoid a per-frame `Vec`
 /// allocation. Larger fan-out keeps the general vector shape.
-enum EventList {
+pub(crate) enum EventList {
     None,
     One(Event),
     Two(Event, Event),
@@ -721,13 +735,36 @@ impl EventList {
             Self::Many(events) => events.next(),
         }
     }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::One(_) => 1,
+            Self::Two(..) => 2,
+            Self::Many(events) => events.len(),
+        }
+    }
+}
+
+impl IntoIterator for EventList {
+    type Item = Event;
+    type IntoIter = std::vec::IntoIter<Event>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::None => Vec::new().into_iter(),
+            Self::One(event) => vec![event].into_iter(),
+            Self::Two(first, second) => vec![first, second].into_iter(),
+            Self::Many(events) => events,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Source decoders
 // ---------------------------------------------------------------------------
 
-enum Decoder {
+pub(crate) enum Decoder {
     Chat(ChatDecoder),
     Responses(ResponsesDecoder),
     Messages(MessagesDecoder),
@@ -736,7 +773,7 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn new(protocol: Protocol) -> Self {
+    pub(crate) fn new(protocol: Protocol) -> Self {
         match protocol {
             Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
             Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder::new()),
@@ -746,7 +783,7 @@ impl Decoder {
         }
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         event: Option<&str>,
         value: &Value,
@@ -766,7 +803,7 @@ impl Decoder {
         }
     }
 
-    fn done(&mut self) -> Result<EventList, AdapterError> {
+    pub(crate) fn done(&mut self) -> Result<EventList, AdapterError> {
         match self {
             Decoder::Chat(d) => d.done().map(EventList::many),
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
@@ -776,10 +813,21 @@ impl Decoder {
             Decoder::Ollama(d) => d.done().map(EventList::many),
         }
     }
+
+    /// Validate a source stream that legitimately ends at bare EOF. Only Gemini
+    /// currently streams without a typed terminal frame.
+    pub(crate) fn finish_at_eof(&mut self) -> Result<(), AdapterError> {
+        match self {
+            Decoder::Gemini(d) => d.finish_at_eof(),
+            _ => Err(AdapterError::new(
+                "the source protocol requires an explicit terminal",
+            )),
+        }
+    }
 }
 
 #[derive(Default)]
-struct ChatDecoder {
+pub(crate) struct ChatDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
@@ -819,7 +867,7 @@ impl ChatDecoder {
         }
         let object = as_object(value, "openai-chat stream frame")?;
         if object.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an openai-chat stream error",
             ));
         }
@@ -1021,6 +1069,7 @@ impl ChatDecoder {
                 events.push(Event::Finish {
                     finish,
                     stop_sequence: None,
+                    input_transformations: Vec::new(),
                 });
             }
         }
@@ -1123,7 +1172,7 @@ impl ChatDecoder {
 }
 
 #[derive(Default)]
-struct MessagesDecoder {
+pub(crate) struct MessagesDecoder {
     started: bool,
     finished: bool,
     open: Option<OpenBlock>,
@@ -1169,7 +1218,7 @@ impl MessagesDecoder {
             return Ok((EventList::none(), false));
         }
         if kind == "error" {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an anthropic-messages stream error",
             ));
         }
@@ -1514,6 +1563,7 @@ impl MessagesDecoder {
                     events.push(Event::Finish {
                         finish: messages_finish(reason)?,
                         stop_sequence,
+                        input_transformations: Vec::new(),
                     });
                 }
             }
@@ -1537,6 +1587,10 @@ pub(crate) struct ResponsesDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
+    /// The private same-wire bypass validates a native stream only to relay
+    /// its exact bytes. It removes `input_transformations` before forwarding
+    /// them, so the diagnostic's own shape is not this decoder's to police.
+    bypass_diagnostics: bool,
     next_tool: usize,
     next_generated: usize,
     next_block: u64,
@@ -1559,8 +1613,11 @@ impl ResponsesDecoder {
         event: &str,
         value: &Value,
     ) -> Result<bool, AdapterError> {
-        self.decode(Some(event), value)
-            .map(|(_, terminal)| terminal)
+        let prior = self.bypass_diagnostics;
+        self.bypass_diagnostics = true;
+        let result = self.decode(Some(event), value);
+        self.bypass_diagnostics = prior;
+        result.map(|(_, terminal)| terminal)
     }
 }
 
@@ -1572,6 +1629,9 @@ struct ResponsesItem {
     text: String,
     text_seen: bool,
     text_refusal: Option<bool>,
+    /// The assistant-message phase last observed for this item. An absent
+    /// member keeps `present == false`; an explicit null is preserved.
+    phase: ResponsePhase,
     thinking: String,
     thinking_seen: bool,
     thinking_channel: Option<bool>,
@@ -1702,10 +1762,10 @@ impl ResponsesDecoder {
             "response.function_call_arguments.done" => self.args_done(object).map(|e| (e, false)),
             "response.output_item.done" => self.item_done(object).map(|e| (e, false)),
             "response.completed" | "response.incomplete" => self.terminal(object, kind),
-            "response.failed" => Err(AdapterError::new(
+            "response.failed" => Err(AdapterError::upstream_failed(
                 "upstream reported a failed openai-responses stream",
             )),
-            "error" => Err(AdapterError::new(
+            "error" => Err(AdapterError::upstream_failed(
                 "upstream reported an openai-responses stream error",
             )),
             "response.output_text.annotation.added" => Err(AdapterError::new(
@@ -1729,6 +1789,28 @@ impl ResponsesDecoder {
 
     fn reserve(&mut self, bytes: usize) -> Result<(), AdapterError> {
         self.retained.reserve(bytes)
+    }
+
+    /// Record a message item's phase tri-state. An absent member is not a
+    /// change and keeps the prior value. A first observation or a change is
+    /// returned as an event so the target can replay it on the same item.
+    fn remember_phase(&mut self, item: &Map<String, Value>) -> Result<Option<Event>, AdapterError> {
+        let id = req_str(item, "id")?;
+        let phase = responses_message_phase(item)?;
+        if !phase.present {
+            return Ok(None);
+        }
+        let block = self.ensure_block(id, BlockKind::Text)?;
+        let (same, prior) = {
+            let state = self.item(id)?;
+            (state.phase == phase, state.phase.value.len())
+        };
+        if same {
+            return Ok(None);
+        }
+        self.reserve(phase.value.len().saturating_sub(prior))?;
+        self.item(id)?.phase = phase.clone();
+        Ok(Some(Event::Phase { block, phase }))
     }
 
     fn item_added(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
@@ -1765,10 +1847,15 @@ impl ResponsesDecoder {
                         }
                     }
                 }
-                Ok(vec![Event::BlockStart {
+                let mut events = Vec::new();
+                if let Some(phase) = self.remember_phase(item)? {
+                    events.push(phase);
+                }
+                events.push(Event::BlockStart {
                     block,
                     kind: BlockKind::Text,
-                }])
+                });
+                Ok(events)
             }
             "function_call" => {
                 let item_id = req_str(item, "id")?;
@@ -2072,6 +2159,11 @@ impl ResponsesDecoder {
             "message" => {
                 let id = req_str(item, "id")?;
                 let block = self.ensure_block(id, BlockKind::Text)?;
+                // A final snapshot may carry a phase the deltas did not. It is
+                // applied to the same item before any text is validated.
+                if let Some(phase) = self.remember_phase(item)? {
+                    events.push(phase);
+                }
                 let Some(raw_content) = item.get("content") else {
                     return Ok(events);
                 };
@@ -2270,6 +2362,11 @@ impl ResponsesDecoder {
             }
         }
         let finish = responses_finish(response, status, !self.tools.is_empty(), self.refusal)?;
+        let input_transformations = if self.bypass_diagnostics {
+            responses_input_transformations(response).unwrap_or_default()
+        } else {
+            responses_input_transformations(response)?
+        };
         if let Some(usage) = parse_responses_usage(response)? {
             events.push(Event::Usage(usage));
         }
@@ -2277,6 +2374,7 @@ impl ResponsesDecoder {
         events.push(Event::Finish {
             finish,
             stop_sequence: None,
+            input_transformations,
         });
         Ok((events, true))
     }
@@ -2390,15 +2488,39 @@ fn responses_reasoning_values(
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct GeminiDecoder {
+pub(crate) struct GeminiDecoder {
     started: bool,
     finished: bool,
     tool_seen: bool,
     next_tool: usize,
     next_block: u64,
+    /// Gemini carries no per-chunk block end. Go's event stream keeps one text
+    /// or thinking channel open across chunks and only closes it when a
+    /// different part kind (or the finish reason) arrives, so the target can
+    /// emit one client block/item for the whole run.
+    content: Option<(BlockId, BlockKind)>,
 }
 
 impl GeminiDecoder {
+    fn open_content(&mut self, kind: BlockKind, events: &mut Vec<Event>) -> BlockId {
+        if let Some((block, open)) = self.content {
+            if open == kind {
+                return block;
+            }
+            events.push(Event::BlockEnd { block });
+        }
+        let block = self.block();
+        self.content = Some((block, kind));
+        events.push(Event::BlockStart { block, kind });
+        block
+    }
+
+    fn close_content(&mut self, events: &mut Vec<Event>) {
+        if let Some((block, _)) = self.content.take() {
+            events.push(Event::BlockEnd { block });
+        }
+    }
+
     fn decode(
         &mut self,
         event: Option<&str>,
@@ -2411,7 +2533,9 @@ impl GeminiDecoder {
         }
         let chunk = as_object(value, "gemini stream chunk")?;
         if chunk.get("error").is_some_and(|value| !value.is_null()) {
-            return Err(AdapterError::new("upstream reported a gemini stream error"));
+            return Err(AdapterError::upstream_failed(
+                "upstream reported a gemini stream error",
+            ));
         }
         let mut events = Vec::new();
         if !self.started {
@@ -2445,7 +2569,6 @@ impl GeminiDecoder {
             }
             if let Some(raw_candidate) = candidates.first() {
                 let candidate = as_object(raw_candidate, "gemini candidate")?;
-                let mut content_open = None;
                 if let Some(content) = candidate.get("content") {
                     let content = as_object(content, "gemini candidate content")?;
                     if let Some(raw_parts) = content.get("parts") {
@@ -2460,14 +2583,7 @@ impl GeminiDecoder {
                                     .filter(|signature| !signature.is_empty())
                                     .map(str::to_string);
                                 if thought {
-                                    let block = self.block();
-                                    if let Some(block) = content_open.take() {
-                                        events.push(Event::BlockEnd { block });
-                                    }
-                                    events.push(Event::BlockStart {
-                                        block,
-                                        kind: BlockKind::Thinking,
-                                    });
+                                    let block = self.open_content(BlockKind::Thinking, &mut events);
                                     if !text.is_empty() {
                                         events.push(Event::Thinking {
                                             block,
@@ -2477,22 +2593,10 @@ impl GeminiDecoder {
                                     if let Some(signature) = signature {
                                         events.push(Event::Signature { block, signature });
                                     }
-                                    events.push(Event::BlockEnd { block });
                                     continue;
                                 }
                                 if !text.is_empty() || signature.is_some() {
-                                    let block = match content_open {
-                                        Some(block) => block,
-                                        None => {
-                                            let block = self.block();
-                                            content_open = Some(block);
-                                            events.push(Event::BlockStart {
-                                                block,
-                                                kind: BlockKind::Text,
-                                            });
-                                            block
-                                        }
-                                    };
+                                    let block = self.open_content(BlockKind::Text, &mut events);
                                     events.push(Event::Text {
                                         block,
                                         text: text.to_string(),
@@ -2506,6 +2610,8 @@ impl GeminiDecoder {
                                 let signature = opt_str(part, "thoughtSignature")?
                                     .filter(|signature| !signature.is_empty())
                                     .map(str::to_string);
+                                // A function call is a complete part of its own.
+                                self.close_content(&mut events);
                                 let block = self.block();
                                 let index = self.next_tool;
                                 self.next_tool += 1;
@@ -2540,19 +2646,18 @@ impl GeminiDecoder {
                         }
                     }
                 }
-                if let Some(block) = content_open.take() {
-                    events.push(Event::BlockEnd { block });
-                }
                 let reason = opt_str(candidate, "finishReason")?.unwrap_or_default();
                 if !reason.is_empty() {
                     if self.finished {
                         return Err(AdapterError::new("gemini stream finish reason repeated"));
                     }
                     self.finished = true;
+                    self.close_content(&mut events);
                     let finish = gemini_stream_finish(reason, self.tool_seen)?;
                     events.push(Event::Finish {
                         finish,
                         stop_sequence: None,
+                        input_transformations: Vec::new(),
                     });
                 }
             }
@@ -2566,9 +2671,11 @@ impl GeminiDecoder {
                     return Err(AdapterError::new("gemini stream finish reason repeated"));
                 }
                 self.finished = true;
+                self.close_content(&mut events);
                 events.push(Event::Finish {
                     finish: Finish::ContentFilter,
                     stop_sequence: None,
+                    input_transformations: Vec::new(),
                 });
             }
         }
@@ -2620,15 +2727,39 @@ fn gemini_stream_finish(reason: &str, tool_calls: bool) -> Result<Finish, Adapte
 }
 
 #[derive(Default)]
-struct OllamaDecoder {
+pub(crate) struct OllamaDecoder {
     started: bool,
     finished: bool,
     tool_seen: bool,
     next_tool: usize,
     next_block: u64,
+    /// Ollama NDJSON lines carry one content fragment each and no block end.
+    /// Keep the text or thinking channel open across lines, matching the Go
+    /// event stream, and close it only when another part kind or the done line
+    /// arrives.
+    content: Option<(BlockId, BlockKind)>,
 }
 
 impl OllamaDecoder {
+    fn open_content(&mut self, kind: BlockKind, events: &mut Vec<Event>) -> BlockId {
+        if let Some((block, open)) = self.content {
+            if open == kind {
+                return block;
+            }
+            events.push(Event::BlockEnd { block });
+        }
+        let block = self.block();
+        self.content = Some((block, kind));
+        events.push(Event::BlockStart { block, kind });
+        block
+    }
+
+    fn close_content(&mut self, events: &mut Vec<Event>) {
+        if let Some((block, _)) = self.content.take() {
+            events.push(Event::BlockEnd { block });
+        }
+    }
+
     fn decode(
         &mut self,
         event: Option<&str>,
@@ -2641,7 +2772,7 @@ impl OllamaDecoder {
         }
         let line = as_object(value, "ollama stream line")?;
         if line.get("error").is_some_and(|value| !value.is_null()) {
-            return Err(AdapterError::new(
+            return Err(AdapterError::upstream_failed(
                 "upstream reported an ollama stream error",
             ));
         }
@@ -2660,31 +2791,22 @@ impl OllamaDecoder {
                 }
             }
             if let Some(thinking) = opt_str(message, "thinking")?.filter(|text| !text.is_empty()) {
-                let block = self.block();
-                events.push(Event::BlockStart {
-                    block,
-                    kind: BlockKind::Thinking,
-                });
+                let block = self.open_content(BlockKind::Thinking, &mut events);
                 events.push(Event::Thinking {
                     block,
                     text: thinking.to_string(),
                 });
-                events.push(Event::BlockEnd { block });
             }
             if let Some(text) = opt_str(message, "content")?.filter(|text| !text.is_empty()) {
-                let block = self.block();
-                events.push(Event::BlockStart {
-                    block,
-                    kind: BlockKind::Text,
-                });
+                let block = self.open_content(BlockKind::Text, &mut events);
                 events.push(Event::Text {
                     block,
                     text: text.to_string(),
                     signature: None,
                 });
-                events.push(Event::BlockEnd { block });
             }
             if let Some(raw_calls) = message.get("tool_calls") {
+                self.close_content(&mut events);
                 for raw_call in as_array(raw_calls, "ollama tool_calls")? {
                     let call = as_object(raw_call, "ollama tool call")?;
                     let block = self.block();
@@ -2728,6 +2850,7 @@ impl OllamaDecoder {
                 return Err(AdapterError::new("ollama stream done line repeated"));
             }
             self.finished = true;
+            self.close_content(&mut events);
             let reason = opt_str(line, "done_reason")?.unwrap_or_default();
             let finish = match reason {
                 "stop" | "" => {
@@ -2752,6 +2875,7 @@ impl OllamaDecoder {
             events.push(Event::Finish {
                 finish,
                 stop_sequence: None,
+                input_transformations: Vec::new(),
             });
         }
         Ok((events, self.finished))
@@ -2814,7 +2938,7 @@ fn tokens_from_usage(usage: Option<crate::usage::Usage>) -> Option<Tokens> {
 // Target encoders
 // ---------------------------------------------------------------------------
 
-enum Encoder {
+pub(crate) enum Encoder {
     Chat(ChatEncoder),
     Responses(ResponsesEncoder),
     Messages(MessagesEncoder),
@@ -2823,7 +2947,7 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(
+    pub(crate) fn new(
         to: Protocol,
         from: Protocol,
         public_model: &str,
@@ -2843,12 +2967,25 @@ impl Encoder {
                 max_waiting_tool_bytes,
                 budget,
             )),
-            Protocol::Gemini => Self::Gemini(GeminiEncoder::new(public_model, response_id)),
+            Protocol::Gemini => Self::Gemini(GeminiEncoder::new(from, public_model, response_id)),
             Protocol::Ollama => Self::Ollama(OllamaEncoder::new(public_model, response_id)),
         }
     }
 
-    fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+    /// Validate a target-side compatibility rule without emitting bytes. The
+    /// event codec calls this before it releases buffered close frames so an
+    /// unsupported record leaves the same valid prefix Go would have sent.
+    pub(crate) fn check(&self, event: &Event) -> Result<(), AdapterError> {
+        match self {
+            Encoder::Responses(e) => e.check(event),
+            Encoder::Chat(_) | Encoder::Messages(_) | Encoder::Gemini(_) | Encoder::Ollama(_) => {
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
+        self.check(&event)?;
         match self {
             Encoder::Chat(e) => e.encode(event),
             Encoder::Responses(e) => e.encode(event),
@@ -2858,7 +2995,7 @@ impl Encoder {
         }
     }
 
-    fn finish(&mut self) -> Result<Encoded, AdapterError> {
+    pub(crate) fn finish(&mut self) -> Result<Encoded, AdapterError> {
         match self {
             Encoder::Chat(e) => e.finish(),
             Encoder::Responses(e) => e.finish(),
@@ -2868,7 +3005,7 @@ impl Encoder {
         }
     }
 
-    fn drain(&mut self) -> Result<Encoded, AdapterError> {
+    pub(crate) fn drain(&mut self) -> Result<Encoded, AdapterError> {
         match self {
             Encoder::Messages(e) => e.drain(),
             Encoder::Responses(e) => e.drain(),
@@ -2884,7 +3021,7 @@ impl Encoder {
         }
     }
 
-    fn abort(&mut self) {
+    pub(crate) fn abort(&mut self) {
         match self {
             Encoder::Messages(e) => e.abort(),
             Encoder::Responses(e) => e.abort(),
@@ -2895,7 +3032,7 @@ impl Encoder {
 
 /// OpenAI Chat target. Chat can stream interleaved tool argument fragments
 /// natively, so no tool buffering is needed.
-struct ChatEncoder {
+pub(crate) struct ChatEncoder {
     model: String,
     id: String,
     created: i64,
@@ -3002,7 +3139,15 @@ impl ChatEncoder {
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match event {
-            Event::Start | Event::BlockStart { .. } => Ok(Encoded::default()),
+            // Go's Chat encoder writes the role prefix on the source start
+            // record, before any content. A later source error or truncation
+            // must therefore keep that valid prefix instead of losing it
+            // behind a lazy first-content emission.
+            Event::Start => {
+                let frames = self.ensure_started()?;
+                Ok(Encoded::new(frames, false))
+            }
+            Event::BlockStart { .. } => Ok(Encoded::default()),
             Event::Text {
                 text, signature, ..
             } => {
@@ -3067,6 +3212,8 @@ impl ChatEncoder {
                 .map(|frames| Encoded::new(frames, semantic))
             }
             Event::BlockEnd { .. } => Ok(Encoded::default()),
+            // The assistant-message phase does not exist on the Chat wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -3074,6 +3221,7 @@ impl ChatEncoder {
             Event::Finish {
                 finish,
                 stop_sequence: _,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -3112,7 +3260,7 @@ impl ChatEncoder {
 /// every later block retains whole deltas (never coalescing their boundaries)
 /// until each predecessor genuinely ends. A held tool block is opened exactly
 /// once: it is never closed and reopened under the same ID.
-struct MessagesEncoder {
+pub(crate) struct MessagesEncoder {
     from: Protocol,
     model: String,
     id: String,
@@ -3372,6 +3520,35 @@ impl MessagesEncoder {
             return Ok(());
         }
         self.create_block(block, kind, None)
+    }
+
+    /// Bind the identity carried by a tool-start event to its block. Gemini and
+    /// Ollama announce a tool block before the identity-bearing start event,
+    /// while Chat and Responses start the block with that event. Both source
+    /// shapes must reserve the same identity bytes.
+    fn attach_tool(
+        &mut self,
+        block: BlockId,
+        id: String,
+        name: String,
+    ) -> Result<(), AdapterError> {
+        if let Some(existing) = self.blocks.get(&block) {
+            if existing.kind != BlockKind::Tool {
+                return Err(AdapterError::new(
+                    "source block changed its content channel",
+                ));
+            }
+            if existing.tool.is_some() || existing.ended {
+                return Err(AdapterError::new("source block started twice"));
+            }
+            let charge = id.len().saturating_add(name.len());
+            self.reserve_budget(charge)?;
+            let state = self.block(block)?;
+            state.meta_reserved = state.meta_reserved.saturating_add(charge);
+            state.tool = Some(BufferedTool { id, name });
+            return Ok(());
+        }
+        self.create_block(block, BlockKind::Tool, Some(BufferedTool { id, name }))
     }
 
     fn push_segment(
@@ -3669,7 +3846,10 @@ impl MessagesEncoder {
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match event {
-            Event::Start => Ok(Encoded::default()),
+            Event::Start => {
+                let frames = self.ensure_started()?;
+                Ok(Encoded::new(frames, false))
+            }
             Event::BlockStart { block, kind } => {
                 self.ensure_block(block, kind)?;
                 Ok(Encoded::default())
@@ -3732,7 +3912,7 @@ impl MessagesEncoder {
                 }
                 self.retained.reserve_item(&id)?;
                 self.retained.reserve(name.len())?;
-                self.create_block(block, BlockKind::Tool, Some(BufferedTool { id, name }))?;
+                self.attach_tool(block, id, name)?;
                 self.flush_head()
             }
             Event::ToolArgs {
@@ -3758,6 +3938,8 @@ impl MessagesEncoder {
                 state.ended = true;
                 self.flush_head()
             }
+            // The assistant-message phase does not exist on the Messages wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -3765,6 +3947,7 @@ impl MessagesEncoder {
             Event::Finish {
                 finish,
                 stop_sequence,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -3822,7 +4005,7 @@ impl Drop for MessagesEncoder {
 /// Responses target. Output items are ordered, while function-call argument
 /// deltas may arrive for any open item; the encoder keeps only the item state
 /// needed for each terminal done event and the final response snapshot.
-struct ResponsesEncoder {
+pub(crate) struct ResponsesEncoder {
     from: Protocol,
     model: String,
     id: String,
@@ -3831,6 +4014,18 @@ struct ResponsesEncoder {
     started: bool,
     outputs: Vec<Option<Value>>,
     messages: BTreeMap<BlockId, ResponsesMessage>,
+    /// Output slot of every message already closed into `outputs`. A later
+    /// phase update still reaches the terminal snapshot through this map.
+    message_indices: BTreeMap<BlockId, usize>,
+    /// Done records that are ready but not released yet. A native message waits
+    /// for the genuine terminal so its phase can still change; a record behind
+    /// it waits too, preserving output-slot order.
+    ready_done: BTreeMap<usize, ResponsesDone>,
+    /// First output slot whose `response.output_item.done` has not been sent.
+    next_done: usize,
+    /// A phase observed before its item's first content record. It is applied
+    /// when that message opens.
+    pending_phases: BTreeMap<BlockId, ResponsePhase>,
     reasonings: BTreeMap<BlockId, ResponsesReasoning>,
     tools: BTreeMap<usize, ResponsesTool>,
     tool_order: VecDeque<usize>,
@@ -3852,6 +4047,14 @@ struct ResponsesClose {
 }
 
 #[derive(Clone, Copy)]
+struct ResponsesDone {
+    semantic: bool,
+    /// A native message done record waits for the genuine terminal so the
+    /// terminal snapshot's phase can still update it.
+    terminal_only: bool,
+}
+
+#[derive(Clone, Copy)]
 enum ResponsesCloseKind {
     Message,
     Reasoning,
@@ -3869,6 +4072,7 @@ struct ResponsesMessage {
     /// can exceed the retained payload by roughly the current capacity; the
     /// semantic ceiling still counts only exact bytes.
     text: String,
+    phase: ResponsePhase,
 }
 
 struct ResponsesReasoning {
@@ -3901,6 +4105,10 @@ impl ResponsesEncoder {
             started: false,
             outputs: Vec::new(),
             messages: BTreeMap::new(),
+            message_indices: BTreeMap::new(),
+            ready_done: BTreeMap::new(),
+            next_done: 0,
+            pending_phases: BTreeMap::new(),
             reasonings: BTreeMap::new(),
             tools: BTreeMap::new(),
             tool_order: VecDeque::new(),
@@ -4058,31 +4266,50 @@ impl ResponsesEncoder {
         let id = format!("msg_{}", self.generated);
         let output_index = self.allocate_output(&id)?;
         let item_id = id.clone();
+        let phase = self.pending_phases.remove(&block).unwrap_or_default();
         self.messages.insert(
             block,
             ResponsesMessage {
                 output_index,
                 id,
                 text: String::new(),
+                phase: phase.clone(),
             },
         );
         Ok(vec![
-            self.item_added_frame(output_index, &item_id),
+            self.item_added_frame(output_index, &item_id, &phase),
             self.content_part_added_frame(output_index, &item_id),
         ])
     }
 
-    fn item_added_frame(&mut self, output_index: usize, item_id: &str) -> Vec<u8> {
+    fn item_added_frame(
+        &mut self,
+        output_index: usize,
+        item_id: &str,
+        phase: &ResponsePhase,
+    ) -> Vec<u8> {
         const EVENT: &[u8] =
             b"event: response.output_item.added\ndata: {\"item\":{\"content\":[],\"id\":";
+        const PHASE: &[u8] = b",\"phase\":";
         const ROLE: &[u8] = b",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":";
         const SEQUENCE: &[u8] = b",\"sequence_number\":";
         const END: &[u8] = b",\"type\":\"response.output_item.added\"}\n\n";
         let output_index = output_index as u64;
         let sequence = self.seq;
         self.seq += 1;
+        let phase_len = if phase.present {
+            PHASE.len()
+                + if phase.null {
+                    4
+                } else {
+                    json_string_len(&phase.value)
+                }
+        } else {
+            0
+        };
         let capacity = EVENT.len()
             + json_string_len(item_id)
+            + phase_len
             + ROLE.len()
             + decimal_len_u64(output_index)
             + SEQUENCE.len()
@@ -4091,6 +4318,14 @@ impl ResponsesEncoder {
         let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(EVENT);
         write_json_string(&mut out, item_id);
+        if phase.present {
+            out.extend_from_slice(PHASE);
+            if phase.null {
+                out.extend_from_slice(b"null");
+            } else {
+                write_json_string(&mut out, &phase.value);
+            }
+        }
         out.extend_from_slice(ROLE);
         write_decimal(&mut out, output_index);
         out.extend_from_slice(SEQUENCE);
@@ -4152,8 +4387,9 @@ impl ResponsesEncoder {
         )])
     }
 
-    fn close_message(&mut self, message: ResponsesMessage) -> Encoded {
+    fn close_message(&mut self, block: BlockId, message: ResponsesMessage) -> Encoded {
         let semantic = !message.text.is_empty();
+        self.message_indices.insert(block, message.output_index);
         let mut item = json!({
             "type": "message",
             "id": message.id,
@@ -4162,6 +4398,7 @@ impl ResponsesEncoder {
             "content": [{"type": "output_text", "annotations": []}],
         });
         item["content"][0]["text"] = Value::String(message.text);
+        set_responses_phase(&mut item, &message.phase);
         self.begin_close(
             message.output_index,
             item,
@@ -4169,6 +4406,41 @@ impl ResponsesEncoder {
             0,
             semantic,
         )
+    }
+
+    /// Apply a Responses assistant-message phase to the item it identifies.
+    /// An item that has not opened yet keeps the value until its first content
+    /// record. A closed item keeps its terminal snapshot entry authoritative;
+    /// an already-serialized `output_item.done` frame is not rewritten.
+    fn apply_phase(
+        &mut self,
+        block: BlockId,
+        phase: ResponsePhase,
+    ) -> Result<Encoded, AdapterError> {
+        if let Some(message) = self.messages.get_mut(&block) {
+            if message.phase != phase {
+                self.retained
+                    .reserve(phase.value.len().saturating_sub(message.phase.value.len()))?;
+                message.phase = phase;
+            }
+            return Ok(Encoded::default());
+        }
+        if let Some(index) = self.message_indices.get(&block).copied() {
+            let prior = self.outputs[index]
+                .as_ref()
+                .and_then(|item| item.get("phase"))
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            self.retained
+                .reserve(phase.value.len().saturating_sub(prior))?;
+            if let Some(item) = self.outputs[index].as_mut() {
+                set_responses_phase(item, &phase);
+            }
+            return Ok(Encoded::default());
+        }
+        self.retained.reserve(phase.value.len())?;
+        self.pending_phases.insert(block, phase);
+        Ok(Encoded::default())
     }
 
     fn close_reasoning(&mut self, reasoning: ResponsesReasoning) -> Encoded {
@@ -4208,7 +4480,11 @@ impl ResponsesEncoder {
             phase,
             semantic,
         });
-        self.drain_close().expect("just staged a close")
+        // A done record may be staged without an immediate frame: a native
+        // message waits for the genuine terminal, and a later item waits
+        // behind an earlier not-yet-released slot. The staged state lives in
+        // `ready_done`; the close itself made non-emitting progress.
+        self.drain_close().unwrap_or_default()
     }
 
     /// Format at most one copy of an item's potentially large payload per
@@ -4216,15 +4492,24 @@ impl ResponsesEncoder {
     fn drain_close(&mut self) -> Option<Encoded> {
         let mut close = self.close.take()?;
         let index = close.index;
+        // A native message's done record is withheld until the genuine
+        // terminal. The terminal snapshot is authoritative for its phase, so
+        // the record must not be serialized before that snapshot is decoded.
+        // Go emits it at end(), just before the terminal, and never invents it
+        // for an aborted or truncated source. Any later done record waits
+        // behind it so item closes keep their output-slot order.
+        if close.phase == 2 {
+            return self.stage_done(
+                index,
+                close.semantic,
+                self.from == Protocol::OpenAiResponses
+                    && matches!(close.kind, ResponsesCloseKind::Message),
+            );
+        }
         let item = self.outputs[index]
             .as_ref()
             .expect("staged close owns an item");
         let (kind, fields, payload) = match (close.kind, close.phase) {
-            (_, 2) => (
-                "response.output_item.done",
-                json!({"output_index": index}),
-                ("item", item),
-            ),
             (ResponsesCloseKind::Tool, _) => (
                 "response.function_call_arguments.done",
                 json!({"item_id": item["id"], "output_index": index}),
@@ -4268,6 +4553,33 @@ impl ResponsesEncoder {
         Some(Encoded::new(vec![frame], semantic))
     }
 
+    /// Go's Responses target accepts thinking only from its own protocol or a
+    /// source that does not declare a foreign origin. Gemini declares one, and
+    /// rejects the item before its first frame is opened.
+    fn check(&self, event: &Event) -> Result<(), AdapterError> {
+        if let Event::Phase { phase, .. } = event {
+            if !phase.present {
+                return Err(AdapterError::new(
+                    "openai-responses phase update is incomplete",
+                ));
+            }
+        }
+        if self.from == Protocol::Gemini
+            && matches!(
+                event,
+                Event::BlockStart {
+                    kind: BlockKind::Thinking,
+                    ..
+                } | Event::Thinking { .. }
+            )
+        {
+            return Err(AdapterError::unsupported(
+                "foreign thinking cannot be represented in openai-responses",
+            ));
+        }
+        Ok(())
+    }
+
     fn emit_sealed_reasoning(
         &mut self,
         data: String,
@@ -4294,13 +4606,10 @@ impl ResponsesEncoder {
                 },
             }),
         ));
-        frames.push(Self::event_with_payload(
-            &mut self.seq,
-            "response.output_item.done",
-            &json!({"output_index": index}),
-            ("item", &item),
-        ));
         self.outputs[index] = Some(item);
+        if let Some(done) = self.stage_done(index, true, false) {
+            frames.extend(done.frames);
+        }
         Ok(())
     }
 
@@ -4416,13 +4725,10 @@ impl ResponsesEncoder {
                             "summary": [],
                         });
                         item["encrypted_content"] = Value::String(data);
-                        frames.push(Self::event_with_payload(
-                            &mut self.seq,
-                            "response.output_item.done",
-                            &json!({"output_index": reasoning.output_index}),
-                            ("item", &item),
-                        ));
                         self.outputs[reasoning.output_index] = Some(item);
+                        if let Some(done) = self.stage_done(reasoning.output_index, true, false) {
+                            frames.extend(done.frames);
+                        }
                     } else {
                         let closed = self.close_reasoning(reasoning);
                         frames.extend(closed.frames);
@@ -4509,13 +4815,14 @@ impl ResponsesEncoder {
             }
             Event::BlockEnd { block } => {
                 if let Some(message) = self.messages.remove(&block) {
-                    Ok(self.close_message(message))
+                    Ok(self.close_message(block, message))
                 } else if let Some(reasoning) = self.reasonings.remove(&block) {
                     Ok(self.close_reasoning(reasoning))
                 } else {
                     Ok(Encoded::default())
                 }
             }
+            Event::Phase { block, phase } => self.apply_phase(block, phase),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -4523,6 +4830,7 @@ impl ResponsesEncoder {
             Event::Finish {
                 finish,
                 stop_sequence: _,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -4580,16 +4888,26 @@ impl ResponsesEncoder {
             self.emit_sealed_reasoning(data, &mut frames)?;
             return Ok(Encoded::new(frames, true));
         }
+        // A close may have made an earlier queued done record ready. Release
+        // it before the stream waits for more source input.
+        if let Some(step) = self.drain_ready_done() {
+            return Ok(step);
+        }
         if !self.finishing {
             return Ok(Encoded::default());
         }
         while let Some((_, block, reasoning)) = self.open_at_finish.pop_front() {
             if reasoning {
                 if let Some(reasoning) = self.reasonings.remove(&block) {
-                    return Ok(self.close_reasoning(reasoning));
+                    let step = self.close_reasoning(reasoning);
+                    // Empty reasoning can stage a done record without emitting it.
+                    // Keep consuming the queue, which is capped by MAX_RETAINED_ITEMS.
+                    if !step.frames.is_empty() {
+                        return Ok(step);
+                    }
                 }
             } else if let Some(message) = self.messages.remove(&block) {
-                return Ok(self.close_message(message));
+                return Ok(self.close_message(block, message));
             }
         }
         while let Some(index) = self.tool_order.pop_front() {
@@ -4597,12 +4915,68 @@ impl ResponsesEncoder {
                 return Ok(self.close_tool(tool));
             }
         }
+        if let Some(step) = self.drain_ready_done() {
+            return Ok(step);
+        }
         self.finishing = false;
         self.emit_terminal()
     }
 
+    /// Stage one ready item close and release it only when every earlier
+    /// output slot has already emitted its done record. Native message slots
+    /// additionally wait for `finish`, after the terminal snapshot has updated
+    /// their phase.
+    fn stage_done(&mut self, index: usize, semantic: bool, terminal_only: bool) -> Option<Encoded> {
+        self.ready_done.insert(
+            index,
+            ResponsesDone {
+                semantic,
+                terminal_only,
+            },
+        );
+        self.drain_ready_done()
+    }
+
+    /// Emit one ready done record in output-slot order. A slot after a pending
+    /// earlier close stays withheld; a native message stays withheld until the
+    /// genuine terminal, which is when its phase becomes final.
+    fn drain_ready_done(&mut self) -> Option<Encoded> {
+        let done = *self.ready_done.get(&self.next_done)?;
+        if done.terminal_only && !self.finishing {
+            return None;
+        }
+        // End() finishes every open item and tool first, then releases the
+        // withheld done records in output-slot order. Keep that boundary even
+        // though the shared encoder closes each item as it is pulled.
+        if self.finishing
+            && (self.close.is_some()
+                || !self.open_at_finish.is_empty()
+                || !self.tool_order.is_empty())
+        {
+            return None;
+        }
+        self.ready_done.remove(&self.next_done);
+        let index = self.next_done;
+        self.next_done = self.next_done.saturating_add(1);
+        let item = self.outputs[index]
+            .as_ref()
+            .expect("ready done owns an item");
+        let frame = Self::event_with_payload(
+            &mut self.seq,
+            "response.output_item.done",
+            &json!({"output_index": index}),
+            ("item", item),
+        );
+        Some(Encoded::new(vec![frame], done.semantic))
+    }
+
     fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
         let finish = self.finish.expect("finish accepted before terminal drain");
+        if !self.ready_done.is_empty() || self.next_done != self.outputs.len() {
+            return Err(AdapterError::new(
+                "openai-responses output item was not completed",
+            ));
+        }
         let mut output = Vec::with_capacity(self.outputs.len());
         // Move the retained items into the final snapshot. Cloning here would
         // briefly double every byte of bounded stream state at completion.
@@ -4639,6 +5013,9 @@ impl ResponsesEncoder {
     fn abort(&mut self) {
         self.outputs = Vec::new();
         self.messages.clear();
+        self.message_indices.clear();
+        self.ready_done.clear();
+        self.next_done = 0;
         self.reasonings.clear();
         self.tools.clear();
         self.tool_order = VecDeque::new();
@@ -4661,7 +5038,8 @@ struct StreamCall {
     signature: Option<String>,
 }
 
-struct GeminiEncoder {
+pub(crate) struct GeminiEncoder {
+    from: Protocol,
     model: String,
     id: String,
     started: bool,
@@ -4673,8 +5051,9 @@ struct GeminiEncoder {
 }
 
 impl GeminiEncoder {
-    fn new(public_model: &str, response_id: &str) -> Self {
+    fn new(from: Protocol, public_model: &str, response_id: &str) -> Self {
         Self {
+            from,
             model: public_model.to_string(),
             id: if response_id.is_empty() {
                 "gemini_stream".into()
@@ -4758,7 +5137,22 @@ impl GeminiEncoder {
                 self.started = true;
                 Ok(Encoded::default())
             }
-            Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            Event::BlockStart { .. } => Ok(Encoded::default()),
+            Event::BlockEnd { .. } => {
+                // Go flushes buffered Gemini calls only at a native source part
+                // boundary or at end(). Every other source has no block-end
+                // event in the Go IR, so its call stays buffered until the next
+                // content record; an upstream error after it emits no call.
+                if self.from != Protocol::Gemini {
+                    return Ok(Encoded::default());
+                }
+                let frames = self.flush_calls()?;
+                if frames.is_empty() {
+                    Ok(Encoded::default())
+                } else {
+                    Ok(Encoded::new(frames, true))
+                }
+            }
             Event::Text {
                 text, signature, ..
             } => {
@@ -4791,6 +5185,8 @@ impl GeminiEncoder {
             Event::Opaque { .. } => Err(AdapterError::new(
                 "sealed reasoning cannot be represented in gemini",
             )),
+            // The assistant-message phase does not exist on the Gemini wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::ToolStart {
                 index,
                 id,
@@ -4893,7 +5289,7 @@ fn gemini_tokens(tokens: &Tokens) -> Value {
     Value::Object(out)
 }
 
-struct OllamaEncoder {
+pub(crate) struct OllamaEncoder {
     model: String,
     started: bool,
     usage: Tokens,
@@ -4953,6 +5349,8 @@ impl OllamaEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            // The assistant-message phase does not exist on the Ollama wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Text {
                 text, signature, ..
             } => {
@@ -5166,6 +5564,66 @@ fn responses_status(finish: Finish) -> (&'static str, Option<&'static str>) {
         Finish::ContentFilter => ("incomplete", Some("content_filter")),
         Finish::Stop | Finish::ToolCalls | Finish::Refusal => ("completed", None),
     }
+}
+
+/// The assistant-message phase tri-state a Responses message item declared.
+/// An absent member stays absent; an explicit null is not the same as an
+/// empty string.
+fn responses_message_phase(item: &Map<String, Value>) -> Result<ResponsePhase, AdapterError> {
+    match item.get("phase") {
+        None => Ok(ResponsePhase::absent()),
+        Some(Value::Null) => Ok(ResponsePhase::null()),
+        Some(Value::String(value)) => Ok(ResponsePhase::value(value.clone())),
+        Some(_) => Err(AdapterError::new(
+            "openai-responses message phase must be a string or null",
+        )),
+    }
+}
+
+/// Write the assistant-message phase tri-state onto an outgoing message item.
+/// An absent phase writes no member at all.
+fn set_responses_phase(item: &mut Value, phase: &ResponsePhase) {
+    if !phase.present {
+        return;
+    }
+    if let Some(object) = item.as_object_mut() {
+        object.insert(
+            "phase".to_string(),
+            if phase.null {
+                Value::Null
+            } else {
+                Value::String(phase.value.clone())
+            },
+        );
+    }
+}
+
+/// Why an upstream reported dropping replayed reasoning. Only the finite
+/// reason vocabulary is retained; ids and any other member are discarded.
+fn responses_input_transformations(
+    response: &Map<String, Value>,
+) -> Result<Vec<InputTransformation>, AdapterError> {
+    let Some(raw) = response.get("input_transformations") else {
+        return Ok(Vec::new());
+    };
+    let entries = as_array(raw, "input_transformations")?;
+    let mut reasons = Vec::with_capacity(entries.len());
+    for raw_entry in entries {
+        let entry = as_object(raw_entry, "input transformation")?;
+        let reason = opt_str(entry, "reason")?.unwrap_or("");
+        if reason.is_empty() {
+            continue;
+        }
+        reasons.push(match reason {
+            "organization_mismatch" => InputTransformation::OrganizationMismatch,
+            "end_user_mismatch" => InputTransformation::EndUserMismatch,
+            "model_mismatch" => InputTransformation::ModelMismatch,
+            "prefix_mismatch" => InputTransformation::PrefixMismatch,
+            "turn_boundary" => InputTransformation::TurnBoundary,
+            _ => InputTransformation::Unknown,
+        });
+    }
+    Ok(reasons)
 }
 
 fn chat_usage(tokens: Tokens) -> Value {
@@ -7593,6 +8051,7 @@ mod tests {
             .encode(Event::Finish {
                 finish: Finish::Stop,
                 stop_sequence: None,
+                input_transformations: Vec::new(),
             })
             .unwrap();
         let terminal = encoder.finish().unwrap();
@@ -7774,19 +8233,23 @@ mod tests {
         assert_eq!(step.frames.len(), 1);
         let closes = translated_events(&frames);
         assert_eq!(closes.len(), 60);
-        for (index, group) in closes.chunks_exact(3).enumerate() {
-            for ((name, value), expected) in group.iter().zip([
-                "response.output_text.done",
-                "response.content_part.done",
-                "response.output_item.done",
-            ]) {
+        // The text and part closes follow their output slot immediately. The
+        // done records are withheld until the terminal snapshot (Go's end()),
+        // then released in output-slot order just before the terminal.
+        for (index, group) in closes[..40].chunks_exact(2).enumerate() {
+            for ((name, value), expected) in group
+                .iter()
+                .zip(["response.output_text.done", "response.content_part.done"])
+            {
                 assert_eq!(name.as_deref(), Some(expected));
                 assert_eq!(value["output_index"], index);
             }
-            assert_eq!(
-                group[2].1["item"]["content"][0]["text"],
-                format!("text {index}")
-            );
+            assert_eq!(group[0].1["text"], format!("text {index}"));
+        }
+        for (index, (name, value)) in closes[40..].iter().enumerate() {
+            assert_eq!(name.as_deref(), Some("response.output_item.done"));
+            assert_eq!(value["output_index"], index);
+            assert_eq!(value["item"]["content"][0]["text"], format!("text {index}"));
         }
         assert!(translator.drain().unwrap().is_none());
     }
@@ -8050,6 +8513,21 @@ mod tests {
             ),
             "response-cross-up-ollama-to-openai-chat-text-stream" => include_str!(
                 "../../../testdata/conformance/response/response-cross-up-ollama-to-openai-chat-text-stream.json"
+            ),
+            "response-same-gemini-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-same-gemini-text-stream.json"
+            ),
+            "response-same-ollama-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-same-ollama-text-stream.json"
+            ),
+            "response-same-gemini-tools-stream" => include_str!(
+                "../../../testdata/conformance/response/response-same-gemini-tools-stream.json"
+            ),
+            "response-same-anthropic-messages-text-stream" => include_str!(
+                "../../../testdata/conformance/response/response-same-anthropic-messages-text-stream.json"
+            ),
+            "response-same-anthropic-messages-tools-stream" => include_str!(
+                "../../../testdata/conformance/response/response-same-anthropic-messages-tools-stream.json"
             ),
             other => panic!("unknown fixture {other}"),
         };
@@ -8317,11 +8795,14 @@ mod tests {
             })
             .expect("a prompt block is a legal frame");
         assert!(!step.terminal);
+        let mut frames = step.frames;
+        drain_steps(&mut translator, &mut frames, &mut false, &mut false)
+            .expect("drain the start prefix");
         let step = translator
             .push(ParsedFrame::CleanEof)
             .expect("clean EOF terminates");
         assert!(step.terminal);
-        let mut frames = step.frames;
+        frames.extend(step.frames);
         drain_steps(&mut translator, &mut frames, &mut false, &mut false).expect("drain");
         let view = view(Protocol::OpenAiChat, &frames);
         assert_eq!(view.finish, "content_filter");
@@ -8418,6 +8899,161 @@ mod tests {
             assert!(
                 error.to_string().contains("bound") || error.to_string().contains("frame"),
                 "{target:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_and_ollama_text_runs_keep_one_target_block_and_item() {
+        for (id, from) in [
+            ("response-same-gemini-text-stream", Protocol::Gemini),
+            ("response-same-ollama-text-stream", Protocol::Ollama),
+        ] {
+            let case = fixture(id);
+            let wire = case["upstream_body"].as_str().unwrap();
+
+            let (frames, semantic, terminal) =
+                translate_partitioned(from, Protocol::AnthropicMessages, wire, wire.len());
+            assert!(semantic && terminal, "{id}");
+            assert_eq!(
+                messages_trace(&translated_events(&frames)),
+                vec![
+                    "start:0:text:",
+                    "delta:0:text_delta:matrix ",
+                    "delta:0:text_delta:text ",
+                    "delta:0:text_delta:Ω",
+                    "stop:0",
+                ],
+                "{id}: one text block for the whole run"
+            );
+
+            let (frames, semantic, terminal) =
+                translate_partitioned(from, Protocol::OpenAiResponses, wire, wire.len());
+            assert!(semantic && terminal, "{id}");
+            let events = translated_events(&frames);
+            let count = |kind: &str| {
+                events
+                    .iter()
+                    .filter(|(_, value)| value.get("type").and_then(Value::as_str) == Some(kind))
+                    .count()
+            };
+            let message_items = events
+                .iter()
+                .filter(|(_, value)| {
+                    value.get("type").and_then(Value::as_str) == Some("response.output_item.added")
+                        && value.pointer("/item/type").and_then(Value::as_str) == Some("message")
+                })
+                .count();
+            assert_eq!(message_items, 1, "{id}: one message item for the whole run");
+            assert_eq!(
+                count("response.output_text.delta"),
+                3,
+                "{id}: every source text chunk stays a delta"
+            );
+            assert_eq!(
+                count("response.output_item.done"),
+                1,
+                "{id}: the message closes once"
+            );
+        }
+    }
+
+    #[test]
+    fn same_wire_gemini_tool_parts_keep_separate_output_frames() {
+        let case = fixture("response-same-gemini-tools-stream");
+        let wire = case["upstream_body"].as_str().unwrap();
+        let (frames, semantic, terminal) =
+            translate_partitioned(Protocol::Gemini, Protocol::Gemini, wire, wire.len());
+        assert!(semantic && terminal);
+        assert_eq!(frames.len(), 3, "two call parts and one finish frame");
+
+        let body = |frame: &[u8]| -> Value {
+            let text = std::str::from_utf8(frame).expect("SSE frame is UTF-8");
+            let data = text
+                .strip_prefix("data: ")
+                .expect("Gemini frame is an unnamed data line")
+                .trim_end();
+            serde_json::from_str(data).expect("frame JSON")
+        };
+        let first = body(&frames[0]);
+        let first_parts = first
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .expect("first call parts");
+        assert_eq!(first_parts.len(), 1);
+        assert_eq!(
+            first_parts[0].pointer("/functionCall/id"),
+            Some(&json!("call_a"))
+        );
+        assert_eq!(
+            first_parts[0].pointer("/functionCall/args/path"),
+            Some(&json!("alpha.txt"))
+        );
+        let second = body(&frames[1]);
+        let second_parts = second
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .expect("second call parts");
+        assert_eq!(second_parts.len(), 1);
+        assert_eq!(
+            second_parts[0].pointer("/functionCall/id"),
+            Some(&json!("call_b"))
+        );
+        let final_frame = body(&frames[2]);
+        assert_eq!(
+            final_frame.pointer("/candidates/0/finishReason"),
+            Some(&json!("STOP"))
+        );
+        assert_eq!(
+            final_frame.pointer("/usageMetadata/promptTokenCount"),
+            Some(&json!(11))
+        );
+    }
+
+    #[test]
+    fn same_wire_messages_start_usage_stays_empty_until_message_delta() {
+        for id in [
+            "response-same-anthropic-messages-text-stream",
+            "response-same-anthropic-messages-tools-stream",
+        ] {
+            let case = fixture(id);
+            let wire = case["upstream_body"].as_str().unwrap();
+            let (frames, semantic, terminal) = translate_partitioned(
+                Protocol::AnthropicMessages,
+                Protocol::AnthropicMessages,
+                wire,
+                wire.len(),
+            );
+            assert!(semantic && terminal, "{id}");
+            let events = translated_events(&frames);
+            let start = events
+                .iter()
+                .find(|(_, value)| {
+                    value.get("type").and_then(Value::as_str) == Some("message_start")
+                })
+                .map(|(_, value)| value)
+                .expect("message_start");
+            assert_eq!(
+                start.pointer("/message/usage"),
+                Some(&json!({})),
+                "{id}: Go leaves final counters until message_delta"
+            );
+            let delta = events
+                .iter()
+                .find(|(_, value)| {
+                    value.get("type").and_then(Value::as_str) == Some("message_delta")
+                })
+                .map(|(_, value)| value)
+                .expect("message_delta");
+            assert_eq!(
+                delta.pointer("/usage/input_tokens"),
+                Some(&json!(11)),
+                "{id}"
+            );
+            assert_eq!(
+                delta.pointer("/usage/output_tokens"),
+                Some(&json!(7)),
+                "{id}"
             );
         }
     }

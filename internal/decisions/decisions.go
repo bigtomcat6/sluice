@@ -95,10 +95,24 @@ func Version() uint32 {
 	return uint32(C.sluice_ffi_abi_version())
 }
 
-// Verify compares the linked library with ABIVersion. Startup calls it; a
-// mismatch is fatal for the process and names the rebuild command.
+// Verify compares the linked library with ABIVersion and the event byte-format
+// version. Startup calls it; a mismatch is fatal for the process and names the
+// rebuild command. The event format check is independent of the request codec
+// schema and of the decision C ABI version.
 func Verify() error {
 	if err := verify(Version()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
+	if err := verifyEventCodecFormat(EventCodecFormat()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
+	if err := verifyResponseEventsFormat(ResponseEventsFormat()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
+	if err := verifyChatResponseFormat(ChatResponseFormat()); err != nil {
+		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
+	}
+	if err := verifyFailureEvidenceFormat(FailureEvidenceFormat()); err != nil {
 		return fmt.Errorf("%w (linked archive SHA-256: %s)", err, linkedArchiveSHA256())
 	}
 	return nil

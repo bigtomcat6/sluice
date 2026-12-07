@@ -35,11 +35,22 @@ func (e *nativeRestoreFailure) Unwrap() error { return e.err }
 // error envelope; after commit it can only write the client protocol's in-stream
 // error frame, abort, and leave the real upstream HTTP status unchanged.
 func (r *relayRun) nativeStream() (RelayResult, error) {
-	decoder, err := protocol.NewDecoder(r.upstreamID)
+	rawResponses := r.rawResponsesRelay()
+	var codec nativeStreamCodec
+	if rawResponses {
+		// The raw bypass forwards the exact upstream wire, including the
+		// diagnostic stripping of validated Responses frames. It is a baseline
+		// exception: another backend never sees or rewrites those bytes.
+		codec = goNativeStreamCodec{upstream: r.upstreamID, client: r.clientID, classifier: r.classifier}
+	} else {
+		codec = nativeStreamCodecFactory(r)
+	}
+	defer codec.Release()
+	decoder, err := codec.NewDecoder()
 	if err != nil {
 		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream stream protocol is not supported")
 	}
-	encoder, err := protocol.NewEncoder(r.clientID)
+	encoder, err := codec.NewEncoder()
 	if err != nil {
 		return r.failResponseLocally(CodeTransformFailed, "client stream protocol is not supported")
 	}
@@ -48,7 +59,6 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	buffer := make([]byte, StreamCopyBufferBytes)
 	terminal := false
 	var buffered nativeBufferedOutput
-	rawResponses := r.rawResponsesRelay()
 	// Non-data frames cannot commit a response by themselves. Keep their
 	// original bytes with the next data frame. Hold the terminal and trailing
 	// non-data frames until the decoder confirms clean EOF.
@@ -61,27 +71,36 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	reasoningSeen := make(map[string]bool)
 	sealedSeen := make(map[string]bool)
 
-	process := func(frames []protocol.Frame, wire []byte) error {
+	process := func(frames []nativeStreamFrame, wire []byte) error {
 		for _, frame := range frames {
-			reasoning := false
-			semantic, text := false, false
-			if len(frame.Native) > 0 {
-				r.observeResponseModel(frame.Native)
-				if !nativeChatDoneFrame(r.upstreamID, frame) {
-					r.observeNativeUsage(frame.Native)
-				}
+			if frame.Facts.ModelObserved {
+				r.observeNativeFrameModel(frame.Facts.Model)
+			}
+			if frame.Facts.UsageObserved {
+				r.observeNativeFrameUsage(frame.Facts.Usage)
 			}
 			events := frame.Events
+			branches := frame.Facts.AnswerBranches
+			reasoning := false
+			semantic, text := false, false
 			if !rawResponses && frame.Terminal &&
 				r.clientID == protocol.OpenAIResponses && r.upstreamID == protocol.OpenAIResponses && r.carry == nil {
-				if extra := terminalSealedReasoning(frame.Native, reasoningSeen, sealedSeen); len(extra) > 0 {
+				if extra := terminalSealedReasoningEvents(frame.Facts.TerminalReasoning, reasoningSeen, sealedSeen); len(extra) > 0 {
+					at := len(events)
+					for i, event := range events {
+						if event.Kind == protocol.EventFinish {
+							at = i
+							break
+						}
+					}
 					events = insertTerminalEvents(events, extra)
+					branches = insertNativeFactBranches(branches, at, len(extra))
 					for _, event := range extra {
 						sealedSeen[event.ID] = true
 					}
 				}
 			}
-			for _, event := range events {
+			for i, event := range events {
 				if (event.Kind == protocol.EventThinking || event.Kind == protocol.EventOpaque) && event.ID != "" {
 					reasoningSeen[event.ID] = true
 				}
@@ -106,8 +125,8 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 					if event.Kind != protocol.EventThinking {
 						r.thinking.answerOrTool = true
 					}
-					if len(frame.Native) > 0 {
-						r.recordRecovery(frame.Native)
+					if frame.Facts.Recovered {
+						r.recordNativeFrameRecovery(frame.Facts.Recovery)
 					}
 				}
 				text = text || nativeStreamEventAnswerText(event)
@@ -115,16 +134,15 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 				// before restoration or client encoding, so a tool or unsupported
 				// shape cannot be hidden by what the encoder later emits. A tool
 				// envelope whose fragment was empty can be dropped by the Chat,
-				// Responses and Anthropic decoders, so its raw frame is checked
-				// too, and the raw frame names the answer branch of a text event.
+				// Responses and Anthropic decoders, so the backend's typed frame
+				// fact is consulted too, and that fact names the answer branch of
+				// a text event.
 				observed := inspectNativeAnswer(event)
-				if frame.Native != nil {
-					if nativeDroppedToolFrame(r.upstreamID, frame.Native) {
-						r.answer.rejectShape()
-					}
-					if event.Kind == protocol.EventText && event.Text != "" {
-						observed.branch = nativeAnswerBranch(r.upstreamID, frame.Native)
-					}
+				if frame.Facts.DroppedTool {
+					r.answer.rejectShape()
+				}
+				if event.Kind == protocol.EventText && event.Text != "" {
+					observed.branch = nativeFactAnswerBranch(branches, i)
 				}
 				r.answer.observe(observed)
 				if r.streamInterrupted() {
@@ -362,7 +380,7 @@ func (b *nativeBufferedOutput) hold(counts map[string]uint64) {
 // writeNativeStreamEvents encodes one restored event and writes every complete
 // client frame it produced. Semantic timing, business output and restored counts
 // are recorded only after the write and flush succeeded.
-func (r *relayRun) writeNativeStreamEvents(encoder *protocol.Encoder, outputs []nativeRestoredEvent, buffered *nativeBufferedOutput) error {
+func (r *relayRun) writeNativeStreamEvents(encoder nativeStreamEncoder, outputs []nativeRestoredEvent, buffered *nativeBufferedOutput) error {
 	for _, output := range outputs {
 		if r.streamInterrupted() {
 			return errNativeInterrupted
@@ -483,7 +501,7 @@ func (r *relayRun) observeNativeStreamError(data []byte) {
 	}
 }
 
-func (r *relayRun) nativeProcessFailure(encoder *protocol.Encoder, err error) (RelayResult, error) {
+func (r *relayRun) nativeProcessFailure(encoder nativeStreamEncoder, err error) (RelayResult, error) {
 	if carryErr, ok := carryRelayFailure(err); ok {
 		if !r.headersSent() {
 			return r.failResponseLocally(carryErr.Code, carryErr.Detail)
@@ -519,7 +537,7 @@ func (r *relayRun) nativeProcessFailure(encoder *protocol.Encoder, err error) (R
 // later successful flush or terminal. Before commit it writes a fixed native
 // error envelope; after the first data frame it writes only the client
 // in-stream error frame; a provisional response ends without either.
-func (r *relayRun) nativeRestoreFailure(encoder *protocol.Encoder) (RelayResult, error) {
+func (r *relayRun) nativeRestoreFailure(encoder nativeStreamEncoder) (RelayResult, error) {
 	r.res.Diagnostic = DiagnosticStream
 	if !r.headersSent() {
 		return r.failResponseLocally(CodeTransformFailed, privacyRestoreDetail)
@@ -533,7 +551,7 @@ func (r *relayRun) nativeRestoreFailure(encoder *protocol.Encoder) (RelayResult,
 	return r.fail(CodeTransformFailed, privacyRestoreDetail)
 }
 
-func (r *relayRun) nativeStreamFailure(encoder *protocol.Encoder, err error) (RelayResult, error) {
+func (r *relayRun) nativeStreamFailure(encoder nativeStreamEncoder, err error) (RelayResult, error) {
 	code, detail := nativeStreamErrorCategory(err)
 	// A decoder-validated upstream error frame keeps the upstream-stream cause.
 	// Every other native stream failure is a local representation/bound cause.
@@ -563,7 +581,7 @@ func (r *relayRun) nativeStreamFailure(encoder *protocol.Encoder, err error) (Re
 // writeNativeFailFrame emits the client protocol's in-stream error frame. It is
 // only called after commit: no HTTP status changes, no success terminal and no
 // upstream bytes are reflected.
-func (r *relayRun) writeNativeFailFrame(encoder *protocol.Encoder, code, message string) error {
+func (r *relayRun) writeNativeFailFrame(encoder nativeStreamEncoder, code, message string) error {
 	if encoder == nil {
 		return nil
 	}

@@ -60,3 +60,39 @@ func TestOversizedFFIOutputIsRejectedBeforeCopy(t *testing.T) {
 		t.Fatalf("oversized output = %+v, %v; want ErrTooLarge and no body", result, err)
 	}
 }
+
+func TestEventCodecHandleReleaseLeavesNoLiveRustAllocation(t *testing.T) {
+	// Warm the shared panic hook and allocator bookkeeping before the baseline.
+	warm, err := NewEventStream(protocol.OpenAIChat, protocol.AnthropicMessages, "m", "r")
+	if err != nil {
+		t.Fatalf("warm stream: %v", err)
+	}
+	warm.Close()
+	baseline := ffiTestLiveBytes()
+	stream, err := NewEventStream(protocol.OpenAIChat, protocol.AnthropicMessages, "m", "r")
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	result, err := stream.DecodeNext(chatEventStream(), true)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if result.Status != EventDecodeFrame || len(result.Records) == 0 {
+		t.Fatalf("decode = %+v", result)
+	}
+	for {
+		result, err = stream.DecodeNext(nil, true)
+		if err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		if result.Status != EventDecodeFrame {
+			break
+		}
+	}
+	// Close with decoded-but-unencoded records retained; every Rust byte must
+	// return to the allocator.
+	stream.Close()
+	if current := ffiTestLiveBytes(); current != baseline {
+		t.Fatalf("live Rust bytes after event close = %d, want %d", current, baseline)
+	}
+}

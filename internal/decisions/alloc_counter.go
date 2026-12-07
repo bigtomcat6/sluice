@@ -6,6 +6,7 @@ package decisions
 #include "ffi.h"
 int64_t sluice_ffi_alloc_current(void);
 uint64_t sluice_ffi_alloc_total(void);
+uint64_t sluice_ffi_alloc_peak(void);
 uint32_t sluice_ffi_test_panic(SluiceOutput *out);
 */
 import "C"
@@ -13,6 +14,7 @@ import "C"
 // Go only supports cgo in ordinary package files, not in _test.go files.
 func ffiTestLiveBytes() int64   { return int64(C.sluice_ffi_alloc_current()) }
 func ffiTestTotalBytes() uint64 { return uint64(C.sluice_ffi_alloc_total()) }
+func ffiTestPeakBytes() uint64  { return uint64(C.sluice_ffi_alloc_peak()) }
 
 func ffiTestPanic() (Result, error) {
 	var out C.SluiceOutput

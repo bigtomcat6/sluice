@@ -19,6 +19,7 @@ import (
 	"sluice/internal/privacy"
 	"sluice/internal/protocol"
 	"sluice/internal/ratelimit"
+	"sluice/internal/rejection"
 	"sluice/internal/requestbudget"
 	"sluice/internal/session"
 	"sluice/internal/store"
@@ -2720,6 +2721,13 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				default:
 					observation, failureMessage, readErr = upstream.ReadHTTPFailureMessage(bytes.NewReader(decisionBody), resp.StatusCode, classifier)
 				}
+			} else if !lease.Stream && rejection.ConversationUpstream(upstreamProtocol) {
+				// The lease carries the admission-frozen non-stream mode, never
+				// the candidate body. A stream rejection keeps the Go reader's
+				// exact first-frame semantics.
+				observation, failureMessage, readErr = rejection.ReadHTTPFailureMessage(
+					resp.Body, resp.StatusCode, classifier, upstreamProtocol,
+				)
 			} else {
 				observation, failureMessage, readErr = upstream.ReadHTTPFailureMessage(resp.Body, resp.StatusCode, classifier)
 			}

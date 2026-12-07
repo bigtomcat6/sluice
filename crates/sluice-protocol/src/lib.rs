@@ -6,6 +6,7 @@
 //! snapshot), SSE framing, usage extraction, and the upstream adapter traits.
 
 pub mod adapter;
+pub mod cross_events;
 pub mod cross_request;
 pub mod cross_response;
 pub mod cross_stream;
@@ -14,6 +15,7 @@ pub mod media;
 pub mod ndjson;
 pub mod observer;
 pub mod protocol;
+pub mod response_events;
 pub mod responses_relay;
 pub mod snapshot;
 pub mod sse;

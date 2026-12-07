@@ -224,7 +224,7 @@ func newFailureClassifier(p configured.ProviderSpec, rules []failureRule) Failur
 // read failure or an oversized body returns a fixed local error and no semantic
 // prefix; a complete but invalid body keeps the status fallback with no error.
 func ReadHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (FailureObservation, error) {
-	observation, _, err := readHTTPFailure(body, status, classifier)
+	observation, _, err := readHTTPFailure(body, status, classifier, nil)
 	return observation, err
 }
 
@@ -234,10 +234,10 @@ func ReadHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (
 // bound it before any detail-only retention, and must never persist, log or
 // return it to a client.
 func ReadHTTPFailureMessage(body io.Reader, status int, classifier FailureClassifier) (FailureObservation, string, error) {
-	return readHTTPFailure(body, status, classifier)
+	return readHTTPFailure(body, status, classifier, nil)
 }
 
-func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (FailureObservation, string, error) {
+func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier, project FailureProjector) (FailureObservation, string, error) {
 	// A bare 413 is a body-size or unclassified rejection: without a complete
 	// bounded body it keeps the generic status mapping and never becomes
 	// context. An unreadable or oversized body therefore carries no semantic
@@ -255,6 +255,33 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier) (
 	}
 	if classifier.cloudflareSystemOne {
 		return FailureObservation{Failure: classifier.classify(EnvelopeHTTP, status, nil, nil, false)}, "", nil
+	}
+
+	if project != nil {
+		// An independent projector replaces the Go parser after the shared
+		// bound and opaque-body check; it must not read the unit again.
+		evidence, err := project(raw)
+		if err != nil {
+			return statusOnly, "", errFailureProjection
+		}
+		failure := ApplyProjectedFailure(
+			evidence.Class,
+			evidence.Evidence,
+			evidence.Ambiguous403,
+			EnvelopeHTTP,
+			status,
+		)
+		return FailureObservation{
+			Failure:                 failure,
+			RawUsage:                cloneRawMessage(evidence.RawUsage),
+			ContextOverflow:         evidence.ContextOverflow,
+			RateLimitSignal:         evidence.RateLimitSignal,
+			QuotaSignal:             evidence.QuotaSignal && !isVetoClass(failure.Class),
+			InsufficientCredits:     classifier.AcceptsProjectedInsufficientCredits(status, failure, evidence.InsufficientCreditsShape),
+			ImageRefusalVeto:        evidence.ImageRefusalVeto,
+			UnknownField:            evidence.UnknownField,
+			InvalidEncryptedContent: evidence.InvalidEncryptedContent,
+		}, evidence.UpstreamMessage, nil
 	}
 
 	top, legacyRawText := strictFailureObject(raw)
@@ -524,6 +551,14 @@ func (c FailureClassifier) ClassifyErrorEnvelope(kind ErrorEnvelopeKind, status 
 		return Failure{}
 	}
 	return c.classify(kind, status, top, envelope, true)
+}
+
+// VerifiedSuccessEvidence is the coverage a validated business success proves
+// without reading the source body. Production admits no vendor recovery rule,
+// so this is the complete configured coverage; a typed codec that never parses
+// the raw body can still publish it.
+func VerifiedSuccessEvidence() RecoveryEvidence {
+	return RecoveryEvidence{Candidate: ordinaryCandidateRecovery}
 }
 
 // SuccessEvidence returns recovery coverage proven by a verified business
