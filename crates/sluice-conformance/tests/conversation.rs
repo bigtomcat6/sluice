@@ -98,6 +98,11 @@ fn the_imported_conversation_error_and_hint_cases_are_replayed() {
         "request-cross-gemini-to-ollama-thinking-history",
         "request-cross-openai-chat-to-ollama-reasoning-history",
         "request-cross-openai-responses-to-ollama-reasoning-history",
+        // #66 cross-protocol historical reasoning: the sealed payload is
+        // dropped and the text is kept only where the target has a field.
+        "request-cross-openai-responses-to-openai-chat-reasoning-history",
+        "request-cross-openai-responses-to-anthropic-messages-reasoning-history",
+        "request-cross-anthropic-messages-to-openai-chat-thinking-history",
         "request-same-gemini-signed-thinking-history",
         "request-same-ollama-thinking-history",
     ];

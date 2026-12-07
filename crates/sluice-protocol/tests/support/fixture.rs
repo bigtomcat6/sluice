@@ -207,7 +207,7 @@ fn chat_body() -> Vec<u8> {
         ),
     );
     body.insert("messages".into(), Value::Array(messages));
-    serde_json::to_vec(&Value::Object(body)).expect("fixture serializes")
+    serialize_source_fixture(Value::Object(body))
 }
 
 pub fn chat_request_body() -> &'static [u8] {
@@ -236,12 +236,19 @@ pub fn source_body(protocol: Protocol) -> &'static [u8] {
                             .unwrap_or_else(|error| {
                                 panic!("fixture encodes as {}: {error}", protocol.as_str())
                             });
-                    serde_json::to_vec(&value).expect("fixture target body serializes")
+                    serialize_source_fixture(value)
                 }
             })
             .collect()
     });
     &bodies[index(protocol)]
+}
+
+fn serialize_source_fixture(mut value: Value) -> Vec<u8> {
+    // Match the original sorted-map fixture bytes even when production JSON
+    // preserves member order. Fixture construction is outside the probe.
+    value.sort_all_objects();
+    serde_json::to_vec(&value).expect("fixture source body serializes")
 }
 
 fn text_delta(index: usize) -> String {

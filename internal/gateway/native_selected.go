@@ -115,60 +115,57 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	if err := checkSelectedSource(req, route, source, body, output != nil, preflight); err != nil {
 		return nil, upstream.ThinkingSendUnset, err
 	}
-	defaultMaxTokens := route.Limit.Output
-	if output != nil {
-		defaultMaxTokens = *output
-	}
-	if !checkOutputBound && defaultMaxTokens < 1 {
-		// The policy view has no account limit. A positive placeholder lets the
-		// encoder check target-required shape; it is never dispatched.
-		defaultMaxTokens = 1
-	}
-	options := protocol.RequestOptions{
-		Model:            route.UpstreamModel,
-		Stream:           req.Stream,
-		DefaultMaxTokens: defaultMaxTokens,
-		AllowMaxEffort:   upstream.IsOfficialTarget(route, target),
-		Strict:           true,
-	}
-	if upstream.IsMistralChat(route) {
-		// The final Chat preparation turns this text into a thinking block.
-		options.ChatReasoningField = "reasoning_content"
-	}
-	decoded, _, err := protocol.DecodeRequestWithin(source, body, options, req.bodyLimits().HardCapLimit())
-	if err != nil {
-		return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
-	}
-	if decoded.Stream != req.Stream {
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the effective stream mode changed")
-	}
-	if output != nil {
-		n := *output
-		decoded.MaxTokens = &n
-	}
-	decoded.Reasoning = intent
-	if checkOutputBound || output != nil {
-		var restoreLosses []string
-		restoreLosses, err = req.Carry.restore(decoded, route)
+	// Frozen facts of this conversion. The same-wire Go codec path projects
+	// them onto protocol.RequestOptions; the cross-wire path passes them to the
+	// one Rust request operation.
+	options := selectedConversationOptions(req, route, target, intent, checkOutputBound, output)
+	var out json.RawMessage
+	if source == target {
+		// A recognized same-wire pair keeps the audited Go codec path that
+		// predates the Rust request operation: decode, apply the frozen
+		// max-token choice and intent, restore admitted carry with its #66
+		// per-record decision, and re-encode through the same protocol's codec.
+		// The Rust operation is for cross-wire conversion only; a same-wire
+		// request is neither a raw bypass nor a Rust fallback.
+		out, err = selectedSameWireBody(req, route, source, intent, options, checkOutputBound, output, body, lossy)
 		if err != nil {
 			return nil, upstream.ThinkingSendUnset, err
 		}
-		if lossy != nil {
-			*lossy = mergeLosses(*lossy, restoreLosses)
+	} else {
+		// The one Rust request operation owns decode, the effective max-token
+		// choice, the frozen thinking intent, the admitted carry restore and
+		// target encode. Everything before and after this call stays the same
+		// byte-level Go policy.
+		var carry []decisions.CarryRecord
+		if checkOutputBound || output != nil {
+			// Each admitted record is projected independently: only a record that
+			// this exact target can seal carries its ciphertext and original call
+			// IDs. A foreign record contributes only its summaries and keeps the
+			// client's replacement IDs, so no foreign sealed material crosses FFI.
+			carry = selectedCarryRecords(req.Carry, route)
 		}
-	}
-	if decoded.MaxTokens != nil && (*decoded.MaxTokens < 1 || checkOutputBound && *decoded.MaxTokens > route.Limit.Output) {
-		return nil, upstream.ThinkingSendUnset, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
-	}
-	out, losses, err := protocol.EncodeRequestWithin(target, decoded, options, req.bodyLimits().HardCapLimit())
-	if err != nil {
-		return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
-	}
-	if lossy != nil {
-		// Only the protocol package's fixed Loss labels are retained; the
-		// target encoder never records client keys or values here. Restored
-		// history losses are unioned with the conversion findings.
-		*lossy = mergeLosses(*lossy, losses)
+		converted, err := decisions.ConvertRequest(source, target, body, options, carry)
+		if err != nil {
+			if lossy != nil {
+				// A conversion that completed the restore before a later bound or
+				// encode failure still publishes the completed restore losses. A
+				// restore failure itself publishes none.
+				*lossy = mergeLosses(*lossy, decisions.ConversationLosses(err))
+			}
+			return nil, upstream.ThinkingSendUnset, selectedConversationError(err)
+		}
+		// The borrowed Rust wire body is used only by the synchronous
+		// validation below. The final append is the single Go ownership copy;
+		// Release runs after that copy is made.
+		defer converted.Release()
+		out = json.RawMessage(converted.Body)
+		if lossy != nil {
+			// Only the protocol package's fixed Loss labels are retained; the
+			// target encoder never records client keys or values here. Restored
+			// history losses and target encoder losses are unioned with the
+			// conversion findings.
+			*lossy = mergeLosses(*lossy, converted.Losses)
+		}
 	}
 	if target == protocol.OpenAIChat {
 		// The converted body must consume the same saved Chat target policy as
@@ -233,6 +230,50 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		return nil, upstream.ThinkingSendUnset, err
 	}
 	return append(json.RawMessage(nil), out...), requirement, nil
+}
+
+// selectedSameWireBody keeps the audited Go codec path for a target that is the
+// client's own conversation protocol. A same-protocol request is not a raw
+// bypass: it still decodes and re-encodes through the shared representation, so
+// the target's own vocabulary, exact tool-argument bytes and signatures survive
+// exactly as they did before the Rust request operation existed. The #66 carry
+// restore keeps its per-record sealed decision and publishes completed restore
+// losses even when a later bound or encode refusal follows. This path never
+// falls back to the Rust operation, and the Rust operation never runs first.
+func selectedSameWireBody(req ValidatedRequest, route configured.Route, source protocol.ID, intent *protocol.Reasoning, options decisions.ConversationOptions, checkOutputBound bool, output *int64, body json.RawMessage, lossy *[]string) (json.RawMessage, error) {
+	protocolOptions := selectedProtocolRequestOptions(options)
+	decoded, _, err := protocol.DecodeRequestWithin(source, body, protocolOptions, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return nil, selectedProtocolError(err)
+	}
+	if decoded.Stream != req.Stream {
+		return nil, errf(CodeInvalidRequest, "the effective stream mode changed")
+	}
+	if output != nil {
+		limit := *output
+		decoded.MaxTokens = &limit
+	}
+	decoded.Reasoning = intent
+	if checkOutputBound || output != nil {
+		restoreLosses, err := req.Carry.restore(decoded, route)
+		if err != nil {
+			return nil, err
+		}
+		if lossy != nil {
+			*lossy = mergeLosses(*lossy, restoreLosses)
+		}
+	}
+	if decoded.MaxTokens != nil && (*decoded.MaxTokens < 1 || checkOutputBound && *decoded.MaxTokens > route.Limit.Output) {
+		return nil, &Error{Code: CodeInvalidRequest, Detail: "effective output limit is invalid", reason: reasonOutputLimit}
+	}
+	out, losses, err := protocol.EncodeRequestWithin(source, decoded, protocolOptions, req.bodyLimits().HardCapLimit())
+	if err != nil {
+		return nil, selectedProtocolError(err)
+	}
+	if lossy != nil {
+		*lossy = mergeLosses(*lossy, losses)
+	}
+	return out, nil
 }
 
 // validateSelectedSystemOne keeps the decision profile raw. State, questions

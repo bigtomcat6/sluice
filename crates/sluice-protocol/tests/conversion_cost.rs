@@ -240,6 +240,7 @@ fn direct_responses_refuses_the_same_shapes_as_the_value_encoder() {
             role: RequestRole::User,
             parts: vec![RequestPart::Text {
                 text: "signed".into(),
+                phase: None,
                 signature: "sig".into(),
             }],
         }],
@@ -411,8 +412,11 @@ fn direct_responses_uses_the_original_error_for_mixed_invalid_input() {
         &BodyOverrides::default(),
     )
     .expect_err("value must refuse");
+    // Foreign historical thinking text is dropped as a recorded loss instead
+    // of refusing the conversion, so the later deterministic check is the
+    // first failure both encoders agree on.
     assert_eq!(direct.to_string(), value.to_string());
-    assert_eq!(direct.to_string(), "thinking history cannot be represented");
+    assert_eq!(direct.to_string(), "stop sequences cannot be represented");
 
     let mut mixed_tool = mixed.clone();
     mixed_tool.messages[0].parts = vec![RequestPart::ToolResult(
@@ -421,6 +425,7 @@ fn direct_responses_uses_the_original_error_for_mixed_invalid_input() {
             name: "f".into(),
             content: vec![RequestPart::Text {
                 text: "x".into(),
+                phase: None,
                 signature: String::new(),
             }],
             is_error: false,
@@ -454,6 +459,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
     let ir = RequestIr {
         system: vec![RequestPart::Text {
             text: "system one".into(),
+            phase: None,
             signature: String::new(),
         }],
         messages: vec![
@@ -461,6 +467,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
                 role: RequestRole::User,
                 parts: vec![RequestPart::Text {
                     text: "question".into(),
+                    phase: None,
                     signature: String::new(),
                 }],
             },
@@ -476,6 +483,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
                     }),
                     RequestPart::Text {
                         text: "answer".into(),
+                        phase: None,
                         signature: String::new(),
                     },
                     RequestPart::ToolCall(ToolCallPart {
@@ -494,6 +502,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
                     name: "read_file".into(),
                     content: vec![RequestPart::Text {
                         text: "file".into(),
+                        phase: None,
                         signature: String::new(),
                     }],
                     is_error: false,

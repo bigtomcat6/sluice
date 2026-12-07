@@ -13,6 +13,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 sluice-decision = { path = "../sluice-decision" }
+sluice-protocol = { path = "../sluice-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 
 [features]
 # Test-only instrumentation: an allocator that reports live/peak bytes. It is
