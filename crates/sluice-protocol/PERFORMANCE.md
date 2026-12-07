@@ -16,9 +16,10 @@ they are the CI gate. CPU is thread CPU from `CLOCK_THREAD_CPUTIME_ID`, not
 wall-clock elapsed time. The baseline and optimized trees were measured in the
 same session in five alternating rounds with two-second pauses; each conversion
 is the median of seven in-process samples and the table is the median of the
-five rounds. Unchanged conversions span 0.97–1.09x on request and 0.96–1.07x on
-stream across those rounds, which bounds the practical CPU noise. CPU is
-reported for context and is not asserted.
+five rounds. CPU ratios divide each pair's optimized five-round median by its
+baseline five-round median, not the individual rounds. Unchanged conversions
+span 0.97–1.09x on request and 0.96–1.07x on stream, which bounds the practical
+CPU noise. CPU is reported for context and is not asserted.
 
 ## Fixture
 
@@ -154,14 +155,16 @@ output wire bytes. CPU is the same alternating A/B.
 | ollama → anthropic-messages | 0.84 | 0.76 | 12.86 | 7,261 | 0.84 | 0.76 | 12.86 | 7,261 | 100.0% | 430 | 433 |
 | ollama → gemini | 0.75 | 0.71 | 19.72 | 5,153 | 0.75 | 0.71 | 19.72 | 5,153 | 100.0% | 258 | 277 |
 
-Eleven cold streams move; nine are byte-identical. The four streams that target
-Chat fall to 13.5–22.2% of baseline full bytes. The four that target Responses
-fall to 52.0–68.0%. Chat source to Messages, Gemini and Ollama saves exactly
-112,640 bytes each (704 bytes per delta) from the inline decoder event list;
-their targets are unchanged. Across all 20 pairs, cold-stream full bytes fall
-28.4%, growth bytes 28.6%, and operations 34.9%. Stream CPU on every optimized
-target path falls to 0.31–0.70x its baseline A/B, outside the unchanged-pair
-spread; unchanged streams stay within 0.96–1.07x.
+Thirteen cold streams improve; seven are byte-identical. The four streams that
+target Chat fall to 13.5–22.2% of baseline full bytes. The four that target
+Responses fall to 52.0–68.0%. Chat source to Messages, Gemini and Ollama saves
+exactly 112,640 bytes each (704 bytes per delta) from the inline decoder event
+list; their targets are unchanged. Messages → Gemini and Messages → Ollama keep
+almost all of their bytes (98.0% and 95.9% of baseline full) but each saves 160
+allocation operations, one per delta. Across all 20 pairs, cold-stream full
+bytes fall 28.4%, growth bytes 28.6%, and operations 34.9%. Stream CPU on every
+optimized target path falls to 0.31–0.70x its baseline A/B, outside the
+unchanged-pair spread; unchanged streams stay within 0.96–1.07x.
 
 Cold-stream total is still dominated by terminal work in the Chat → Responses
 row: its 195,647-byte suffix is 61% of the 319,345-byte cold total. That is
@@ -214,8 +217,9 @@ operation count 35.1%. The changes are directional:
 - Every stream that targets Responses gains exact-capacity lifecycle/text
   writers and contiguous text retention: Chat → Responses falls to 29.5%,
   Messages → Responses to 39.3%, and Gemini/Ollama → Responses to 66.4%.
-- The remaining pairs are unchanged or only move by the Chat-source 704-byte
-  term.
+- The remaining pairs are byte-identical, except Messages → Gemini and
+  Messages → Ollama, which each save 160 operations (one per delta) along with
+  a small byte reduction.
 
 The strict per-increment target is **not** met across all pairs. Only
 Messages → Chat meets it: first 5 ops at 1.47×, steady-worst 3 ops at 1.72×,
@@ -354,13 +358,14 @@ a target value-encoder cost, or both:
 - **Targets Gemini and Ollama.** These remain on the generic value encoder:
   16–17 operations and 2,016–2,368 bytes per 192-byte Ollama increment
   (10.50–12.33×), and 31–32 operations and 4,327–4,679 bytes per 237-byte Gemini
-  increment (18.26–19.74×). The Chat-source 704-byte term is visible, but 160 of
-  160 increments remain over both bounds.
+  increment (18.26–19.74×). Messages → Gemini and Messages → Ollama each save
+  160 operations (one per delta), and the Chat source exposes its 704-byte term,
+  but 160 of 160 increments remain over both bounds.
 - **Unchanged pairs.** Responses → Messages, Responses → Gemini, Responses →
-  Ollama, Messages → Gemini, Messages → Ollama, Gemini → Messages, Ollama →
-  Messages, Gemini → Ollama and Ollama → Gemini are byte-identical to the
-  baseline. They keep the same decoder/encoder/value-path costs shown in the
-  table and are outside this round's changed surface.
+  Ollama, Gemini → Messages, Ollama → Messages, Gemini → Ollama and Ollama →
+  Gemini are byte-identical to the baseline. They keep the same
+  decoder/encoder/value-path costs shown in the table and are outside this
+  round's changed surface.
 
 ## Allocation regression guard
 
@@ -387,8 +392,11 @@ The two stream fast paths also keep their dedicated guards in
   partitioned-text retention ceiling.
 - `crates/sluice-protocol/tests/request_borrowed_conversion.rs` pins canonical
   request equivalence, exact argument tokens and key order, and the fallback to
-  the canonical bounded encoder when a borrowed writer overflows. The valid
-  request cap remains the canonical encoder's exact `TooLarge` boundary.
+  the canonical bounded encoder when a borrowed writer overflows. It also
+  measures Chat → Responses growth against a real-count 1.5× input bound;
+  Messages → Chat grows 2.14× and stays covered by the calibrated request
+  budget instead. The valid request cap remains the canonical encoder's exact
+  `TooLarge` boundary.
 
 ## Reproduce
 
