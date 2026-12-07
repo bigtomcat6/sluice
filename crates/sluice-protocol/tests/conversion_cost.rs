@@ -85,6 +85,14 @@ fn median_cpu(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
+fn per_output(numerator: u64, output_bytes: usize) -> String {
+    if output_bytes == 0 {
+        "NA".into()
+    } else {
+        format!("{:.2}", numerator as f64 / output_bytes as f64)
+    }
+}
+
 fn stream_cpu_us(from: Protocol, to: Protocol) -> Result<Option<f64>, String> {
     let Some(_) = thread_cpu_ns() else {
         return Ok(None);
@@ -185,10 +193,25 @@ fn stream_increments_are_measured_after_lifecycle_setup() {
         assert_eq!(scopes.delta_events, fixture::STREAM_DELTAS);
         assert!(scopes.delta_input_bytes > 0);
         assert!(
+            scopes.cold_frames > 0 && scopes.cold_wire_bytes > 0,
+            "{}->{} cold stream produced no downstream output",
+            from.as_str(),
+            to.as_str()
+        );
+        assert!(
             scopes.delta_output_bytes > 0,
             "{}->{} produced no text output",
             from.as_str(),
             to.as_str()
+        );
+        assert_eq!(
+            scopes.delta_zero_output_events, 0,
+            "{}->{}: {} of {} delta pushes emitted no wire output ({} returned no frame); each text delta must surface output, and intentional buffering must be reported explicitly",
+            from.as_str(),
+            to.as_str(),
+            scopes.delta_zero_output_events,
+            scopes.delta_events,
+            scopes.delta_no_frame_events,
         );
         assert!(
             scopes.deltas.count > 0,
@@ -770,10 +793,10 @@ fn report_directed_conversion_cost() {
         let _ = stream_conversion(from, to);
         let _ = stream_scopes(from, to);
     }
-    let body_bytes = fixture::chat_request_body().len() as f64;
+    let chat_bytes = fixture::chat_request_body().len();
     println!(
-        "fixture request_bytes={} messages={} tools={} tool_calls={} stream_deltas={} delta_bytes={} cpu_clock=thread alloc_mode=full_and_positive_growth",
-        body_bytes,
+        "fixture chat_request_bytes={} messages={} tools={} tool_calls={} stream_deltas={} delta_bytes={} cpu_clock=thread alloc_mode=full_and_positive_growth",
+        chat_bytes,
         fixture::MESSAGE_COUNT,
         fixture::TOOL_COUNT,
         fixture::TOOL_CALL_COUNT,
@@ -784,6 +807,8 @@ fn report_directed_conversion_cost() {
     let mut stream_total = AllocStats::default();
     for (from, to) in fixture::pairs() {
         let request = request_cost(from, to).expect("request conversion");
+        let source_bytes = fixture::source_body(from).len();
+        let source_denominator = source_bytes as f64;
         let request_cpu = request_cpu_us(from, to)
             .expect("request cpu")
             .map(|value| format!("{value:.1}"))
@@ -798,17 +823,19 @@ fn report_directed_conversion_cost() {
             .iter()
             .map(fixture::source_frame_bytes)
             .sum();
+        let cold_x_wire = per_output(stream.bytes, wire_bytes);
+        let cold_growth_x_wire = per_output(stream.growth_bytes, wire_bytes);
         request_total += request;
         stream_total += stream;
         println!(
-            "pair={}->{} request_input_bytes={} request_alloc_bytes={} request_x={:.2} request_growth_bytes={} request_growth_x={:.2} request_allocs={} request_alloc_ops={} request_realloc_ops={} cpu_us={} phases_decode_full={}/{} value_full={}/{} serialize_full={}/{}",
+            "pair={}->{} request_input_bytes={} request_alloc_bytes={} request_x_input={:.2} request_growth_bytes={} request_growth_x_input={:.2} request_allocs={} request_alloc_ops={} request_realloc_ops={} cpu_us={} phases_decode_full={}/{} value_full={}/{} serialize_full={}/{}",
             from.as_str(),
             to.as_str(),
-            body_bytes,
+            source_bytes,
             request.bytes,
-            request.bytes as f64 / body_bytes,
+            request.bytes as f64 / source_denominator,
             request.growth_bytes,
-            request.growth_bytes as f64 / body_bytes,
+            request.growth_bytes as f64 / source_denominator,
             request.count,
             request.alloc_count,
             request.realloc_count,
@@ -821,13 +848,13 @@ fn report_directed_conversion_cost() {
             write.count,
         );
         println!(
-            "stream={}->{} cold_alloc_bytes={} cold_growth_bytes={} cold_x={:.2} cold_growth_x={:.2} cold_allocs={} cold_alloc_ops={} cold_realloc_ops={} stream_cpu_us={} stream_frames={} stream_input_bytes={} stream_output_bytes={} stream_output_x={:.2}",
+            "stream={}->{} cold_alloc_bytes={} cold_growth_bytes={} cold_x_wire={} cold_growth_x_wire={} cold_allocs={} cold_alloc_ops={} cold_realloc_ops={} stream_cpu_us={} stream_frames={} stream_input_bytes={} cold_wire_bytes={}",
             from.as_str(),
             to.as_str(),
             stream.bytes,
             stream.growth_bytes,
-            stream.bytes as f64 / body_bytes,
-            stream.growth_bytes as f64 / body_bytes,
+            cold_x_wire,
+            cold_growth_x_wire,
             stream.count,
             stream.alloc_count,
             stream.realloc_count,
@@ -835,25 +862,11 @@ fn report_directed_conversion_cost() {
             frames,
             stream_input,
             wire_bytes,
-            stream.bytes as f64 / wire_bytes.max(1) as f64,
         );
         let scopes = stream_scopes(from, to).expect("stream scopes");
-        let delta_bytes_per_output = if scopes.delta_output_bytes > 0 {
-            format!(
-                "{:.2}",
-                scopes.deltas.bytes as f64 / scopes.delta_output_bytes as f64
-            )
-        } else {
-            "NA".into()
-        };
-        let delta_growth_per_output = if scopes.delta_output_bytes > 0 {
-            format!(
-                "{:.2}",
-                scopes.deltas.growth_bytes as f64 / scopes.delta_output_bytes as f64
-            )
-        } else {
-            "NA".into()
-        };
+        let delta_bytes_per_output = per_output(scopes.deltas.bytes, scopes.delta_output_bytes);
+        let delta_growth_per_output =
+            per_output(scopes.deltas.growth_bytes, scopes.delta_output_bytes);
         let max_event_per_output = if scopes.delta_output_events > 0 {
             format!("{:.2}", scopes.max_delta_bytes_per_output)
         } else {
@@ -875,16 +888,30 @@ fn report_directed_conversion_cost() {
         let median_bytes = event_bytes.get(event_bytes.len() / 2).copied().unwrap_or(0);
         let first_allocs = scopes.delta_event_allocs.first().copied().unwrap_or(0);
         let first_bytes = scopes.delta_event_alloc_bytes.first().copied().unwrap_or(0);
+        let first_growth = scopes
+            .delta_event_growth_bytes
+            .first()
+            .copied()
+            .unwrap_or(0);
+        let first_frames = scopes
+            .delta_event_output_frames
+            .first()
+            .copied()
+            .unwrap_or(0);
         let first_output = scopes
             .delta_event_output_bytes
             .first()
             .copied()
             .unwrap_or(0);
+        let first_x_output = per_output(first_bytes, first_output);
+        let first_growth_x_output = per_output(first_growth, first_output);
         println!(
-            "scope={}->{} delta_events={} delta_input_bytes={} delta_output_bytes={} delta_output_frames={} delta_output_events={} delta_alloc_bytes={} delta_growth_bytes={} delta_allocs={} delta_alloc_ops={} delta_realloc_ops={} delta_x_output={} delta_growth_x_output={} delta_median_allocs={} delta_median_alloc_bytes={} first_delta_allocs={} first_delta_alloc_bytes={} first_delta_output_bytes={} max_event_alloc_bytes={} max_event_growth_bytes={} max_event_allocs={} max_event_x_output={} max_event_growth_x_output={} prefix_alloc_bytes={} prefix_growth_bytes={} prefix_allocs={} prefix_output_bytes={} suffix_alloc_bytes={} suffix_growth_bytes={} suffix_allocs={} suffix_output_bytes={} cold_total_alloc_bytes={} cold_total_growth_bytes={} cold_total_allocs={} scope_note=delta_subset_of_cold",
+            "scope={}->{} delta_events={} delta_zero_output_events={} delta_no_frame_events={} delta_input_bytes={} delta_output_bytes={} delta_output_frames={} delta_output_events={} delta_alloc_bytes={} delta_growth_bytes={} delta_allocs={} delta_alloc_ops={} delta_realloc_ops={} delta_x_output={} delta_growth_x_output={} delta_median_allocs={} delta_median_alloc_bytes={} first_delta_allocs={} first_delta_alloc_bytes={} first_delta_growth_bytes={} first_delta_output_frames={} first_delta_output_bytes={} first_delta_x_output={} first_delta_growth_x_output={} max_event_alloc_bytes={} max_event_growth_bytes={} max_event_allocs={} max_event_x_output={} max_event_growth_x_output={} prefix_alloc_bytes={} prefix_growth_bytes={} prefix_allocs={} prefix_output_bytes={} suffix_alloc_bytes={} suffix_growth_bytes={} suffix_allocs={} suffix_output_bytes={} cold_total_alloc_bytes={} cold_total_growth_bytes={} cold_total_allocs={} scope_note=delta_subset_of_cold",
             from.as_str(),
             to.as_str(),
             scopes.delta_events,
+            scopes.delta_zero_output_events,
+            scopes.delta_no_frame_events,
             scopes.delta_input_bytes,
             scopes.delta_output_bytes,
             scopes.delta_output_frames,
@@ -900,7 +927,11 @@ fn report_directed_conversion_cost() {
             median_bytes,
             first_allocs,
             first_bytes,
+            first_growth,
+            first_frames,
             first_output,
+            first_x_output,
+            first_growth_x_output,
             scopes.max_delta_alloc_bytes,
             scopes.max_delta_alloc_growth_bytes,
             scopes.max_delta_allocs,

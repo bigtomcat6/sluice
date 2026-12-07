@@ -119,8 +119,15 @@ pub struct StreamScopeCost {
     pub delta_output_bytes: usize,
     pub delta_output_frames: usize,
     pub delta_output_events: usize,
+    /// Delta pushes whose drain emitted no downstream frame at all. A text
+    /// delta should surface output; this is reported and guarded so a silent
+    /// skip cannot make the per-push ratios look complete.
+    pub delta_no_frame_events: usize,
+    pub delta_zero_output_events: usize,
     pub delta_event_allocs: Vec<u64>,
     pub delta_event_alloc_bytes: Vec<u64>,
+    pub delta_event_growth_bytes: Vec<u64>,
+    pub delta_event_output_frames: Vec<usize>,
     pub delta_event_output_bytes: Vec<usize>,
     pub max_delta_alloc_bytes: u64,
     pub max_delta_alloc_growth_bytes: u64,
@@ -158,6 +165,8 @@ pub fn measure_stream_scopes(from: Protocol, to: Protocol) -> Result<StreamScope
         out.delta_output_bytes += wire;
         out.delta_event_allocs.push(stats.count);
         out.delta_event_alloc_bytes.push(stats.bytes);
+        out.delta_event_growth_bytes.push(stats.growth_bytes);
+        out.delta_event_output_frames.push(frames);
         out.delta_event_output_bytes.push(wire);
         if wire > 0 {
             out.delta_output_events += 1;
@@ -166,6 +175,11 @@ pub fn measure_stream_scopes(from: Protocol, to: Protocol) -> Result<StreamScope
             out.max_delta_bytes_per_output = out.max_delta_bytes_per_output.max(bytes_per_output);
             out.max_delta_growth_per_output =
                 out.max_delta_growth_per_output.max(growth_per_output);
+        } else {
+            out.delta_zero_output_events += 1;
+        }
+        if frames == 0 {
+            out.delta_no_frame_events += 1;
         }
         out.max_delta_alloc_bytes = out.max_delta_alloc_bytes.max(stats.bytes);
         out.max_delta_alloc_growth_bytes = out.max_delta_alloc_growth_bytes.max(stats.growth_bytes);

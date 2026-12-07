@@ -150,19 +150,19 @@ fn directed_request_conversions_stay_within_their_allocation_budget() {
     assert_budget_table(REQUEST_BUDGETS);
     fixture::assert_frozen_inputs();
     warm_fixture();
-    let body = fixture::chat_request_body().len() as u64;
     let mut failures = Vec::new();
     for (from, to) in fixture::pairs() {
         let budget = *expected(REQUEST_BUDGETS, from, to);
         let stats = measure_request(from, to)
             .unwrap_or_else(|error| panic!("{}->{}: {error}", from.as_str(), to.as_str()));
         if stats.bytes > budget {
+            let input = fixture::source_body(from).len() as f64;
             failures.push(format!(
-                "{}->{} allocated {} bytes ({:.2}x body), budget {} ({:+.1}% over)",
+                "{}->{} allocated {} bytes ({:.2}x input), budget {} ({:+.1}% over)",
                 from.as_str(),
                 to.as_str(),
                 stats.bytes,
-                stats.bytes as f64 / body as f64,
+                stats.bytes as f64 / input,
                 budget,
                 (stats.bytes as f64 - budget as f64) * 100.0 / budget as f64,
             ));

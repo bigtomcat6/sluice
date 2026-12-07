@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 use sluice_protocol::cross_request::{decode_request, encode_request_value};
-use sluice_protocol::snapshot::BodyOverrides;
+use sluice_protocol::snapshot::{BodyOverrides, SELECTED_REQUEST_MAX_BYTES};
 use sluice_protocol::{Protocol, RequestSnapshot};
 
 pub const MODEL: &str = "wire-large";
@@ -66,10 +66,10 @@ fn tool_name(call: usize) -> &'static str {
 }
 
 fn tool_arguments(call: usize) -> String {
-    // Aggregate shape of a 211,010-byte local agent request: every call carries
-    // a 70-byte stringified JSON object with a 42-byte path and a 4-byte
-    // pattern. On the Chat wire this field is itself a JSON string, so every
-    // member quote is escaped.
+    // Aggregate shape of a private local agent request: every call carries a
+    // 70-byte stringified JSON object with a 42-byte path and a 4-byte pattern.
+    // On the Chat wire this field is itself a JSON string, so every member
+    // quote is escaped.
     let path = format!("crates/sluice-protocol/src/module_{:05}.rs", call % 100_000);
     debug_assert_eq!(path.len(), 42);
     let pattern = format!("p{:03}", call % 1000);
@@ -218,11 +218,32 @@ pub fn chat_request_body() -> &'static [u8] {
 /// Optional real request body for a local-only comparison. Set
 /// `SLUICE_PROTOCOL_BENCH_REQUEST` to a Chat request path when running the
 /// ignored `report_external_request_cost` harness. No path is built in.
+///
+/// An unset variable skips the comparison. A set variable must name a readable,
+/// Unicode path containing a valid Chat request; every failure is reported
+/// without the path or the captured content.
 pub fn external_request_body() -> Option<&'static [u8]> {
     static BODY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     BODY.get_or_init(|| {
-        let path = std::env::var_os("SLUICE_PROTOCOL_BENCH_REQUEST")?;
-        std::fs::read(path).ok()
+        if std::env::var_os("SLUICE_PROTOCOL_BENCH_REQUEST").is_none() {
+            return None;
+        }
+        let path = std::env::var("SLUICE_PROTOCOL_BENCH_REQUEST")
+            .unwrap_or_else(|_| panic!("SLUICE_PROTOCOL_BENCH_REQUEST is not valid Unicode"));
+        let body = std::fs::read(path)
+            .unwrap_or_else(|error| panic!("SLUICE_PROTOCOL_BENCH_REQUEST is unreadable: {error}"));
+        let (snapshot, _, stream) = RequestSnapshot::parse_selected(
+            &body,
+            Protocol::OpenAiChat,
+            SELECTED_REQUEST_MAX_BYTES,
+        )
+        .unwrap_or_else(|error| {
+            panic!("SLUICE_PROTOCOL_BENCH_REQUEST is not a valid selected Chat request: {error}")
+        });
+        decode_request(Protocol::OpenAiChat, &snapshot, stream).unwrap_or_else(|error| {
+            panic!("SLUICE_PROTOCOL_BENCH_REQUEST does not decode as Chat: {error}")
+        });
+        Some(body)
     })
     .as_deref()
 }
