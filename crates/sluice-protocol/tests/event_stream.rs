@@ -323,6 +323,64 @@ fn truncated_tail_keeps_the_ordered_valid_prefix() {
     assert_eq!(error.issue, EventCodecIssue::Truncated);
 }
 
+// Exact replay of FuzzF2bStreamDifferential/b07933718040f37b after the source
+// terminal is dropped: the response.created and output_item.added frames are
+// complete, then the content_part.added frame is cut before its data line and
+// EOF arrives. Go's Chat encoder has already written its role prefix at the
+// start record; Rust must keep that same valid prefix and still report the
+// truncation instead of inventing a success terminal.
+#[test]
+fn truncated_responses_stream_keeps_the_chat_role_prefix() {
+    let body = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_fuzz\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_fuzz\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: response.content_part.added",
+    );
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        "client-model",
+        "resp",
+    );
+    let (frames, error) = decode_until_error(&mut stream, body.as_bytes());
+    assert_eq!(
+        error,
+        EventCodecError::new(EventCodecIssue::Truncated, EVENT_DETAIL_FRAMING)
+    );
+    assert!(
+        !frames.is_empty(),
+        "the complete source prefix was not returned"
+    );
+
+    let mut output = Vec::new();
+    let mut semantic = false;
+    for frame in &frames {
+        for indexed in &frame.records {
+            let step = encode_record(&mut stream, indexed, None);
+            assert!(!step.terminal, "a terminal escaped before end_output");
+            semantic |= step.semantic;
+            output.extend(step.frames);
+        }
+    }
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    assert_eq!(
+        text.matches("\"object\":\"chat.completion.chunk\"").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("\"role\":\"assistant\""), "{text}");
+    assert!(text.contains("\"content\":\"\""), "{text}");
+    assert!(!semantic, "the role prefix is not content");
+    assert!(!text.contains("[DONE]"), "{text}");
+
+    let end = stream
+        .end_output()
+        .expect_err("a truncated source must not produce a clean end");
+    assert_eq!(end, error);
+}
+
 #[test]
 fn queued_framing_failure_precedes_the_next_chunk() {
     let mut first_chunk = concat!(

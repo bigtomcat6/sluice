@@ -2853,7 +2853,15 @@ impl ChatEncoder {
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match event {
-            Event::Start | Event::BlockStart { .. } => Ok(Encoded::default()),
+            // Go's Chat encoder writes the role prefix on the source start
+            // record, before any content. A later source error or truncation
+            // must therefore keep that valid prefix instead of losing it
+            // behind a lazy first-content emission.
+            Event::Start => {
+                let frames = self.ensure_started()?;
+                Ok(Encoded::new(frames, false))
+            }
+            Event::BlockStart { .. } => Ok(Encoded::default()),
             Event::Text {
                 text, signature, ..
             } => {
@@ -8271,11 +8279,14 @@ mod tests {
             })
             .expect("a prompt block is a legal frame");
         assert!(!step.terminal);
+        let mut frames = step.frames;
+        drain_steps(&mut translator, &mut frames, &mut false, &mut false)
+            .expect("drain the start prefix");
         let step = translator
             .push(ParsedFrame::CleanEof)
             .expect("clean EOF terminates");
         assert!(step.terminal);
-        let mut frames = step.frames;
+        frames.extend(step.frames);
         drain_steps(&mut translator, &mut frames, &mut false, &mut false).expect("drain");
         let view = view(Protocol::OpenAiChat, &frames);
         assert_eq!(view.finish, "content_filter");
