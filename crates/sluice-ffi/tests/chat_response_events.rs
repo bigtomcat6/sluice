@@ -1,9 +1,11 @@
 use std::ptr;
 
 use sluice_ffi::chat_response_events_codec::{
-    decode_event, decode_shape_diagnostic, encode_event, ChatEventIssue, ChatResponseEvent,
+    decode_event, decode_shape_diagnostic, encode_event, render_issue_code,
+    sluice_chat_response_render_v1, ChatEventIssue, ChatResponseEvent, SluiceChatRenderOutput,
     CHAT_EVENT_FORMAT_VERSION, CHAT_EVENT_HEADER_BYTES, CHAT_EVENT_MAX_OCCURRENCES,
-    CHAT_EVENT_OCCURRENCE_BYTES,
+    CHAT_EVENT_OCCURRENCE_BYTES, CHAT_RENDER_FORMAT_VERSION, CHAT_RENDER_HEADER_BYTES,
+    CHAT_RENDER_RESULT_HEADER_BYTES,
 };
 use sluice_ffi::{
     sluice_chat_response_format_v1, sluice_chat_response_project_v1,
@@ -14,8 +16,9 @@ use sluice_ffi::{
 use sluice_protocol::cross_stream::chat_response_events::{
     ChatAnswerFacts, ChatAnswerKind, ChatContainerKind, ChatErrorFacts, ChatFinishClass,
     ChatFinishFacts, ChatModelFact, ChatOccurrence, ChatOccurrenceField, ChatOccurrenceKind,
-    ChatOutput, ChatSemanticFacts, ChatShapeIssue, ChatToolOrderFacts, ChatToolOrderField,
-    ChatUsageFacts, ChatUsageState, CHAT_BODY_LIMIT, CHAT_STREAM_DATA_LIMIT,
+    ChatOutput, ChatRenderIssue, ChatSemanticFacts, ChatShapeIssue, ChatSourceScope,
+    ChatToolOrderFacts, ChatToolOrderField, ChatUsageFacts, ChatUsageState, CHAT_BODY_LIMIT,
+    CHAT_SOURCE_SCOPE_BYTES, CHAT_STREAM_DATA_LIMIT,
 };
 
 fn project(
@@ -88,6 +91,7 @@ fn read_u32(blob: &[u8], at: usize) -> u32 {
 
 fn complete_event() -> ChatResponseEvent {
     ChatResponseEvent {
+        source: ChatSourceScope::of(b"complete event source"),
         model: ChatModelFact::Declared("wire".into()),
         usage: ChatUsageFacts {
             present: true,
@@ -174,7 +178,7 @@ fn complete_event() -> ChatResponseEvent {
 
 #[test]
 fn format_version_is_independent() {
-    assert_eq!(sluice_chat_response_format_v1(), 1);
+    assert_eq!(sluice_chat_response_format_v1(), 2);
     assert_eq!(sluice_chat_response_format_v1(), CHAT_EVENT_FORMAT_VERSION);
 }
 
@@ -455,9 +459,18 @@ fn envelope_rejects_versions_bounds_and_reserved_bytes() {
     let blob = encode_event(&complete_event()).expect("envelope");
 
     let mut future = blob.clone();
-    future[0..4].copy_from_slice(&2u32.to_le_bytes());
+    future[0..4].copy_from_slice(&(CHAT_EVENT_FORMAT_VERSION + 1).to_le_bytes());
     assert_eq!(
         decode_event(&future).expect_err("future version").issue,
+        ChatEventIssue::Version
+    );
+
+    // Version 1 carried a different source binding and must not be read under
+    // the version 2 layout.
+    let mut old = blob.clone();
+    old[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        decode_event(&old).expect_err("old version").issue,
         ChatEventIssue::Version
     );
 
@@ -482,7 +495,7 @@ fn envelope_rejects_versions_bounds_and_reserved_bytes() {
     );
 
     let mut reserved = blob;
-    reserved[20] = 1;
+    reserved[35] = 1;
     assert_eq!(
         decode_event(&reserved).expect_err("reserved").issue,
         ChatEventIssue::Malformed
@@ -519,7 +532,8 @@ fn envelope_rejects_overlapping_and_non_utf8_strings() {
 
     let strings_start = occurrence_start + 4 * CHAT_EVENT_OCCURRENCE_BYTES;
     let mut invalid_utf8 = blob;
-    invalid_utf8[strings_start] = 0xff;
+    // The string section begins with the 32-byte source scope.
+    invalid_utf8[strings_start + CHAT_SOURCE_SCOPE_BYTES] = 0xff;
     assert_eq!(
         decode_event(&invalid_utf8)
             .expect_err("non-UTF-8 string")
@@ -591,4 +605,250 @@ fn envelope_rejects_usage_and_output_invariants() {
             .issue,
         ChatEventIssue::Malformed
     );
+}
+
+fn put_u32(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut [u8], at: usize, value: u64) {
+    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn render_request(
+    stream: bool,
+    reasoning: &str,
+    base: &[u8],
+    edits: &[(u32, ChatOccurrence)],
+    scope: ChatSourceScope,
+) -> Vec<u8> {
+    let mut strings = Vec::new();
+    strings.extend_from_slice(&scope.to_bytes());
+    let mut records = Vec::new();
+    for (id, occurrence) in edits {
+        let mut record = [0u8; CHAT_EVENT_OCCURRENCE_BYTES];
+        put_u32(&mut record, 0, *id);
+        record[4] = match occurrence.kind {
+            ChatOccurrenceKind::Text => 1,
+            ChatOccurrenceKind::Refusal => 2,
+            ChatOccurrenceKind::Thinking => 3,
+            ChatOccurrenceKind::ToolArguments => 4,
+        };
+        record[5] = match occurrence.field {
+            ChatOccurrenceField::Content => 1,
+            ChatOccurrenceField::Refusal => 2,
+            ChatOccurrenceField::ReasoningContent => 3,
+            ChatOccurrenceField::ToolArguments => 4,
+        };
+        record[6] = match occurrence.container {
+            ChatContainerKind::Message => 1,
+            ChatContainerKind::Delta => 2,
+        };
+        let name_offset = strings.len() as u32;
+        strings.extend_from_slice(occurrence.field_name.as_bytes());
+        let value_offset = strings.len() as u32;
+        strings.extend_from_slice(occurrence.value.as_bytes());
+        put_u32(&mut record, 8, name_offset);
+        put_u32(&mut record, 12, occurrence.field_name.len() as u32);
+        put_u32(&mut record, 16, value_offset);
+        put_u32(&mut record, 20, occurrence.value.len() as u32);
+        put_u64(&mut record, 24, occurrence.choice);
+        if let Some(tool) = occurrence.tool {
+            record[32] = 1;
+            put_u64(&mut record, 40, tool);
+        }
+        if let Some(call) = occurrence.call {
+            record[48] = 1;
+            put_u64(&mut record, 56, call as u64);
+        }
+        records.extend_from_slice(&record);
+    }
+    let mut out = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+    put_u32(&mut out, 0, CHAT_RENDER_FORMAT_VERSION);
+    put_u32(&mut out, 4, u32::from(stream));
+    put_u32(&mut out, 8, edits.len() as u32);
+    put_u32(&mut out, 12, strings.len() as u32);
+    put_u32(&mut out, 16, base.len() as u32);
+    put_u32(&mut out, 20, reasoning.len() as u32);
+    put_u32(&mut out, 24, 0);
+    put_u32(
+        &mut out,
+        28,
+        u32::try_from(CHAT_SOURCE_SCOPE_BYTES).expect("scope bound"),
+    );
+    out.extend_from_slice(&records);
+    out.extend_from_slice(&strings);
+    out.extend_from_slice(base);
+    out.extend_from_slice(reasoning.as_bytes());
+    out
+}
+
+fn render_call(request: &[u8]) -> (u32, SluiceChatRenderOutput, Vec<u8>) {
+    let mut out = SluiceChatRenderOutput {
+        data: ptr::null_mut(),
+        len: 0,
+        issue: 0,
+        id_present: 0,
+        id: 0,
+        reserved: 0,
+    };
+    // SAFETY: the request is live for this call and `out` is writable.
+    let status =
+        unsafe { sluice_chat_response_render_v1(request.as_ptr(), request.len(), &mut out) };
+    let body = if out.data.is_null() || out.len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the export wrote this exact view; copy before freeing.
+        unsafe { std::slice::from_raw_parts(out.data, out.len).to_vec() }
+    };
+    (status, out, body)
+}
+
+fn render_release(out: &mut SluiceChatRenderOutput) {
+    if !out.data.is_null() {
+        // SAFETY: the export wrote this exact pair and it is released once.
+        unsafe { sluice_ffi_buffer_free(out.data, out.len) };
+        out.data = ptr::null_mut();
+        out.len = 0;
+    }
+}
+
+fn render_payloads(blob: &[u8]) -> (u32, Vec<Vec<u8>>) {
+    assert!(blob.len() >= CHAT_RENDER_RESULT_HEADER_BYTES);
+    assert_eq!(read_u32(blob, 0), CHAT_RENDER_FORMAT_VERSION);
+    assert_eq!(read_u32(blob, 12), 0);
+    let kind = read_u32(blob, 4);
+    let count = read_u32(blob, 8) as usize;
+    let mut payloads = Vec::with_capacity(count);
+    let mut cursor = CHAT_RENDER_RESULT_HEADER_BYTES + count * 4;
+    for index in 0..count {
+        let at = CHAT_RENDER_RESULT_HEADER_BYTES + index * 4;
+        let len = read_u32(blob, at) as usize;
+        payloads.push(blob[cursor..cursor + len].to_vec());
+        cursor += len;
+    }
+    assert_eq!(cursor, blob.len());
+    (kind, payloads)
+}
+
+#[test]
+fn render_export_consumes_a_projected_edit_image() {
+    let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"mask"},"finish_reason":"stop"}]}"#;
+    let (status, mut projected, envelope) = project(false, "", body.as_bytes());
+    assert_eq!(status, STATUS_OK);
+    let event = decode_event(&envelope).expect("projection envelope");
+    release(&mut projected);
+
+    let mut edits: Vec<_> = event
+        .occurrences
+        .iter()
+        .enumerate()
+        .map(|(id, occurrence)| (id as u32, occurrence.clone()))
+        .collect();
+    edits[0].1.value = "restored".into();
+    let request = render_request(
+        false,
+        "",
+        body.as_bytes(),
+        &edits,
+        ChatSourceScope::of(body.as_bytes()),
+    );
+    let (status, mut out, blob) = render_call(&request);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.issue, 0);
+    let (kind, payloads) = render_payloads(&blob);
+    assert_eq!(kind, 1);
+    assert_eq!(payloads.len(), 1);
+    let rendered = String::from_utf8(payloads[0].clone()).expect("UTF-8");
+    assert!(rendered.contains(r#""content":"restored""#), "{rendered}");
+    render_release(&mut out);
+
+    let mut foreign = edits.clone();
+    foreign[0].0 = 2;
+    let (status, mut out, _) = render_call(&render_request(
+        false,
+        "",
+        body.as_bytes(),
+        &foreign,
+        ChatSourceScope::of(body.as_bytes()),
+    ));
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.issue, render_issue_code(ChatRenderIssue::ForeignId));
+    assert_eq!((out.id_present, out.id), (1, 2));
+    render_release(&mut out);
+
+    let (status, mut out, _) = render_call(&render_request(
+        false,
+        "",
+        b"{}",
+        &edits,
+        ChatSourceScope::of(body.as_bytes()),
+    ));
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.issue, render_issue_code(ChatRenderIssue::InvalidBase));
+    assert_eq!(out.id_present, 0);
+    render_release(&mut out);
+}
+
+#[test]
+fn render_export_rejects_an_image_from_another_source() {
+    let body_a = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}]}"#;
+    let body_b = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
+    let (status, mut projected_a, envelope_a) = project(false, "", body_a.as_bytes());
+    assert_eq!(status, STATUS_OK);
+    let _event_a = decode_event(&envelope_a).expect("projection A envelope");
+    release(&mut projected_a);
+    let (status, mut projected_b, envelope_b) = project(false, "", body_b.as_bytes());
+    assert_eq!(status, STATUS_OK);
+    let event_b = decode_event(&envelope_b).expect("projection B envelope");
+    release(&mut projected_b);
+
+    let edits: Vec<_> = event_b
+        .occurrences
+        .iter()
+        .enumerate()
+        .map(|(id, occurrence)| (id as u32, occurrence.clone()))
+        .collect();
+    let request = render_request(false, "", body_a.as_bytes(), &edits, event_b.source);
+    let (status, mut out, _) = render_call(&request);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.issue, render_issue_code(ChatRenderIssue::InvalidBase));
+    assert_eq!(out.id_present, 0);
+    render_release(&mut out);
+}
+
+#[test]
+fn render_export_attaches_duplicate_wire_indices_once_by_source_position() {
+    let frame = r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-a","type":"function","function":{"name":"first","arguments":"mask-a"}},{"index":0,"id":"call-a","type":"function","function":{"name":"first","arguments":"mask-b"}}]},"finish_reason":null}]}"#;
+    let (status, mut projected, envelope) = project(true, "", frame.as_bytes());
+    assert_eq!(status, STATUS_OK);
+    let event = decode_event(&envelope).expect("projection envelope");
+    release(&mut projected);
+    let mut edits: Vec<_> = event
+        .occurrences
+        .iter()
+        .enumerate()
+        .map(|(id, occurrence)| (id as u32, occurrence.clone()))
+        .collect();
+    assert_eq!(edits.len(), 2);
+    edits[0].1.value = r#"{"a":1}"#.into();
+    edits[1].1.value = r#"{"b":2}"#.into();
+    let request = render_request(true, "", frame.as_bytes(), &edits, event.source);
+    let (status, mut out, blob) = render_call(&request);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(out.issue, 0);
+    let (kind, payloads) = render_payloads(&blob);
+    assert_eq!(kind, 2);
+    let all = String::from_utf8(payloads.concat()).expect("UTF-8");
+    assert_eq!(
+        all.matches(r#""arguments":"{\"a\":1}""#).count(),
+        1,
+        "{all}"
+    );
+    assert_eq!(
+        all.matches(r#""arguments":"{\"b\":2}""#).count(),
+        1,
+        "{all}"
+    );
+    render_release(&mut out);
 }

@@ -17,10 +17,12 @@ import (
 )
 
 // ChatResponseFormatVersion is the fixed legacy Chat projection envelope
-// version this Go wrapper and the linked Rust codec agree on. It is
+// version this Go wrapper and the linked Rust codec agree on. Version 2 changed
+// the per-projection source binding to a 32-byte SHA-256 digest, so a linked
+// library that still reports version 1 is rejected at startup. It is
 // independent of ABIVersion, of the stream event format, of the non-stream
 // response event envelope, and of the conversation request schema.
-const ChatResponseFormatVersion uint32 = 1
+const ChatResponseFormatVersion uint32 = 2
 
 // The Chat projection envelope mirrors the Rust protocol bounds. They are
 // independent of the decision codec's 32 MiB aggregate and of every other
@@ -562,10 +564,17 @@ const (
 	ChatContainerDelta
 )
 
+// ChatSourceScope is the opaque 32-byte SHA-256 binding between one projection
+// and the exact source payload it was produced from. Go copies it from a
+// projection occurrence into the edited image; the Rust renderer rejects an
+// image whose scope does not match the source it re-projects.
+type ChatSourceScope [32]byte
+
 // ChatOccurrence is one ordered, immutable text occurrence fact. ID is the
 // stable occurrence position in this projection; the caller may use it as a
 // key when mutating its own copy. Container, Choice, Tool and Call address the
-// wire path without re-parsing the envelope.
+// wire path without re-parsing the envelope. Source binds the occurrence to the
+// exact projected payload and must survive an edit unchanged.
 type ChatOccurrence struct {
 	ID        uint32
 	Kind      ChatOccurrenceKind
@@ -576,6 +585,7 @@ type ChatOccurrence struct {
 	Tool      *uint64
 	Call      *uint64
 	Value     string
+	Source    ChatSourceScope
 }
 
 // ChatFacts are the bounded facts one projection produces.
@@ -594,16 +604,16 @@ type ChatFacts struct {
 
 // ChatProjection is one projected Chat data payload. When Unchanged is true the
 // caller forwards its original bytes; otherwise Rewritten holds the exact
-// replacement payload and is never empty. The caller owns every value.
-//
-// This boundary is projection-only for now. A Go-mutated occurrence set is not
-// rendered back into a new Chat payload; the legacy privacy rewrite still owns
-// that step. Error message text is not retained: Error carries only the typed
+// replacement payload and is never empty. The caller owns every value. Source is
+// the opaque binding to the exact projected payload; it is copied onto every
+// occurrence and must survive an edit image into RenderChatResponse. Error
+// message text is not retained: Error carries only the typed
 // presence/null/object/status observation.
 type ChatProjection struct {
 	Facts     ChatFacts
 	Unchanged bool
 	Rewritten []byte
+	Source    ChatSourceScope
 }
 
 // ChatResponseFormat reports the linked library's Chat projection envelope
@@ -1060,20 +1070,27 @@ func chatUsageCounter(blob []byte, bits uint8, bit uint8, offset int) (*int64, e
 	return &counter, nil
 }
 
-func chatString(section []byte, offset uint32, length uint32, copied *int) (string, error) {
+func chatBytes(section []byte, offset uint32, length uint32, copied *int) ([]byte, error) {
 	if int64(*copied)+int64(length) > int64(len(section)) {
-		return "", chatMalformed("overlapping chat string ranges exceed the string section")
+		return nil, chatMalformed("overlapping chat string ranges exceed the string section")
 	}
 	start := int64(offset)
 	end := start + int64(length)
 	if end > int64(len(section)) {
-		return "", chatMalformed("chat string range is outside the string section")
+		return nil, chatMalformed("chat string range is outside the string section")
 	}
-	value := section[int(start):int(end)]
+	*copied += int(length)
+	return section[int(start):int(end)], nil
+}
+
+func chatString(section []byte, offset uint32, length uint32, copied *int) (string, error) {
+	value, err := chatBytes(section, offset, length, copied)
+	if err != nil {
+		return "", err
+	}
 	if !utf8.Valid(value) {
 		return "", chatMalformed("chat string is not UTF-8")
 	}
-	*copied += int(length)
 	return string(value), nil
 }
 
@@ -1094,8 +1111,7 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 	if flags&^uint32(chatResponseFlagMask) != 0 {
 		return ChatProjection{}, chatMalformed("chat event flags are not recognized")
 	}
-	if binary.LittleEndian.Uint32(blob[20:24]) != 0 || blob[35] != 0 ||
-		binary.LittleEndian.Uint32(blob[52:56]) != 0 {
+	if blob[35] != 0 {
 		return ChatProjection{}, chatMalformed("chat event header reserved bytes are not zero")
 	}
 	occurrenceCount := int(binary.LittleEndian.Uint32(blob[8:12]))
@@ -1121,6 +1137,20 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 	strings := blob[stringsStart:stringsEnd]
 	rewritten := blob[stringsEnd:]
 	copied := 0
+	sourceBytes, err := chatBytes(
+		strings,
+		binary.LittleEndian.Uint32(blob[20:24]),
+		binary.LittleEndian.Uint32(blob[52:56]),
+		&copied,
+	)
+	if err != nil {
+		return ChatProjection{}, err
+	}
+	if len(sourceBytes) != len(ChatSourceScope{}) {
+		return ChatProjection{}, chatMalformed("chat source scope is not recognized")
+	}
+	var source ChatSourceScope
+	copy(source[:], sourceBytes)
 
 	var model ChatModelFact
 	modelOffset := binary.LittleEndian.Uint32(blob[36:40])
@@ -1380,10 +1410,12 @@ func parseChatResponseProjection(blob []byte) (ChatProjection, error) {
 			Tool:      tool,
 			Call:      call,
 			Value:     value,
+			Source:    source,
 		}
 	}
 
 	projection := ChatProjection{
+		Source: source,
 		Facts: ChatFacts{
 			Model:       model,
 			Usage:       usage,

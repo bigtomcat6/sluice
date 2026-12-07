@@ -362,10 +362,17 @@ func TestProjectChatResponseBounds(t *testing.T) {
 
 // chatEmptyEnvelope builds a valid, empty projection envelope. It is a parser
 // fixture only; production envelopes always come from Rust.
+func chatSourceScopeBytes() []byte {
+	return make([]byte, len(ChatSourceScope{}))
+}
+
 func chatEmptyEnvelope() []byte {
-	blob := make([]byte, chatResponseHeaderBytes)
+	blob := make([]byte, chatResponseHeaderBytes+len(chatSourceScopeBytes()))
 	binary.LittleEndian.PutUint32(blob[0:4], ChatResponseFormatVersion)
 	binary.LittleEndian.PutUint32(blob[4:8], chatResponseFlagOutputUnchanged)
+	binary.LittleEndian.PutUint32(blob[12:16], uint32(len(chatSourceScopeBytes())))
+	binary.LittleEndian.PutUint32(blob[20:24], 0)
+	binary.LittleEndian.PutUint32(blob[52:56], uint32(len(chatSourceScopeBytes())))
 	blob[24] = chatResponseModelAbsent
 	blob[26] = chatResponseAnswerNone
 	blob[80] = chatResponseUsageMissing
@@ -396,6 +403,15 @@ func TestParseChatResponseEnvelopeRejectsMalformed(t *testing.T) {
 		t.Fatalf("future version = %v", err)
 	}
 
+	// Version 1 carried a different source binding. A stale archive must be
+	// rejected by the envelope format check, not read under the version 2
+	// layout.
+	old := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint32(old[0:4], 1)
+	if _, err := parseChatResponseProjection(old); !chatCodecIssueIs(err, ChatCodecVersion) {
+		t.Fatalf("old version = %v", err)
+	}
+
 	if _, err := parseChatResponseProjection(valid[:chatResponseHeaderBytes-1]); !chatCodecIssueIs(err, ChatCodecMalformed) {
 		t.Fatalf("truncated header = %v", err)
 	}
@@ -407,7 +423,7 @@ func TestParseChatResponseEnvelopeRejectsMalformed(t *testing.T) {
 	}
 
 	reserved := append([]byte(nil), valid...)
-	reserved[20] = 1
+	reserved[35] = 1
 	if _, err := parseChatResponseProjection(reserved); !chatCodecIssueIs(err, ChatCodecMalformed) {
 		t.Fatalf("reserved header = %v", err)
 	}
@@ -479,23 +495,28 @@ func TestParseChatResponseEnvelopeRejectsMalformed(t *testing.T) {
 }
 
 func chatOccurrenceEnvelope(kind, field, container uint8, strings []byte) []byte {
-	blob := make([]byte, chatResponseHeaderBytes+chatResponseOccurrenceBytes+len(strings))
+	scope := chatSourceScopeBytes()
+	stringsStart := chatResponseHeaderBytes + chatResponseOccurrenceBytes
+	blob := make([]byte, stringsStart+len(scope)+len(strings))
 	binary.LittleEndian.PutUint32(blob[0:4], ChatResponseFormatVersion)
 	binary.LittleEndian.PutUint32(blob[4:8], chatResponseFlagOutputUnchanged)
 	binary.LittleEndian.PutUint32(blob[8:12], 1)
-	binary.LittleEndian.PutUint32(blob[12:16], uint32(len(strings)))
+	binary.LittleEndian.PutUint32(blob[12:16], uint32(len(scope)+len(strings)))
+	binary.LittleEndian.PutUint32(blob[20:24], 0)
+	binary.LittleEndian.PutUint32(blob[52:56], uint32(len(scope)))
 	blob[24] = chatResponseModelAbsent
 	blob[26] = chatResponseAnswerNone
 	blob[80] = chatResponseUsageMissing
-	record := blob[chatResponseHeaderBytes : chatResponseHeaderBytes+chatResponseOccurrenceBytes]
+	record := blob[chatResponseHeaderBytes:stringsStart]
 	record[4] = kind
 	record[5] = field
 	record[6] = container
-	binary.LittleEndian.PutUint32(record[8:12], 0)
+	binary.LittleEndian.PutUint32(record[8:12], uint32(len(scope)))
 	binary.LittleEndian.PutUint32(record[12:16], 1)
-	binary.LittleEndian.PutUint32(record[16:20], 0)
+	binary.LittleEndian.PutUint32(record[16:20], uint32(len(scope)))
 	binary.LittleEndian.PutUint32(record[20:24], 1)
-	copy(blob[chatResponseHeaderBytes+chatResponseOccurrenceBytes:], strings)
+	copy(blob[stringsStart:], scope)
+	copy(blob[stringsStart+len(scope):], strings)
 	return blob
 }
 
@@ -548,6 +569,10 @@ func TestChatResponseFormatVersionIsVerified(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "chat response format mismatch") ||
 		!strings.Contains(err.Error(), "rebuild") {
 		t.Fatalf("version error = %v", err)
+	}
+	// A linked archive built before the source-scope layout changed reports 1.
+	if err := verifyChatResponseFormat(1); err == nil {
+		t.Fatal("version 1 archive was accepted under the version 2 layout")
 	}
 }
 

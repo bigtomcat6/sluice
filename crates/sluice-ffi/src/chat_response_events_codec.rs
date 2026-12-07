@@ -6,16 +6,16 @@
 //! flag or the exact Rust-encoded replacement data payload. Go never parses an
 //! upstream Chat document.
 //!
-//! Layout (v1, little-endian):
+//! Layout (v2, little-endian):
 //!
 //! ```text
 //! header (128 bytes)
-//!   0   u32 format_version = 1
+//!   0   u32 format_version = 2
 //!   4   u32 flags (1 unchanged output, 2 usage-only, 4 has choice)
 //!   8   u32 occurrence_count
 //!   12  u32 string_bytes
 //!   16  u32 rewritten_bytes
-//!   20  u32 reserved = 0
+//!   20  u32 source scope offset
 //!   24  u8  model state (0 absent, 1 declared, 2 invalid)
 //!   25  u8  semantic bits
 //!   26  u8  answer kind, 27 u8 answer text
@@ -26,7 +26,7 @@
 //!   35  u8  reserved = 0
 //!   36  u32 model offset, 40 u32 model len
 //!   44  u32 finish value offset, 48 u32 finish value len
-//!   52  u32 reserved = 0
+//!   52  u32 source scope length
 //!   56  u64 choice, 64 u64 answer branch, 72 u64 finish choice
 //!   80  u8 usage present, 81 u8 usage null, 82 u8 usage state
 //!   83  u8 usage counter bits
@@ -44,7 +44,8 @@
 //!   32 u8 tool present, 40 u64 tool
 //!   48 u8 call present, 56 u64 call
 //!
-//! string section: model, finish value, then occurrence field names and values
+//! string section: the 32-byte SHA-256 source scope, model, finish value, then
+//! occurrence field names and values
 //! rewritten section: the Rust-encoded replacement payload, only when the
 //! unchanged flag is clear
 //! ```
@@ -63,13 +64,17 @@
 use sluice_protocol::cross_stream::chat_response_events::{
     ChatAnswerFacts, ChatAnswerKind, ChatCodecError, ChatContainerKind, ChatContentIssue,
     ChatErrorFacts, ChatFacts, ChatFinishClass, ChatFinishFacts, ChatModelFact, ChatOccurrence,
-    ChatOccurrenceField, ChatOccurrenceKind, ChatOutput, ChatProjection, ChatResponseCodec,
-    ChatSemanticFacts, ChatShapeError, ChatShapeIssue, ChatToolOrderFacts, ChatToolOrderField,
-    ChatUsageFacts, ChatUsageState, CHAT_BODY_LIMIT,
+    ChatOccurrenceField, ChatOccurrenceKind, ChatOccurrencePatch, ChatOutput, ChatProjection,
+    ChatRenderError, ChatRenderIssue, ChatRendered, ChatResponseCodec, ChatResponseRenderer,
+    ChatSemanticFacts, ChatShapeError, ChatShapeIssue, ChatSourceScope, ChatToolOrderFacts,
+    ChatToolOrderField, ChatUsageFacts, ChatUsageState, CHAT_BODY_LIMIT, CHAT_STREAM_DATA_LIMIT,
 };
 
 /// Envelope version checked by startup independently of the decision ABI.
-pub const CHAT_EVENT_FORMAT_VERSION: u32 = 1;
+/// Version 2 changed the projection source binding from a 16-byte opaque
+/// value to a 32-byte SHA-256 digest; an archive built with version 1 must be
+/// rejected by the startup format check rather than read under the new layout.
+pub const CHAT_EVENT_FORMAT_VERSION: u32 = 2;
 
 /// Fixed facts/header block.
 pub const CHAT_EVENT_HEADER_BYTES: usize = 128;
@@ -220,6 +225,8 @@ fn version(detail: &'static str) -> ChatEventError {
 /// the Rust projector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatResponseEvent {
+    /// Exact source binding the projector established for this payload.
+    pub source: ChatSourceScope,
     pub model: ChatModelFact,
     pub usage: ChatUsageFacts,
     pub error: ChatErrorFacts,
@@ -235,7 +242,11 @@ pub struct ChatResponseEvent {
 
 impl ChatResponseEvent {
     pub fn from_projection(projection: ChatProjection) -> Self {
-        let ChatProjection { facts, output } = projection;
+        let ChatProjection {
+            facts,
+            output,
+            source,
+        } = projection;
         let ChatFacts {
             choice,
             usage_only,
@@ -249,6 +260,7 @@ impl ChatResponseEvent {
             tool_order,
         } = facts;
         Self {
+            source,
             model,
             usage,
             error,
@@ -720,6 +732,10 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
     };
 
     let mut strings = Strings::new();
+    // The opaque source scope travels once per projection. Go copies it onto
+    // every occurrence and the edit request carries it back.
+    let scope_bytes = event.source.to_bytes();
+    let (source_offset, source_len) = strings.put(&scope_bytes)?;
     let (model_offset, model_len) = match model {
         Some(model) => strings.put(model.as_bytes())?,
         None => (0, 0),
@@ -772,7 +788,7 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
     put_u32(&mut header, 8, occurrence_count);
     put_u32(&mut header, 12, string_bytes);
     put_u32(&mut header, 16, rewritten_len);
-    // 20..24 reserved.
+    put_u32(&mut header, 20, source_offset);
     header[24] = match &event.model {
         ChatModelFact::Absent => MODEL_ABSENT,
         ChatModelFact::Declared(_) => MODEL_DECLARED,
@@ -806,7 +822,7 @@ pub fn encode_event(event: &ChatResponseEvent) -> Result<Vec<u8>, ChatEventError
     put_u32(&mut header, 40, model_len);
     put_u32(&mut header, 44, finish_offset);
     put_u32(&mut header, 48, finish_len);
-    // 52..56 reserved.
+    put_u32(&mut header, 52, source_len);
     put_u64(&mut header, 56, event.choice.unwrap_or(0));
     put_u64(&mut header, 64, event.answer.branch.unwrap_or(0));
     put_u64(
@@ -908,12 +924,12 @@ impl ChatResponseStream {
     }
 }
 
-fn read_string(
-    section: &[u8],
+fn read_section_bytes<'a>(
+    section: &'a [u8],
     offset: u32,
     len: u32,
     copied: &mut usize,
-) -> Result<String, ChatEventError> {
+) -> Result<&'a [u8], ChatEventError> {
     let len_usize = len as usize;
     *copied = copied
         .checked_add(len_usize)
@@ -927,9 +943,18 @@ fn read_string(
     let end = start
         .checked_add(len_usize)
         .ok_or_else(|| malformed("chat string range overflowed"))?;
-    let value = section
+    section
         .get(start..end)
-        .ok_or_else(|| malformed("chat string range is outside the string section"))?;
+        .ok_or_else(|| malformed("chat string range is outside the string section"))
+}
+
+fn read_string(
+    section: &[u8],
+    offset: u32,
+    len: u32,
+    copied: &mut usize,
+) -> Result<String, ChatEventError> {
+    let value = read_section_bytes(section, offset, len, copied)?;
     let value = std::str::from_utf8(value).map_err(|_| malformed("chat string is not UTF-8"))?;
     Ok(value.to_owned())
 }
@@ -966,7 +991,7 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
     if flags & !FLAG_MASK != 0 {
         return Err(malformed("chat event flags are not recognized"));
     }
-    if read_u32(blob, 20) != 0 || blob[35] != 0 || read_u32(blob, 52) != 0 {
+    if blob[35] != 0 {
         return Err(malformed("chat event header reserved bytes are not zero"));
     }
     let occurrence_count = read_u32(blob, 8) as usize;
@@ -1004,6 +1029,13 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
     let strings = &blob[strings_start..strings_end];
     let rewritten = &blob[strings_end..];
     let mut copied = 0usize;
+    let source = ChatSourceScope::from_bytes(read_section_bytes(
+        strings,
+        read_u32(blob, 20),
+        read_u32(blob, 52),
+        &mut copied,
+    )?)
+    .ok_or_else(|| malformed("chat source scope is not recognized"))?;
 
     let model_tag = blob[24];
     let (model_offset, model_len) = (read_u32(blob, 36), read_u32(blob, 40));
@@ -1238,6 +1270,7 @@ pub fn decode_event(blob: &[u8]) -> Result<ChatResponseEvent, ChatEventError> {
     };
 
     Ok(ChatResponseEvent {
+        source,
         model,
         usage,
         error,
@@ -1353,6 +1386,474 @@ pub fn decode_shape_diagnostic(blob: &[u8]) -> Result<ChatShapeDiagnostic, ChatE
     })
 }
 
+// ---------------------------------------------------------------------------
+// Bounded edited-occurrence render request (v2)
+// ---------------------------------------------------------------------------
+//
+// This is the Go -> Rust half of the legacy Chat renderer. Go starts from a
+// projected set of occurrences, replaces only the occurrence values with the
+// final Go-restored text, and sends the complete image back. The edit request
+// keeps the immutable occurrence id and every source slot field, so the
+// renderer rejects an edit image from another payload instead of silently
+// applying values by position. This additive pilot is not wired into the
+// gateway. A stream render is frame-local: it renders one source data payload
+// and leaves cross-frame policy and SSE framing to the caller.
+//
+// Layout (v2, little-endian):
+//
+// ```text
+// header (32 bytes)
+//   0  u32 format_version = 2
+//   4  u32 flags (1 stream)
+//   8  u32 occurrence_count
+//   12 u32 string_bytes
+//   16 u32 base_len
+//   20 u32 reasoning_field_len
+//   24 u32 source scope offset
+//   28 u32 source scope length
+//
+// occurrences[occurrence_count] (64 bytes each, the projection record layout)
+//   0 u32 immutable id, 4 u8 kind, 5 u8 field, 6 u8 container, 7 u8 reserved
+//   8 u32 field-name offset, 12 u32 field-name len
+//   16 u32 value offset, 20 u32 value len
+//   24 u64 choice
+//   32 u8 tool present, 40 u64 tool
+//   48 u8 call present, 56 u64 call
+//
+// string section: the 32-byte SHA-256 source scope (required when
+// occurrence_count is non-zero), then each edited occurrence's field name and
+// value
+// base bytes: the exact source body or SSE data payload
+// reasoning field: the configured upstream reasoning member, empty for the
+//                  canonical reasoning_content
+// ```
+//
+// The renderer re-projects the base bytes under the same `stream` and
+// `reasoning_field` inputs. Re-projection is deterministic for an accepted
+// source payload and keeps the source frame binding: the request scope must
+// equal the scope re-projected from the exact base bytes, and every non-value
+// slot must equal the source projection. A mismatch fails with `InvalidBase`
+// before any unchanged or rendered output; a patch whose carried slot changed
+// fails with `StaleId`. The returned data payload is owned by Rust and copied
+// by the caller; no input borrow survives the call.
+//
+// Result payload (on `issue == 0`):
+//
+// ```text
+// header (16 bytes)
+//   0 u32 format_version = 2
+//   4 u32 kind (0 unchanged, 1 body, 2 frames)
+//   8 u32 count (0, 1, or the number of stream frames)
+//   12 u32 reserved = 0
+// lengths[count] u32
+// payloads: body bytes or stream data payloads in order
+// ```
+//
+// A render failure is reported in `issue` and, for patch-specific issues, the
+// offending occurrence id. It never carries an upstream value.
+
+/// Envelope version for the bounded edited-occurrence render request and result.
+pub const CHAT_RENDER_FORMAT_VERSION: u32 = 2;
+
+/// Fixed edit-request header.
+pub const CHAT_RENDER_HEADER_BYTES: usize = 32;
+
+/// Fixed render-result header.
+pub const CHAT_RENDER_RESULT_HEADER_BYTES: usize = 16;
+
+/// Bound on the number of edited occurrences in one request.
+pub const CHAT_RENDER_MAX_OCCURRENCES: usize = CHAT_EVENT_MAX_OCCURRENCES;
+
+/// Bound on the edited occurrence string section.
+pub const CHAT_RENDER_MAX_STRING_BYTES: usize = CHAT_EVENT_MAX_RETAINED_BYTES;
+
+/// Bound on the frame-length table. A render can split one value into more
+/// frames than the source had occurrences; each payload still has its own
+/// tighter bound.
+pub const CHAT_RENDER_MAX_FRAMES: usize = 1 << 20;
+
+/// Aggregate edit-request bound. Every section still has its own tighter bound.
+pub const CHAT_RENDER_MAX_REQUEST_BYTES: usize = CHAT_RENDER_HEADER_BYTES
+    + CHAT_RENDER_MAX_OCCURRENCES * CHAT_EVENT_OCCURRENCE_BYTES
+    + CHAT_RENDER_MAX_STRING_BYTES
+    + CHAT_BODY_LIMIT
+    + CHAT_EVENT_MAX_REASONING_FIELD_BYTES;
+
+/// Aggregate render-result bound.
+pub const CHAT_RENDER_MAX_RESULT_BYTES: usize =
+    CHAT_RENDER_RESULT_HEADER_BYTES + CHAT_RENDER_MAX_FRAMES * 4 + CHAT_BODY_LIMIT;
+
+const RENDER_FLAG_STREAM: u32 = 1;
+const RENDER_KIND_UNCHANGED: u32 = 0;
+const RENDER_KIND_BODY: u32 = 1;
+const RENDER_KIND_FRAMES: u32 = 2;
+
+/// One render call result. `issue` is zero on success; otherwise it is one
+/// stable [`ChatRenderIssue`] code. `id_present`/`id` carry the offending
+/// occurrence id only for patch-specific issues.
+#[repr(C)]
+pub struct SluiceChatRenderOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub issue: u32,
+    pub id_present: u32,
+    pub id: u32,
+    pub reserved: u32,
+}
+
+impl SluiceChatRenderOutput {
+    fn empty() -> Self {
+        Self {
+            data: std::ptr::null_mut(),
+            len: 0,
+            issue: 0,
+            id_present: 0,
+            id: 0,
+            reserved: 0,
+        }
+    }
+}
+
+fn set_render_body(out: &mut SluiceChatRenderOutput, body: Vec<u8>) {
+    let boxed = body.into_boxed_slice();
+    out.len = boxed.len();
+    out.data = Box::into_raw(boxed) as *mut u8;
+}
+
+fn set_render_issue(out: &mut SluiceChatRenderOutput, error: ChatRenderError) {
+    out.issue = render_issue_code(error.issue);
+    out.id_present = u32::from(error.id.is_some());
+    out.id = error.id.unwrap_or(0);
+}
+
+/// Stable numeric code for every render failure category. Append-only.
+pub const fn render_issue_code(issue: ChatRenderIssue) -> u32 {
+    match issue {
+        ChatRenderIssue::ForeignId => 1,
+        ChatRenderIssue::DuplicateId => 2,
+        ChatRenderIssue::StaleId => 3,
+        ChatRenderIssue::MissingId => 4,
+        ChatRenderIssue::InvalidBase => 5,
+        ChatRenderIssue::TooLarge => 6,
+    }
+}
+
+fn guard_render<F>(out: *mut SluiceChatRenderOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceChatRenderOutput) -> u32,
+{
+    if out.is_null() {
+        return crate::STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceChatRenderOutput::empty() };
+    crate::install_panic_hook();
+    let inside = crate::INSIDE_FFI.with(|active| active.replace(true));
+    let status =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(unsafe { &mut *out })))
+        {
+            Ok(status) => status,
+            Err(_) => {
+                // SAFETY: same writable pointer; discard any partially written body.
+                unsafe {
+                    if !(*out).data.is_null() {
+                        let len = (*out).len;
+                        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                            (*out).data,
+                            len,
+                        )));
+                    }
+                    *out = SluiceChatRenderOutput::empty();
+                }
+                crate::STATUS_PANIC
+            }
+        };
+    crate::INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+struct RenderRequest<'a> {
+    stream: bool,
+    patches: Vec<ChatOccurrencePatch>,
+    source: Option<ChatSourceScope>,
+    base: &'a [u8],
+    reasoning_field: &'a str,
+}
+
+fn decode_render_request(blob: &[u8]) -> Result<RenderRequest<'_>, u32> {
+    if blob.len() < CHAT_RENDER_HEADER_BYTES {
+        return Err(crate::STATUS_INVALID_ARGUMENT);
+    }
+    if blob.len() > CHAT_RENDER_MAX_REQUEST_BYTES {
+        return Err(crate::STATUS_TOO_LARGE);
+    }
+    if read_u32(blob, 0) != CHAT_RENDER_FORMAT_VERSION {
+        return Err(crate::STATUS_INVALID_ARGUMENT);
+    }
+    let flags = read_u32(blob, 4);
+    if flags & !RENDER_FLAG_STREAM != 0 {
+        return Err(crate::STATUS_INVALID_ARGUMENT);
+    }
+    let source_offset = read_u32(blob, 24);
+    let source_len = read_u32(blob, 28);
+    let stream = flags & RENDER_FLAG_STREAM != 0;
+    let occurrence_count = read_u32(blob, 8) as usize;
+    if occurrence_count > CHAT_RENDER_MAX_OCCURRENCES {
+        return Err(crate::STATUS_TOO_LARGE);
+    }
+    let string_bytes = read_u32(blob, 12) as usize;
+    if string_bytes > CHAT_RENDER_MAX_STRING_BYTES {
+        return Err(crate::STATUS_TOO_LARGE);
+    }
+    let base_len = read_u32(blob, 16) as usize;
+    let base_limit = if stream {
+        CHAT_STREAM_DATA_LIMIT
+    } else {
+        CHAT_BODY_LIMIT
+    };
+    if base_len > base_limit {
+        return Err(crate::STATUS_TOO_LARGE);
+    }
+    let reasoning_len = read_u32(blob, 20) as usize;
+    if reasoning_len > CHAT_EVENT_MAX_REASONING_FIELD_BYTES {
+        return Err(crate::STATUS_TOO_LARGE);
+    }
+    let records_len = occurrence_count
+        .checked_mul(CHAT_EVENT_OCCURRENCE_BYTES)
+        .ok_or(crate::STATUS_TOO_LARGE)?;
+    let strings_start = CHAT_RENDER_HEADER_BYTES
+        .checked_add(records_len)
+        .ok_or(crate::STATUS_TOO_LARGE)?;
+    let base_start = strings_start
+        .checked_add(string_bytes)
+        .ok_or(crate::STATUS_TOO_LARGE)?;
+    let reasoning_start = base_start
+        .checked_add(base_len)
+        .ok_or(crate::STATUS_TOO_LARGE)?;
+    let total = reasoning_start
+        .checked_add(reasoning_len)
+        .ok_or(crate::STATUS_TOO_LARGE)?;
+    if total != blob.len() {
+        return Err(crate::STATUS_INVALID_ARGUMENT);
+    }
+    let records = &blob[CHAT_RENDER_HEADER_BYTES..strings_start];
+    let strings = &blob[strings_start..base_start];
+    let base = &blob[base_start..reasoning_start];
+    let reasoning_field = std::str::from_utf8(&blob[reasoning_start..])
+        .map_err(|_| crate::STATUS_INVALID_ARGUMENT)?;
+    let mut copied = 0usize;
+    let source = if source_len == 0 {
+        if source_offset != 0 {
+            return Err(crate::STATUS_INVALID_ARGUMENT);
+        }
+        None
+    } else {
+        let bytes = read_section_bytes(strings, source_offset, source_len, &mut copied)
+            .map_err(|_| crate::STATUS_INVALID_ARGUMENT)?;
+        Some(ChatSourceScope::from_bytes(bytes).ok_or(crate::STATUS_INVALID_ARGUMENT)?)
+    };
+    if occurrence_count > 0 && source.is_none() {
+        return Err(crate::STATUS_INVALID_ARGUMENT);
+    }
+    let mut patches = Vec::with_capacity(occurrence_count);
+    for index in 0..occurrence_count {
+        let start = index * CHAT_EVENT_OCCURRENCE_BYTES;
+        let record = &records[start..start + CHAT_EVENT_OCCURRENCE_BYTES];
+        if record[7] != 0 || !all_zero(&record[33..40]) || !all_zero(&record[49..56]) {
+            return Err(crate::STATUS_INVALID_ARGUMENT);
+        }
+        let kind = occurrence_kind_from_tag(record[4]).ok_or(crate::STATUS_INVALID_ARGUMENT)?;
+        let field = occurrence_field_from_tag(record[5]).ok_or(crate::STATUS_INVALID_ARGUMENT)?;
+        let container = container_from_tag(record[6]).ok_or(crate::STATUS_INVALID_ARGUMENT)?;
+        let field_name = read_string(
+            strings,
+            read_u32(record, 8),
+            read_u32(record, 12),
+            &mut copied,
+        )
+        .map_err(|_| crate::STATUS_INVALID_ARGUMENT)?;
+        if field_name.len() > CHAT_EVENT_MAX_REASONING_FIELD_BYTES {
+            return Err(crate::STATUS_TOO_LARGE);
+        }
+        let value = read_string(
+            strings,
+            read_u32(record, 16),
+            read_u32(record, 20),
+            &mut copied,
+        )
+        .map_err(|_| crate::STATUS_INVALID_ARGUMENT)?;
+        let tool = match record[32] {
+            0 => {
+                if !all_zero(&record[40..48]) {
+                    return Err(crate::STATUS_INVALID_ARGUMENT);
+                }
+                None
+            }
+            1 => Some(read_u64(record, 40)),
+            _ => return Err(crate::STATUS_INVALID_ARGUMENT),
+        };
+        let call = match record[48] {
+            0 => {
+                if !all_zero(&record[56..64]) {
+                    return Err(crate::STATUS_INVALID_ARGUMENT);
+                }
+                None
+            }
+            1 => Some(usize::try_from(read_u64(record, 56)).map_err(|_| crate::STATUS_TOO_LARGE)?),
+            _ => return Err(crate::STATUS_INVALID_ARGUMENT),
+        };
+        patches.push(ChatOccurrencePatch {
+            id: read_u32(record, 0),
+            occurrence: ChatOccurrence {
+                kind,
+                field,
+                field_name,
+                container,
+                choice: read_u64(record, 24),
+                tool,
+                call,
+                value,
+            },
+            source: source.unwrap_or_default(),
+        });
+    }
+    Ok(RenderRequest {
+        stream,
+        patches,
+        source,
+        base,
+        reasoning_field,
+    })
+}
+
+fn render_edited(request: &RenderRequest<'_>) -> Result<ChatRendered, ChatRenderError> {
+    let mut codec = ChatResponseCodec::new(request.stream, request.reasoning_field);
+    let projection = codec.project(request.base).map_err(|_| ChatRenderError {
+        issue: ChatRenderIssue::InvalidBase,
+        id: None,
+    })?;
+    if !request.patches.is_empty() && request.source != Some(projection.source) {
+        return Err(ChatRenderError {
+            issue: ChatRenderIssue::InvalidBase,
+            id: None,
+        });
+    }
+    ChatResponseRenderer::new(request.stream).render(request.base, &projection, &request.patches)
+}
+
+fn encode_render_result(rendered: ChatRendered) -> Result<Vec<u8>, ChatRenderIssue> {
+    match rendered {
+        ChatRendered::Unchanged => {
+            let mut out = vec![0u8; CHAT_RENDER_RESULT_HEADER_BYTES];
+            put_u32(&mut out, 0, CHAT_RENDER_FORMAT_VERSION);
+            put_u32(&mut out, 4, RENDER_KIND_UNCHANGED);
+            put_u32(&mut out, 8, 0);
+            Ok(out)
+        }
+        ChatRendered::Body(body) => {
+            if body.is_empty() || body.len() > CHAT_BODY_LIMIT {
+                return Err(ChatRenderIssue::TooLarge);
+            }
+            let total = CHAT_RENDER_RESULT_HEADER_BYTES + 4 + body.len();
+            if total > CHAT_RENDER_MAX_RESULT_BYTES {
+                return Err(ChatRenderIssue::TooLarge);
+            }
+            let mut out = vec![0u8; CHAT_RENDER_RESULT_HEADER_BYTES + 4];
+            put_u32(&mut out, 0, CHAT_RENDER_FORMAT_VERSION);
+            put_u32(&mut out, 4, RENDER_KIND_BODY);
+            put_u32(&mut out, 8, 1);
+            put_u32(&mut out, CHAT_RENDER_RESULT_HEADER_BYTES, body.len() as u32);
+            out.extend_from_slice(&body);
+            Ok(out)
+        }
+        ChatRendered::Frames(frames) => {
+            if frames.is_empty() || frames.len() > CHAT_RENDER_MAX_FRAMES {
+                return Err(ChatRenderIssue::TooLarge);
+            }
+            let mut total = CHAT_RENDER_RESULT_HEADER_BYTES
+                .checked_add(frames.len() * 4)
+                .ok_or(ChatRenderIssue::TooLarge)?;
+            for frame in &frames {
+                if frame.is_empty() {
+                    return Err(ChatRenderIssue::TooLarge);
+                }
+                total = total
+                    .checked_add(frame.len())
+                    .ok_or(ChatRenderIssue::TooLarge)?;
+            }
+            if total > CHAT_RENDER_MAX_RESULT_BYTES {
+                return Err(ChatRenderIssue::TooLarge);
+            }
+            let mut out = vec![0u8; CHAT_RENDER_RESULT_HEADER_BYTES + frames.len() * 4];
+            put_u32(&mut out, 0, CHAT_RENDER_FORMAT_VERSION);
+            put_u32(&mut out, 4, RENDER_KIND_FRAMES);
+            put_u32(&mut out, 8, frames.len() as u32);
+            for (index, frame) in frames.iter().enumerate() {
+                put_u32(
+                    &mut out,
+                    CHAT_RENDER_RESULT_HEADER_BYTES + index * 4,
+                    frame.len() as u32,
+                );
+            }
+            for frame in frames {
+                out.extend_from_slice(&frame);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Byte-format version of the bounded render request/result envelope. The Go
+/// wrapper checks it before each render because this additive surface is not
+/// part of the decision ABI version.
+#[no_mangle]
+pub extern "C" fn sluice_chat_render_format_v1() -> u32 {
+    CHAT_RENDER_FORMAT_VERSION
+}
+
+/// Render one complete edited occurrence image back to the same-wire Chat body
+/// or stream data payloads. `request` is the fixed format documented above.
+///
+/// # Safety
+/// `request` must describe a readable range for this call, and `out` must be
+/// null or writable. The returned `data`/`len` pair is owned by Rust and must
+/// be freed once with `sluice_ffi_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_chat_response_render_v1(
+    request: *const u8,
+    request_len: usize,
+    out: *mut SluiceChatRenderOutput,
+) -> u32 {
+    guard_render(out, |out| {
+        if let Err(status) =
+            crate::check_event_part(request as usize, request_len, CHAT_RENDER_MAX_REQUEST_BYTES)
+        {
+            return status;
+        }
+        let blob = unsafe { crate::bytes(request as usize, request_len) };
+        let request = match decode_render_request(blob) {
+            Ok(request) => request,
+            Err(status) => return status,
+        };
+        match render_edited(&request) {
+            Ok(rendered) => match encode_render_result(rendered) {
+                Ok(result) => {
+                    set_render_body(out, result);
+                    crate::STATUS_OK
+                }
+                Err(issue) => {
+                    set_render_issue(out, ChatRenderError { issue, id: None });
+                    crate::STATUS_OK
+                }
+            },
+            Err(error) => {
+                set_render_issue(out, error);
+                crate::STATUS_OK
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,6 +1870,261 @@ mod tests {
         assert_eq!(CHAT_EVENT_DIAGNOSTIC_HEADER_BYTES, 48);
         assert_eq!(CHAT_EVENT_MAX_FIELD_BYTES, 64);
         assert_eq!(CHAT_EVENT_MAX_PROJECTION_BYTES, 104_857_728);
+    }
+
+    fn test_render_request(
+        stream: bool,
+        reasoning: &str,
+        base: &[u8],
+        edits: &[(u32, ChatOccurrence)],
+    ) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let scope = ChatSourceScope::of(base);
+        strings.extend_from_slice(&scope.to_bytes());
+        let mut records = Vec::with_capacity(edits.len() * CHAT_EVENT_OCCURRENCE_BYTES);
+        for (id, occurrence) in edits {
+            let mut record = [0u8; CHAT_EVENT_OCCURRENCE_BYTES];
+            put_u32(&mut record, 0, *id);
+            record[4] = occurrence_kind_tag(occurrence.kind);
+            record[5] = occurrence_field_tag(occurrence.field);
+            record[6] = container_tag(occurrence.container);
+            let name_offset = strings.len() as u32;
+            strings.extend_from_slice(occurrence.field_name.as_bytes());
+            let value_offset = strings.len() as u32;
+            strings.extend_from_slice(occurrence.value.as_bytes());
+            put_u32(&mut record, 8, name_offset);
+            put_u32(&mut record, 12, occurrence.field_name.len() as u32);
+            put_u32(&mut record, 16, value_offset);
+            put_u32(&mut record, 20, occurrence.value.len() as u32);
+            put_u64(&mut record, 24, occurrence.choice);
+            if let Some(tool) = occurrence.tool {
+                record[32] = 1;
+                put_u64(&mut record, 40, tool);
+            }
+            if let Some(call) = occurrence.call {
+                record[48] = 1;
+                put_u64(&mut record, 56, call as u64);
+            }
+            records.extend_from_slice(&record);
+        }
+        let mut out = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut out, 0, CHAT_RENDER_FORMAT_VERSION);
+        put_u32(&mut out, 4, u32::from(stream));
+        put_u32(&mut out, 8, edits.len() as u32);
+        put_u32(&mut out, 12, strings.len() as u32);
+        put_u32(&mut out, 16, base.len() as u32);
+        put_u32(&mut out, 20, reasoning.len() as u32);
+        put_u32(&mut out, 24, 0);
+        put_u32(
+            &mut out,
+            28,
+            u32::try_from(scope.to_bytes().len()).expect("scope bound"),
+        );
+        out.extend_from_slice(&records);
+        out.extend_from_slice(&strings);
+        out.extend_from_slice(base);
+        out.extend_from_slice(reasoning.as_bytes());
+        out
+    }
+
+    fn call_render(request: &[u8]) -> (u32, SluiceChatRenderOutput, Vec<u8>) {
+        let mut out = SluiceChatRenderOutput::empty();
+        // SAFETY: the request is live for this call and `out` is writable.
+        let status =
+            unsafe { sluice_chat_response_render_v1(request.as_ptr(), request.len(), &mut out) };
+        let body = if out.data.is_null() || out.len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: the export wrote this exact view; copy before freeing.
+            unsafe { std::slice::from_raw_parts(out.data, out.len).to_vec() }
+        };
+        (status, out, body)
+    }
+
+    fn release_render(out: &mut SluiceChatRenderOutput) {
+        if !out.data.is_null() {
+            // SAFETY: the export wrote this exact pair and it is released once.
+            unsafe { crate::sluice_ffi_buffer_free(out.data, out.len) };
+            out.data = std::ptr::null_mut();
+            out.len = 0;
+        }
+    }
+
+    fn result_payloads(blob: &[u8]) -> (u32, Vec<Vec<u8>>) {
+        assert!(blob.len() >= CHAT_RENDER_RESULT_HEADER_BYTES);
+        assert_eq!(read_u32(blob, 0), CHAT_RENDER_FORMAT_VERSION);
+        assert_eq!(read_u32(blob, 12), 0);
+        let kind = read_u32(blob, 4);
+        let count = read_u32(blob, 8) as usize;
+        let mut payloads = Vec::with_capacity(count);
+        let mut cursor = CHAT_RENDER_RESULT_HEADER_BYTES + count * 4;
+        for index in 0..count {
+            let start = CHAT_RENDER_RESULT_HEADER_BYTES + index * 4;
+            let len = read_u32(blob, start) as usize;
+            payloads.push(blob[cursor..cursor + len].to_vec());
+            cursor += len;
+        }
+        assert_eq!(cursor, blob.len());
+        (kind, payloads)
+    }
+
+    fn image(projection: &ChatProjection) -> Vec<(u32, ChatOccurrence)> {
+        projection
+            .facts
+            .occurrences
+            .iter()
+            .enumerate()
+            .map(|(id, occurrence)| (id as u32, occurrence.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn render_export_renders_body_and_unchanged_passthrough() {
+        let body = r#"{"id":"chat_1","choices":[{"index":0,"message":{"role":"assistant","content":"mask"},"finish_reason":"stop"}]}"#;
+        let mut codec = ChatResponseCodec::new(false, "");
+        let projection = codec.project(body.as_bytes()).expect("projection");
+        let unchanged = test_render_request(false, "", body.as_bytes(), &image(&projection));
+        let (status, mut out, blob) = call_render(&unchanged);
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, 0);
+        assert_eq!(result_payloads(&blob), (RENDER_KIND_UNCHANGED, Vec::new()));
+        release_render(&mut out);
+
+        let mut edits = image(&projection);
+        edits[0].1.value = "restored".into();
+        let request = test_render_request(false, "", body.as_bytes(), &edits);
+        let (status, mut out, blob) = call_render(&request);
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, 0);
+        let (kind, payloads) = result_payloads(&blob);
+        assert_eq!(kind, RENDER_KIND_BODY);
+        assert_eq!(payloads.len(), 1);
+        let rendered = String::from_utf8(payloads[0].clone()).expect("UTF-8");
+        assert!(rendered.contains(r#""content":"restored""#), "{rendered}");
+        assert!(!rendered.contains(r#""content":"mask""#), "{rendered}");
+        release_render(&mut out);
+    }
+
+    #[test]
+    fn render_export_reports_patch_failures_and_redacts_values() {
+        let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a","reasoning_content":"b"},"finish_reason":"stop"}]}"#;
+        let mut codec = ChatResponseCodec::new(false, "");
+        let projection = codec.project(body.as_bytes()).expect("projection");
+        let good = image(&projection);
+
+        let mut foreign = good.clone();
+        foreign[0].0 = 2;
+        let (status, mut out, _) =
+            call_render(&test_render_request(false, "", body.as_bytes(), &foreign));
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, render_issue_code(ChatRenderIssue::ForeignId));
+        assert_eq!((out.id_present, out.id), (1, 2));
+        release_render(&mut out);
+
+        let mut duplicate = good.clone();
+        duplicate[1].0 = 0;
+        let (status, mut out, _) =
+            call_render(&test_render_request(false, "", body.as_bytes(), &duplicate));
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, render_issue_code(ChatRenderIssue::DuplicateId));
+        assert_eq!((out.id_present, out.id), (1, 0));
+        release_render(&mut out);
+
+        let mut stale = good.clone();
+        stale[1].1.field_name = "reasoning".into();
+        let (status, mut out, _) =
+            call_render(&test_render_request(false, "", body.as_bytes(), &stale));
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, render_issue_code(ChatRenderIssue::StaleId));
+        assert_eq!((out.id_present, out.id), (1, 1));
+        release_render(&mut out);
+
+        let (status, mut out, _) =
+            call_render(&test_render_request(false, "", body.as_bytes(), &good[..1]));
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, render_issue_code(ChatRenderIssue::MissingId));
+        assert_eq!((out.id_present, out.id), (1, 1));
+        release_render(&mut out);
+
+        let (status, mut out, _) = call_render(&test_render_request(false, "", b"not-json", &good));
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, render_issue_code(ChatRenderIssue::InvalidBase));
+        assert_eq!(out.id_present, 0);
+        release_render(&mut out);
+    }
+
+    #[test]
+    fn render_export_emits_stream_data_frames() {
+        let frame = r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"content":"mask"},"finish_reason":null}]}"#;
+        let mut codec = ChatResponseCodec::new(true, "");
+        let projection = codec.project(frame.as_bytes()).expect("projection");
+        let mut edits = image(&projection);
+        edits[0].1.value = "restored <&>".into();
+        let request = test_render_request(true, "", frame.as_bytes(), &edits);
+        let (status, mut out, blob) = call_render(&request);
+        assert_eq!(status, crate::STATUS_OK);
+        assert_eq!(out.issue, 0);
+        let (kind, payloads) = result_payloads(&blob);
+        assert_eq!(kind, RENDER_KIND_FRAMES);
+        assert_eq!(payloads.len(), 1);
+        let rendered = String::from_utf8(payloads[0].clone()).expect("UTF-8");
+        assert!(rendered.contains(r#""content":"restored \u003c\u0026\u003e""#));
+        assert!(rendered.contains(r#""id":"chunk""#));
+        assert!(rendered.contains(r#""finish_reason":null"#));
+        release_render(&mut out);
+    }
+
+    #[test]
+    fn render_export_checks_request_bounds_and_version() {
+        let empty = call_render(&[]);
+        assert_eq!(empty.0, crate::STATUS_INVALID_ARGUMENT);
+
+        let mut version = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut version, 0, CHAT_RENDER_FORMAT_VERSION + 1);
+        assert_eq!(call_render(&version).0, crate::STATUS_INVALID_ARGUMENT);
+
+        let mut old = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut old, 0, 1);
+        assert_eq!(call_render(&old).0, crate::STATUS_INVALID_ARGUMENT);
+
+        let mut count = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut count, 0, CHAT_RENDER_FORMAT_VERSION);
+        put_u32(&mut count, 8, CHAT_RENDER_MAX_OCCURRENCES as u32 + 1);
+        assert_eq!(call_render(&count).0, crate::STATUS_TOO_LARGE);
+
+        let mut reasoning = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut reasoning, 0, CHAT_RENDER_FORMAT_VERSION);
+        put_u32(
+            &mut reasoning,
+            20,
+            CHAT_EVENT_MAX_REASONING_FIELD_BYTES as u32 + 1,
+        );
+        assert_eq!(call_render(&reasoning).0, crate::STATUS_TOO_LARGE);
+
+        let mut body = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut body, 0, CHAT_RENDER_FORMAT_VERSION);
+        put_u32(&mut body, 16, CHAT_BODY_LIMIT as u32 + 1);
+        assert_eq!(call_render(&body).0, crate::STATUS_TOO_LARGE);
+
+        let mut stream = vec![0u8; CHAT_RENDER_HEADER_BYTES];
+        put_u32(&mut stream, 0, CHAT_RENDER_FORMAT_VERSION);
+        put_u32(&mut stream, 4, RENDER_FLAG_STREAM);
+        put_u32(&mut stream, 16, CHAT_STREAM_DATA_LIMIT as u32 + 1);
+        assert_eq!(call_render(&stream).0, crate::STATUS_TOO_LARGE);
+
+        let mut null_out = SluiceChatRenderOutput::empty();
+        // SAFETY: a null output pointer is rejected before any slice is made.
+        assert_eq!(
+            unsafe {
+                sluice_chat_response_render_v1(
+                    version.as_ptr(),
+                    version.len(),
+                    std::ptr::null_mut(),
+                )
+            },
+            crate::STATUS_INVALID_ARGUMENT
+        );
+        release_render(&mut null_out);
     }
 
     #[test]

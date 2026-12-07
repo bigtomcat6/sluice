@@ -473,7 +473,7 @@ uint32_t sluice_response_events_encode_v1(
  * data payload. Each string is UTF-8 and every usage counter is at most
  * 2^63-1.
  */
-#define SLUICE_CHAT_RESPONSE_FORMAT_VERSION 1u
+#define SLUICE_CHAT_RESPONSE_FORMAT_VERSION 2u
 #define SLUICE_CHAT_RESPONSE_MAX_STREAM_BYTES (1u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_BODY_BYTES (32u * 1024u * 1024u)
 #define SLUICE_CHAT_RESPONSE_MAX_REASONING_FIELD_BYTES 1024u

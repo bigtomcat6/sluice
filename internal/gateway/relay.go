@@ -1639,6 +1639,14 @@ func (r *relayRun) nonStream() (RelayResult, error) {
 	if int64(len(data)) > MaxNonStreamResponseBytes {
 		return r.fail(CodeResponseTooLarge, "non-stream response exceeds the fixed limit")
 	}
+	// The explicit F2b trial tag installs a typed legacy Chat projection/render
+	// backend. The ordinary build leaves the factory nil and keeps the Go
+	// oracle below unchanged.
+	if !r.native && legacyChatResponseRustFactory != nil {
+		if codec := legacyChatResponseRustFactory(r); codec != nil {
+			return r.nonStreamLegacyChat(codec, data)
+		}
+	}
 	// Content arrays carrying only text/thinking parts are rewritten before
 	// shape validation, reasoning mapping and restoration. A body without such
 	// an array keeps its original bytes.

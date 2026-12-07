@@ -9,10 +9,10 @@
 //! usage and the declared model, and feed its answer-timing and tool-frame
 //! diagnostics.
 //!
-//! This module is a standalone projection of those facts. It deliberately does
+//! This module is a standalone projection and renderer. It deliberately does
 //! **not** decide routing, privacy, fallback, cooldown or timing policy. It
-//! never restores a privacy replacement and never writes a client body. It
-//! only:
+//! never matches or restores a privacy replacement by itself; the final
+//! Go-restored strings are an input to the renderer. It only:
 //!
 //! - validates one bounded Chat SSE data payload or complete body with the
 //!   structural rules of the legacy `validateChatResponse` path;
@@ -20,7 +20,10 @@
 //!   reasoning alias mapping with the same collision rules;
 //! - returns typed facts for the envelope readers named above;
 //! - keeps the original bytes as an opaque passthrough when neither rewrite
-//!   changed the payload.
+//!   changed the payload;
+//! - renders a complete image of edited typed occurrences back to the same-wire
+//!   Chat body or to bounded stream data payloads, using the legacy
+//!   `privacy_restore.go` framing and field rules.
 //!
 //! The caller owns SSE framing. For a stream, `[DONE]`, blank data fields and
 //! comment-only frames are handled by the caller, exactly as the Go event
@@ -40,10 +43,20 @@
 //!   classify a declared error before projecting;
 //! - the output is a data payload rather than a whole SSE frame, so the final
 //!   full-frame bound remains the caller's;
-//! - changed objects preserve their original member order (the legacy Go map
-//!   marshal sorts keys); values and numbers are preserved/compacted, while
-//!   the normalization rewrite keeps HTML characters literal and the
+//! - the projector's changed objects preserve their original member order;
+//!   its normalization rewrite keeps HTML characters literal and its
 //!   reasoning-mapping rewrite applies Go's default HTML escaping;
+//! - the non-stream renderer matches the legacy restoration map marshal: when
+//!   any value changes it sorts the re-marshaled top, message, choice and call
+//!   objects, compacts untouched raw values and applies Go HTML escaping;
+//! - the stream renderer emits legacy privacy frames as data payloads: it
+//!   writes raw envelope extras exactly, escapes restored text/arguments with
+//!   Go's default encoder, adds the synthetic `index`/`finish_reason` shape and
+//!   splits one value across frames at the data bound;
+//! - a render call needs a complete occurrence image. A caller that withholds
+//!   a privacy candidate tail must not render that occurrence yet; the current
+//!   API has no per-occurrence delivery flag, so the gateway wiring has to
+//!   decide frame sequencing around the returned frames;
 //! - `usage` is the typed native projection; the raw usage bytes and the later
 //!   lenient `usage.NormalizeChat` pass stay with Go;
 //! - legacy `function_call` and `custom.input` appear only as presence/tool
@@ -55,6 +68,7 @@ use std::fmt;
 use serde::de::{MapAccess, Visitor};
 use serde::Deserializer;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 /// Bound for one stream data payload. The relay's SSE scanner already rejects a
 /// frame above this bound; the projection repeats the check so a caller cannot
@@ -62,6 +76,10 @@ use serde_json::value::RawValue;
 pub const CHAT_STREAM_DATA_LIMIT: usize = 1 << 20;
 /// Bound for one complete Chat response body.
 pub const CHAT_BODY_LIMIT: usize = 32 << 20;
+/// Aggregate bound for all data payloads produced from one edited stream
+/// frame. Every individual payload is still bounded by
+/// [`CHAT_STREAM_DATA_LIMIT`].
+pub const CHAT_STREAM_RENDER_LIMIT: usize = CHAT_BODY_LIMIT;
 /// The structural depth contract shared with the strict JSON scanner.
 pub const CHAT_JSON_DEPTH_LIMIT: usize = 64;
 /// Bound for the streaming tool identity state copied from a valid response.
@@ -678,10 +696,44 @@ pub enum ChatOutput {
     Rewritten(Vec<u8>),
 }
 
+/// Opaque binding between one projection and the exact source bytes it was
+/// produced from. The digest is collision resistant even when an upstream
+/// controls the payload, so a privacy edit image from a different source
+/// cannot be applied to this one; it carries no observed upstream value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChatSourceScope([u8; CHAT_SOURCE_SCOPE_BYTES]);
+
+/// Number of bytes in one [`ChatSourceScope`] digest.
+pub const CHAT_SOURCE_SCOPE_BYTES: usize = 32;
+
+impl ChatSourceScope {
+    /// Digest the exact body or SSE data payload bytes with SHA-256. The digest
+    /// commits to the full payload while reading the borrowed input once and
+    /// retaining no copy of it.
+    pub fn of(data: &[u8]) -> Self {
+        let digest = Sha256::digest(data);
+        let mut scope = [0u8; CHAT_SOURCE_SCOPE_BYTES];
+        scope.copy_from_slice(&digest);
+        Self(scope)
+    }
+
+    pub fn to_bytes(self) -> [u8; CHAT_SOURCE_SCOPE_BYTES] {
+        self.0
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatProjection {
     pub facts: ChatFacts,
     pub output: ChatOutput,
+    /// The exact source scope [`ChatResponseCodec`] projected. A renderer
+    /// recomputes it from the source bytes and rejects a mismatch before
+    /// forwarding or applying any edit.
+    pub source: ChatSourceScope,
 }
 
 impl ChatProjection {
@@ -699,6 +751,1270 @@ impl ChatProjection {
             ChatOutput::Unchanged => None,
             ChatOutput::Rewritten(data) => Some(data),
         }
+    }
+}
+
+/// One edited typed occurrence returned to the renderer.
+///
+/// The caller starts from a projected [`ChatOccurrence`], changes only its
+/// `value` to the final Go-restored text, and keeps the immutable occurrence
+/// `id` and the projection's [`ChatSourceScope`]. A render call must carry every
+/// occurrence of the source payload exactly once: an unchanged occurrence is
+/// represented by its original occurrence, not by omitting it. The renderer
+/// verifies the source scope and that all non-value fields still match the
+/// projection before writing anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatOccurrencePatch {
+    pub id: u32,
+    pub occurrence: ChatOccurrence,
+    /// The source scope carried from the projection whose occurrence this
+    /// patch starts from. It must equal the projection scope, so an image from
+    /// another payload with the same slots is rejected.
+    pub source: ChatSourceScope,
+}
+
+/// Why one edited occurrence image could not be rendered. Every category is
+/// fixed and never carries an observed upstream value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRenderIssue {
+    /// The patch id is outside this payload's occurrence set.
+    ForeignId,
+    /// Two patches used the same id.
+    DuplicateId,
+    /// The typed occurrence under this id changed since projection, or the
+    /// patch carries a different source scope.
+    StaleId,
+    /// No patch covered one occurrence id.
+    MissingId,
+    /// The base bytes are not the payload the projection describes.
+    InvalidBase,
+    /// A body or one stream data payload would exceed its bound.
+    TooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatRenderError {
+    pub issue: ChatRenderIssue,
+    /// The offending occurrence id when the issue is patch-specific.
+    pub id: Option<u32>,
+}
+
+fn render_error(issue: ChatRenderIssue, id: Option<u32>) -> ChatRenderError {
+    ChatRenderError { issue, id }
+}
+
+fn invalid_base() -> ChatRenderError {
+    render_error(ChatRenderIssue::InvalidBase, None)
+}
+
+fn render_too_large() -> ChatRenderError {
+    render_error(ChatRenderIssue::TooLarge, None)
+}
+
+/// One rendered replacement. `Unchanged` means the caller must forward
+/// [`ChatProjection::data`] byte-for-byte; the projection may have a rewrite of
+/// its own even when the edited values did not change anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatRendered {
+    Unchanged,
+    /// One replacement non-stream body.
+    Body(Vec<u8>),
+    /// Replacement stream data payloads in order. The caller adds SSE framing.
+    Frames(Vec<Vec<u8>>),
+}
+
+/// Renders a complete edited occurrence image back into the same-wire Chat
+/// shape. It is deliberately separate from [`ChatResponseCodec`]: the codec
+/// establishes the immutable occurrence ids and payload, while this renderer
+/// accepts final Go-restored values.
+pub struct ChatResponseRenderer {
+    stream: bool,
+}
+
+impl ChatResponseRenderer {
+    pub fn new(stream: bool) -> Self {
+        Self { stream }
+    }
+
+    pub fn stream(&self) -> bool {
+        self.stream
+    }
+
+    /// Render one complete edited occurrence image.
+    ///
+    /// A non-stream body is returned as [`ChatRendered::Body`] only when at
+    /// least one occurrence value differs from the projection. A stream payload
+    /// becomes [`ChatRendered::Frames`] with the legacy privacy frame shape,
+    /// split at the stream data bound; the first frame carries the source
+    /// envelope and later frames are minimal. No change returns
+    /// [`ChatRendered::Unchanged`] even when the projection itself rewrote the
+    /// payload, so the caller always forwards `projection.data(original)`.
+    /// The projection's source scope must match the exact `original` bytes and
+    /// every patch must carry that scope; otherwise the call fails before any
+    /// unchanged or rendered output.
+    pub fn render(
+        &self,
+        original: &[u8],
+        projection: &ChatProjection,
+        patches: &[ChatOccurrencePatch],
+    ) -> Result<ChatRendered, ChatRenderError> {
+        if self.stream {
+            self.render_stream_with_limit(
+                original,
+                projection,
+                patches,
+                CHAT_STREAM_DATA_LIMIT,
+                CHAT_STREAM_RENDER_LIMIT,
+            )
+        } else {
+            self.render_body_with_limit(original, projection, patches, CHAT_BODY_LIMIT)
+        }
+    }
+
+    fn render_body_with_limit(
+        &self,
+        original: &[u8],
+        projection: &ChatProjection,
+        patches: &[ChatOccurrencePatch],
+        limit: usize,
+    ) -> Result<ChatRendered, ChatRenderError> {
+        let data = projection.data(original);
+        if data.len() > limit {
+            return Err(render_too_large());
+        }
+        validate_source(original, projection)?;
+        self.validate_mode(projection)?;
+        let values = validate_patches(&projection.facts.occurrences, projection.source, patches)?;
+        if !values
+            .iter()
+            .zip(&projection.facts.occurrences)
+            .any(|(value, occurrence)| *value != occurrence.value)
+        {
+            return Ok(ChatRendered::Unchanged);
+        }
+
+        let text = std::str::from_utf8(data).map_err(|_| invalid_base())?;
+        let top = parse_object(text).ok_or_else(invalid_base)?;
+        if read_occurrences(&top, false) != projection.facts.occurrences {
+            return Err(invalid_base());
+        }
+        let choices = top
+            .get("choices")
+            .and_then(|raw| parse_array(raw.get()))
+            .ok_or_else(invalid_base)?;
+        if choices.len() != 1 {
+            return Err(invalid_base());
+        }
+        let choice = parse_object(choices[0].get()).ok_or_else(invalid_base)?;
+        let message = choice
+            .get("message")
+            .and_then(|raw| parse_object(raw.get()))
+            .ok_or_else(invalid_base)?;
+        let image = BodyImage::new(&projection.facts.occurrences, &values)?;
+
+        // The edited body is written once into the output bound. No edited
+        // occurrence value or call is retained in a separate scratch buffer, so
+        // a complete image cannot allocate several times the body cap before
+        // the cap rejects it.
+        let mut out = BoundedBuffer::new(limit);
+        write_edited_top(&mut out, &top, &choice, &message, &image)?;
+        Ok(ChatRendered::Body(out.bytes))
+    }
+
+    fn render_stream_with_limit(
+        &self,
+        original: &[u8],
+        projection: &ChatProjection,
+        patches: &[ChatOccurrencePatch],
+        frame_limit: usize,
+        total_limit: usize,
+    ) -> Result<ChatRendered, ChatRenderError> {
+        let data = projection.data(original);
+        if data.len() > CHAT_STREAM_DATA_LIMIT || data.len() > total_limit {
+            return Err(render_too_large());
+        }
+        validate_source(original, projection)?;
+        self.validate_mode(projection)?;
+        let values = validate_patches(&projection.facts.occurrences, projection.source, patches)?;
+        if !values
+            .iter()
+            .zip(&projection.facts.occurrences)
+            .any(|(value, occurrence)| *value != occurrence.value)
+        {
+            return Ok(ChatRendered::Unchanged);
+        }
+
+        let text = std::str::from_utf8(data).map_err(|_| invalid_base())?;
+        let top = parse_object(text).ok_or_else(invalid_base)?;
+        if read_occurrences(&top, true) != projection.facts.occurrences {
+            return Err(invalid_base());
+        }
+        let choices = top
+            .get("choices")
+            .and_then(|raw| parse_array(raw.get()))
+            .ok_or_else(invalid_base)?;
+        if choices.len() != 1 {
+            return Err(invalid_base());
+        }
+        let choice = parse_object(choices[0].get()).ok_or_else(invalid_base)?;
+        let container = choice
+            .get("delta")
+            .and_then(|raw| parse_object(raw.get()))
+            .ok_or_else(invalid_base)?;
+
+        let content = projection
+            .facts
+            .occurrences
+            .iter()
+            .position(|occurrence| occurrence.field == ChatOccurrenceField::Content)
+            .map(|index| values[index]);
+        let reasoning = projection
+            .facts
+            .occurrences
+            .iter()
+            .position(|occurrence| occurrence.field == ChatOccurrenceField::ReasoningContent)
+            .map(|index| values[index]);
+        let refusal = projection
+            .facts
+            .occurrences
+            .iter()
+            .position(|occurrence| occurrence.field == ChatOccurrenceField::Refusal);
+
+        let top_extras = sorted_raw_fields(&top, &["usage", "choices"]);
+        let choice_extras = sorted_raw_fields(&choice, &["delta", "finish_reason", "index"]);
+        let mut delta_extras = Vec::new();
+        for (name, raw) in &container.0 {
+            if (name == "content" && content.is_some())
+                || (name == "reasoning_content" && reasoning.is_some())
+                || (name == "tool_calls" && !is_null_raw(raw))
+            {
+                continue;
+            }
+            let value = match (name.as_str(), refusal) {
+                ("refusal", Some(index))
+                    if values[index] != projection.facts.occurrences[index].value =>
+                {
+                    FrameValue::EscapedText(values[index])
+                }
+                _ => FrameValue::Raw(raw.get()),
+            };
+            delta_extras.push(FrameField {
+                name: name.as_str(),
+                value,
+            });
+        }
+        delta_extras.sort_unstable_by(|left, right| left.name.cmp(right.name));
+
+        let usage = top
+            .get("usage")
+            .filter(|raw| !is_null_raw(raw))
+            .map(|raw| raw.get());
+        let finish = choice
+            .get("finish_reason")
+            .filter(|raw| !is_null_raw(raw))
+            .map(|raw| raw.get());
+        let terminal = finish.is_some();
+        let carries_envelope = !top_extras.is_empty()
+            || !choice_extras.is_empty()
+            || !delta_extras.is_empty()
+            || tool_identities_exist(&container)?;
+        let index = choice.get("index").map(|raw| raw.get()).unwrap_or("0");
+
+        let mut groups: Vec<FrameGroup<'_>> = Vec::new();
+        if let Some(value) = content {
+            groups.push(FrameGroup {
+                field: Some("content"),
+                tool: None,
+                call: None,
+                value,
+            });
+        }
+        if let Some(value) = reasoning {
+            groups.push(FrameGroup {
+                field: Some("reasoning_content"),
+                tool: None,
+                call: None,
+                value,
+            });
+        }
+        for (index, occurrence) in projection.facts.occurrences.iter().enumerate() {
+            if occurrence.field != ChatOccurrenceField::ToolArguments {
+                continue;
+            }
+            let tool = occurrence.tool.ok_or_else(invalid_base)?;
+            let call = occurrence.call.ok_or_else(invalid_base)?;
+            groups.push(FrameGroup {
+                field: None,
+                tool: Some(tool),
+                call: Some(call),
+                value: values[index],
+            });
+        }
+
+        let mut frames = Vec::new();
+        let mut total = 0usize;
+        let mut envelope_delivered = false;
+        for group in groups {
+            let mut remaining = group.value;
+            loop {
+                let with_envelope = !envelope_delivered && carries_envelope;
+                let calls =
+                    tool_calls_for(&container, group.tool, group.call, Some(""), with_envelope);
+                let layout = StreamFrameLayout {
+                    top: if with_envelope { &top_extras } else { &[] },
+                    index,
+                    choice: if with_envelope { &choice_extras } else { &[] },
+                    delta: if with_envelope { &delta_extras } else { &[] },
+                    field: group.field,
+                    text: "",
+                    calls,
+                    finish: None,
+                };
+                let overhead = measure_stream_frame(&layout, frame_limit)?;
+                if overhead > frame_limit {
+                    return Err(render_too_large());
+                }
+                let budget = frame_limit - overhead;
+                let (piece, rest) = split_escaped(remaining, budget)?;
+                let layout = StreamFrameLayout {
+                    text: piece,
+                    calls: tool_calls_for(
+                        &container,
+                        group.tool,
+                        group.call,
+                        Some(piece),
+                        with_envelope,
+                    ),
+                    ..layout
+                };
+                let frame = encode_stream_frame(&layout, frame_limit)?;
+                total = total
+                    .checked_add(frame.len())
+                    .ok_or_else(render_too_large)?;
+                if total > total_limit {
+                    return Err(render_too_large());
+                }
+                frames.push(frame);
+                if with_envelope {
+                    envelope_delivered = true;
+                }
+                if rest.is_empty() {
+                    break;
+                }
+                remaining = rest;
+            }
+        }
+
+        let with_envelope = !envelope_delivered && carries_envelope;
+        if terminal || with_envelope || usage.is_some() {
+            let mut metadata_top = Vec::new();
+            if with_envelope {
+                metadata_top.extend(top_extras.iter().copied());
+            }
+            if let Some(usage) = usage {
+                metadata_top.push(("usage", usage));
+            }
+            metadata_top.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            let calls = if with_envelope {
+                Some(ToolCallsView {
+                    container: Some(&container),
+                    attach: None,
+                })
+            } else {
+                None
+            };
+            let layout = StreamFrameLayout {
+                top: &metadata_top,
+                index,
+                choice: if with_envelope { &choice_extras } else { &[] },
+                delta: if with_envelope { &delta_extras } else { &[] },
+                field: None,
+                text: "",
+                calls,
+                finish: if terminal { finish } else { None },
+            };
+            let frame = encode_stream_frame(&layout, frame_limit)?;
+            total = total
+                .checked_add(frame.len())
+                .ok_or_else(render_too_large)?;
+            if total > total_limit {
+                return Err(render_too_large());
+            }
+            frames.push(frame);
+        }
+
+        Ok(ChatRendered::Frames(frames))
+    }
+
+    fn validate_mode(&self, projection: &ChatProjection) -> Result<(), ChatRenderError> {
+        let want = if self.stream {
+            ChatContainerKind::Delta
+        } else {
+            ChatContainerKind::Message
+        };
+        if let Some(choice) = &projection.facts.choice {
+            if choice.container != want {
+                return Err(invalid_base());
+            }
+        }
+        if projection
+            .facts
+            .occurrences
+            .iter()
+            .any(|occurrence| occurrence.container != want)
+        {
+            return Err(invalid_base());
+        }
+        Ok(())
+    }
+}
+
+/// Bind the projection to the exact source bytes the caller supplied. This
+/// runs before an unchanged result so a projection from another payload cannot
+/// pass through by having equal occurrence values.
+fn validate_source(original: &[u8], projection: &ChatProjection) -> Result<(), ChatRenderError> {
+    if projection.source == ChatSourceScope::of(original) {
+        Ok(())
+    } else {
+        Err(invalid_base())
+    }
+}
+
+fn validate_patches<'a>(
+    occurrences: &[ChatOccurrence],
+    source: ChatSourceScope,
+    patches: &'a [ChatOccurrencePatch],
+) -> Result<Vec<&'a str>, ChatRenderError> {
+    let mut values: Vec<Option<&'a str>> = vec![None; occurrences.len()];
+    let mut seen = vec![false; occurrences.len()];
+    for patch in patches {
+        let id = usize::try_from(patch.id)
+            .map_err(|_| render_error(ChatRenderIssue::ForeignId, Some(patch.id)))?;
+        let Some(base) = occurrences.get(id) else {
+            return Err(render_error(ChatRenderIssue::ForeignId, Some(patch.id)));
+        };
+        if seen[id] {
+            return Err(render_error(ChatRenderIssue::DuplicateId, Some(patch.id)));
+        }
+        if patch.source != source || !same_occurrence_slot(base, &patch.occurrence) {
+            return Err(render_error(ChatRenderIssue::StaleId, Some(patch.id)));
+        }
+        seen[id] = true;
+        values[id] = Some(patch.occurrence.value.as_str());
+    }
+    if let Some(id) = seen.iter().position(|seen| !seen) {
+        let id = u32::try_from(id).map_err(|_| render_too_large())?;
+        return Err(render_error(ChatRenderIssue::MissingId, Some(id)));
+    }
+    Ok(values
+        .into_iter()
+        .map(|value| value.expect("a complete patch image fills every occurrence"))
+        .collect())
+}
+
+fn same_occurrence_slot(left: &ChatOccurrence, right: &ChatOccurrence) -> bool {
+    left.kind == right.kind
+        && left.field == right.field
+        && left.field_name == right.field_name
+        && left.container == right.container
+        && left.choice == right.choice
+        && left.tool == right.tool
+        && left.call == right.call
+}
+
+/// The changed values of one non-stream body image, addressed by the exact
+/// member that carried each occurrence. Unchanged fields stay raw, so their
+/// original number and string bytes survive the sorted re-marshal.
+struct BodyImage<'value, 'field> {
+    content: Option<&'value str>,
+    refusal: Option<&'value str>,
+    reasoning: Option<(&'field str, &'value str)>,
+    calls: Vec<Option<&'value str>>,
+    tool_changed: bool,
+}
+
+impl<'value, 'field> BodyImage<'value, 'field> {
+    fn new(
+        occurrences: &'field [ChatOccurrence],
+        values: &[&'value str],
+    ) -> Result<Self, ChatRenderError> {
+        let mut image = Self {
+            content: None,
+            refusal: None,
+            reasoning: None,
+            calls: Vec::new(),
+            tool_changed: false,
+        };
+        for (occurrence, value) in occurrences.iter().zip(values) {
+            if *value == occurrence.value {
+                continue;
+            }
+            match occurrence.field {
+                ChatOccurrenceField::Content => image.content = Some(value),
+                ChatOccurrenceField::Refusal => image.refusal = Some(value),
+                ChatOccurrenceField::ReasoningContent => {
+                    image.reasoning = Some((occurrence.field_name.as_str(), value));
+                }
+                ChatOccurrenceField::ToolArguments => {
+                    let call = occurrence.call.ok_or_else(invalid_base)?;
+                    if image.calls.len() <= call {
+                        image.calls.resize(call + 1, None);
+                    }
+                    image.calls[call] = Some(value);
+                    image.tool_changed = true;
+                }
+            }
+        }
+        Ok(image)
+    }
+}
+
+fn sorted_object_fields(object: &RawObject) -> Vec<(&str, &RawValue)> {
+    let mut fields: Vec<_> = object
+        .0
+        .iter()
+        .map(|(name, raw)| (name.as_str(), raw.as_ref()))
+        .collect();
+    fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    fields
+}
+
+fn write_edited_top(
+    out: &mut BoundedBuffer,
+    top: &RawObject,
+    choice: &RawObject,
+    message: &RawObject,
+    image: &BodyImage<'_, '_>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote_choices = false;
+    for (position, (name, raw)) in sorted_object_fields(top).into_iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        out.append_json_string(name, true)?;
+        out.push(b':')?;
+        if name == "choices" {
+            out.push(b'[')?;
+            write_edited_choice(out, choice, message, image)?;
+            out.push(b']')?;
+            wrote_choices = true;
+        } else {
+            out.append_compact(raw.get(), true)?;
+        }
+    }
+    out.push(b'}')?;
+    if !wrote_choices {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+fn write_edited_choice(
+    out: &mut BoundedBuffer,
+    choice: &RawObject,
+    message: &RawObject,
+    image: &BodyImage<'_, '_>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote_message = false;
+    for (position, (name, raw)) in sorted_object_fields(choice).into_iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        out.append_json_string(name, true)?;
+        out.push(b':')?;
+        if name == "message" {
+            write_edited_message(out, message, image)?;
+            wrote_message = true;
+        } else {
+            out.append_compact(raw.get(), true)?;
+        }
+    }
+    out.push(b'}')?;
+    if !wrote_message {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+fn write_edited_message(
+    out: &mut BoundedBuffer,
+    message: &RawObject,
+    image: &BodyImage<'_, '_>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote_content = image.content.is_none();
+    let mut wrote_refusal = image.refusal.is_none();
+    let mut wrote_reasoning = image.reasoning.is_none();
+    let mut wrote_tool_calls = !image.tool_changed;
+    for (position, (name, raw)) in sorted_object_fields(message).into_iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        out.append_json_string(name, true)?;
+        out.push(b':')?;
+        if name == "content" {
+            if let Some(value) = image.content {
+                out.append_json_string(value, true)?;
+                wrote_content = true;
+            } else {
+                out.append_compact(raw.get(), true)?;
+            }
+        } else if name == "refusal" {
+            if let Some(value) = image.refusal {
+                out.append_json_string(value, true)?;
+                wrote_refusal = true;
+            } else {
+                out.append_compact(raw.get(), true)?;
+            }
+        } else if image
+            .reasoning
+            .as_ref()
+            .is_some_and(|(field, _)| name == *field)
+        {
+            out.append_json_string(
+                image
+                    .reasoning
+                    .as_ref()
+                    .expect("the reasoning field was just observed")
+                    .1,
+                true,
+            )?;
+            wrote_reasoning = true;
+        } else if name == "tool_calls" && image.tool_changed {
+            write_edited_calls(out, raw, image)?;
+            wrote_tool_calls = true;
+        } else {
+            out.append_compact(raw.get(), true)?;
+        }
+    }
+    out.push(b'}')?;
+    if !wrote_content || !wrote_refusal || !wrote_reasoning || !wrote_tool_calls {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+fn write_edited_calls(
+    out: &mut BoundedBuffer,
+    raw_calls: &RawValue,
+    image: &BodyImage<'_, '_>,
+) -> Result<(), ChatRenderError> {
+    let calls = parse_array(raw_calls.get()).ok_or_else(invalid_base)?;
+    out.push(b'[')?;
+    for (position, raw_call) in calls.iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        let call = parse_object(raw_call.get()).ok_or_else(invalid_base)?;
+        let arguments = image.calls.get(position).copied().flatten();
+        write_edited_call(out, &call, arguments)?;
+    }
+    out.push(b']')?;
+    if image.calls.iter().skip(calls.len()).any(Option::is_some) {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+fn write_edited_call(
+    out: &mut BoundedBuffer,
+    call: &RawObject,
+    arguments: Option<&str>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote_function = false;
+    for (position, (name, raw)) in sorted_object_fields(call).into_iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        out.append_json_string(name, true)?;
+        out.push(b':')?;
+        if name == "function" {
+            if let Some(arguments) = arguments {
+                let function = parse_object(raw.get()).ok_or_else(invalid_base)?;
+                write_edited_function(out, &function, Some(arguments))?;
+            } else {
+                out.append_compact(raw.get(), true)?;
+            }
+            wrote_function = true;
+        } else {
+            out.append_compact(raw.get(), true)?;
+        }
+    }
+    out.push(b'}')?;
+    if arguments.is_some() && !wrote_function {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+fn write_edited_function(
+    out: &mut BoundedBuffer,
+    function: &RawObject,
+    arguments: Option<&str>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote_arguments = false;
+    for (position, (name, raw)) in sorted_object_fields(function).into_iter().enumerate() {
+        if position > 0 {
+            out.push(b',')?;
+        }
+        out.append_json_string(name, true)?;
+        out.push(b':')?;
+        if name == "arguments" {
+            if let Some(value) = arguments {
+                out.append_json_string(value, true)?;
+                wrote_arguments = true;
+            } else {
+                out.append_compact(raw.get(), true)?;
+            }
+        } else {
+            out.append_compact(raw.get(), true)?;
+        }
+    }
+    out.push(b'}')?;
+    if arguments.is_some() && !wrote_arguments {
+        return Err(invalid_base());
+    }
+    Ok(())
+}
+
+struct FrameGroup<'a> {
+    field: Option<&'static str>,
+    tool: Option<u64>,
+    /// The original `tool_calls` array position for a tool-argument group. A
+    /// duplicate wire index must attach at its own source call, not at every
+    /// call that shares the index.
+    call: Option<usize>,
+    value: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum FrameValue<'a> {
+    Raw(&'a str),
+    EscapedText(&'a str),
+}
+
+struct FrameField<'a> {
+    name: &'a str,
+    value: FrameValue<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct ToolCallsView<'a> {
+    /// `Some` writes the source call identities before an optional attached
+    /// argument fragment. `None` writes only the synthetic attachment.
+    container: Option<&'a RawObject>,
+    /// Wire index, source array position and argument fragment. The position
+    /// selects exactly one source call even when wire indices repeat.
+    attach: Option<(u64, usize, &'a str)>,
+}
+
+struct StreamFrameLayout<'a> {
+    top: &'a [(&'a str, &'a str)],
+    index: &'a str,
+    choice: &'a [(&'a str, &'a str)],
+    delta: &'a [FrameField<'a>],
+    field: Option<&'a str>,
+    text: &'a str,
+    calls: Option<ToolCallsView<'a>>,
+    finish: Option<&'a str>,
+}
+
+fn sorted_raw_fields<'a>(object: &'a RawObject, exclude: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let mut fields: Vec<_> = object
+        .0
+        .iter()
+        .filter(|(name, _)| !exclude.iter().any(|excluded| name == excluded))
+        .map(|(name, raw)| (name.as_str(), raw.get()))
+        .collect();
+    fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    fields
+}
+
+fn sorted_call_fields<'a>(object: &'a RawObject, exclude: &[&str]) -> Vec<(&'a str, &'a str)> {
+    sorted_raw_fields(object, exclude)
+}
+
+fn tool_identities_exist(container: &RawObject) -> Result<bool, ChatRenderError> {
+    let Some(raw_calls) = container.get("tool_calls") else {
+        return Ok(false);
+    };
+    if is_null_raw(raw_calls) {
+        return Ok(false);
+    }
+    let calls = parse_array(raw_calls.get()).ok_or_else(invalid_base)?;
+    for raw_call in &calls {
+        let call = parse_object(raw_call.get()).ok_or_else(invalid_base)?;
+        let fields = sorted_call_fields(&call, &["index", "function"]);
+        if !fields.is_empty() {
+            return Ok(true);
+        }
+        let Some(function) = call
+            .get("function")
+            .filter(|raw| !is_null_raw(raw))
+            .and_then(|raw| parse_object(raw.get()))
+        else {
+            continue;
+        };
+        if !sorted_call_fields(&function, &["arguments"]).is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn tool_calls_for<'a>(
+    container: &'a RawObject,
+    tool: Option<u64>,
+    call: Option<usize>,
+    attach: Option<&'a str>,
+    include_identities: bool,
+) -> Option<ToolCallsView<'a>> {
+    if let Some(tool) = tool {
+        let attach = match (attach, call) {
+            (Some(text), Some(call)) => Some((tool, call, text)),
+            (Some(_), None) => return None,
+            (None, None | Some(_)) => None,
+        };
+        Some(ToolCallsView {
+            container: include_identities.then_some(container),
+            attach,
+        })
+    } else {
+        include_identities.then_some(ToolCallsView {
+            container: Some(container),
+            attach: None,
+        })
+    }
+}
+
+fn measure_stream_frame(
+    layout: &StreamFrameLayout<'_>,
+    limit: usize,
+) -> Result<usize, ChatRenderError> {
+    let mut out = BoundedBuffer::new(limit);
+    write_stream_frame(&mut out, layout)?;
+    Ok(out.bytes.len())
+}
+
+fn encode_stream_frame(
+    layout: &StreamFrameLayout<'_>,
+    limit: usize,
+) -> Result<Vec<u8>, ChatRenderError> {
+    let mut out = BoundedBuffer::new(limit);
+    write_stream_frame(&mut out, layout)?;
+    Ok(out.bytes)
+}
+
+fn write_stream_frame(
+    out: &mut BoundedBuffer,
+    layout: &StreamFrameLayout<'_>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    let mut wrote = false;
+    for (name, raw) in layout.top {
+        if wrote {
+            out.push(b',')?;
+        }
+        out.append_frame_string(name)?;
+        out.push(b':')?;
+        out.extend(raw.as_bytes())?;
+        wrote = true;
+    }
+    if wrote {
+        out.push(b',')?;
+    }
+    out.extend(b"\"choices\":[{\"index\":")?;
+    out.extend(layout.index.as_bytes())?;
+    for (name, raw) in layout.choice {
+        out.push(b',')?;
+        out.append_frame_string(name)?;
+        out.push(b':')?;
+        out.extend(raw.as_bytes())?;
+    }
+    out.extend(b",\"delta\":{")?;
+    let calls_present = match layout.calls {
+        Some(calls) => tool_calls_present(calls)?,
+        None => false,
+    };
+    let mut delta_wrote = false;
+    for field in layout.delta {
+        if Some(field.name) == layout.field || (field.name == "tool_calls" && calls_present) {
+            continue;
+        }
+        if delta_wrote {
+            out.push(b',')?;
+        }
+        out.append_frame_string(field.name)?;
+        out.push(b':')?;
+        match field.value {
+            FrameValue::Raw(raw) => out.extend(raw.as_bytes())?,
+            FrameValue::EscapedText(text) => out.append_frame_string(text)?,
+        }
+        delta_wrote = true;
+    }
+    if let Some(field) = layout.field {
+        if delta_wrote {
+            out.push(b',')?;
+        }
+        out.append_frame_string(field)?;
+        out.push(b':')?;
+        out.append_frame_string(layout.text)?;
+        delta_wrote = true;
+    }
+    if let Some(calls) = layout.calls {
+        if calls_present {
+            if delta_wrote {
+                out.push(b',')?;
+            }
+            out.append_frame_string("tool_calls")?;
+            out.push(b':')?;
+            out.push(b'[')?;
+            write_tool_calls(out, calls)?;
+            out.push(b']')?;
+        }
+    }
+    out.extend(b"},\"finish_reason\":")?;
+    match layout.finish {
+        Some(finish) => out.extend(finish.as_bytes())?,
+        None => out.extend(b"null")?,
+    }
+    out.extend(b"}]}")?;
+    Ok(())
+}
+
+fn tool_calls_present(calls: ToolCallsView<'_>) -> Result<bool, ChatRenderError> {
+    if calls.attach.is_some() {
+        return Ok(true);
+    }
+    match calls.container {
+        Some(container) => tool_identities_exist(container),
+        None => Ok(false),
+    }
+}
+
+fn write_tool_calls(
+    out: &mut BoundedBuffer,
+    calls: ToolCallsView<'_>,
+) -> Result<(), ChatRenderError> {
+    let mut wrote = false;
+    let mut attached = false;
+    if let Some(container) = calls.container {
+        if let Some(raw_calls) = container.get("tool_calls").filter(|raw| !is_null_raw(raw)) {
+            let list = parse_array(raw_calls.get()).ok_or_else(invalid_base)?;
+            for (position, raw_call) in list.iter().enumerate() {
+                let call = parse_object(raw_call.get()).ok_or_else(invalid_base)?;
+                let index_raw = call.get("index").ok_or_else(invalid_base)?;
+                nonnegative_int(index_raw).ok_or_else(invalid_base)?;
+                let fields = sorted_call_fields(&call, &["index", "function"]);
+                let function = call
+                    .get("function")
+                    .filter(|raw| !is_null_raw(raw))
+                    .and_then(|raw| parse_object(raw.get()));
+                let bare = function
+                    .as_ref()
+                    .map(|function| sorted_call_fields(function, &["arguments"]))
+                    .unwrap_or_default();
+                let identity = !fields.is_empty() || !bare.is_empty();
+                let attach_here = calls.attach.map(|(_, call, _)| call == position) == Some(true);
+                if !identity && !attach_here {
+                    continue;
+                }
+                if wrote {
+                    out.push(b',')?;
+                }
+                let attach = attach_here
+                    .then(|| calls.attach.map(|(_, _, text)| text))
+                    .flatten();
+                write_call(out, index_raw.get(), &fields, &bare, attach)?;
+                wrote = true;
+                if attach_here {
+                    attached = true;
+                }
+            }
+        }
+        // A source-position attachment must land on an existing source call.
+        // Falling back to a synthetic call would silently move the fragment.
+        if calls.attach.is_some() && !attached {
+            return Err(invalid_base());
+        }
+    }
+    if let Some((index, _, text)) = calls.attach {
+        if !attached {
+            if wrote {
+                out.push(b',')?;
+            }
+            write_synthetic_call(out, index, text)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_call(
+    out: &mut BoundedBuffer,
+    index: &str,
+    fields: &[(&str, &str)],
+    function: &[(&str, &str)],
+    arguments: Option<&str>,
+) -> Result<(), ChatRenderError> {
+    out.push(b'{')?;
+    out.append_frame_string("index")?;
+    out.push(b':')?;
+    out.extend(index.as_bytes())?;
+    for (name, raw) in fields {
+        out.push(b',')?;
+        out.append_frame_string(name)?;
+        out.push(b':')?;
+        out.extend(raw.as_bytes())?;
+    }
+    if !function.is_empty() || arguments.is_some() {
+        out.push(b',')?;
+        out.append_frame_string("function")?;
+        out.push(b':')?;
+        out.push(b'{')?;
+        let mut wrote = false;
+        for (name, raw) in function {
+            if wrote {
+                out.push(b',')?;
+            }
+            out.append_frame_string(name)?;
+            out.push(b':')?;
+            out.extend(raw.as_bytes())?;
+            wrote = true;
+        }
+        if let Some(arguments) = arguments {
+            if wrote {
+                out.push(b',')?;
+            }
+            out.append_frame_string("arguments")?;
+            out.push(b':')?;
+            out.append_frame_string(arguments)?;
+        }
+        out.push(b'}')?;
+    }
+    out.push(b'}')?;
+    Ok(())
+}
+
+fn write_synthetic_call(
+    out: &mut BoundedBuffer,
+    index: u64,
+    arguments: &str,
+) -> Result<(), ChatRenderError> {
+    out.extend(b"{\"index\":")?;
+    out.append_decimal(index)?;
+    out.extend(b",\"function\":{\"arguments\":")?;
+    out.append_frame_string(arguments)?;
+    out.extend(b"}}")?;
+    Ok(())
+}
+
+fn escaped_character_len(character: char) -> usize {
+    // This is the hand-written legacy privacy frame writer, not
+    // encoding/json: every control character other than newline, carriage
+    // return and tab is written as a four-digit \\u escape.
+    match character {
+        '"' | '\\' | '\n' | '\r' | '\t' => 2,
+        '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => 6,
+        character if (character as u32) < 0x20 => 6,
+        character => character.len_utf8(),
+    }
+}
+
+/// Split `value` at a UTF-8 boundary so its Go-default JSON-escaped content
+/// fits `budget` bytes. The surrounding quotes are already counted in the
+/// caller's measured overhead.
+fn split_escaped(value: &str, budget: usize) -> Result<(&str, &str), ChatRenderError> {
+    let mut used = 0usize;
+    for (index, character) in value.char_indices() {
+        let cost = escaped_character_len(character);
+        if used + cost > budget {
+            if index == 0 {
+                return Err(render_too_large());
+            }
+            return Ok((&value[..index], &value[index..]));
+        }
+        used += cost;
+    }
+    Ok((value, ""))
+}
+
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Result<(), ChatRenderError> {
+        self.extend(&[byte])
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> Result<(), ChatRenderError> {
+        let end = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(render_too_large)?;
+        if end > self.limit {
+            return Err(render_too_large());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn append_decimal(&mut self, value: u64) -> Result<(), ChatRenderError> {
+        let mut buffer = [0u8; 20];
+        let mut index = buffer.len();
+        let mut magnitude = value;
+        loop {
+            index -= 1;
+            buffer[index] = b'0' + (magnitude % 10) as u8;
+            magnitude /= 10;
+            if magnitude == 0 {
+                break;
+            }
+        }
+        self.extend(&buffer[index..])
+    }
+
+    fn append_json_string(
+        &mut self,
+        value: &str,
+        escape_html: bool,
+    ) -> Result<(), ChatRenderError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.push(b'"')?;
+        for character in value.chars() {
+            match character {
+                '"' => self.extend(b"\\\"")?,
+                '\\' => self.extend(b"\\\\")?,
+                '\u{08}' => self.extend(b"\\b")?,
+                '\u{0c}' => self.extend(b"\\f")?,
+                '\n' => self.extend(b"\\n")?,
+                '\r' => self.extend(b"\\r")?,
+                '\t' => self.extend(b"\\t")?,
+                '<' if escape_html => self.extend(b"\\u003c")?,
+                '>' if escape_html => self.extend(b"\\u003e")?,
+                '&' if escape_html => self.extend(b"\\u0026")?,
+                '\u{2028}' => self.extend(b"\\u2028")?,
+                '\u{2029}' => self.extend(b"\\u2029")?,
+                character if (character as u32) < 0x20 => {
+                    let code = character as u32;
+                    self.extend(b"\\u00")?;
+                    self.push(HEX[(code >> 4) as usize])?;
+                    self.push(HEX[(code & 0xf) as usize])?;
+                }
+                character => {
+                    let mut buffer = [0u8; 4];
+                    self.extend(character.encode_utf8(&mut buffer).as_bytes())?;
+                }
+            }
+        }
+        self.push(b'"')
+    }
+
+    /// The legacy privacy frame writer's string encoder. Unlike
+    /// `encoding/json`, it writes backspace and form feed as four-digit
+    /// `\u` escapes, so a restored value has the same bytes as the Go oracle.
+    fn append_frame_string(&mut self, value: &str) -> Result<(), ChatRenderError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.push(b'"')?;
+        for character in value.chars() {
+            match character {
+                '"' => self.extend(b"\\\"")?,
+                '\\' => self.extend(b"\\\\")?,
+                '\n' => self.extend(b"\\n")?,
+                '\r' => self.extend(b"\\r")?,
+                '\t' => self.extend(b"\\t")?,
+                '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                    self.append_uhex(character, HEX)?;
+                }
+                character if (character as u32) < 0x20 => {
+                    self.append_uhex(character, HEX)?;
+                }
+                character => {
+                    let mut buffer = [0u8; 4];
+                    self.extend(character.encode_utf8(&mut buffer).as_bytes())?;
+                }
+            }
+        }
+        self.push(b'"')
+    }
+
+    fn append_uhex(&mut self, character: char, hex: &[u8; 16]) -> Result<(), ChatRenderError> {
+        let code = character as u32;
+        self.extend(b"\\u")?;
+        self.push(hex[((code >> 12) & 0xf) as usize])?;
+        self.push(hex[((code >> 8) & 0xf) as usize])?;
+        self.push(hex[((code >> 4) & 0xf) as usize])?;
+        self.push(hex[(code & 0xf) as usize])
+    }
+
+    fn append_compact(&mut self, raw: &str, escape_html: bool) -> Result<(), ChatRenderError> {
+        let bytes = raw.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if in_string {
+                if escaped {
+                    self.push(byte)?;
+                    escaped = false;
+                    index += 1;
+                    continue;
+                }
+                match byte {
+                    b'\\' => {
+                        self.push(byte)?;
+                        escaped = true;
+                    }
+                    b'"' => {
+                        self.push(byte)?;
+                        in_string = false;
+                    }
+                    b'<' if escape_html => self.extend(b"\\u003c")?,
+                    b'>' if escape_html => self.extend(b"\\u003e")?,
+                    b'&' if escape_html => self.extend(b"\\u0026")?,
+                    0xE2 if escape_html
+                        && index + 2 < bytes.len()
+                        && bytes[index + 1] == 0x80
+                        && matches!(bytes[index + 2], 0xA8 | 0xA9) =>
+                    {
+                        self.extend(if bytes[index + 2] == 0xA8 {
+                            b"\\u2028"
+                        } else {
+                            b"\\u2029"
+                        })?;
+                        index += 3;
+                        continue;
+                    }
+                    _ => self.push(byte)?,
+                }
+                index += 1;
+            } else {
+                match byte {
+                    b'"' => {
+                        in_string = true;
+                        self.push(byte)?;
+                    }
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    _ => self.push(byte)?,
+                }
+                index += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -752,6 +2068,7 @@ impl ChatResponseCodec {
         if data.len() > limit {
             return Err(ChatCodecError::TooLarge);
         }
+        let source = ChatSourceScope::of(data);
         let text = std::str::from_utf8(data).map_err(|_| shape(ChatShapeIssue::InvalidUtf8))?;
         match scan_json(data) {
             Ok(()) => {}
@@ -778,6 +2095,7 @@ impl ChatResponseCodec {
                     ..ChatFacts::default()
                 },
                 output: ChatOutput::Unchanged,
+                source,
             });
         }
 
@@ -846,6 +2164,7 @@ impl ChatResponseCodec {
             return Ok(ChatProjection {
                 facts,
                 output: ChatOutput::Unchanged,
+                source,
             });
         }
         // The legacy transform re-encodes with the default Go encoder, so a
@@ -865,7 +2184,11 @@ impl ChatResponseCodec {
         } else {
             ChatOutput::Rewritten(bytes)
         };
-        Ok(ChatProjection { facts, output })
+        Ok(ChatProjection {
+            facts,
+            output,
+            source,
+        })
     }
 }
 
@@ -2852,6 +4175,80 @@ mod tests {
         )
     }
 
+    fn image(projection: &ChatProjection, edits: &[(usize, &str)]) -> Vec<ChatOccurrencePatch> {
+        projection
+            .facts
+            .occurrences
+            .iter()
+            .enumerate()
+            .map(|(id, occurrence)| {
+                let mut occurrence = occurrence.clone();
+                if let Some((_, value)) = edits.iter().find(|(slot, _)| *slot == id) {
+                    occurrence.value = (*value).to_string();
+                }
+                ChatOccurrencePatch {
+                    id: id as u32,
+                    occurrence,
+                    source: projection.source,
+                }
+            })
+            .collect()
+    }
+
+    fn occurrence_at(
+        projection: &ChatProjection,
+        field: ChatOccurrenceField,
+        call: Option<usize>,
+    ) -> usize {
+        projection
+            .facts
+            .occurrences
+            .iter()
+            .position(|occurrence| occurrence.field == field && occurrence.call == call)
+            .unwrap_or_else(|| panic!("missing occurrence {field:?} at {call:?}"))
+    }
+
+    fn json(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).expect("rendered JSON")
+    }
+
+    fn joined_delta(frames: &[Vec<u8>], field: &str) -> String {
+        let mut joined = String::new();
+        for frame in frames {
+            let value = json(frame);
+            if let Some(text) = value
+                .pointer(&format!("/choices/0/delta/{field}"))
+                .and_then(Value::as_str)
+            {
+                joined.push_str(text);
+            }
+        }
+        joined
+    }
+
+    fn joined_arguments(frames: &[Vec<u8>], index: u64) -> String {
+        let mut joined = String::new();
+        for frame in frames {
+            let value = json(frame);
+            let Some(calls) = value
+                .pointer("/choices/0/delta/tool_calls")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for call in calls {
+                if call.get("index").and_then(Value::as_u64) != Some(index) {
+                    continue;
+                }
+                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str)
+                {
+                    joined.push_str(arguments);
+                }
+            }
+        }
+        joined
+    }
+
     // The legacy relay joins text and thinking parts in order and drops the
     // part metadata. This is the non-stream case from the Go
     // chat_inbound_parts test.
@@ -3989,6 +5386,581 @@ mod tests {
         assert_eq!(
             facts.choice.as_ref().expect("choice").tool_calls.calls[0].index,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn renderer_rejects_an_image_from_another_source() {
+        let source_a = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}]}"#;
+        let source_b = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
+        let mut codec = new_codec(false);
+        let projection_a = project(&mut codec, source_a);
+        let projection_b = project(&mut codec, source_b);
+        let image_b = image(&projection_b, &[]);
+        let renderer = ChatResponseRenderer::new(false);
+
+        // The slots are identical, but the image belongs to another payload.
+        assert_eq!(
+            renderer.render(source_a.as_bytes(), &projection_a, &image_b),
+            Err(ChatRenderError {
+                issue: ChatRenderIssue::StaleId,
+                id: Some(0),
+            })
+        );
+
+        // An unchanged image must not skip the source check when the supplied
+        // original and projection are not the same payload.
+        assert_eq!(
+            renderer.render(source_a.as_bytes(), &projection_b, &image_b),
+            Err(ChatRenderError {
+                issue: ChatRenderIssue::InvalidBase,
+                id: None,
+            })
+        );
+
+        // Identical slots and even identical values are still not a binding:
+        // the source bytes differ.
+        let spaced_a = r#"{ "choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}] }"#;
+        let projection_spaced = project(&mut codec, spaced_a);
+        let unchanged_a = image(&projection_a, &[]);
+        assert_eq!(
+            renderer.render(spaced_a.as_bytes(), &projection_a, &unchanged_a),
+            Err(ChatRenderError {
+                issue: ChatRenderIssue::InvalidBase,
+                id: None,
+            })
+        );
+        assert_eq!(
+            renderer.render(source_a.as_bytes(), &projection_spaced, &unchanged_a),
+            Err(ChatRenderError {
+                issue: ChatRenderIssue::InvalidBase,
+                id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn stream_renderer_attaches_duplicate_wire_indices_once_by_source_position() {
+        let frame = r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-a","type":"function","function":{"name":"first","arguments":"mask-a"}},{"index":0,"id":"call-a","type":"function","function":{"name":"first","arguments":"mask-b"}}]},"finish_reason":null}]}"#;
+        let mut codec = new_codec(true);
+        let projection = project(&mut codec, frame);
+        let first = occurrence_at(&projection, ChatOccurrenceField::ToolArguments, Some(0));
+        let second = occurrence_at(&projection, ChatOccurrenceField::ToolArguments, Some(1));
+        let edits = image(
+            &projection,
+            &[(first, r#"{"a":1}"#), (second, r#"{"b":2}"#)],
+        );
+        let ChatRendered::Frames(frames) = ChatResponseRenderer::new(true)
+            .render(frame.as_bytes(), &projection, &edits)
+            .expect("render duplicate tool indices")
+        else {
+            panic!("changed arguments must render frames");
+        };
+        let all = String::from_utf8(frames.concat()).expect("UTF-8");
+        assert_eq!(
+            all.matches(r#""arguments":"{\"a\":1}""#).count(),
+            1,
+            "{all}"
+        );
+        assert_eq!(
+            all.matches(r#""arguments":"{\"b\":2}""#).count(),
+            1,
+            "{all}"
+        );
+
+        // The first frame carries both source identities; only the edited call
+        // at its original array position receives the restored arguments.
+        let first_frame = json(&frames[0]);
+        let calls = first_frame
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(Value::as_array)
+            .expect("first frame tool calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0]
+                .pointer("/function/arguments")
+                .and_then(Value::as_str),
+            Some(r#"{"a":1}"#)
+        );
+        assert!(calls[1].pointer("/function/arguments").is_none());
+
+        let second_frame = json(&frames[1]);
+        let calls = second_frame
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(Value::as_array)
+            .expect("second frame tool calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]
+                .pointer("/function/arguments")
+                .and_then(Value::as_str),
+            Some(r#"{"b":2}"#)
+        );
+    }
+
+    #[test]
+    fn renderer_rejects_foreign_duplicate_stale_and_missing_ids() {
+        let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a","reasoning_content":"b"},"finish_reason":"stop"}]}"#;
+        let projection = project(&mut new_codec(false), body);
+        assert_eq!(projection.facts.occurrences.len(), 2);
+        let renderer = ChatResponseRenderer::new(false);
+        let good = image(&projection, &[]);
+
+        let mut foreign = good.clone();
+        foreign[0].id = 2;
+        assert_eq!(
+            renderer
+                .render(body.as_bytes(), &projection, &foreign)
+                .expect_err("foreign id"),
+            ChatRenderError {
+                issue: ChatRenderIssue::ForeignId,
+                id: Some(2),
+            }
+        );
+
+        let mut duplicate = good.clone();
+        duplicate[1].id = 0;
+        assert_eq!(
+            renderer
+                .render(body.as_bytes(), &projection, &duplicate)
+                .expect_err("duplicate id"),
+            ChatRenderError {
+                issue: ChatRenderIssue::DuplicateId,
+                id: Some(0),
+            }
+        );
+
+        let mut stale = good.clone();
+        stale[1].occurrence.field_name = "reasoning".to_string();
+        assert_eq!(
+            renderer
+                .render(body.as_bytes(), &projection, &stale)
+                .expect_err("stale occurrence"),
+            ChatRenderError {
+                issue: ChatRenderIssue::StaleId,
+                id: Some(1),
+            }
+        );
+
+        assert_eq!(
+            renderer
+                .render(body.as_bytes(), &projection, &good[..1])
+                .expect_err("missing patch"),
+            ChatRenderError {
+                issue: ChatRenderIssue::MissingId,
+                id: Some(1),
+            }
+        );
+
+        // A complete image may arrive in any order; ids, not positions, bind.
+        let mut reversed = good;
+        reversed.reverse();
+        assert_eq!(
+            renderer.render(body.as_bytes(), &projection, &reversed),
+            Ok(ChatRendered::Unchanged)
+        );
+    }
+
+    #[test]
+    fn nonstream_renderer_preserves_unchanged_bytes_and_renders_parts() {
+        let body = r#"{ "id":"chatcmpl-render", "choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"answer"}]},"finish_reason":"stop"}] }"#;
+        let mut codec = new_codec(false);
+        let projection = project(&mut codec, body);
+        let renderer = ChatResponseRenderer::new(false);
+
+        let unchanged = image(&projection, &[]);
+        assert_eq!(
+            renderer.render(body.as_bytes(), &projection, &unchanged),
+            Ok(ChatRendered::Unchanged)
+        );
+        let effective = projection.data(body.as_bytes());
+        assert!(effective != body.as_bytes(), "normalization must rewrite");
+        assert_eq!(
+            effective,
+            projection.rewritten().expect("normalization rewrite"),
+            "an unchanged edit image must forward the exact projection output"
+        );
+
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let reasoning = occurrence_at(&projection, ChatOccurrenceField::ReasoningContent, None);
+        let edits = image(
+            &projection,
+            &[
+                (content, "answer <&> \"quoted\" 中文"),
+                (reasoning, "plan\n carefully"),
+            ],
+        );
+        let ChatRendered::Body(bytes) = renderer
+            .render(body.as_bytes(), &projection, &edits)
+            .expect("render edited body")
+        else {
+            panic!("changed values must render a body");
+        };
+        let value = json(&bytes);
+        assert_eq!(
+            value
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str),
+            Some("answer <&> \"quoted\" 中文")
+        );
+        assert_eq!(
+            value
+                .pointer("/choices/0/message/reasoning_content")
+                .and_then(Value::as_str),
+            Some("plan\n carefully")
+        );
+        let serialized = String::from_utf8(bytes).expect("UTF-8");
+        assert!(!serialized.contains("\"thinking\""), "{serialized}");
+        assert!(serialized.contains(r#""content":"answer \u003c\u0026\u003e \"quoted\" 中文""#));
+    }
+
+    #[test]
+    fn nonstream_renderer_matches_the_legacy_sorted_map_frame() {
+        let body = r#"{"vendor": { "n" : 1e2 }, "choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}]}"#;
+        let mut codec = new_codec(false);
+        let projection = project(&mut codec, body);
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let edits = image(&projection, &[(content, "a<b")]);
+        let ChatRendered::Body(bytes) = ChatResponseRenderer::new(false)
+            .render(body.as_bytes(), &projection, &edits)
+            .expect("render body")
+        else {
+            panic!("changed content must render a body");
+        };
+        assert_eq!(
+            String::from_utf8(bytes).expect("UTF-8"),
+            r#"{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"a\u003cb","role":"assistant"}}],"vendor":{"n":1e2}}"#
+        );
+    }
+
+    #[test]
+    fn nonstream_renderer_restores_fields_and_preserves_raw_numbers() {
+        let body = r#"{
+            "id":"chatcmpl-restore","object":"chat.completion","model":"wire",
+            "extra": 9007199254740993,
+            "raw":{"n": 1e2 , "s":"a<b"},
+            "choices":[{"index":0,"message":{
+                "role":"assistant",
+                "content":"mask-a and mask-b",
+                "reasoning_content":"mask-c",
+                "tool_calls":[
+                    {"id":"call-a","type":"function","function":{"name":"write","arguments":"{\"env\":\"mask-a\"}"}},
+                    {"id":"call-b","type":"function","function":{"name":"opaque","arguments":"unfinished {\"raw\":"}}
+                ]
+            },"finish_reason":"tool_calls","logprobs":{"marker": 2 }}],
+            "usage":{"prompt_tokens":3,"completion_tokens":4}
+        }"#;
+        let mut codec = new_codec(false);
+        let projection = project(&mut codec, body);
+        let renderer = ChatResponseRenderer::new(false);
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let reasoning = occurrence_at(&projection, ChatOccurrenceField::ReasoningContent, None);
+        let first = occurrence_at(&projection, ChatOccurrenceField::ToolArguments, Some(0));
+        let restored_content = "plain \"quoted\" \\path\\line\n中文 <&>";
+        let restored_reasoning = "why";
+        let restored_arguments =
+            r#"{"env":"plain \"quoted\" \\path\\line\n中文 <&>","keep":"unchanged"}"#;
+        let edits = image(
+            &projection,
+            &[
+                (content, restored_content),
+                (reasoning, restored_reasoning),
+                (first, restored_arguments),
+            ],
+        );
+        let ChatRendered::Body(bytes) = renderer
+            .render(body.as_bytes(), &projection, &edits)
+            .expect("render edited body")
+        else {
+            panic!("changed values must render a body");
+        };
+        let serialized = String::from_utf8(bytes.clone()).expect("UTF-8");
+        let value = json(&bytes);
+        let message = value.pointer("/choices/0/message").expect("message");
+        assert_eq!(
+            message.get("content").and_then(Value::as_str),
+            Some(restored_content)
+        );
+        assert_eq!(
+            message.get("reasoning_content").and_then(Value::as_str),
+            Some(restored_reasoning)
+        );
+        assert_eq!(
+            message
+                .pointer("/tool_calls/0/function/arguments")
+                .and_then(Value::as_str),
+            Some(restored_arguments)
+        );
+        assert_eq!(
+            value
+                .pointer("/choices/0/message/tool_calls/1/function/arguments")
+                .and_then(Value::as_str),
+            Some("unfinished {\"raw\":")
+        );
+        // The legacy map encoder sorts the re-marshaled top, message and call
+        // maps, keeps the untouched number token, compacts raw objects and
+        // applies Go's default HTML escaping.
+        assert!(serialized.starts_with(r#"{"choices":"#), "{serialized}");
+        assert!(
+            serialized.contains(r#""extra":9007199254740993"#),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains(r#""raw":{"n":1e2,"s":"a\u003cb"}"#),
+            "{serialized}"
+        );
+        assert!(
+            serialized
+                .contains(r#""content":"plain \"quoted\" \\path\\line\n中文 \u003c\u0026\u003e""#),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains(r#"\n中文 \u003c\u0026\u003e\",\"keep\":\"unchanged\""#),
+            "{serialized}"
+        );
+        assert_eq!(
+            value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("tool_calls")
+        );
+    }
+
+    #[test]
+    fn stream_renderer_keeps_unchanged_payload_and_restores_multipart_values() {
+        let frame = r#"{"id":"chunk","object":"chat.completion.chunk","model":"wire","choices":[{"index":0,"delta":{"role":"assistant","content":"mask-content","reasoning_content":"mask-reasoning","tool_calls":[{"index":0,"id":"call-a","type":"function","function":{"name":"write","arguments":"mask-args"}},{"index":1,"id":"call-b","type":"function","function":{"name":"read","arguments":""}}],"vendor": { "n" : 1e2 }},"finish_reason":"tool_calls","logprobs":{"marker": 2 }}],"usage":{"total_tokens":9}}"#;
+        let mut codec = ChatResponseCodec::new(true, "");
+        let projection = project(&mut codec, frame);
+        let renderer = ChatResponseRenderer::new(true);
+        assert_eq!(
+            renderer.render(frame.as_bytes(), &projection, &image(&projection, &[])),
+            Ok(ChatRendered::Unchanged)
+        );
+
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let reasoning = occurrence_at(&projection, ChatOccurrenceField::ReasoningContent, None);
+        let arguments = occurrence_at(&projection, ChatOccurrenceField::ToolArguments, Some(0));
+        let content_value = "hello \"world\" <&> 中文";
+        let reasoning_value = "plan <why>";
+        let arguments_value = r#"{"path":"a b","note":"q\"z"}"#;
+        let edits = image(
+            &projection,
+            &[
+                (content, content_value),
+                (reasoning, reasoning_value),
+                (arguments, arguments_value),
+            ],
+        );
+        let ChatRendered::Frames(frames) = renderer
+            .render(frame.as_bytes(), &projection, &edits)
+            .expect("render edited stream")
+        else {
+            panic!("changed values must render frames");
+        };
+        assert_eq!(frames.len(), 4, "groups plus terminal metadata");
+        assert_eq!(joined_delta(&frames, "content"), content_value);
+        assert_eq!(joined_delta(&frames, "reasoning_content"), reasoning_value);
+        assert_eq!(joined_arguments(&frames, 0), arguments_value);
+
+        let first = String::from_utf8(frames[0].clone()).expect("UTF-8");
+        assert!(first.contains(r#""content":"hello \"world\" \u003c\u0026\u003e 中文""#));
+        assert!(
+            first.contains(r#""vendor":{ "n" : 1e2 }"#),
+            "raw extra bytes changed: {first}"
+        );
+        assert!(first.contains(r#""logprobs":{"marker": 2 }"#));
+        assert!(first.contains(r#""id":"call-a""#));
+        assert!(first.contains(r#""name":"write""#));
+        assert!(!first.contains("mask-"));
+        assert!(first.ends_with(r#""finish_reason":null}]}"#));
+        assert!(!first.contains(r#""usage""#));
+
+        let second = String::from_utf8(frames[1].clone()).expect("UTF-8");
+        assert_eq!(
+            second,
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"plan \u003cwhy\u003e"},"finish_reason":null}]}"#
+        );
+        let third = String::from_utf8(frames[2].clone()).expect("UTF-8");
+        assert_eq!(
+            third,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a b\",\"note\":\"q\\\"z\"}"}}]},"finish_reason":null}]}"#
+        );
+        let last = json(&frames[3]);
+        assert_eq!(
+            last.pointer("/usage/total_tokens").and_then(Value::as_u64),
+            Some(9)
+        );
+        assert_eq!(
+            last.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("tool_calls")
+        );
+        assert!(last.pointer("/id").is_none());
+        // The source envelope, tool identity and usage each travel once.
+        let all = frames.concat();
+        let all = String::from_utf8(all).expect("UTF-8");
+        for marker in [
+            r#""id":"chunk""#,
+            r#""model":"wire""#,
+            r#""id":"call-a""#,
+            r#""name":"write""#,
+            r#""total_tokens":9"#,
+        ] {
+            assert_eq!(all.matches(marker).count(), 1, "{marker}: {all}");
+        }
+    }
+
+    #[test]
+    fn stream_renderer_splits_large_restored_values_and_escapes() {
+        let frame = r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"content":"mask"},"finish_reason":null}]}"#;
+        let mut codec = ChatResponseCodec::new(true, "");
+        let projection = project(&mut codec, frame);
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let value = "line\n中文 <&> \"quoted\" \u{08}\u{0c} ".repeat(20);
+        let edits = image(&projection, &[(content, value.as_str())]);
+        let frames = match ChatResponseRenderer::new(true)
+            .render_stream_with_limit(frame.as_bytes(), &projection, &edits, 192, CHAT_BODY_LIMIT)
+            .expect("split frames")
+        {
+            ChatRendered::Frames(frames) => frames,
+            other => panic!("expected frames, got {other:?}"),
+        };
+        assert!(frames.len() > 1);
+        for frame in &frames {
+            assert!(frame.len() <= 192, "frame {} bytes", frame.len());
+            let value = json(frame);
+            assert!(value
+                .pointer("/choices/0/finish_reason")
+                .is_some_and(Value::is_null));
+        }
+        assert_eq!(joined_delta(&frames, "content"), value);
+        let first = String::from_utf8(frames[0].clone()).expect("UTF-8");
+        assert!(first.contains(r#""id":"chunk""#));
+        assert!(first.contains(r#"\u003c\u0026\u003e"#));
+        let all = String::from_utf8(frames.concat()).expect("UTF-8");
+        assert!(all.contains(r#"\u0008"#) && all.contains(r#"\u000c"#));
+        assert!(!all.contains(r#"\b"#) && !all.contains(r#"\f"#));
+        assert!(frames[1..]
+            .iter()
+            .all(|frame| !String::from_utf8_lossy(frame).contains(r#""id":"chunk""#)));
+
+        assert_eq!(
+            ChatResponseRenderer::new(true).render_stream_with_limit(
+                frame.as_bytes(),
+                &projection,
+                &edits,
+                16,
+                CHAT_BODY_LIMIT,
+            ),
+            Err(ChatRenderError {
+                issue: ChatRenderIssue::TooLarge,
+                id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn stream_renderer_attaches_restored_arguments_to_the_source_tool_identity() {
+        let frame = r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"id":"call-a","type":"function","function":{"name":"lookup","arguments":"mask"}}]},"finish_reason":null}]}"#;
+        let mut codec = new_codec(true);
+        let projection = project(&mut codec, frame);
+        let arguments = occurrence_at(&projection, ChatOccurrenceField::ToolArguments, Some(0));
+        let edits = image(&projection, &[(arguments, r#"{"city":"A"}"#)]);
+        let ChatRendered::Frames(frames) = ChatResponseRenderer::new(true)
+            .render(frame.as_bytes(), &projection, &edits)
+            .expect("render tool-only frame")
+        else {
+            panic!("changed arguments must render a frame");
+        };
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            String::from_utf8(frames[0].clone()).expect("UTF-8"),
+            r#"{"id":"chunk","model":"wire","choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"id":"call-a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"A\"}"}}]},"finish_reason":null}]}"#
+        );
+    }
+
+    #[test]
+    fn stream_renderer_keeps_a_null_tool_calls_extra_when_no_identity_is_written() {
+        let frame = stream_frame(r#"{"content":"mask","tool_calls":null}"#, "null");
+        let mut codec = new_codec(true);
+        let projection = project(&mut codec, &frame);
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let edits = image(&projection, &[(content, "restored")]);
+        let ChatRendered::Frames(frames) = ChatResponseRenderer::new(true)
+            .render(frame.as_bytes(), &projection, &edits)
+            .expect("render null tool_calls")
+        else {
+            panic!("changed content must render a frame");
+        };
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            String::from_utf8(frames[0].clone()).expect("UTF-8"),
+            r#"{"id":"chunk","model":"wire","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":null,"content":"restored"},"finish_reason":null}]}"#
+        );
+    }
+
+    #[test]
+    fn stream_renderer_renders_an_edited_refusal_as_metadata() {
+        let frame = stream_frame(r#"{"refusal":"mask"}"#, "null");
+        let mut codec = new_codec(true);
+        let projection = project(&mut codec, &frame);
+        let refusal = occurrence_at(&projection, ChatOccurrenceField::Refusal, None);
+        let edits = image(&projection, &[(refusal, "cannot <now>")]);
+        let ChatRendered::Frames(frames) = ChatResponseRenderer::new(true)
+            .render(frame.as_bytes(), &projection, &edits)
+            .expect("render refusal")
+        else {
+            panic!("changed refusal must render a frame");
+        };
+        assert_eq!(frames.len(), 1);
+        let value = json(&frames[0]);
+        assert_eq!(
+            value
+                .pointer("/choices/0/delta/refusal")
+                .and_then(Value::as_str),
+            Some("cannot <now>")
+        );
+        assert!(value
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(Value::is_null));
+        assert_eq!(value.get("id").and_then(Value::as_str), Some("chunk"));
+        let serialized = String::from_utf8(frames[0].clone()).expect("UTF-8");
+        assert!(serialized.contains(r#""refusal":"cannot \u003cnow\u003e""#));
+    }
+
+    #[test]
+    fn body_renderer_enforces_the_output_bound_incrementally() {
+        let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"mask"},"finish_reason":"stop"}]}"#;
+        let mut codec = new_codec(false);
+        let projection = project(&mut codec, body);
+        let content = occurrence_at(&projection, ChatOccurrenceField::Content, None);
+        let edits = image(&projection, &[(content, "expanded value")]);
+        let error = ChatResponseRenderer::new(false)
+            .render_body_with_limit(body.as_bytes(), &projection, &edits, body.len())
+            .expect_err("a grown body beyond the bound must fail");
+        assert_eq!(
+            error,
+            ChatRenderError {
+                issue: ChatRenderIssue::TooLarge,
+                id: None,
+            }
+        );
+        assert!(ChatResponseRenderer::new(false)
+            .render_body_with_limit(body.as_bytes(), &projection, &edits, body.len() + 64)
+            .is_ok());
+
+        // A value larger than the bound fails while it is escaped, before a
+        // temporary above the body cap exists.
+        let huge = "x".repeat(1024);
+        let huge_edits = image(&projection, &[(content, huge.as_str())]);
+        assert_eq!(
+            ChatResponseRenderer::new(false)
+                .render_body_with_limit(body.as_bytes(), &projection, &huge_edits, 128)
+                .expect_err("an edit above the bound must fail before serialization"),
+            ChatRenderError {
+                issue: ChatRenderIssue::TooLarge,
+                id: None,
+            }
         );
     }
 }
