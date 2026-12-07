@@ -177,28 +177,34 @@ GitHub journal 更新显式保留已核验的 tag、source 和 draft 状态，�
 ### 本地结果复用（试用）
 
 `build-macos` 只构建、签名、公证和运行发行包最小 smoke；不重复本地单元或集成测试。macOS 回归门槛为 `gui-types`、`gui-build`、`rust-tests`、`gui-tests`、`release-python`、`go-fast`、`go-integration`、`go-platform`，不包含 race。历史归档内嵌的 `passed` 证明仍按原九项（含 `go-race`）校验，仅用于旧归档完整性兼容，不是当前执行清单。
-本地使用真实登录账号 HOME 下的短路径，例如：
+本地使用真实登录账号 HOME 下的短路径任务目录，例如：
 
 ```sh
 # 按 UID 查询账号记录，路径含空格时也不会被截断。
 real_home="$(/usr/bin/python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')" || exit 1
 [ -n "$real_home" ] || exit 1
-work="$real_home/mr-work"
+work="$real_home/.sluice-work/regress"   # 换成自己的短任务名
 umask 077
+mkdir -p -m 700 "$real_home/.sluice-work"
 mkdir -p -m 700 "$work"
 /usr/bin/python3 -m scripts.release.regression --work "$work"
 ```
 
 仍优先在 Tart 的隔离 macOS ARM64 环境执行。`$work` 必须在源码外，为当前账号独占的
-持久目录，入口会拒绝不属于当前 euid 或带 group/world 权限的目录；路径上也不能有
+任务目录，入口会拒绝不属于当前 euid 或带 group/world 权限的目录；路径上也不能有
 符号链接或 group/world 可写的祖先，更新器夹具会拒绝这类父目录（`/private/tmp` 是
-1777，不能使用）。work 路径要短，以满足 Unix socket 的 104 字节上限。入口启动后只把
-测试子进程的 HOME/TMPDIR 指向 `$work/home`、`$work/tmp`，不会改变上面已由 shell
-展开的真实 HOME。Tart 的 work、临时目录和工具缓存必须位于 VM 本地磁盘，不能放在共享
-artifacts 挂载中；`--tools-dir` 可以复用独立的 VM 本地工具缓存，不必位于 `$work` 下；
-它不在 work/更新器父目录检查范围内，但仍应只由当前账号持有。检查结束后再复制证据、
-日志及所需缓存到 artifacts，
-下一次继续时先恢复到本地 work；依赖 Git 历史的夹具必须保留 Git 元数据。
+1777，不能使用）。work 路径要短，以满足 Unix socket 的 104 字节上限；需要短路径、
+不能放在 1777 临时目录中的自定义 TMPDIR、测试根和 socket 目录也放在
+`$real_home/.sluice-work/<任务名>` 下，不要新建或复用其它顶层 HOME 目录（例如
+`mr-work-*`、`k58`、`mrw30`、`.mrt-test`、`.fa.*`、`tmp`）；这些目录属于其他任务，
+不读取、写入或清理。入口启动后只把测试子进程的 HOME/TMPDIR 指向 `$work/home`、
+`$work/tmp`，不会改变上面已由 shell 展开的真实 HOME。Tart 的 work、临时目录和工具
+缓存必须位于 VM 本地磁盘，不能放在共享 artifacts 挂载中；`--tools-dir` 可以复用独立
+的 VM 本地工具缓存，不必位于 `$work` 下；它不在 work/更新器父目录检查范围内，但仍应
+只由当前账号持有。检查结束后先复制证据、日志及所需缓存到任务目录之外（Tart 内为
+artifacts）；下一次继续时先恢复到本地 work；依赖 Git 历史的夹具必须保留 Git 元数据。
+任务完成（包括必要的补跑和 `--record-status`）后，删除自己的 `$work` 任务目录并确认
+其不存在；只删除本次创建的任务目录，不清理 `.sluice-work` 下其他任务或进程。
 离线工具输入应先移出源码；入口要求整个 Git 工作区干净，包括未跟踪的源码文件。
 并发任务各自使用独立的 `--work` 目录和锁；中断只终止本任务启动的子进程组并释放本任务
 的锁，不会清理其他任务的目录或进程。

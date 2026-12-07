@@ -320,6 +320,13 @@ entry before delivery. There is no root `bun run check`; GUI checks are separate
   `apps/gui/scripts/c4_trial/README.md` preflight, private test paths, and the
   documented test-instance isolation. Opening the default GUI connects immediately;
   it is not a harmless smoke test.
+- Put short-path test state under `~/.sluice-work/<task>`, one private directory
+  per task: create the parent with `mkdir -p -m 700`, and place custom `TMPDIR`,
+  test roots, and Unix-socket directories there rather than in another top-level
+  home directory or a 1777 temporary directory. Do not read, write, reuse, or
+  clean other tasks' entries such as `mr-work-*`, `k58`, `mrw30`, `.mrt-test`,
+  `.fa.*`, or `tmp`. After copying evidence and logs out and completing any
+  needed `--record-status`, remove only your task directory and verify it is gone.
 - Never infer a current PASS from a historical log. Report failures, skips,
   missing toolchains, and `NOT_RUN` honestly. Unit/browser tests do not establish
   physical keyboard/menu acceptance, release-runtime behavior, or notarization.
