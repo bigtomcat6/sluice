@@ -29,6 +29,7 @@
 //! never invents a success terminal for them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,6 +54,57 @@ fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
     serde_json::to_writer(&mut out, fields).expect("JSON fields serialize to a byte vector");
     out.extend_from_slice(b"\n\n");
     out
+}
+
+/// Exact serialized length of a JSON string, matching the escape table used by
+/// the parser's JSON writer. It lets a hot frame reserve once instead of
+/// growing through the serializer and reallocating.
+fn json_string_len(value: &str) -> usize {
+    let mut len = 2;
+    for byte in value.bytes() {
+        len += match byte {
+            b'"' | b'\\' | b'\x08' | b'\x09' | b'\x0a' | b'\x0c' | b'\x0d' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn write_json_string(out: &mut Vec<u8>, value: &str) {
+    serde_json::to_writer(out, value).expect("a JSON string always serializes to a byte vector");
+}
+
+fn decimal_len_i64(value: i64) -> usize {
+    let mut magnitude = value.unsigned_abs();
+    let mut len = 1;
+    while magnitude >= 10 {
+        magnitude /= 10;
+        len += 1;
+    }
+    if value < 0 {
+        len + 1
+    } else {
+        len
+    }
+}
+
+fn decimal_len_u64(value: u64) -> usize {
+    let mut magnitude = value;
+    let mut len = 1;
+    while magnitude >= 10 {
+        magnitude /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn write_decimal(out: &mut Vec<u8>, value: u64) {
+    write!(out, "{value}").expect("writing to a byte vector cannot fail");
+}
+
+fn write_decimal_i64(out: &mut Vec<u8>, value: i64) {
+    write!(out, "{value}").expect("writing to a byte vector cannot fail");
 }
 
 /// Default bound for decoded tool-argument bytes retained per stream while a
@@ -308,7 +360,7 @@ impl StreamStep {
 pub struct StreamTranslator {
     decoder: Decoder,
     encoder: Encoder,
-    events: std::vec::IntoIter<Event>,
+    events: EventList,
     /// The source's genuine terminal frame was consumed; no more source frames
     /// may be pushed.
     done: bool,
@@ -350,7 +402,7 @@ impl StreamTranslator {
                 max_waiting_tool_bytes,
                 budget,
             ),
-            events: Vec::new().into_iter(),
+            events: EventList::none(),
             done: false,
             finish_pending: false,
         }
@@ -365,14 +417,14 @@ impl StreamTranslator {
                 "source stream was used after its terminal frame",
             ));
         }
-        if self.events.len() != 0 {
+        if !self.events.is_empty() {
             return Err(AdapterError::new("translated source frame was not drained"));
         }
         let (events, source_terminal) = match frame {
             ParsedFrame::Json { event, value } => self.decoder.decode(event, value),
             ParsedFrame::Done => self.decoder.done().map(|events| (events, true)),
             ParsedFrame::CleanEof => match &mut self.decoder {
-                Decoder::Gemini(d) => d.finish_at_eof().map(|()| (Vec::new(), true)),
+                Decoder::Gemini(d) => d.finish_at_eof().map(|()| (EventList::none(), true)),
                 _ => Err(AdapterError::new(
                     "the source protocol requires an explicit terminal",
                 )),
@@ -383,7 +435,7 @@ impl StreamTranslator {
             // runtime happens to drop the translator.
             self.abort();
         })?;
-        self.events = events.into_iter();
+        self.events = events;
         self.done = source_terminal;
         self.finish_pending = source_terminal;
         Ok(self.drain()?.unwrap_or_default())
@@ -392,12 +444,12 @@ impl StreamTranslator {
     fn next_output(&mut self) -> Result<Option<Encoded>, AdapterError> {
         let mut step = self.encoder.drain()?;
         while step.frames.is_empty() {
-            if let Some(event) = self.events.next() {
+            if let Some(event) = self.events.next_event() {
                 step = self.encoder.encode(event)?;
             } else if std::mem::take(&mut self.finish_pending) {
                 step = self.encoder.finish()?;
             } else {
-                self.events = Vec::new().into_iter();
+                self.events = EventList::none();
                 return Ok(None);
             }
         }
@@ -423,7 +475,7 @@ impl StreamTranslator {
     /// refused waiting payload charged while the error is queued.
     pub fn abort(&mut self) {
         self.done = true;
-        self.events = Vec::new().into_iter();
+        self.events = EventList::none();
         self.finish_pending = false;
         self.encoder.abort();
     }
@@ -616,6 +668,61 @@ enum Event {
     },
 }
 
+/// A decoder's ordered events for one source frame. Text deltas are by far the
+/// common case, so one or two events stay inline and avoid a per-frame `Vec`
+/// allocation. Larger fan-out keeps the general vector shape.
+enum EventList {
+    None,
+    One(Event),
+    Two(Event, Event),
+    Many(std::vec::IntoIter<Event>),
+}
+
+impl EventList {
+    fn none() -> Self {
+        Self::None
+    }
+
+    fn one(event: Event) -> Self {
+        Self::One(event)
+    }
+
+    fn two(first: Event, second: Event) -> Self {
+        Self::Two(first, second)
+    }
+
+    fn many(events: Vec<Event>) -> Self {
+        if events.is_empty() {
+            Self::None
+        } else {
+            Self::Many(events.into_iter())
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::One(_) | Self::Two(_, _) => false,
+            Self::Many(events) => events.as_slice().is_empty(),
+        }
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        match self {
+            Self::None => None,
+            Self::One(_) | Self::Two(_, _) => match std::mem::replace(self, Self::None) {
+                Self::One(event) => Some(event),
+                Self::Two(first, second) => {
+                    *self = Self::One(second);
+                    Some(first)
+                }
+                _ => unreachable!("the match arm proves a one- or two-event list"),
+            },
+            Self::Many(events) => events.next(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Source decoders
 // ---------------------------------------------------------------------------
@@ -643,24 +750,30 @@ impl Decoder {
         &mut self,
         event: Option<&str>,
         value: &Value,
-    ) -> Result<(Vec<Event>, bool), AdapterError> {
+    ) -> Result<(EventList, bool), AdapterError> {
         match self {
             Decoder::Chat(d) => d.decode(event, value),
-            Decoder::Responses(d) => d.decode(event, value),
+            Decoder::Responses(d) => d
+                .decode(event, value)
+                .map(|(events, terminal)| (EventList::many(events), terminal)),
             Decoder::Messages(d) => d.decode(event, value),
-            Decoder::Gemini(d) => d.decode(event, value),
-            Decoder::Ollama(d) => d.decode(event, value),
+            Decoder::Gemini(d) => d
+                .decode(event, value)
+                .map(|(events, terminal)| (EventList::many(events), terminal)),
+            Decoder::Ollama(d) => d
+                .decode(event, value)
+                .map(|(events, terminal)| (EventList::many(events), terminal)),
         }
     }
 
-    fn done(&mut self) -> Result<Vec<Event>, AdapterError> {
+    fn done(&mut self) -> Result<EventList, AdapterError> {
         match self {
-            Decoder::Chat(d) => d.done(),
+            Decoder::Chat(d) => d.done().map(EventList::many),
             Decoder::Responses(_) | Decoder::Messages(_) => Err(AdapterError::new(
                 "the source protocol ends with a typed terminal event, not an end marker",
             )),
             Decoder::Gemini(_) => Err(AdapterError::new("gemini does not use a [DONE] marker")),
-            Decoder::Ollama(d) => d.done(),
+            Decoder::Ollama(d) => d.done().map(EventList::many),
         }
     }
 }
@@ -693,7 +806,7 @@ impl ChatDecoder {
         &mut self,
         event: Option<&str>,
         value: &Value,
-    ) -> Result<(Vec<Event>, bool), AdapterError> {
+    ) -> Result<(EventList, bool), AdapterError> {
         // Chat streams are untyped `data:` frames. A provider event name is a
         // protocol disagreement, not something to guess around.
         if event.is_some() {
@@ -702,13 +815,16 @@ impl ChatDecoder {
             ));
         }
         if value.as_str() == Some("[DONE]") {
-            return Ok((self.done()?, true));
+            return Ok((self.done().map(EventList::many)?, true));
         }
         let object = as_object(value, "openai-chat stream frame")?;
         if object.get("error").is_some_and(|v| !v.is_null()) {
             return Err(AdapterError::new(
                 "upstream reported an openai-chat stream error",
             ));
+        }
+        if let Some(events) = self.fast_text_delta(object)? {
+            return Ok((events, false));
         }
         let mut events = Vec::new();
         if !self.started {
@@ -731,7 +847,69 @@ impl ChatDecoder {
         if let Some(usage) = parse_chat_usage(object)? {
             events.push(Event::Usage(usage));
         }
-        Ok((events, false))
+        Ok((EventList::many(events), false))
+    }
+
+    /// The agent-shaped stream spends almost every frame on one non-empty
+    /// content delta. Accept only that exact shape here; every other key,
+    /// type or terminal transition falls back to the general validator.
+    fn fast_text_delta(
+        &mut self,
+        object: &Map<String, Value>,
+    ) -> Result<Option<EventList>, AdapterError> {
+        if !self.started || self.finished || object.contains_key("usage") {
+            return Ok(None);
+        }
+        let Some(choices) = object.get("choices").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        if choices.len() != 1 {
+            return Ok(None);
+        }
+        let Some(choice) = choices[0].as_object() else {
+            return Ok(None);
+        };
+        match choice.get("finish_reason") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(reason)) if reason.is_empty() => {}
+            Some(_) => return Ok(None),
+        }
+        let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        if delta.len() != 1 {
+            return Ok(None);
+        }
+        let Some(text) = delta.get("content").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if text.is_empty() {
+            return Ok(Some(EventList::none()));
+        }
+        let text = text.to_string();
+        Ok(Some(match self.content {
+            Some((block, BlockKind::Text)) => EventList::one(Event::Text {
+                block,
+                text,
+                signature: None,
+            }),
+            None => {
+                let block = self.allocate_block();
+                self.content = Some((block, BlockKind::Text));
+                EventList::two(
+                    Event::BlockStart {
+                        block,
+                        kind: BlockKind::Text,
+                    },
+                    Event::Text {
+                        block,
+                        text,
+                        signature: None,
+                    },
+                )
+            }
+            Some(_) => return Ok(None),
+        }))
     }
 
     fn allocate_block(&mut self) -> BlockId {
@@ -977,7 +1155,7 @@ impl MessagesDecoder {
         &mut self,
         event: Option<&str>,
         value: &Value,
-    ) -> Result<(Vec<Event>, bool), AdapterError> {
+    ) -> Result<(EventList, bool), AdapterError> {
         let object = as_object(value, "anthropic-messages stream frame")?;
         let kind = req_str(object, "type")?;
         if let Some(name) = event {
@@ -988,7 +1166,7 @@ impl MessagesDecoder {
             }
         }
         if kind == "ping" {
-            return Ok((Vec::new(), false));
+            return Ok((EventList::none(), false));
         }
         if kind == "error" {
             return Err(AdapterError::new(
@@ -1001,16 +1179,31 @@ impl MessagesDecoder {
                     "anthropic-messages stream did not begin with message_start",
                 ));
             }
-            return self.start(object).map(|events| (events, false));
+            return self
+                .start(object)
+                .map(|events| (EventList::many(events), false));
+        }
+        if kind == "content_block_delta" {
+            if let Some(event) = self.fast_text_delta(object) {
+                return Ok((event, false));
+            }
         }
         match kind {
             "message_start" => Err(AdapterError::new(
                 "anthropic-messages stream repeated message_start",
             )),
-            "content_block_start" => self.block_start(object).map(|e| (e, false)),
-            "content_block_delta" => self.block_delta(object).map(|e| (e, false)),
-            "content_block_stop" => self.block_stop(object).map(|e| (e, false)),
-            "message_delta" => self.message_delta(object).map(|e| (e, false)),
+            "content_block_start" => self
+                .block_start(object)
+                .map(|events| (EventList::many(events), false)),
+            "content_block_delta" => self
+                .block_delta(object)
+                .map(|events| (EventList::many(events), false)),
+            "content_block_stop" => self
+                .block_stop(object)
+                .map(|events| (EventList::many(events), false)),
+            "message_delta" => self
+                .message_delta(object)
+                .map(|events| (EventList::many(events), false)),
             "message_stop" => {
                 if self.open.is_some() {
                     return Err(AdapterError::new(
@@ -1022,12 +1215,36 @@ impl MessagesDecoder {
                         "anthropic-messages message_stop arrived before a stop reason",
                     ));
                 }
-                Ok((Vec::new(), true))
+                Ok((EventList::none(), true))
             }
             _ => Err(AdapterError::new(
                 "anthropic-messages stream event type is not supported",
             )),
         }
+    }
+
+    /// One non-empty text delta in the already-open text block. Any other
+    /// delta kind, shape or type is handled by `block_delta`, which repeats
+    /// the full validation and error vocabulary.
+    fn fast_text_delta(&self, event: &Map<String, Value>) -> Option<EventList> {
+        let index = event.get("index")?.as_u64()?;
+        let open = self.open.as_ref()?;
+        if open.index != usize::try_from(index).ok()? || open.kind != MessagesBlockKind::Text {
+            return None;
+        }
+        let delta = event.get("delta")?.as_object()?;
+        if delta.get("type")?.as_str()? != "text_delta" {
+            return None;
+        }
+        let text = delta.get("text")?.as_str()?;
+        if text.is_empty() {
+            return Some(EventList::none());
+        }
+        Some(EventList::one(Event::Text {
+            block: open.block_id(),
+            text: text.to_string(),
+            signature: None,
+        }))
     }
 
     fn start(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
@@ -2710,18 +2927,64 @@ impl ChatEncoder {
             return Ok(Vec::new());
         }
         self.started = true;
-        let value = json!({
-            "id": self.id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "content": ""},
-                "finish_reason": null,
-            }],
-        });
-        Ok(vec![json_event(None, &value)])
+        Ok(vec![self.start_frame()])
+    }
+
+    fn start_frame(&self) -> Vec<u8> {
+        const PREFIX: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0}],\"created\":";
+        const ID: &[u8] = b",\"id\":";
+        const MODEL: &[u8] = b",\"model\":";
+        const END: &[u8] = b",\"object\":\"chat.completion.chunk\"}\n\n";
+        let capacity = PREFIX.len()
+            + decimal_len_i64(self.created)
+            + ID.len()
+            + json_string_len(&self.id)
+            + MODEL.len()
+            + json_string_len(&self.model)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        write_decimal_i64(&mut out, self.created);
+        out.extend_from_slice(ID);
+        write_json_string(&mut out, &self.id);
+        out.extend_from_slice(MODEL);
+        write_json_string(&mut out, &self.model);
+        out.extend_from_slice(END);
+        out
+    }
+
+    fn content_frame(&self, text: &str) -> Vec<u8> {
+        const PREFIX: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":";
+        const CONTENT_END: &[u8] = b"},\"finish_reason\":null,\"index\":0}],\"created\":";
+        const ID: &[u8] = b",\"id\":";
+        const MODEL: &[u8] = b",\"model\":";
+        const END: &[u8] = b",\"object\":\"chat.completion.chunk\"}\n\n";
+        let capacity = PREFIX.len()
+            + json_string_len(text)
+            + CONTENT_END.len()
+            + decimal_len_i64(self.created)
+            + ID.len()
+            + json_string_len(&self.id)
+            + MODEL.len()
+            + json_string_len(&self.model)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        write_json_string(&mut out, text);
+        out.extend_from_slice(CONTENT_END);
+        write_decimal_i64(&mut out, self.created);
+        out.extend_from_slice(ID);
+        write_json_string(&mut out, &self.id);
+        out.extend_from_slice(MODEL);
+        write_json_string(&mut out, &self.model);
+        out.extend_from_slice(END);
+        out
+    }
+
+    fn text_chunk(&mut self, text: &str) -> Result<Vec<Vec<u8>>, AdapterError> {
+        let mut frames = self.ensure_started()?;
+        frames.push(self.content_frame(text));
+        Ok(frames)
     }
 
     fn chunk(&mut self, delta: Value, finish: Value) -> Result<Vec<Vec<u8>>, AdapterError> {
@@ -2749,7 +3012,7 @@ impl ChatEncoder {
                     ));
                 }
                 let semantic = !text.is_empty();
-                self.chunk(json!({"content": text}), Value::Null)
+                self.text_chunk(&text)
                     .map(|frames| Encoded::new(frames, semantic))
             }
             Event::Thinking { text, .. } => {
@@ -3598,7 +3861,42 @@ enum ResponsesCloseKind {
 struct ResponsesMessage {
     output_index: usize,
     id: String,
-    text: String,
+    text: ResponsesText,
+}
+
+/// Message text kept as delta-sized pieces until the item closes. The pieces
+/// are the decoder's already-owned strings, so the incremental path does not
+/// copy them again into one growing string. A linked list gives one small,
+/// bounded node per delta instead of a `Vec` whose occasional growth would
+/// concentrate many bytes into a single incremental event. The terminal close
+/// joins the pieces once, outside the per-delta path.
+#[derive(Default)]
+struct ResponsesText {
+    pieces: std::collections::LinkedList<String>,
+}
+
+/// Approximate allocator bytes for one linked-list node holding a `String`.
+/// Charged with the text so a stream of tiny deltas cannot accumulate
+/// unbounded node overhead outside the retained-state budget.
+const RESPONSES_TEXT_PIECE_OVERHEAD: usize = 40;
+
+impl ResponsesText {
+    fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    fn push(&mut self, text: String) {
+        self.pieces.push_back(text);
+    }
+
+    fn into_string(self) -> String {
+        let total: usize = self.pieces.iter().map(String::len).sum();
+        let mut out = String::with_capacity(total);
+        for piece in self.pieces {
+            out.push_str(&piece);
+        }
+        out
+    }
 }
 
 struct ResponsesReasoning {
@@ -3653,6 +3951,38 @@ impl ResponsesEncoder {
         json_event(Some(kind), &fields)
     }
 
+    fn text_delta_frame(seq: &mut u64, item_id: &str, output_index: usize, text: &str) -> Vec<u8> {
+        const PREFIX: &[u8] =
+            b"event: response.output_text.delta\ndata: {\"content_index\":0,\"delta\":";
+        const ITEM_ID: &[u8] = b",\"item_id\":";
+        const OUTPUT_INDEX: &[u8] = b",\"output_index\":";
+        const SEQUENCE: &[u8] = b",\"sequence_number\":";
+        const END: &[u8] = b",\"type\":\"response.output_text.delta\"}\n\n";
+        let output_index = output_index as u64;
+        let sequence = *seq;
+        *seq += 1;
+        let capacity = PREFIX.len()
+            + json_string_len(text)
+            + ITEM_ID.len()
+            + json_string_len(item_id)
+            + OUTPUT_INDEX.len()
+            + decimal_len_u64(output_index)
+            + SEQUENCE.len()
+            + decimal_len_u64(sequence)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        write_json_string(&mut out, text);
+        out.extend_from_slice(ITEM_ID);
+        write_json_string(&mut out, item_id);
+        out.extend_from_slice(OUTPUT_INDEX);
+        write_decimal(&mut out, output_index);
+        out.extend_from_slice(SEQUENCE);
+        write_decimal(&mut out, sequence);
+        out.extend_from_slice(END);
+        out
+    }
+
     fn event_with_payload(
         seq: &mut u64,
         kind: &str,
@@ -3693,12 +4023,52 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         self.started = true;
-        let created = self.snapshot("in_progress", json!([]), Map::new());
-        let in_progress = self.snapshot("in_progress", json!([]), Map::new());
-        vec![
-            self.event("response.created", json!({"response": created})),
-            self.event("response.in_progress", json!({"response": in_progress})),
-        ]
+        // A text message adds its two open frames to this step immediately.
+        let mut frames = Vec::with_capacity(4);
+        frames.push(self.response_state_frame("response.created"));
+        frames.push(self.response_state_frame("response.in_progress"));
+        frames
+    }
+
+    fn response_state_frame(&mut self, kind: &'static str) -> Vec<u8> {
+        const EVENT: &[u8] = b"event: ";
+        const DATA: &[u8] = b"\ndata: {\"response\":{\"created_at\":";
+        const ID: &[u8] = b",\"id\":";
+        const MODEL: &[u8] = b",\"model\":";
+        const SNAPSHOT_END: &[u8] =
+            b",\"object\":\"response\",\"output\":[],\"status\":\"in_progress\"},\"sequence_number\":";
+        const TYPE: &[u8] = b",\"type\":\"";
+        const END: &[u8] = b"\"}\n\n";
+        let sequence = self.seq;
+        self.seq += 1;
+        let capacity = EVENT.len()
+            + kind.len()
+            + DATA.len()
+            + decimal_len_i64(self.created)
+            + ID.len()
+            + json_string_len(&self.id)
+            + MODEL.len()
+            + json_string_len(&self.model)
+            + SNAPSHOT_END.len()
+            + decimal_len_u64(sequence)
+            + TYPE.len()
+            + kind.len()
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(EVENT);
+        out.extend_from_slice(kind.as_bytes());
+        out.extend_from_slice(DATA);
+        write_decimal_i64(&mut out, self.created);
+        out.extend_from_slice(ID);
+        write_json_string(&mut out, &self.id);
+        out.extend_from_slice(MODEL);
+        write_json_string(&mut out, &self.model);
+        out.extend_from_slice(SNAPSHOT_END);
+        write_decimal(&mut out, sequence);
+        out.extend_from_slice(TYPE);
+        out.extend_from_slice(kind.as_bytes());
+        out.extend_from_slice(END);
+        out
     }
 
     fn allocate_output(&mut self, id: &str) -> Result<usize, AdapterError> {
@@ -3721,33 +4091,67 @@ impl ResponsesEncoder {
             ResponsesMessage {
                 output_index,
                 id,
-                text: String::new(),
+                text: ResponsesText::default(),
             },
         );
         Ok(vec![
-            self.event(
-                "response.output_item.added",
-                json!({
-                    "output_index": output_index,
-                    "item": {
-                        "type": "message",
-                        "id": item_id,
-                        "status": "in_progress",
-                        "role": "assistant",
-                        "content": [],
-                    },
-                }),
-            ),
-            self.event(
-                "response.content_part.added",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                }),
-            ),
+            self.item_added_frame(output_index, &item_id),
+            self.content_part_added_frame(output_index, &item_id),
         ])
+    }
+
+    fn item_added_frame(&mut self, output_index: usize, item_id: &str) -> Vec<u8> {
+        const EVENT: &[u8] =
+            b"event: response.output_item.added\ndata: {\"item\":{\"content\":[],\"id\":";
+        const ROLE: &[u8] = b",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":";
+        const SEQUENCE: &[u8] = b",\"sequence_number\":";
+        const END: &[u8] = b",\"type\":\"response.output_item.added\"}\n\n";
+        let output_index = output_index as u64;
+        let sequence = self.seq;
+        self.seq += 1;
+        let capacity = EVENT.len()
+            + json_string_len(item_id)
+            + ROLE.len()
+            + decimal_len_u64(output_index)
+            + SEQUENCE.len()
+            + decimal_len_u64(sequence)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(EVENT);
+        write_json_string(&mut out, item_id);
+        out.extend_from_slice(ROLE);
+        write_decimal(&mut out, output_index);
+        out.extend_from_slice(SEQUENCE);
+        write_decimal(&mut out, sequence);
+        out.extend_from_slice(END);
+        out
+    }
+
+    fn content_part_added_frame(&mut self, output_index: usize, item_id: &str) -> Vec<u8> {
+        const EVENT: &[u8] =
+            b"event: response.content_part.added\ndata: {\"content_index\":0,\"item_id\":";
+        const INDEX: &[u8] = b",\"output_index\":";
+        const PART: &[u8] = b",\"part\":{\"annotations\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":";
+        const END: &[u8] = b",\"type\":\"response.content_part.added\"}\n\n";
+        let output_index = output_index as u64;
+        let sequence = self.seq;
+        self.seq += 1;
+        let capacity = EVENT.len()
+            + json_string_len(item_id)
+            + INDEX.len()
+            + decimal_len_u64(output_index)
+            + PART.len()
+            + decimal_len_u64(sequence)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(EVENT);
+        write_json_string(&mut out, item_id);
+        out.extend_from_slice(INDEX);
+        write_decimal(&mut out, output_index);
+        out.extend_from_slice(PART);
+        write_decimal(&mut out, sequence);
+        out.extend_from_slice(END);
+        out
     }
 
     fn open_reasoning(&mut self, block: BlockId) -> Result<Vec<Vec<u8>>, AdapterError> {
@@ -3785,7 +4189,7 @@ impl ResponsesEncoder {
             "role": "assistant",
             "content": [{"type": "output_text", "annotations": []}],
         });
-        item["content"][0]["text"] = Value::String(message.text);
+        item["content"][0]["text"] = Value::String(message.text.into_string());
         self.begin_close(
             message.output_index,
             item,
@@ -3959,22 +4363,19 @@ impl ResponsesEncoder {
                 }
                 let mut semantic = false;
                 if !text.is_empty() {
-                    self.retained.reserve(text.len())?;
+                    self.retained
+                        .reserve(text.len().saturating_add(RESPONSES_TEXT_PIECE_OVERHEAD))?;
                     let message = self.messages.get_mut(&block).ok_or_else(|| {
                         AdapterError::new("openai-responses message state disappeared")
                     })?;
-                    message.text.push_str(&text);
-                    let item_id = message.id.clone();
-                    let output_index = message.output_index;
-                    frames.push(self.event(
-                        "response.output_text.delta",
-                        json!({
-                            "item_id": item_id,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "delta": text,
-                        }),
-                    ));
+                    let frame = Self::text_delta_frame(
+                        &mut self.seq,
+                        &message.id,
+                        message.output_index,
+                        &text,
+                    );
+                    message.text.push(text);
+                    frames.push(frame);
                     semantic = true;
                 }
                 Ok(Encoded::new(frames, semantic))
