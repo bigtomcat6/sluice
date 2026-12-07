@@ -19,16 +19,36 @@ import (
 // EventCodecFormatVersion is the byte-format version this Go wrapper and the
 // Rust event codec agree on. It is independent of ABIVersion and of the
 // conversation request schema.
-const EventCodecFormatVersion uint32 = 1
+const EventCodecFormatVersion uint32 = 2
 
 const (
-	eventRecordsHeaderBytes = 24
-	eventRecordBytes        = 112
-	eventMaxRecordsBlob     = 8 << 20
-	eventMaxStepBytes       = 32 << 20
-	eventMaxFrameRecords    = 4096
-	eventMaxChunkBytes      = 8 << 20
-	eventDetailVersion      = 9
+	eventRecordsHeaderBytes     = 32
+	eventRecordBytes            = 112
+	eventFactsBytes             = 64
+	eventTerminalReasoningBytes = 32
+	eventMaxTerminalReasoning   = 4096
+	eventMaxRecordsBlob         = 8 << 20
+	eventMaxStepBytes           = 32 << 20
+	eventMaxFrameRecords        = 4096
+	eventMaxChunkBytes          = 8 << 20
+	eventDetailVersion          = 9
+)
+
+// Frame-fact flags in the fixed facts block.
+const (
+	eventFactModel        uint16 = 1
+	eventFactUsage        uint16 = 2
+	eventFactAnswerBranch uint16 = 4
+	eventFactDroppedTool  uint16 = 8
+	eventFactRecovered    uint16 = 16
+)
+
+// Usage counter presence bits in the fixed facts block.
+const (
+	eventUsageFlagInput      uint8 = 1
+	eventUsageFlagCachedRead uint8 = 2
+	eventUsageFlagOutput     uint8 = 4
+	eventUsageFlagReasoning  uint8 = 8
 )
 
 // EventCodecIssue is one fixed, non-textual event codec failure category.
@@ -118,6 +138,81 @@ type EventUsage struct {
 	Reasoning  *int64
 }
 
+// EventDecodedPayload is the validated native payload shape one decoded frame
+// was projected from. It is a wire tag, not an inferred JSON type.
+type EventDecodedPayload uint8
+
+const (
+	// EventPayloadAbsent is a decoder-synthesized or payloadless frame. No
+	// model, usage or recovery fact may be attributed to it.
+	EventPayloadAbsent EventDecodedPayload = 0
+	// EventPayloadJSON is one frame whose payload passed the strict native
+	// JSON parse.
+	EventPayloadJSON EventDecodedPayload = 1
+	// EventPayloadChatDone is the exact Chat `[DONE]` terminal marker.
+	EventPayloadChatDone EventDecodedPayload = 2
+)
+
+// EventModelObservation is one frame's model declaration channel.
+// Observed distinguishes "the payload has no model channel" from an observed
+// payload without a declaration; Declared with Model is a usable declaration;
+// Invalid is a declaration the strict observation rejected.
+type EventModelObservation struct {
+	Observed bool
+	Declared bool
+	Model    string
+	Invalid  bool
+}
+
+// EventUsageState mirrors the native usage report state.
+type EventUsageState uint8
+
+const (
+	EventUsageMissing  EventUsageState = 0
+	EventUsagePartial  EventUsageState = 1
+	EventUsageComplete EventUsageState = 2
+	EventUsageInvalid  EventUsageState = 3
+)
+
+// EventUsageObservation is one frame's typed usage channel. Observed is false
+// for the Chat `[DONE]` marker and a payloadless frame. A nil counter is
+// absent, never zero.
+type EventUsageObservation struct {
+	Observed   bool
+	State      EventUsageState
+	Input      *int64
+	CachedRead *int64
+	Output     *int64
+	Reasoning  *int64
+}
+
+// EventTerminalReasoning is one terminal-only sealed reasoning item, in source
+// order. Origin names the protocol that owns the sealed value.
+type EventTerminalReasoning struct {
+	ID               string
+	ItemIndex        uint64
+	EncryptedContent string
+	Origin           protocol.ID
+}
+
+// EventFrameFacts are the typed facts the Rust decoder established for one
+// frame. They are derived from the same strict source parse as Records and
+// never move record order or identity. The caller still owns answer timing,
+// thinking policy, privacy restoration, recovery-class masks and every other
+// decision.
+type EventFrameFacts struct {
+	Payload         EventDecodedPayload
+	Model           EventModelObservation
+	Usage           EventUsageObservation
+	HasAnswerBranch bool
+	// AnswerBranch is meaningful only when HasAnswerBranch is true. It is the
+	// source answer owner; the unknown state is HasAnswerBranch=false, not -1.
+	AnswerBranch      int64
+	DroppedTool       bool
+	TerminalReasoning []EventTerminalReasoning
+	Recovered         bool
+}
+
 // EventKind is one decoded record tag.
 type EventKind uint8
 
@@ -168,8 +263,8 @@ const (
 	EventDecodeEnd       EventDecodeStatus = 3
 )
 
-// EventDecodeResult is one bounded decode step. Records and ObservedModel are
-// copied into Go-owned strings before the call returns.
+// EventDecodeResult is one bounded decode step. Records, ObservedModel and
+// every Facts string are copied into Go-owned memory before the call returns.
 type EventDecodeResult struct {
 	Status         EventDecodeStatus
 	Consumed       int
@@ -177,6 +272,7 @@ type EventDecodeResult struct {
 	SourceTerminal bool
 	ObservedModel  string
 	Records        []EventRecord
+	Facts          EventFrameFacts
 }
 
 // EventEncodeResult is one bounded encode step. Frames are complete target wire
@@ -293,12 +389,13 @@ func (s *EventStream) DecodeNext(chunk []byte, eof bool) (EventDecodeResult, err
 			if out.data == nil {
 				return EventDecodeResult{}, ErrInvalidArgument
 			}
-			records, model, err := parseEventRecords(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
+			records, model, facts, err := parseEventRecords(unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len)))
 			if err != nil {
 				return EventDecodeResult{}, err
 			}
 			result.Records = records
 			result.ObservedModel = model
+			result.Facts = facts
 		}
 	case uint16(C.SLUICE_EVENT_DECODE_NEED_INPUT):
 		result.Status = EventDecodeNeedInput
@@ -422,49 +519,64 @@ func classifyEventEncode(out C.SluiceEventEncodeOutput) (EventEncodeResult, erro
 	return result, nil
 }
 
-// parseEventRecords copies every record string into Go-owned memory. The input
-// view must not be retained; the caller parses it before the next FFI call.
-func parseEventRecords(blob []byte) ([]EventRecord, string, error) {
+// parseEventRecords copies every record and fact string into Go-owned memory.
+// The input view must not be retained; the caller parses it before the next FFI
+// call. Every section is bounded before any record or fact field is parsed.
+func parseEventRecords(blob []byte) ([]EventRecord, string, EventFrameFacts, error) {
+	var facts EventFrameFacts
 	if len(blob) < eventRecordsHeaderBytes || len(blob) > eventMaxRecordsBlob {
-		return nil, "", malformedEvent()
+		return nil, "", facts, malformedEvent()
 	}
 	if binary.LittleEndian.Uint32(blob[0:4]) != EventCodecFormatVersion {
-		return nil, "", &EventCodecError{Issue: EventCodecState, Detail: eventDetailVersion}
+		return nil, "", facts, &EventCodecError{Issue: EventCodecState, Detail: eventDetailVersion}
 	}
 	count := int(binary.LittleEndian.Uint32(blob[4:8]))
 	stringBytes := int(binary.LittleEndian.Uint32(blob[8:12]))
 	modelOffset := int(binary.LittleEndian.Uint32(blob[12:16]))
 	modelLen := int(binary.LittleEndian.Uint32(blob[16:20]))
-	reserved := binary.LittleEndian.Uint32(blob[20:24])
+	factsOffset := int(binary.LittleEndian.Uint32(blob[20:24]))
+	factsLen := int(binary.LittleEndian.Uint32(blob[24:28]))
+	reserved := binary.LittleEndian.Uint32(blob[28:32])
 	if reserved != 0 || count < 0 || count > eventMaxFrameRecords {
-		return nil, "", malformedEvent()
+		return nil, "", facts, malformedEvent()
 	}
 	fixedBytes := eventRecordsHeaderBytes + count*eventRecordBytes
 	if fixedBytes < eventRecordsHeaderBytes || fixedBytes > len(blob) {
-		return nil, "", malformedEvent()
+		return nil, "", facts, malformedEvent()
 	}
-	if stringBytes < 0 || fixedBytes+stringBytes != len(blob) {
-		return nil, "", malformedEvent()
+	if factsOffset != fixedBytes || factsLen < eventFactsBytes || factsLen > len(blob)-fixedBytes {
+		return nil, "", facts, malformedEvent()
 	}
-	strings := blob[fixedBytes:]
-	model, ok := eventRecordString(strings, modelOffset, modelLen)
-	if !ok || (modelLen == 0 && modelOffset != 0) {
-		return nil, "", malformedEvent()
+	stringsOffset := fixedBytes + factsLen
+	if stringBytes < 0 || stringsOffset > len(blob) || stringBytes > len(blob)-stringsOffset ||
+		stringsOffset+stringBytes != len(blob) {
+		return nil, "", facts, malformedEvent()
+	}
+	factsBlob := blob[fixedBytes:stringsOffset]
+	strings := blob[stringsOffset:]
+	copied := 0
+	model, ok := eventRecordString(strings, modelOffset, modelLen, modelOffset != 0 || modelLen != 0, &copied)
+	if !ok {
+		return nil, "", facts, malformedEvent()
+	}
+	facts, ok = parseEventFrameFacts(factsBlob, strings, &copied)
+	if !ok {
+		return nil, "", EventFrameFacts{}, malformedEvent()
 	}
 	records := make([]EventRecord, 0, count)
 	for position := 0; position < count; position++ {
 		base := eventRecordsHeaderBytes + position*eventRecordBytes
 		record := blob[base : base+eventRecordBytes]
-		parsed, ok := parseEventRecord(record, strings)
+		parsed, ok := parseEventRecord(record, strings, &copied)
 		if !ok {
-			return nil, "", malformedEvent()
+			return nil, "", EventFrameFacts{}, malformedEvent()
 		}
 		records = append(records, parsed)
 	}
-	return records, model, nil
+	return records, model, facts, nil
 }
 
-func parseEventRecord(record []byte, strings []byte) (EventRecord, bool) {
+func parseEventRecord(record []byte, strings []byte, copied *int) (EventRecord, bool) {
 	kind := EventKind(record[0])
 	blockKind := EventBlockKind(record[1])
 	finish := EventFinishReason(record[2])
@@ -482,23 +594,23 @@ func parseEventRecord(record []byte, strings []byte) (EventRecord, bool) {
 		binary.LittleEndian.Uint64(record[56:64]),
 		binary.LittleEndian.Uint64(record[64:72]),
 	}
-	text, ok := eventStringField(strings, record[72:76], record[76:80], presence&1 != 0)
+	text, ok := eventStringField(strings, record[72:76], record[76:80], presence&1 != 0, copied)
 	if !ok {
 		return EventRecord{}, false
 	}
-	signature, ok := eventStringField(strings, record[80:84], record[84:88], presence&2 != 0)
+	signature, ok := eventStringField(strings, record[80:84], record[84:88], presence&2 != 0, copied)
 	if !ok {
 		return EventRecord{}, false
 	}
-	id, ok := eventStringField(strings, record[88:92], record[92:96], presence&4 != 0)
+	id, ok := eventStringField(strings, record[88:92], record[92:96], presence&4 != 0, copied)
 	if !ok {
 		return EventRecord{}, false
 	}
-	name, ok := eventStringField(strings, record[96:100], record[100:104], presence&8 != 0)
+	name, ok := eventStringField(strings, record[96:100], record[100:104], presence&8 != 0, copied)
 	if !ok {
 		return EventRecord{}, false
 	}
-	stop, ok := eventStringField(strings, record[104:108], record[108:112], presence&16 != 0)
+	stop, ok := eventStringField(strings, record[104:108], record[108:112], presence&16 != 0, copied)
 	if !ok {
 		return EventRecord{}, false
 	}
@@ -584,19 +696,212 @@ func parseEventRecord(record []byte, strings []byte) (EventRecord, bool) {
 	}
 }
 
-func eventStringField(section []byte, offsetBytes []byte, lengthBytes []byte, present bool) (string, bool) {
+// parseEventFrameFacts validates the fixed facts block and the ordered,
+// bounded terminal sealed-reasoning records. Every string is copied against the
+// shared string-section budget; no Rust view is retained.
+func parseEventFrameFacts(blob, strings []byte, copied *int) (EventFrameFacts, bool) {
+	if len(blob) < eventFactsBytes {
+		return EventFrameFacts{}, false
+	}
+	flags := binary.LittleEndian.Uint16(blob[0:2])
+	payload := EventDecodedPayload(blob[2])
+	modelTag := blob[3]
+	usageState := EventUsageState(blob[4])
+	usageFlags := blob[5]
+	if flags&^uint16(0x1f) != 0 ||
+		binary.LittleEndian.Uint16(blob[6:8]) != 0 ||
+		payload > EventPayloadChatDone ||
+		modelTag > 2 ||
+		usageState > EventUsageInvalid ||
+		usageFlags&^uint8(0x0f) != 0 ||
+		binary.LittleEndian.Uint32(blob[60:64]) != 0 {
+		return EventFrameFacts{}, false
+	}
+	facts := EventFrameFacts{Payload: payload}
+	branch := int64(binary.LittleEndian.Uint64(blob[8:16]))
+	if flags&eventFactAnswerBranch != 0 {
+		facts.HasAnswerBranch = true
+		facts.AnswerBranch = branch
+	} else if branch != 0 {
+		return EventFrameFacts{}, false
+	}
+	counters := [4]int64{
+		int64(binary.LittleEndian.Uint64(blob[16:24])),
+		int64(binary.LittleEndian.Uint64(blob[24:32])),
+		int64(binary.LittleEndian.Uint64(blob[32:40])),
+		int64(binary.LittleEndian.Uint64(blob[40:48])),
+	}
+	usageBits := [4]uint8{
+		eventUsageFlagInput,
+		eventUsageFlagCachedRead,
+		eventUsageFlagOutput,
+		eventUsageFlagReasoning,
+	}
+	for slot, value := range counters {
+		if value < 0 {
+			return EventFrameFacts{}, false
+		}
+		if usageFlags&usageBits[slot] == 0 && value != 0 {
+			return EventFrameFacts{}, false
+		}
+	}
+	facts.Usage.Observed = flags&eventFactUsage != 0
+	if facts.Usage.Observed {
+		facts.Usage.State = usageState
+		if usageFlags&eventUsageFlagInput != 0 {
+			facts.Usage.Input = eventFactCounter(counters[0])
+		}
+		if usageFlags&eventUsageFlagCachedRead != 0 {
+			facts.Usage.CachedRead = eventFactCounter(counters[1])
+		}
+		if usageFlags&eventUsageFlagOutput != 0 {
+			facts.Usage.Output = eventFactCounter(counters[2])
+		}
+		if usageFlags&eventUsageFlagReasoning != 0 {
+			facts.Usage.Reasoning = eventFactCounter(counters[3])
+		}
+		main := usageFlags & (eventUsageFlagInput | eventUsageFlagCachedRead | eventUsageFlagOutput)
+		switch usageState {
+		case EventUsageInvalid:
+			if usageFlags != 0 {
+				return EventFrameFacts{}, false
+			}
+		case EventUsageMissing:
+			if main != 0 {
+				return EventFrameFacts{}, false
+			}
+		case EventUsageComplete:
+			if main != eventUsageFlagInput|eventUsageFlagCachedRead|eventUsageFlagOutput {
+				return EventFrameFacts{}, false
+			}
+		case EventUsagePartial:
+			if main == 0 || main == eventUsageFlagInput|eventUsageFlagCachedRead|eventUsageFlagOutput {
+				return EventFrameFacts{}, false
+			}
+		}
+		if facts.Usage.Input != nil && facts.Usage.CachedRead != nil &&
+			*facts.Usage.CachedRead > *facts.Usage.Input {
+			return EventFrameFacts{}, false
+		}
+	} else if usageState != EventUsageMissing || usageFlags != 0 {
+		return EventFrameFacts{}, false
+	}
+
+	modelOffset := int(binary.LittleEndian.Uint32(blob[48:52]))
+	modelLen := int(binary.LittleEndian.Uint32(blob[52:56]))
+	facts.Model.Observed = flags&eventFactModel != 0
+	switch modelTag {
+	case 0:
+		if modelOffset != 0 || modelLen != 0 {
+			return EventFrameFacts{}, false
+		}
+	case 1:
+		if !facts.Model.Observed {
+			return EventFrameFacts{}, false
+		}
+		model, ok := eventRecordString(strings, modelOffset, modelLen, true, copied)
+		if !ok {
+			return EventFrameFacts{}, false
+		}
+		facts.Model.Declared = true
+		facts.Model.Model = model
+	case 2:
+		if !facts.Model.Observed || modelOffset != 0 || modelLen != 0 {
+			return EventFrameFacts{}, false
+		}
+		facts.Model.Invalid = true
+	}
+
+	terminalCount := int(binary.LittleEndian.Uint32(blob[56:60]))
+	if terminalCount > eventMaxTerminalReasoning ||
+		len(blob) != eventFactsBytes+terminalCount*eventTerminalReasoningBytes {
+		return EventFrameFacts{}, false
+	}
+	if terminalCount > 0 {
+		facts.TerminalReasoning = make([]EventTerminalReasoning, 0, terminalCount)
+	}
+	for position := 0; position < terminalCount; position++ {
+		base := eventFactsBytes + position*eventTerminalReasoningBytes
+		terminal := blob[base : base+eventTerminalReasoningBytes]
+		if terminal[25] != 0 || terminal[26] != 0 || terminal[27] != 0 ||
+			terminal[28] != 0 || terminal[29] != 0 || terminal[30] != 0 || terminal[31] != 0 {
+			return EventFrameFacts{}, false
+		}
+		id, ok := eventRecordString(
+			strings,
+			int(binary.LittleEndian.Uint32(terminal[0:4])),
+			int(binary.LittleEndian.Uint32(terminal[4:8])),
+			true,
+			copied,
+		)
+		if !ok {
+			return EventFrameFacts{}, false
+		}
+		encrypted, ok := eventRecordString(
+			strings,
+			int(binary.LittleEndian.Uint32(terminal[8:12])),
+			int(binary.LittleEndian.Uint32(terminal[12:16])),
+			true,
+			copied,
+		)
+		if !ok {
+			return EventFrameFacts{}, false
+		}
+		origin, ok := eventProtocolFromTag(terminal[24])
+		if !ok {
+			return EventFrameFacts{}, false
+		}
+		facts.TerminalReasoning = append(facts.TerminalReasoning, EventTerminalReasoning{
+			ID:               id,
+			ItemIndex:        binary.LittleEndian.Uint64(terminal[16:24]),
+			EncryptedContent: encrypted,
+			Origin:           origin,
+		})
+	}
+	facts.DroppedTool = flags&eventFactDroppedTool != 0
+	facts.Recovered = flags&eventFactRecovered != 0
+	return facts, true
+}
+
+func eventFactCounter(value int64) *int64 {
+	counter := value
+	return &counter
+}
+
+func eventProtocolFromTag(tag byte) (protocol.ID, bool) {
+	switch tag {
+	case 1:
+		return protocol.OpenAIChat, true
+	case 2:
+		return protocol.OpenAIResponses, true
+	case 3:
+		return protocol.AnthropicMessages, true
+	case 4:
+		return protocol.Gemini, true
+	case 5:
+		return protocol.Ollama, true
+	default:
+		return "", false
+	}
+}
+
+func eventStringField(section []byte, offsetBytes []byte, lengthBytes []byte, present bool, copied *int) (string, bool) {
 	offset := int(binary.LittleEndian.Uint32(offsetBytes))
 	length := int(binary.LittleEndian.Uint32(lengthBytes))
+	return eventRecordString(section, offset, length, present, copied)
+}
+
+func eventRecordString(section []byte, offset, length int, present bool, copied *int) (string, bool) {
 	if !present {
 		return "", offset == 0 && length == 0
 	}
-	return eventRecordString(section, offset, length)
-}
-
-func eventRecordString(section []byte, offset, length int) (string, bool) {
 	if offset < 0 || length < 0 || offset > len(section) || length > len(section)-offset {
 		return "", false
 	}
+	if length > len(section)-*copied {
+		return "", false
+	}
+	*copied += length
 	return string(section[offset : offset+length]), true
 }
 
@@ -743,14 +1048,17 @@ func encodeEventRecord(record EventRecord) ([]byte, error) {
 		}
 	}
 	binary.LittleEndian.PutUint16(fixed[4:6], presence)
-	if eventRecordsHeaderBytes+len(fixed)+len(strings) > eventMaxRecordsBlob {
+	if eventRecordsHeaderBytes+len(fixed)+eventFactsBytes+len(strings) > eventMaxRecordsBlob {
 		return nil, ErrEventTooLarge
 	}
-	blob := make([]byte, eventRecordsHeaderBytes, eventRecordsHeaderBytes+len(fixed)+len(strings))
+	blob := make([]byte, eventRecordsHeaderBytes, eventRecordsHeaderBytes+len(fixed)+eventFactsBytes+len(strings))
 	binary.LittleEndian.PutUint32(blob[0:4], EventCodecFormatVersion)
 	binary.LittleEndian.PutUint32(blob[4:8], 1)
 	binary.LittleEndian.PutUint32(blob[8:12], uint32(len(strings)))
+	binary.LittleEndian.PutUint32(blob[20:24], eventRecordsHeaderBytes+eventRecordBytes)
+	binary.LittleEndian.PutUint32(blob[24:28], eventFactsBytes)
 	blob = append(blob, fixed...)
+	blob = append(blob, make([]byte, eventFactsBytes)...)
 	blob = append(blob, strings...)
 	return blob, nil
 }

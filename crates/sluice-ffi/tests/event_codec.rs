@@ -8,8 +8,10 @@ use sluice_ffi::{
 };
 
 fn new_stream() -> *mut SluiceEventStream {
-    let source = b"openai-chat";
-    let target = b"anthropic-messages";
+    new_stream_for(b"openai-chat", b"anthropic-messages")
+}
+
+fn new_stream_for(source: &[u8], target: &[u8]) -> *mut SluiceEventStream {
     let model = b"wire";
     let response = b"resp";
     let mut stream = ptr::null_mut();
@@ -85,25 +87,28 @@ fn encode(stream: *mut SluiceEventStream, index: u64) -> (u32, SluiceEventEncode
 }
 
 fn text_envelope(block: u64, text: &str) -> Vec<u8> {
-    const HEADER: usize = 24;
+    const HEADER: usize = 32;
     const RECORD: usize = 112;
-    let mut blob = vec![0u8; HEADER + RECORD + text.len()];
-    blob[0..4].copy_from_slice(&1u32.to_le_bytes());
+    const FACTS: usize = 64;
+    let mut blob = vec![0u8; HEADER + RECORD + FACTS + text.len()];
+    blob[0..4].copy_from_slice(&2u32.to_le_bytes());
     blob[4..8].copy_from_slice(&1u32.to_le_bytes());
     blob[8..12].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    blob[20..24].copy_from_slice(&((HEADER + RECORD) as u32).to_le_bytes());
+    blob[24..28].copy_from_slice(&(FACTS as u32).to_le_bytes());
     let record = &mut blob[HEADER..HEADER + RECORD];
     record[0] = 3; // Text
     record[4..6].copy_from_slice(&1u16.to_le_bytes()); // text present
     record[8..16].copy_from_slice(&block.to_le_bytes());
     record[72..76].copy_from_slice(&0u32.to_le_bytes());
     record[76..80].copy_from_slice(&(text.len() as u32).to_le_bytes());
-    blob[HEADER + RECORD..].copy_from_slice(text.as_bytes());
+    blob[HEADER + RECORD + FACTS..].copy_from_slice(text.as_bytes());
     blob
 }
 
 #[test]
 fn format_version_is_independent() {
-    assert_eq!(sluice_event_codec_format_v1(), 1);
+    assert_eq!(sluice_event_codec_format_v1(), 2);
 }
 
 #[test]
@@ -241,10 +246,13 @@ fn recognized_upstream_error_is_a_fixed_typed_code() {
 }
 
 fn materialized_envelope(records: &[[u8; 112]]) -> Vec<u8> {
-    const HEADER: usize = 24;
-    let mut blob = vec![0u8; HEADER + records.len() * 112];
-    blob[0..4].copy_from_slice(&1u32.to_le_bytes());
+    const HEADER: usize = 32;
+    const FACTS: usize = 64;
+    let mut blob = vec![0u8; HEADER + records.len() * 112 + FACTS];
+    blob[0..4].copy_from_slice(&2u32.to_le_bytes());
     blob[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    blob[20..24].copy_from_slice(&((HEADER + records.len() * 112) as u32).to_le_bytes());
+    blob[24..28].copy_from_slice(&(FACTS as u32).to_le_bytes());
     for (position, record) in records.iter().enumerate() {
         let base = HEADER + position * 112;
         blob[base..base + 112].copy_from_slice(record);
@@ -294,13 +302,16 @@ fn materialized_record_count_must_be_exactly_one_before_parsing() {
 #[test]
 fn overlapping_materialized_strings_are_bounded_by_the_string_section() {
     let stream = new_stream();
-    const HEADER: usize = 24;
+    const HEADER: usize = 32;
     const RECORD: usize = 112;
+    const FACTS: usize = 64;
     let section = b"abcdefghijklmnop";
-    let mut blob = vec![0u8; HEADER + RECORD + section.len()];
-    blob[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let mut blob = vec![0u8; HEADER + RECORD + FACTS + section.len()];
+    blob[0..4].copy_from_slice(&2u32.to_le_bytes());
     blob[4..8].copy_from_slice(&1u32.to_le_bytes());
     blob[8..12].copy_from_slice(&(section.len() as u32).to_le_bytes());
+    blob[20..24].copy_from_slice(&((HEADER + RECORD) as u32).to_le_bytes());
+    blob[24..28].copy_from_slice(&(FACTS as u32).to_le_bytes());
     let record = &mut blob[HEADER..HEADER + RECORD];
     record[0] = 3; // Text
     record[4..6].copy_from_slice(&3u16.to_le_bytes()); // text + signature
@@ -308,7 +319,7 @@ fn overlapping_materialized_strings_are_bounded_by_the_string_section() {
     record[76..80].copy_from_slice(&(section.len() as u32).to_le_bytes());
     record[80..84].copy_from_slice(&0u32.to_le_bytes());
     record[84..88].copy_from_slice(&(section.len() as u32).to_le_bytes());
-    blob[HEADER + RECORD..].copy_from_slice(section);
+    blob[HEADER + RECORD + FACTS..].copy_from_slice(section);
     let (status, out) = encode_materialized(stream, 0, &blob);
     assert_eq!(status, 0);
     assert_eq!(
@@ -330,7 +341,7 @@ fn empty_observed_model_is_encoded_at_the_string_origin() {
     assert_eq!(status, 0);
     assert_eq!(out.code, 0);
     assert_eq!(state, EVENT_DECODE_FRAME as u32);
-    assert!(blob.len() >= 24);
+    assert!(blob.len() >= 32);
     let model_offset = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
     let model_len = u32::from_le_bytes([blob[16], blob[17], blob[18], blob[19]]);
     assert_eq!(model_offset, 0, "an empty model has no string offset");
@@ -339,6 +350,158 @@ fn empty_observed_model_is_encoded_at_the_string_origin() {
         u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) >= 2,
         "the text string is still present"
     );
+    // SAFETY: one matching free.
+    unsafe { sluice_event_stream_free_v1(stream) };
+}
+
+fn read_u32(blob: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([blob[at], blob[at + 1], blob[at + 2], blob[at + 3]])
+}
+
+fn read_u64(blob: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        blob[at],
+        blob[at + 1],
+        blob[at + 2],
+        blob[at + 3],
+        blob[at + 4],
+        blob[at + 5],
+        blob[at + 6],
+        blob[at + 7],
+    ])
+}
+
+fn fact_string(blob: &[u8], facts_len: usize, offset: u32, len: u32) -> String {
+    let facts_offset = read_u32(blob, 20) as usize;
+    let strings = &blob[facts_offset + facts_len..];
+    let start = offset as usize;
+    let end = start + len as usize;
+    std::str::from_utf8(&strings[start..end])
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn decoded_envelope_carries_typed_frame_facts() {
+    let stream = new_stream();
+    let body = concat!(
+        r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+        "\n\n"
+    );
+    let (status, state, out, blob) = decode(stream, body.as_bytes(), false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    assert_eq!(read_u32(&blob, 0), 2, "stream format version");
+    let facts_offset = read_u32(&blob, 20) as usize;
+    let facts_len = read_u32(&blob, 24) as usize;
+    assert_eq!(facts_len, 64);
+    let facts = &blob[facts_offset..facts_offset + facts_len];
+    assert_eq!(u16::from_le_bytes([facts[0], facts[1]]), 23);
+    assert_eq!(facts[2], 1, "JSON payload");
+    assert_eq!(facts[3], 1, "declared model");
+    assert_eq!(facts[4], 2, "complete usage");
+    assert_eq!(facts[5], 7, "input, cached and output counters");
+    assert_eq!(read_u64(facts, 8), 0, "implicit answer branch zero");
+    assert_eq!(read_u64(facts, 16), 7);
+    assert_eq!(read_u64(facts, 24), 3);
+    assert_eq!(read_u64(facts, 32), 2);
+    assert_eq!(read_u64(facts, 40), 0);
+    assert_eq!(read_u32(facts, 56), 0, "no terminal sealed records");
+    assert_eq!(
+        fact_string(&blob, facts_len, read_u32(facts, 48), read_u32(facts, 52)),
+        "wire-a"
+    );
+    // SAFETY: one matching free.
+    unsafe { sluice_event_stream_free_v1(stream) };
+}
+
+#[test]
+fn chat_done_envelope_carries_its_typed_terminal_facts() {
+    let stream = new_stream();
+    let start = br#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#;
+    let mut start_body = start.to_vec();
+    start_body.extend_from_slice(b"\n\n");
+    let (status, state, out, _) = decode(stream, &start_body, false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    let finish = br#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+    let mut finish_body = finish.to_vec();
+    finish_body.extend_from_slice(b"\n\n");
+    let (status, state, out, _) = decode(stream, &finish_body, false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    let (status, state, out, blob) = decode(stream, b"data: [DONE]\n\n", false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    assert_eq!(read_u32(&blob, 4), 0, "Chat DONE has no records");
+    let facts_offset = read_u32(&blob, 20) as usize;
+    let facts_len = read_u32(&blob, 24) as usize;
+    let facts = &blob[facts_offset..facts_offset + facts_len];
+    assert_eq!(facts[2], 2, "Chat DONE payload");
+    assert_eq!(u16::from_le_bytes([facts[0], facts[1]]), 17);
+    assert_eq!(facts[3], 0, "no model declaration");
+    assert_eq!(facts[4], 0, "no usage channel");
+    assert_eq!(facts[5], 0);
+    // SAFETY: one matching free.
+    unsafe { sluice_event_stream_free_v1(stream) };
+}
+
+#[test]
+fn terminal_reasoning_records_keep_order_id_index_and_origin() {
+    let stream = new_stream_for(b"openai-responses", b"openai-chat");
+    let created = concat!(
+        "event: response.created\n",
+        r#"data: {"type":"response.created","response":{"id":"r1","object":"response","model":"wire-r","status":"in_progress","output":[]}}"#,
+        "\n\n"
+    );
+    let (status, state, out, _) = decode(stream, created.as_bytes(), false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    let body = concat!(
+        "event: response.completed\n",
+        r#"data: {"type":"response.completed","response":{"id":"r1","status":"completed","model":"wire-r","output":[{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hi","annotations":[]}]},{"type":"reasoning","id":"rs_1","encrypted_content":"sealed-1","summary":[]},{"type":"reasoning","id":"rs_2","encrypted_content":"sealed-2","summary":[]}]}}"#,
+        "\n\n"
+    );
+    let (status, state, out, blob) = decode(stream, body.as_bytes(), false);
+    assert_eq!(status, 0);
+    assert_eq!(out.code, 0);
+    assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    let facts_offset = read_u32(&blob, 20) as usize;
+    let facts_len = read_u32(&blob, 24) as usize;
+    let facts = &blob[facts_offset..facts_offset + facts_len];
+    assert_eq!(read_u32(facts, 56), 2);
+    for (position, (id, encrypted, index)) in
+        [("rs_1", "sealed-1", 1u64), ("rs_2", "sealed-2", 2u64)]
+            .into_iter()
+            .enumerate()
+    {
+        let terminal = &facts[64 + position * 32..64 + (position + 1) * 32];
+        assert_eq!(read_u64(terminal, 16), index);
+        assert_eq!(terminal[24], 2, "Responses origin");
+        assert_eq!(
+            fact_string(
+                &blob,
+                facts_len,
+                read_u32(terminal, 0),
+                read_u32(terminal, 4)
+            ),
+            id
+        );
+        assert_eq!(
+            fact_string(
+                &blob,
+                facts_len,
+                read_u32(terminal, 8),
+                read_u32(terminal, 12)
+            ),
+            encrypted
+        );
+    }
     // SAFETY: one matching free.
     unsafe { sluice_event_stream_free_v1(stream) };
 }

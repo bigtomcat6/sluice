@@ -16,9 +16,10 @@
 //!
 //! Each returned frame also carries typed facts projected from the same strict
 //! source parse ([`DecodedFrameFacts`]): the model and usage observation, the
-//! answer branch, the dropped-tool marker, terminal-only sealed reasoning and
-//! recovery coverage. They are attached chronologically and never move record
-//! order or a caller policy decision.
+//! answer branch, the dropped-tool marker, terminal-only sealed reasoning,
+//! Responses assistant-message phases, the finite input-transformation reasons
+//! and recovery coverage. They are attached chronologically and never move
+//! record order or a caller policy decision.
 //!
 //! Terminal ordering: the target terminal frame is produced only by
 //! [`EventStream::end_output`], and only after a clean source EOF. No encode
@@ -39,6 +40,7 @@ use crate::cross_stream::{
     MAX_IN_FLIGHT_WAITING_BYTES,
 };
 use crate::ndjson::{NdjsonDecoder, NdjsonItem};
+use crate::response_events::{InputTransformation, ResponsePhase};
 use crate::sse::{SseDecoder, SseItem};
 use crate::usage::native::{
     model_observation, observe, usage_observation, usage_observation_raw, NativeModelObservation,
@@ -279,8 +281,10 @@ pub enum EventRecord {
 
 impl EventRecord {
     /// Convert one encoder-relevant internal event into its owned public form.
-    pub(crate) fn from_event(event: &Event) -> Self {
-        match event {
+    /// A phase update has no public record of its own: it is applied by the
+    /// retained encode path and reported through [`DecodedFrameFacts::phases`].
+    pub(crate) fn from_event(event: &Event) -> Option<Self> {
+        Some(match event {
             Event::Start => Self::Start,
             Event::BlockStart { block, kind } => Self::BlockStart {
                 block: block.0,
@@ -326,6 +330,7 @@ impl EventRecord {
                 text: text.clone(),
             },
             Event::BlockEnd { block } => Self::BlockEnd { block: block.0 },
+            Event::Phase { .. } => return None,
             Event::Usage(tokens) => Self::Usage(EventUsage {
                 input: tokens.input,
                 output: tokens.output,
@@ -336,11 +341,12 @@ impl EventRecord {
             Event::Finish {
                 finish,
                 stop_sequence,
+                input_transformations: _,
             } => Self::Finish {
                 finish: (*finish).into(),
                 stop_sequence: stop_sequence.clone(),
             },
-        }
+        })
     }
 
     /// Convert a caller-supplied record back into the internal streaming IR.
@@ -406,6 +412,7 @@ impl EventRecord {
             } => Event::Finish {
                 finish: finish.into(),
                 stop_sequence,
+                input_transformations: Vec::new(),
             },
         }
     }
@@ -481,6 +488,25 @@ impl From<TerminalReasoning<'_>> for DecodedTerminalReasoning {
     }
 }
 
+/// One Responses assistant-message phase the source frame established.
+///
+/// `block` is the same stable item identity the frame's `BlockStart`/`Text`
+/// records carry across deltas. An absent `phase` member never produces a
+/// fact; an explicit JSON null and a string value stay distinct through
+/// [`ResponsePhase`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedMessagePhase {
+    /// Stable internal item identity shared with the frame's records.
+    pub block: u64,
+    /// Apply this phase before the record with this stream-order index. `None`
+    /// means the phase arrived after the frame's last record and is carried to
+    /// the next record.
+    pub before: Option<u64>,
+    /// The exact tri-state. `present` is always true: an absent member never
+    /// produces a phase fact.
+    pub phase: ResponsePhase,
+}
+
 /// Typed facts the source decoder established for one frame.
 ///
 /// These are projections of the exact value the strict native parse already
@@ -513,6 +539,14 @@ pub struct DecodedFrameFacts {
     /// released when the frame is returned. The caller filters already-seen
     /// items and decides whether to synthesize an event.
     pub terminal_reasoning: Vec<DecodedTerminalReasoning>,
+    /// Responses assistant-message phases this frame established or changed,
+    /// in source order. The caller replays them on the identified item and
+    /// decides whether a late change is its own event.
+    pub phases: Vec<DecodedMessagePhase>,
+    /// Finite Responses `input_transformations` reasons from the frame's
+    /// finish record, in source order. Ids, actions and free text never cross
+    /// this boundary; an unrecognized reason becomes `Unknown`.
+    pub input_transformations: Vec<InputTransformation>,
     /// This frame is a strict-decoder-verified success payload. The caller may
     /// record its ordinary candidate recovery coverage; vendor rule overlays
     /// and the finite class mask stay caller policy.
@@ -625,6 +659,10 @@ enum SourceItem {
 
 struct RetainedRecord {
     index: u64,
+    /// Phase updates that must be applied before `event`. They never become
+    /// public records, but they stay owned by this handle so encoding the
+    /// untouched index reproduces the source's item state exactly.
+    preludes: Vec<Event>,
     event: Event,
     bytes: usize,
 }
@@ -655,6 +693,9 @@ pub struct EventStream {
     next_encode: u64,
     retained: VecDeque<RetainedRecord>,
     retained_bytes: usize,
+    /// Trailing phase updates from the last decoded frame. They apply before
+    /// the next encoded record or before `end_output`'s closes.
+    pending_phases: Vec<Event>,
     observed_model: Option<String>,
     failure: Option<EventCodecError>,
     /// Go's Messages encoder emits `content_block_stop` when the next block
@@ -706,6 +747,7 @@ impl EventStream {
             next_encode: 0,
             retained: VecDeque::new(),
             retained_bytes: 0,
+            pending_phases: Vec::new(),
             observed_model: None,
             failure: None,
             defer_messages_close: target == Protocol::AnthropicMessages,
@@ -792,12 +834,20 @@ impl EventStream {
         if index != self.next_encode {
             return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_ORDER));
         }
+        // A phase observed in an earlier frame applies before anything this
+        // record emits, including buffered closes and the record itself.
+        self.apply_pending_phases()?;
         let Some(retained) = self.retained.pop_front() else {
             return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_ORDER));
         };
         debug_assert_eq!(retained.index, index);
         self.retained_bytes = self.retained_bytes.saturating_sub(retained.bytes);
         self.next_encode = self.next_encode.saturating_add(1);
+        for prelude in retained.preludes {
+            if let Err(error) = self.encoder.encode(prelude) {
+                return Err(self.encode_failure(error));
+            }
+        }
 
         let event = match record {
             Some(record) => Some(record.into_event()),
@@ -822,7 +872,13 @@ impl EventStream {
         // compatibility check above.
         let holds_close = matches!(
             event.as_ref(),
-            Some(Event::Start | Event::BlockEnd { .. } | Event::Usage(_) | Event::Finish { .. })
+            Some(
+                Event::Start
+                    | Event::BlockEnd { .. }
+                    | Event::Phase { .. }
+                    | Event::Usage(_)
+                    | Event::Finish { .. }
+            )
         ) || (matches!(event.as_ref(), Some(Event::BlockStart { .. }))
             && !self.defer_responses_close);
 
@@ -946,6 +1002,19 @@ impl EventStream {
         .map_err(|error| self.fail_encode(error.issue, error.detail))
     }
 
+    /// Apply phase updates that trailed the previous decoded frame. They are
+    /// state-only: no downstream bytes are produced until the affected item's
+    /// close or terminal snapshot.
+    fn apply_pending_phases(&mut self) -> Result<(), EventCodecError> {
+        let pending = std::mem::take(&mut self.pending_phases);
+        for event in pending {
+            if let Err(error) = self.encoder.encode(event) {
+                return Err(self.encode_failure(error));
+            }
+        }
+        Ok(())
+    }
+
     /// After a clean source EOF, flush the target's closes and genuine terminal.
     /// Every decoded record must be encoded first; the target's finish step
     /// requires the source finish event that the caller may rewrite.
@@ -960,6 +1029,7 @@ impl EventStream {
             return Err(self.fail_encode(EventCodecIssue::Order, EVENT_DETAIL_RETAINED));
         }
         let mut step = EncodeStep::default();
+        self.apply_pending_phases()?;
         self.flush_deferred_closes(&mut step)?;
         let finished = self.encoder.finish();
         match finished {
@@ -1004,6 +1074,7 @@ impl EventStream {
         self.deferred_closes.clear();
         self.deferred_semantic = false;
         self.pending_items.clear();
+        self.pending_phases.clear();
         self.pending_failure = None;
         self.encoder.abort();
         self.state = StreamState::Ended;
@@ -1061,6 +1132,7 @@ impl EventStream {
         let error = self.fail(issue, detail);
         self.retained.clear();
         self.retained_bytes = 0;
+        self.pending_phases.clear();
         self.encoder.abort();
         error
     }
@@ -1288,19 +1360,50 @@ impl EventStream {
         events: Vec<Event>,
         terminal: bool,
         observed: Option<String>,
-        facts: DecodedFrameFacts,
+        mut facts: DecodedFrameFacts,
     ) -> Result<DecodedFrame, EventCodecError> {
         if events.len() > EVENT_STREAM_MAX_FRAME_RECORDS {
             return Err(self.fail(EventCodecIssue::TooLarge, EVENT_DETAIL_RETAINED));
         }
         let mut records = Vec::with_capacity(events.len());
-        let mut pending = Vec::with_capacity(events.len());
+        let mut pending: Vec<RetainedRecord> = Vec::with_capacity(events.len());
         let mut pending_bytes = 0usize;
-        for (position, event) in events.into_iter().enumerate() {
-            let index = self.next_record.saturating_add(position as u64);
-            let record = EventRecord::from_event(&event);
-            let bytes = record.retained_bytes();
-            if self.retained.len().saturating_add(position) >= EVENT_STREAM_MAX_RETAINED_RECORDS
+        let mut preludes: Vec<Event> = Vec::new();
+        let mut prelude_bytes = 0usize;
+        for event in events {
+            if let Event::Finish {
+                input_transformations,
+                ..
+            } = &event
+            {
+                // The finish record owns the finite reason list. It is copied
+                // into the frame facts so the public record shape and the FFI
+                // envelope stay unchanged.
+                facts.input_transformations = input_transformations.clone();
+            }
+            if let Event::Phase { phase, .. } = &event {
+                prelude_bytes = prelude_bytes.saturating_add(phase.value.len());
+                preludes.push(event);
+                continue;
+            }
+            let index = self.next_record.saturating_add(records.len() as u64);
+            for prelude in &preludes {
+                if let Event::Phase { block, phase } = prelude {
+                    facts.phases.push(DecodedMessagePhase {
+                        block: block.0,
+                        before: Some(index),
+                        phase: phase.clone(),
+                    });
+                }
+            }
+            let record =
+                EventRecord::from_event(&event).expect("a non-phase event owns a public record");
+            let bytes = record
+                .retained_bytes()
+                .saturating_add(prelude_bytes)
+                .saturating_add(std::mem::size_of::<Event>().saturating_mul(preludes.len()));
+            if self.retained.len().saturating_add(records.len())
+                >= EVENT_STREAM_MAX_RETAINED_RECORDS
                 || self
                     .retained_bytes
                     .saturating_add(pending_bytes)
@@ -1312,10 +1415,31 @@ impl EventStream {
             pending_bytes = pending_bytes.saturating_add(bytes);
             pending.push(RetainedRecord {
                 index,
+                preludes: std::mem::take(&mut preludes),
                 event,
                 bytes,
             });
+            prelude_bytes = 0;
             records.push(IndexedRecord { index, record });
+        }
+        // A trailing phase update applies before the next frame's first record
+        // or before the target closes. It still has no record of its own.
+        if !preludes.is_empty() {
+            if self.pending_phases.len().saturating_add(preludes.len())
+                > EVENT_STREAM_MAX_FRAME_RECORDS
+            {
+                return Err(self.fail(EventCodecIssue::Backpressure, EVENT_DETAIL_RETAINED));
+            }
+            for prelude in &preludes {
+                if let Event::Phase { block, phase } = prelude {
+                    facts.phases.push(DecodedMessagePhase {
+                        block: block.0,
+                        before: None,
+                        phase: phase.clone(),
+                    });
+                }
+            }
+            self.pending_phases.extend(preludes);
         }
         // Commit the whole frame at once. A frame that fails its retention
         // checks is never returned, so none of its records may stay encodable.
@@ -1396,6 +1520,8 @@ fn json_frame_facts(
             .into_iter()
             .map(DecodedTerminalReasoning::from)
             .collect(),
+        phases: Vec::new(),
+        input_transformations: Vec::new(),
         recovered: evidence.recovered,
     }
 }

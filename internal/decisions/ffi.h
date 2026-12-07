@@ -220,6 +220,143 @@ uint32_t sluice_event_end_output_v1(
     SluiceEventStream *stream,
     SluiceEventEncodeOutput *out);
 
+
+/* --- F2b non-stream response events (inactive pilot), independent of both
+ * the decision ABI version and the stream event format ---
+ *
+ * The decode call returns one fixed little-endian envelope containing the
+ * owned response facts, the ordered mutable parts, and the raw Responses
+ * bypass metadata. The encode call consumes that same envelope after the
+ * caller has rewritten parts; it never receives an upstream response document
+ * to parse. On success `data`/`len` own the envelope or encoded body. On a
+ * codec failure they own a fixed UTF-8 diagnostic; free the pair once with
+ * `sluice_ffi_buffer_free` in either case. A null output pointer is rejected.
+ * `out` must not overlap either input range. Each call overwrites `*out` and
+ * never reads or frees a previous pair; free any previous `data`/`len` before
+ * reusing the same struct. The fixed byte layout is documented in
+ * crates/sluice-protocol/docs/response-event-codec-format.md.
+ *
+ * Every string is UTF-8 and every usage counter must not exceed 2^63-1. The
+ * input-transformation section is limited to 32 MiB and is checked before
+ * either direction allocates it.
+ */
+#define SLUICE_RESPONSE_EVENTS_FORMAT_VERSION 1u
+#define SLUICE_RESPONSE_EVENTS_MAX_BODY_BYTES (32u * 1024u * 1024u)
+#define SLUICE_RESPONSE_EVENTS_MAX_RETAINED_BYTES (64u * 1024u * 1024u)
+#define SLUICE_RESPONSE_EVENTS_MAX_ENCODED_BYTES (32u * 1024u * 1024u)
+#define SLUICE_RESPONSE_EVENTS_MAX_PARTS 4096u
+#define SLUICE_RESPONSE_EVENTS_MAX_EVENTS_BYTES \
+    (((64u + 32u + 32u) * 1024u * 1024u) + (4096u * 128u) + 112u)
+
+#define SLUICE_RESPONSE_EVENTS_CODE_NONE 0u
+#define SLUICE_RESPONSE_EVENTS_CODE_MALFORMED 1u
+#define SLUICE_RESPONSE_EVENTS_CODE_DUPLICATE_KEY 2u
+#define SLUICE_RESPONSE_EVENTS_CODE_TOO_LARGE 3u
+#define SLUICE_RESPONSE_EVENTS_CODE_UNSUPPORTED 4u
+#define SLUICE_RESPONSE_EVENTS_CODE_UPSTREAM_FAILED 5u
+#define SLUICE_RESPONSE_EVENTS_CODE_UNMAPPED_FINISH 6u
+#define SLUICE_RESPONSE_EVENTS_CODE_INVALID_TOOL_CALL_ID 7u
+#define SLUICE_RESPONSE_EVENTS_CODE_UNREPRESENTABLE 8u
+#define SLUICE_RESPONSE_EVENTS_CODE_VERSION 9u
+
+typedef struct SluiceResponseEventsOutput {
+    uint8_t *data;
+    size_t len;
+    uint32_t code;
+    uint32_t reserved;
+} SluiceResponseEventsOutput;
+
+/* Byte-format version, checked by startup Verify independently. */
+uint32_t sluice_response_events_format_v1(void);
+
+/* source_id is a conversation protocol id. */
+uint32_t sluice_response_events_decode_v1(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *body, size_t body_len,
+    SluiceResponseEventsOutput *out);
+
+/* target_id is a conversation protocol id; events is the fixed envelope. */
+uint32_t sluice_response_events_encode_v1(
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *events, size_t events_len,
+    SluiceResponseEventsOutput *out);
+
+/*
+ * Legacy same-wire Chat projection (inactive pilot). `stream` is 0 (one whole
+ * body) or 1 (one SSE data payload). A one-shot call validates one stream frame
+ * in isolation; use the streaming handle below when cross-frame tool identity
+ * must be preserved. `reasoning_field` is the configured upstream reasoning
+ * member; empty selects canonical reasoning_content.
+ *
+ * On success data/len own the fixed projection envelope. On a codec failure
+ * they own a fixed UTF-8 sentence, except SHAPE, which owns a 48-byte
+ * diagnostic followed by its fixed protocol field name. Free either pair once
+ * with sluice_ffi_buffer_free. Neither form carries an upstream value.
+ *
+ * `out` must not overlap either input range. Each call overwrites *out and
+ * never frees a previous pair; free any previous data/len before reusing the
+ * same struct.
+ *
+ * The projection envelope carries model/usage/error facts, answer and
+ * tool-order facts, ordered occurrence facts with immutable occurrence IDs,
+ * and either an unchanged-passthrough flag or the Rust-encoded replacement
+ * data payload. Each string is UTF-8 and every usage counter is at most
+ * 2^63-1.
+ */
+#define SLUICE_CHAT_RESPONSE_FORMAT_VERSION 1u
+#define SLUICE_CHAT_RESPONSE_MAX_STREAM_BYTES (1u * 1024u * 1024u)
+#define SLUICE_CHAT_RESPONSE_MAX_BODY_BYTES (32u * 1024u * 1024u)
+#define SLUICE_CHAT_RESPONSE_MAX_REASONING_FIELD_BYTES 1024u
+#define SLUICE_CHAT_RESPONSE_MAX_MODEL_BYTES 256u
+#define SLUICE_CHAT_RESPONSE_MAX_OCCURRENCES 65536u
+#define SLUICE_CHAT_RESPONSE_MAX_RETAINED_BYTES (64u * 1024u * 1024u)
+#define SLUICE_CHAT_RESPONSE_MAX_REWRITTEN_BYTES (32u * 1024u * 1024u)
+#define SLUICE_CHAT_RESPONSE_MAX_PROJECTION_BYTES \
+    (((64u + 32u) * 1024u * 1024u) + (65536u * 64u) + 128u)
+#define SLUICE_CHAT_RESPONSE_DIAGNOSTIC_BYTES 48u
+#define SLUICE_CHAT_RESPONSE_MAX_FIELD_BYTES 64u
+
+#define SLUICE_CHAT_RESPONSE_CODE_NONE 0u
+#define SLUICE_CHAT_RESPONSE_CODE_MALFORMED 1u
+#define SLUICE_CHAT_RESPONSE_CODE_VERSION 2u
+#define SLUICE_CHAT_RESPONSE_CODE_TOO_LARGE 3u
+#define SLUICE_CHAT_RESPONSE_CODE_SHAPE 4u
+#define SLUICE_CHAT_RESPONSE_CODE_REASONING_COLLISION 5u
+
+typedef struct SluiceChatResponseOutput {
+    uint8_t *data;
+    size_t len;
+    uint32_t code;
+    uint32_t reserved;
+} SluiceChatResponseOutput;
+
+/* Byte-format version, checked by startup Verify independently. */
+uint32_t sluice_chat_response_format_v1(void);
+
+uint32_t sluice_chat_response_project_v1(
+    uint32_t stream,
+    const uint8_t *reasoning_field, size_t reasoning_field_len,
+    const uint8_t *data, size_t data_len,
+    SluiceChatResponseOutput *out);
+
+/*
+ * One single-owner streaming projector. It preserves the cross-frame tool
+ * identity state, so frames must be projected in order and the handle freed
+ * exactly once. A null handle is rejected by project and ignored by free.
+ */
+typedef struct SluiceChatResponseStream SluiceChatResponseStream;
+
+uint32_t sluice_chat_response_stream_new_v1(
+    const uint8_t *reasoning_field, size_t reasoning_field_len,
+    SluiceChatResponseStream **out);
+
+uint32_t sluice_chat_response_stream_project_v1(
+    SluiceChatResponseStream *handle,
+    const uint8_t *data, size_t data_len,
+    SluiceChatResponseOutput *out);
+
+void sluice_chat_response_stream_free_v1(SluiceChatResponseStream *handle);
+
 #ifdef __cplusplus
 }
 #endif

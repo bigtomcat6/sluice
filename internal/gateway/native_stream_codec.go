@@ -10,10 +10,11 @@ import (
 )
 
 // nativeStreamCodec is the replaceable decoder/encoder boundary for one native
-// stream relay. The Go protocol decoder/encoder remains the only production
-// backend; tests may select the Rust event backend to run the same nativeStream
-// policy against typed records. The raw Responses bypass does not consult this
-// seam because it must forward the exact upstream wire.
+// stream relay. The Go protocol decoder/encoder remains the default production
+// backend; tests may select the Rust event backend through the seam, and the
+// explicit F2b build tag may select it for the pilot Chat/Messages cross. The
+// raw Responses bypass does not consult this seam because it must forward the
+// exact upstream wire.
 type nativeStreamCodec interface {
 	NewDecoder() (nativeStreamDecoder, error)
 	NewEncoder() (nativeStreamEncoder, error)
@@ -53,14 +54,12 @@ type nativeStreamFrame struct {
 
 // nativeStreamFrameFacts are the typed, bounded facts shared policy reads. A
 // zero value means the backend established no fact for that channel; it never
-// stands in for a value the backend did not observe. The current Rust
-// EventRecord format has no answer branch, dropped-tool raw-shape, terminal
-// sealed-reasoning or finite upstream-failure evidence, so a backend leaves
-// those channels unset instead of guessing.
+// stands in for a value the backend did not observe.
 type nativeStreamFrameFacts struct {
 	// ModelObserved reports that the backend inspected this frame's model
-	// declaration channel. Go sets it for every validated native frame, even
-	// when no declaration is present, matching the unconditional observation.
+	// declaration channel. It is set for every payload the backend inspected,
+	// even when no declaration is present, matching the unconditional
+	// observation.
 	ModelObserved bool
 
 	// Model is the model declaration observed in this frame.
@@ -78,12 +77,10 @@ type nativeStreamFrameFacts struct {
 	AnswerBranches []int
 
 	// DroppedTool reports tool/non-text output the decoder may have dropped.
-	// Only the Go oracle adapter can establish it from the raw frame.
 	DroppedTool bool
 
 	// TerminalReasoning lists sealed reasoning values carried only by a
-	// terminal Responses output snapshot, in source order. Only the Go oracle
-	// adapter can establish them.
+	// terminal Responses output snapshot, in source order.
 	TerminalReasoning []nativeTerminalReasoning
 
 	// Recovery is the success coverage proven by this frame's validated raw
@@ -109,8 +106,8 @@ type nativeTerminalReasoning struct {
 }
 
 // nativeStreamCodecFactory builds the codec for one relay run. Production
-// always resolves to the Go oracle adapter; the variable is a test-only
-// selection point, never a user or configuration setting.
+// resolves to the Go oracle adapter unless the explicit temporary F2b build tag
+// replaces this factory. The variable is never a user or configuration setting.
 var nativeStreamCodecFactory = func(r *relayRun) nativeStreamCodec {
 	return goNativeStreamCodec{
 		upstream:   r.upstreamID,

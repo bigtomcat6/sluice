@@ -40,6 +40,7 @@ use serde_json::{json, Map, Value};
 use crate::adapter::AdapterError;
 use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
+use crate::response_events::{InputTransformation, ResponsePhase};
 use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
 
 #[path = "chat_response_events.rs"]
@@ -612,10 +613,20 @@ pub(crate) enum Event {
     BlockEnd {
         block: BlockId,
     },
+    /// A Responses assistant-message phase was observed or changed. It carries
+    /// no content and never opens an item; the target applies it to the item
+    /// identified by `block`. Protocols without an assistant phase ignore it.
+    Phase {
+        block: BlockId,
+        phase: ResponsePhase,
+    },
     Usage(Tokens),
     Finish {
         finish: Finish,
         stop_sequence: Option<String>,
+        /// Finite Responses `input_transformations` reasons from the source
+        /// finish record, in source order. Ids and free text are never kept.
+        input_transformations: Vec<InputTransformation>,
     },
 }
 
@@ -857,6 +868,7 @@ impl ChatDecoder {
                 events.push(Event::Finish {
                     finish,
                     stop_sequence: None,
+                    input_transformations: Vec::new(),
                 });
             }
         }
@@ -1311,6 +1323,7 @@ impl MessagesDecoder {
                     events.push(Event::Finish {
                         finish: messages_finish(reason)?,
                         stop_sequence,
+                        input_transformations: Vec::new(),
                     });
                 }
             }
@@ -1334,6 +1347,10 @@ pub(crate) struct ResponsesDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
+    /// The private same-wire bypass validates a native stream only to relay
+    /// its exact bytes. It removes `input_transformations` before forwarding
+    /// them, so the diagnostic's own shape is not this decoder's to police.
+    bypass_diagnostics: bool,
     next_tool: usize,
     next_generated: usize,
     next_block: u64,
@@ -1356,8 +1373,11 @@ impl ResponsesDecoder {
         event: &str,
         value: &Value,
     ) -> Result<bool, AdapterError> {
-        self.decode(Some(event), value)
-            .map(|(_, terminal)| terminal)
+        let prior = self.bypass_diagnostics;
+        self.bypass_diagnostics = true;
+        let result = self.decode(Some(event), value);
+        self.bypass_diagnostics = prior;
+        result.map(|(_, terminal)| terminal)
     }
 }
 
@@ -1369,6 +1389,9 @@ struct ResponsesItem {
     text: String,
     text_seen: bool,
     text_refusal: Option<bool>,
+    /// The assistant-message phase last observed for this item. An absent
+    /// member keeps `present == false`; an explicit null is preserved.
+    phase: ResponsePhase,
     thinking: String,
     thinking_seen: bool,
     thinking_channel: Option<bool>,
@@ -1528,6 +1551,28 @@ impl ResponsesDecoder {
         self.retained.reserve(bytes)
     }
 
+    /// Record a message item's phase tri-state. An absent member is not a
+    /// change and keeps the prior value. A first observation or a change is
+    /// returned as an event so the target can replay it on the same item.
+    fn remember_phase(&mut self, item: &Map<String, Value>) -> Result<Option<Event>, AdapterError> {
+        let id = req_str(item, "id")?;
+        let phase = responses_message_phase(item)?;
+        if !phase.present {
+            return Ok(None);
+        }
+        let block = self.ensure_block(id, BlockKind::Text)?;
+        let (same, prior) = {
+            let state = self.item(id)?;
+            (state.phase == phase, state.phase.value.len())
+        };
+        if same {
+            return Ok(None);
+        }
+        self.reserve(phase.value.len().saturating_sub(prior))?;
+        self.item(id)?.phase = phase.clone();
+        Ok(Some(Event::Phase { block, phase }))
+    }
+
     fn item_added(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
         let item = as_object(
             event
@@ -1562,10 +1607,15 @@ impl ResponsesDecoder {
                         }
                     }
                 }
-                Ok(vec![Event::BlockStart {
+                let mut events = Vec::new();
+                if let Some(phase) = self.remember_phase(item)? {
+                    events.push(phase);
+                }
+                events.push(Event::BlockStart {
                     block,
                     kind: BlockKind::Text,
-                }])
+                });
+                Ok(events)
             }
             "function_call" => {
                 let item_id = req_str(item, "id")?;
@@ -1869,6 +1919,11 @@ impl ResponsesDecoder {
             "message" => {
                 let id = req_str(item, "id")?;
                 let block = self.ensure_block(id, BlockKind::Text)?;
+                // A final snapshot may carry a phase the deltas did not. It is
+                // applied to the same item before any text is validated.
+                if let Some(phase) = self.remember_phase(item)? {
+                    events.push(phase);
+                }
                 let Some(raw_content) = item.get("content") else {
                     return Ok(events);
                 };
@@ -2067,6 +2122,11 @@ impl ResponsesDecoder {
             }
         }
         let finish = responses_finish(response, status, !self.tools.is_empty(), self.refusal)?;
+        let input_transformations = if self.bypass_diagnostics {
+            responses_input_transformations(response).unwrap_or_default()
+        } else {
+            responses_input_transformations(response)?
+        };
         if let Some(usage) = parse_responses_usage(response)? {
             events.push(Event::Usage(usage));
         }
@@ -2074,6 +2134,7 @@ impl ResponsesDecoder {
         events.push(Event::Finish {
             finish,
             stop_sequence: None,
+            input_transformations,
         });
         Ok((events, true))
     }
@@ -2356,6 +2417,7 @@ impl GeminiDecoder {
                     events.push(Event::Finish {
                         finish,
                         stop_sequence: None,
+                        input_transformations: Vec::new(),
                     });
                 }
             }
@@ -2373,6 +2435,7 @@ impl GeminiDecoder {
                 events.push(Event::Finish {
                     finish: Finish::ContentFilter,
                     stop_sequence: None,
+                    input_transformations: Vec::new(),
                 });
             }
         }
@@ -2572,6 +2635,7 @@ impl OllamaDecoder {
             events.push(Event::Finish {
                 finish,
                 stop_sequence: None,
+                input_transformations: Vec::new(),
             });
         }
         Ok((events, self.finished))
@@ -2854,6 +2918,8 @@ impl ChatEncoder {
                 .map(|frames| Encoded::new(frames, semantic))
             }
             Event::BlockEnd { .. } => Ok(Encoded::default()),
+            // The assistant-message phase does not exist on the Chat wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -2861,6 +2927,7 @@ impl ChatEncoder {
             Event::Finish {
                 finish,
                 stop_sequence: _,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -3159,6 +3226,35 @@ impl MessagesEncoder {
             return Ok(());
         }
         self.create_block(block, kind, None)
+    }
+
+    /// Bind the identity carried by a tool-start event to its block. Gemini and
+    /// Ollama announce a tool block before the identity-bearing start event,
+    /// while Chat and Responses start the block with that event. Both source
+    /// shapes must reserve the same identity bytes.
+    fn attach_tool(
+        &mut self,
+        block: BlockId,
+        id: String,
+        name: String,
+    ) -> Result<(), AdapterError> {
+        if let Some(existing) = self.blocks.get(&block) {
+            if existing.kind != BlockKind::Tool {
+                return Err(AdapterError::new(
+                    "source block changed its content channel",
+                ));
+            }
+            if existing.tool.is_some() || existing.ended {
+                return Err(AdapterError::new("source block started twice"));
+            }
+            let charge = id.len().saturating_add(name.len());
+            self.reserve_budget(charge)?;
+            let state = self.block(block)?;
+            state.meta_reserved = state.meta_reserved.saturating_add(charge);
+            state.tool = Some(BufferedTool { id, name });
+            return Ok(());
+        }
+        self.create_block(block, BlockKind::Tool, Some(BufferedTool { id, name }))
     }
 
     fn push_segment(
@@ -3522,7 +3618,7 @@ impl MessagesEncoder {
                 }
                 self.retained.reserve_item(&id)?;
                 self.retained.reserve(name.len())?;
-                self.create_block(block, BlockKind::Tool, Some(BufferedTool { id, name }))?;
+                self.attach_tool(block, id, name)?;
                 self.flush_head()
             }
             Event::ToolArgs {
@@ -3548,6 +3644,8 @@ impl MessagesEncoder {
                 state.ended = true;
                 self.flush_head()
             }
+            // The assistant-message phase does not exist on the Messages wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -3555,6 +3653,7 @@ impl MessagesEncoder {
             Event::Finish {
                 finish,
                 stop_sequence,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -3621,6 +3720,12 @@ pub(crate) struct ResponsesEncoder {
     started: bool,
     outputs: Vec<Option<Value>>,
     messages: BTreeMap<BlockId, ResponsesMessage>,
+    /// Output slot of every message already closed into `outputs`. A later
+    /// phase update still reaches the terminal snapshot through this map.
+    message_indices: BTreeMap<BlockId, usize>,
+    /// A phase observed before its item's first content record. It is applied
+    /// when that message opens.
+    pending_phases: BTreeMap<BlockId, ResponsePhase>,
     reasonings: BTreeMap<BlockId, ResponsesReasoning>,
     tools: BTreeMap<usize, ResponsesTool>,
     tool_order: VecDeque<usize>,
@@ -3652,6 +3757,7 @@ struct ResponsesMessage {
     output_index: usize,
     id: String,
     text: String,
+    phase: ResponsePhase,
 }
 
 struct ResponsesReasoning {
@@ -3684,6 +3790,8 @@ impl ResponsesEncoder {
             started: false,
             outputs: Vec::new(),
             messages: BTreeMap::new(),
+            message_indices: BTreeMap::new(),
+            pending_phases: BTreeMap::new(),
             reasonings: BTreeMap::new(),
             tools: BTreeMap::new(),
             tool_order: VecDeque::new(),
@@ -3769,26 +3877,30 @@ impl ResponsesEncoder {
         let id = format!("msg_{}", self.generated);
         let output_index = self.allocate_output(&id)?;
         let item_id = id.clone();
+        let phase = self.pending_phases.remove(&block).unwrap_or_default();
         self.messages.insert(
             block,
             ResponsesMessage {
                 output_index,
                 id,
                 text: String::new(),
+                phase: phase.clone(),
             },
         );
+        let mut item = json!({
+            "type": "message",
+            "id": item_id,
+            "status": "in_progress",
+            "role": "assistant",
+            "content": [],
+        });
+        set_responses_phase(&mut item, &phase);
         Ok(vec![
             self.event(
                 "response.output_item.added",
                 json!({
                     "output_index": output_index,
-                    "item": {
-                        "type": "message",
-                        "id": item_id,
-                        "status": "in_progress",
-                        "role": "assistant",
-                        "content": [],
-                    },
+                    "item": item,
                 }),
             ),
             self.event(
@@ -3829,8 +3941,9 @@ impl ResponsesEncoder {
         )])
     }
 
-    fn close_message(&mut self, message: ResponsesMessage) -> Encoded {
+    fn close_message(&mut self, block: BlockId, message: ResponsesMessage) -> Encoded {
         let semantic = !message.text.is_empty();
+        self.message_indices.insert(block, message.output_index);
         let mut item = json!({
             "type": "message",
             "id": message.id,
@@ -3839,6 +3952,7 @@ impl ResponsesEncoder {
             "content": [{"type": "output_text", "annotations": []}],
         });
         item["content"][0]["text"] = Value::String(message.text);
+        set_responses_phase(&mut item, &message.phase);
         self.begin_close(
             message.output_index,
             item,
@@ -3846,6 +3960,41 @@ impl ResponsesEncoder {
             0,
             semantic,
         )
+    }
+
+    /// Apply a Responses assistant-message phase to the item it identifies.
+    /// An item that has not opened yet keeps the value until its first content
+    /// record. A closed item keeps its terminal snapshot entry authoritative;
+    /// an already-serialized `output_item.done` frame is not rewritten.
+    fn apply_phase(
+        &mut self,
+        block: BlockId,
+        phase: ResponsePhase,
+    ) -> Result<Encoded, AdapterError> {
+        if let Some(message) = self.messages.get_mut(&block) {
+            if message.phase != phase {
+                self.retained
+                    .reserve(phase.value.len().saturating_sub(message.phase.value.len()))?;
+                message.phase = phase;
+            }
+            return Ok(Encoded::default());
+        }
+        if let Some(index) = self.message_indices.get(&block).copied() {
+            let prior = self.outputs[index]
+                .as_ref()
+                .and_then(|item| item.get("phase"))
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            self.retained
+                .reserve(phase.value.len().saturating_sub(prior))?;
+            if let Some(item) = self.outputs[index].as_mut() {
+                set_responses_phase(item, &phase);
+            }
+            return Ok(Encoded::default());
+        }
+        self.retained.reserve(phase.value.len())?;
+        self.pending_phases.insert(block, phase);
+        Ok(Encoded::default())
     }
 
     fn close_reasoning(&mut self, reasoning: ResponsesReasoning) -> Encoded {
@@ -3949,6 +4098,13 @@ impl ResponsesEncoder {
     /// source that does not declare a foreign origin. Gemini declares one, and
     /// rejects the item before its first frame is opened.
     fn check(&self, event: &Event) -> Result<(), AdapterError> {
+        if let Event::Phase { phase, .. } = event {
+            if !phase.present {
+                return Err(AdapterError::new(
+                    "openai-responses phase update is incomplete",
+                ));
+            }
+        }
         if self.from == Protocol::Gemini
             && matches!(
                 event,
@@ -4208,13 +4364,14 @@ impl ResponsesEncoder {
             }
             Event::BlockEnd { block } => {
                 if let Some(message) = self.messages.remove(&block) {
-                    Ok(self.close_message(message))
+                    Ok(self.close_message(block, message))
                 } else if let Some(reasoning) = self.reasonings.remove(&block) {
                     Ok(self.close_reasoning(reasoning))
                 } else {
                     Ok(Encoded::default())
                 }
             }
+            Event::Phase { block, phase } => self.apply_phase(block, phase),
             Event::Usage(tokens) => {
                 self.usage.merge(tokens);
                 Ok(Encoded::default())
@@ -4222,6 +4379,7 @@ impl ResponsesEncoder {
             Event::Finish {
                 finish,
                 stop_sequence: _,
+                input_transformations: _,
             } => {
                 if self.finish.replace(finish).is_some() {
                     return Err(AdapterError::new(
@@ -4288,7 +4446,7 @@ impl ResponsesEncoder {
                     return Ok(self.close_reasoning(reasoning));
                 }
             } else if let Some(message) = self.messages.remove(&block) {
-                return Ok(self.close_message(message));
+                return Ok(self.close_message(block, message));
             }
         }
         while let Some(index) = self.tool_order.pop_front() {
@@ -4507,6 +4665,8 @@ impl GeminiEncoder {
             Event::Opaque { .. } => Err(AdapterError::new(
                 "sealed reasoning cannot be represented in gemini",
             )),
+            // The assistant-message phase does not exist on the Gemini wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::ToolStart {
                 index,
                 id,
@@ -4669,6 +4829,8 @@ impl OllamaEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            // The assistant-message phase does not exist on the Ollama wire.
+            Event::Phase { .. } => Ok(Encoded::default()),
             Event::Text {
                 text, signature, ..
             } => {
@@ -4882,6 +5044,66 @@ fn responses_status(finish: Finish) -> (&'static str, Option<&'static str>) {
         Finish::ContentFilter => ("incomplete", Some("content_filter")),
         Finish::Stop | Finish::ToolCalls | Finish::Refusal => ("completed", None),
     }
+}
+
+/// The assistant-message phase tri-state a Responses message item declared.
+/// An absent member stays absent; an explicit null is not the same as an
+/// empty string.
+fn responses_message_phase(item: &Map<String, Value>) -> Result<ResponsePhase, AdapterError> {
+    match item.get("phase") {
+        None => Ok(ResponsePhase::absent()),
+        Some(Value::Null) => Ok(ResponsePhase::null()),
+        Some(Value::String(value)) => Ok(ResponsePhase::value(value.clone())),
+        Some(_) => Err(AdapterError::new(
+            "openai-responses message phase must be a string or null",
+        )),
+    }
+}
+
+/// Write the assistant-message phase tri-state onto an outgoing message item.
+/// An absent phase writes no member at all.
+fn set_responses_phase(item: &mut Value, phase: &ResponsePhase) {
+    if !phase.present {
+        return;
+    }
+    if let Some(object) = item.as_object_mut() {
+        object.insert(
+            "phase".to_string(),
+            if phase.null {
+                Value::Null
+            } else {
+                Value::String(phase.value.clone())
+            },
+        );
+    }
+}
+
+/// Why an upstream reported dropping replayed reasoning. Only the finite
+/// reason vocabulary is retained; ids and any other member are discarded.
+fn responses_input_transformations(
+    response: &Map<String, Value>,
+) -> Result<Vec<InputTransformation>, AdapterError> {
+    let Some(raw) = response.get("input_transformations") else {
+        return Ok(Vec::new());
+    };
+    let entries = as_array(raw, "input_transformations")?;
+    let mut reasons = Vec::with_capacity(entries.len());
+    for raw_entry in entries {
+        let entry = as_object(raw_entry, "input transformation")?;
+        let reason = opt_str(entry, "reason")?.unwrap_or("");
+        if reason.is_empty() {
+            continue;
+        }
+        reasons.push(match reason {
+            "organization_mismatch" => InputTransformation::OrganizationMismatch,
+            "end_user_mismatch" => InputTransformation::EndUserMismatch,
+            "model_mismatch" => InputTransformation::ModelMismatch,
+            "prefix_mismatch" => InputTransformation::PrefixMismatch,
+            "turn_boundary" => InputTransformation::TurnBoundary,
+            _ => InputTransformation::Unknown,
+        });
+    }
+    Ok(reasons)
 }
 
 fn chat_usage(tokens: Tokens) -> Value {
@@ -7309,6 +7531,7 @@ mod tests {
             .encode(Event::Finish {
                 finish: Finish::Stop,
                 stop_sequence: None,
+                input_transformations: Vec::new(),
             })
             .unwrap();
         let terminal = encoder.finish().unwrap();

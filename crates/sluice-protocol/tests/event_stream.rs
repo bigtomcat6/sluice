@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+use serde_json::{json, Value};
 use sluice_protocol::cross_events::{
     DecodeOutcome, DecodedFrame, DecodedFrameFacts, DecodedPayload, DecodedTerminalReasoning,
     EncodeStep, EventCodecError, EventCodecIssue, EventRecord, EventStream, IndexedRecord,
     EVENT_DETAIL_ERROR_EVENT, EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_TARGET,
     EVENT_DETAIL_UPSTREAM_ERROR, EVENT_DETAIL_UPSTREAM_FAILED, EVENT_STREAM_MAX_STEP_BYTES,
 };
+use sluice_protocol::response_events::{InputTransformation, ResponsePhase};
 use sluice_protocol::usage::native::{
     NativeModelObservation, NativeUsage, NativeUsageObservation, NativeUsageState,
 };
@@ -988,4 +990,579 @@ fn ollama_tool_call_waits_for_the_next_content_record_before_a_gemini_error() {
     let later = text.find("\"text\":\"A2\"").expect("later text missing");
     assert!(call < later, "call did not flush before later text: {text}");
     assert!(end.terminal);
+}
+
+#[test]
+fn gemini_complete_tool_call_before_a_later_upstream_error_keeps_its_prefix() {
+    // A complete Gemini functionCall closes the text block and opens a tool
+    // block in the same source frame. Go's Messages target sends that close and
+    // the tool start/arguments before the next frame's native error; the Rust
+    // prefix must match, end with the typed upstream failure and invent no
+    // success terminal.
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"A0\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"A1\"}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_fuzz\",\"name\":\"lookup\",\"args\":{\"pa\":\"th\"}}}]},\"index\":0}],\"modelVersion\":\"wire-large\"}\n\n",
+        "data: {\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"synthetic generated upstream failure\"}}\n\n",
+    );
+    let mut stream = EventStream::new(
+        Protocol::Gemini,
+        Protocol::AnthropicMessages,
+        "client-model",
+        "resp",
+    );
+    let (frames, decode_error) = decode_until_error(&mut stream, body.as_bytes());
+    assert_eq!(decode_error.issue, EventCodecIssue::UpstreamFailed);
+    assert!(!frames.is_empty(), "the valid prefix was not returned");
+
+    let mut output = Vec::new();
+    for frame in &frames {
+        for indexed in &frame.records {
+            let encoded = stream
+                .encode_one(indexed.index, None)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "prefix record {} failed: {error:?}; emitted={:?}",
+                        indexed.index,
+                        String::from_utf8_lossy(&output)
+                    )
+                });
+            assert!(!encoded.terminal, "a terminal escaped before end_output");
+            output.extend(encoded.frames.concat());
+        }
+    }
+    let text = String::from_utf8_lossy(&output);
+    let mut events = Vec::new();
+    for frame in text.split("\n\n").filter(|frame| !frame.is_empty()) {
+        let (header, body) = frame.split_once('\n').expect("SSE frame");
+        let name = header.strip_prefix("event: ").expect("event name");
+        let data = body.strip_prefix("data: ").expect("data line");
+        events.push((
+            name.to_string(),
+            serde_json::from_str::<Value>(data).expect("event JSON"),
+        ));
+    }
+    assert_eq!(
+        events
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+        ],
+        "{text}"
+    );
+    assert_eq!(events[1].1["content_block"]["type"], "text");
+    assert_eq!(events[1].1["index"], 0);
+    assert_eq!(events[2].1["index"], 0);
+    assert_eq!(
+        events[2].1["delta"],
+        json!({"type": "text_delta", "text": "A0"})
+    );
+    assert_eq!(events[3].1["index"], 0);
+    assert_eq!(
+        events[3].1["delta"],
+        json!({"type": "text_delta", "text": "A1"})
+    );
+    assert_eq!(events[4].1["index"], 0);
+    assert_eq!(events[5].1["index"], 1);
+    assert_eq!(events[5].1["content_block"]["type"], "tool_use");
+    assert_eq!(events[5].1["content_block"]["id"], "call_fuzz");
+    assert_eq!(events[5].1["content_block"]["name"], "lookup");
+    assert_eq!(events[5].1["content_block"]["input"], json!({}));
+    assert_eq!(events[6].1["index"], 1);
+    assert_eq!(events[6].1["delta"]["type"], "input_json_delta");
+    assert_eq!(events[6].1["delta"]["partial_json"], "{\"pa\":\"th\"}");
+    assert!(
+        !text.contains("message_delta") && !text.contains("message_stop"),
+        "a synthetic finish escaped before the upstream error: {text}"
+    );
+    let end = stream.end_output().unwrap_err();
+    assert_eq!(end.issue, EventCodecIssue::UpstreamFailed);
+}
+
+// ---------------------------------------------------------------------------
+// Responses assistant-message phase and finite input transformations
+// ---------------------------------------------------------------------------
+
+fn responses_wire(events: &[(String, String)]) -> Vec<u8> {
+    let mut body = String::new();
+    for (event, data) in events {
+        body.push_str("event: ");
+        body.push_str(event);
+        body.push_str("\ndata: ");
+        body.push_str(data);
+        body.push_str("\n\n");
+    }
+    body.into_bytes()
+}
+
+fn message_item(phase: Option<&Value>, text: &str, status: &str) -> Value {
+    let mut item = json!({
+        "type": "message",
+        "id": "msg_1",
+        "status": status,
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    });
+    if let Some(phase) = phase {
+        item.as_object_mut()
+            .expect("message item is an object")
+            .insert("phase".to_string(), phase.clone());
+    }
+    item
+}
+
+/// One Responses stream whose first message can declare a phase at item add,
+/// item done and the terminal snapshot independently. Each `Option<Value>` is
+/// the exact `phase` member; `None` omits it.
+fn responses_phase_body(
+    added: Option<&Value>,
+    done: Option<&Value>,
+    finish: Option<&Value>,
+) -> Vec<u8> {
+    let mut added_item = message_item(added, "", "in_progress");
+    added_item["content"] = json!([]);
+    let events = vec![
+        (
+            "response.created".to_string(),
+            json!({"type": "response.created", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "in_progress", "output": []}})
+                .to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": added_item})
+                .to_string(),
+        ),
+        (
+            "response.content_part.added".to_string(),
+            json!({"type": "response.content_part.added", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
+                .to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hi"})
+                .to_string(),
+        ),
+        (
+            "response.output_text.done".to_string(),
+            json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "Hi"})
+                .to_string(),
+        ),
+        (
+            "response.content_part.done".to_string(),
+            json!({"type": "response.content_part.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "Hi", "annotations": []}})
+                .to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message_item(done, "Hi", "completed")})
+                .to_string(),
+        ),
+        (
+            "response.completed".to_string(),
+            json!({"type": "response.completed", "response": {"id": "resp_up", "object": "response", "model": "wire-r", "status": "completed", "output": [message_item(finish, "Hi", "completed")]}})
+                .to_string(),
+        ),
+    ];
+    responses_wire(&events)
+}
+
+fn encoded_json(frames: &[Vec<u8>]) -> Vec<Value> {
+    let mut values = Vec::new();
+    for frame in frames {
+        for line in String::from_utf8_lossy(frame).lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(data) {
+                values.push(value);
+            }
+        }
+    }
+    values
+}
+
+fn typed_event<'a>(events: &'a [Value], kind: &str) -> &'a Value {
+    events
+        .iter()
+        .find(|event| event.get("type").and_then(Value::as_str) == Some(kind))
+        .expect("the encoded stream carries the event")
+}
+
+fn drive_responses_phase(
+    added: Option<&Value>,
+    done: Option<&Value>,
+    finish: Option<&Value>,
+) -> (Vec<DecodedFrame>, Vec<Value>) {
+    let body = responses_phase_body(added, done, finish);
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let frames = decode_all(&mut stream, &body, 13);
+    let mut output = Vec::new();
+    for frame in &frames {
+        output.extend(encode_frame(&mut stream, frame, &[]).frames);
+    }
+    let end = stream.end_output().expect("valid Responses stream ends");
+    assert!(end.terminal);
+    output.extend(end.frames);
+    (frames, encoded_json(&output))
+}
+
+fn phase_facts(
+    frames: &[DecodedFrame],
+) -> Vec<&sluice_protocol::cross_events::DecodedMessagePhase> {
+    frames
+        .iter()
+        .flat_map(|frame| frame.facts.phases.iter())
+        .collect()
+}
+
+fn first_text_block(frames: &[DecodedFrame]) -> u64 {
+    frames
+        .iter()
+        .flat_map(|frame| &frame.records)
+        .find_map(|indexed| match &indexed.record {
+            EventRecord::Text { block, .. } => Some(*block),
+            _ => None,
+        })
+        .expect("the stream carries one text record")
+}
+
+#[test]
+fn responses_initial_phase_reaches_added_done_and_the_terminal_snapshot() {
+    let phase = json!("commentary");
+    let (frames, events) = drive_responses_phase(Some(&phase), Some(&phase), Some(&phase));
+
+    let facts = phase_facts(&frames);
+    assert_eq!(facts.len(), 1, "one first observation, no duplicate update");
+    assert_eq!(facts[0].phase, ResponsePhase::value("commentary"));
+    assert_eq!(facts[0].block, first_text_block(&frames));
+    let block_start = frames
+        .iter()
+        .flat_map(|frame| &frame.records)
+        .find(|indexed| matches!(indexed.record, EventRecord::BlockStart { .. }))
+        .expect("the message block starts");
+    assert_eq!(
+        facts[0].before,
+        Some(block_start.index),
+        "the phase applies before the item's block starts"
+    );
+
+    let added = typed_event(&events, "response.output_item.added");
+    assert_eq!(added["item"].get("phase"), Some(&phase));
+    let done = typed_event(&events, "response.output_item.done");
+    assert_eq!(done["item"].get("phase"), Some(&phase));
+    let completed = typed_event(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0].get("phase"),
+        Some(&phase)
+    );
+}
+
+#[test]
+fn responses_absent_phase_writes_no_member() {
+    let (frames, events) = drive_responses_phase(None, None, None);
+    assert!(phase_facts(&frames).is_empty());
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        assert!(
+            typed_event(&events, kind)["item"].get("phase").is_none(),
+            "{kind} wrote an absent phase"
+        );
+    }
+    let completed = typed_event(&events, "response.completed");
+    assert!(completed["response"]["output"][0].get("phase").is_none());
+}
+
+#[test]
+fn responses_late_phase_keeps_its_tri_state_at_the_terminal_snapshot() {
+    struct Case {
+        name: &'static str,
+        done: Option<Value>,
+        finish: Option<Value>,
+        want: ResponsePhase,
+    }
+    let cases = [
+        Case {
+            name: "done string",
+            done: Some(json!("final_answer")),
+            finish: Some(json!("final_answer")),
+            want: ResponsePhase::value("final_answer"),
+        },
+        Case {
+            name: "done null",
+            done: Some(json!(null)),
+            finish: Some(json!(null)),
+            want: ResponsePhase::null(),
+        },
+        Case {
+            name: "final string",
+            done: None,
+            finish: Some(json!("commentary")),
+            want: ResponsePhase::value("commentary"),
+        },
+        Case {
+            name: "final null",
+            done: None,
+            finish: Some(json!(null)),
+            want: ResponsePhase::null(),
+        },
+        Case {
+            name: "final empty",
+            done: None,
+            finish: Some(json!("")),
+            want: ResponsePhase::value(""),
+        },
+    ];
+    for Case {
+        name,
+        done,
+        finish,
+        want,
+    } in cases
+    {
+        let (frames, events) = drive_responses_phase(None, done.as_ref(), finish.as_ref());
+        let facts = phase_facts(&frames);
+        assert_eq!(facts.len(), 1, "{name}: exactly one phase observation");
+        assert_eq!(facts[0].phase, want, "{name}: tri-state changed");
+        assert_eq!(
+            facts[0].block,
+            first_text_block(&frames),
+            "{name}: the phase follows the item identity, not a delta"
+        );
+        let snapshot = &typed_event(&events, "response.completed")["response"]["output"][0];
+        assert_eq!(
+            snapshot.get("phase"),
+            finish.as_ref(),
+            "{name}: terminal snapshot phase"
+        );
+        if done.is_some() {
+            let closed = typed_event(&events, "response.output_item.done");
+            assert_eq!(
+                closed["item"].get("phase"),
+                done.as_ref(),
+                "{name}: a phase known at item close is replayed on that item"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_phase_after_item_done_is_replayed_before_the_next_item_closes_it() {
+    let message = |id: &str, phase: Option<Value>, text: &str| {
+        let mut item = json!({
+            "type": "message",
+            "id": id,
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        });
+        if let Some(phase) = phase {
+            item.as_object_mut()
+                .unwrap()
+                .insert("phase".to_string(), phase);
+        }
+        item
+    };
+    let events = vec![
+        (
+            "response.created".to_string(),
+            json!({"type": "response.created", "response": {"id": "resp_up", "model": "wire-r", "status": "in_progress", "output": []}}).to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}}).to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hi"}).to_string(),
+        ),
+        (
+            "response.output_item.done".to_string(),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message("msg_1", Some(json!("commentary")), "Hi")}).to_string(),
+        ),
+        (
+            "response.output_item.added".to_string(),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_2", "status": "in_progress", "role": "assistant", "content": []}}).to_string(),
+        ),
+        (
+            "response.output_text.delta".to_string(),
+            json!({"type": "response.output_text.delta", "item_id": "msg_2", "output_index": 1, "content_index": 0, "delta": "Yo"}).to_string(),
+        ),
+        (
+            "response.completed".to_string(),
+            json!({"type": "response.completed", "response": {"id": "resp_up", "model": "wire-r", "status": "completed", "output": [
+                message("msg_1", Some(json!("commentary")), "Hi"),
+                message("msg_2", None, "Yo"),
+            ]}}).to_string(),
+        ),
+    ];
+    let body = responses_wire(&events);
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let frames = decode_all(&mut stream, &body, 9);
+    let facts = phase_facts(&frames);
+    assert_eq!(facts.len(), 1);
+    // The update is attached to the record that ends the item, so the close
+    // that follows carries it.
+    let item_done_frame = frames
+        .iter()
+        .find(|frame| {
+            frame.records.iter().any(|indexed| {
+                matches!(indexed.record, EventRecord::BlockEnd { block } if block == facts[0].block)
+            })
+        })
+        .expect("the first message closes");
+    let block_end = item_done_frame
+        .records
+        .iter()
+        .find(|indexed| matches!(indexed.record, EventRecord::BlockEnd { block } if block == facts[0].block))
+        .expect("the block end record exists");
+    assert_eq!(facts[0].before, Some(block_end.index));
+
+    let mut output = Vec::new();
+    for frame in &frames {
+        output.extend(encode_frame(&mut stream, frame, &[]).frames);
+    }
+    output.extend(stream.end_output().expect("end output").frames);
+    let encoded = encoded_json(&output);
+    let done: Vec<&Value> = encoded
+        .iter()
+        .filter(|event| {
+            event.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+        })
+        .collect();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0]["item"].get("phase"), Some(&json!("commentary")));
+    assert!(done[1]["item"].get("phase").is_none());
+}
+
+#[test]
+fn responses_input_transformations_keep_only_the_finite_reasons() {
+    let terminal = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_up",
+            "model": "wire-r",
+            "status": "completed",
+            "output": [],
+            "input_transformations": [
+                {"id": "PRIVATE_MARKER", "action": "removed", "reason": "turn_boundary", "type": "reasoning"},
+                {"id": "PRIVATE_MARKER", "reason": "organization_mismatch"},
+                {"reason": "vendor_specific_private"},
+                {"reason": ""},
+                {"id": "PRIVATE_MARKER", "action": "removed"}
+            ]
+        }
+    })
+    .to_string();
+    let events = vec![
+        (
+            "response.created".to_string(),
+            json!({"type": "response.created", "response": {"id": "resp_up", "model": "wire-r", "status": "in_progress", "output": []}}).to_string(),
+        ),
+        ("response.completed".to_string(), terminal),
+    ];
+    let body = responses_wire(&events);
+    let mut stream = EventStream::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponses,
+        "client-model",
+        "resp",
+    );
+    let frames = decode_all(&mut stream, &body, 5);
+    assert_eq!(
+        frames
+            .last()
+            .expect("terminal frame")
+            .facts
+            .input_transformations,
+        vec![
+            InputTransformation::TurnBoundary,
+            InputTransformation::OrganizationMismatch,
+            InputTransformation::Unknown,
+        ]
+    );
+
+    let mut output = Vec::new();
+    for frame in &frames {
+        output.extend(encode_frame(&mut stream, frame, &[]).frames);
+    }
+    output.extend(stream.end_output().expect("end output").frames);
+    let text = String::from_utf8_lossy(&output.concat()).into_owned();
+    for private in [
+        "PRIVATE_MARKER",
+        "input_transformations",
+        "turn_boundary",
+        "vendor_specific_private",
+    ] {
+        assert!(
+            !text.contains(private),
+            "{private} leaked into the encoded stream: {text}"
+        );
+    }
+}
+
+#[test]
+fn responses_malformed_phase_and_transformations_fail_at_their_frame() {
+    for (name, terminal) in [
+        (
+            "phase is not a string or null",
+            json!({"type": "response.completed", "response": {"id": "resp_up", "model": "wire-r", "status": "completed", "output": [{"type": "message", "id": "msg_1", "phase": 3, "content": []}]}}),
+        ),
+        (
+            "transformations are not an array",
+            json!({"type": "response.completed", "response": {"id": "resp_up", "model": "wire-r", "status": "completed", "output": [], "input_transformations": {}}}),
+        ),
+        (
+            "transformation is not an object",
+            json!({"type": "response.completed", "response": {"id": "resp_up", "model": "wire-r", "status": "completed", "output": [], "input_transformations": [5]}}),
+        ),
+        (
+            "transformation reason is not a string",
+            json!({"type": "response.completed", "response": {"id": "resp_up", "model": "wire-r", "status": "completed", "output": [], "input_transformations": [{"reason": 3}]}}),
+        ),
+    ] {
+        let body = responses_phase_body(None, None, None);
+        let mut stream = EventStream::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            "client-model",
+            "resp",
+        );
+        // Replace the well-formed terminal with the malformed one so the
+        // failure lands on the terminal frame.
+        let mut body = String::from_utf8(body).expect("body is UTF-8");
+        let (prefix, _) = body
+            .rsplit_once("event: response.completed")
+            .expect("the fixture has its terminal event");
+        body = format!("{prefix}event: response.completed\ndata: {terminal}\n\n");
+        let (frames, error) = decode_until_error(&mut stream, body.as_bytes());
+        assert_eq!(
+            error.issue,
+            EventCodecIssue::UnsupportedSource,
+            "{name}: {error:?}"
+        );
+        assert_eq!(error.detail, EVENT_DETAIL_EVENT, "{name}");
+        // Every frame before the failure remains a valid, encodable prefix.
+        let (output, encode_error) = encode_until_error(&mut stream, &frames);
+        assert!(encode_error.is_none(), "{name}: {encode_error:?}");
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("\"delta\":\"Hi\""), "{name}: {text}");
+        assert!(!text.contains("response.completed"), "{name}: {text}");
+    }
 }

@@ -29,16 +29,23 @@ use sluice_decision::{
     ErrorCode, Protocol, TargetRoute, Usage,
 };
 use sluice_protocol::cross_events::{
-    DecodeOutcome, EncodeStep, EventBlockKind, EventCodecError, EventCodecIssue, EventFinish,
-    EventRecord, EventStream, EventUsage, EVENT_DETAIL_VERSION, EVENT_STREAM_MAX_CHUNK_BYTES,
-    EVENT_STREAM_MAX_FRAME_RECORDS, EVENT_STREAM_MAX_STEP_BYTES,
+    DecodeOutcome, DecodedFrameFacts, DecodedPayload, EncodeStep, EventBlockKind, EventCodecError,
+    EventCodecIssue, EventFinish, EventRecord, EventStream, EventUsage, EVENT_DETAIL_VERSION,
+    EVENT_STREAM_MAX_CHUNK_BYTES, EVENT_STREAM_MAX_FRAME_RECORDS, EVENT_STREAM_MAX_STEP_BYTES,
 };
 use sluice_protocol::cross_request::{
     convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
     RequestPhase,
 };
+use sluice_protocol::cross_stream::chat_response_events::{ChatCodecError, ChatResponseCodec};
+use sluice_protocol::response_events::RESPONSE_EVENT_MAX_BODY_BYTES;
 use sluice_protocol::snapshot::{RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
 use sluice_protocol::Protocol as ConversationProtocol;
+
+#[doc(hidden)]
+pub mod chat_response_events_codec;
+#[doc(hidden)]
+pub mod response_events_codec;
 
 /// Incremented only for an incompatible C layout or semantic change.
 pub const ABI_VERSION: u32 = 1;
@@ -917,13 +924,16 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
 /// Version of the byte format used for decoded records and materialized
 /// records, and of the encode-step envelope. It is independent of the request
 /// codec schema and of the decision C ABI version.
-pub const EVENT_CODEC_FORMAT_VERSION: u32 = 1;
+pub const EVENT_CODEC_FORMAT_VERSION: u32 = 2;
 
 const EVENT_MAX_ID_BYTES: usize = 64;
 const EVENT_MAX_MODEL_BYTES: usize = 8 * 1024;
 const EVENT_MAX_RECORDS_BLOB_BYTES: usize = 8 * 1024 * 1024;
-const EVENT_RECORDS_HEADER_BYTES: usize = 24;
+const EVENT_RECORDS_HEADER_BYTES: usize = 32;
 const EVENT_RECORD_BYTES: usize = 112;
+const EVENT_FACTS_BYTES: usize = 64;
+const EVENT_TERMINAL_BYTES: usize = 32;
+const EVENT_MAX_TERMINAL_RECORDS: usize = 4096;
 
 pub const EVENT_DECODE_FRAME: u16 = 1;
 pub const EVENT_DECODE_NEED_INPUT: u16 = 2;
@@ -964,6 +974,23 @@ const EVENT_USAGE_PRESENCE: u16 = EVENT_PRESENCE_INPUT
     | EVENT_PRESENCE_CACHED_READ
     | EVENT_PRESENCE_CACHE_WRITE
     | EVENT_PRESENCE_REASONING;
+
+const EVENT_FACT_MODEL: u16 = 1;
+const EVENT_FACT_USAGE: u16 = 2;
+const EVENT_FACT_ANSWER_BRANCH: u16 = 4;
+const EVENT_FACT_DROPPED_TOOL: u16 = 8;
+const EVENT_FACT_RECOVERED: u16 = 16;
+
+const EVENT_USAGE_FLAG_INPUT: u8 = 1;
+const EVENT_USAGE_FLAG_CACHED_READ: u8 = 2;
+const EVENT_USAGE_FLAG_OUTPUT: u8 = 4;
+const EVENT_USAGE_FLAG_REASONING: u8 = 8;
+
+const EVENT_PROTOCOL_OPENAI_CHAT: u8 = 1;
+const EVENT_PROTOCOL_OPENAI_RESPONSES: u8 = 2;
+const EVENT_PROTOCOL_ANTHROPIC_MESSAGES: u8 = 3;
+const EVENT_PROTOCOL_GEMINI: u8 = 4;
+const EVENT_PROTOCOL_OLLAMA: u8 = 5;
 
 const EVENT_TAG_START: u8 = 1;
 const EVENT_TAG_BLOCK_START: u8 = 2;
@@ -1187,17 +1214,23 @@ fn push_string_field(
 fn serialize_records(
     records: &[sluice_protocol::cross_events::IndexedRecord],
     observed_model: Option<&str>,
+    facts: &DecodedFrameFacts,
     out: &mut Vec<u8>,
 ) -> Result<(), EventCodecError> {
     if records.len() > u32::MAX as usize {
         return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
     }
+    let facts_offset = EVENT_RECORDS_HEADER_BYTES
+        .checked_add(records.len().saturating_mul(EVENT_RECORD_BYTES))
+        .ok_or_else(|| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
     out.clear();
     out.extend_from_slice(&EVENT_CODEC_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // string_bytes
     out.extend_from_slice(&0u32.to_le_bytes()); // model offset
     out.extend_from_slice(&0u32.to_le_bytes()); // model length
+    out.extend_from_slice(&0u32.to_le_bytes()); // facts offset
+    out.extend_from_slice(&0u32.to_le_bytes()); // facts length
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved
 
     let mut strings = Vec::new();
@@ -1436,20 +1469,136 @@ fn serialize_records(
         }
         _ => (0, 0),
     };
+
+    let model = facts.model.as_ref();
+    let usage = facts.usage.as_ref();
+    let mut facts_flags = 0u16;
+    if model.is_some() {
+        facts_flags |= EVENT_FACT_MODEL;
+    }
+    if usage.is_some() {
+        facts_flags |= EVENT_FACT_USAGE;
+    }
+    if facts.answer_branch.is_some() {
+        facts_flags |= EVENT_FACT_ANSWER_BRANCH;
+    }
+    if facts.dropped_tool {
+        facts_flags |= EVENT_FACT_DROPPED_TOOL;
+    }
+    if facts.recovered {
+        facts_flags |= EVENT_FACT_RECOVERED;
+    }
+
+    let mut usage_flags = 0u8;
+    let mut usage_counters = [0u64; 4];
+    if let Some(usage) = usage {
+        let counters = [
+            (EVENT_USAGE_FLAG_INPUT, usage.usage.input),
+            (EVENT_USAGE_FLAG_CACHED_READ, usage.usage.cached_read),
+            (EVENT_USAGE_FLAG_OUTPUT, usage.usage.output),
+            (EVENT_USAGE_FLAG_REASONING, usage.usage.reasoning),
+        ];
+        for (slot, (bit, value)) in counters.into_iter().enumerate() {
+            if let Some(value) = value {
+                usage_flags |= bit;
+                usage_counters[slot] = u64::try_from(value)
+                    .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+            }
+        }
+    }
+
+    let mut facts_layout = [0u8; EVENT_FACTS_BYTES];
+    facts_layout[0..2].copy_from_slice(&facts_flags.to_le_bytes());
+    facts_layout[2] = match facts.payload {
+        DecodedPayload::Absent => 0,
+        DecodedPayload::Json => 1,
+        DecodedPayload::ChatDone => 2,
+    };
+    facts_layout[3] = model.map_or(0, |model| model.tag());
+    facts_layout[4] = usage.map_or(0, |usage| usage.state.tag());
+    facts_layout[5] = usage_flags;
+    if let Some(branch) = facts.answer_branch {
+        facts_layout[8..16].copy_from_slice(&branch.to_le_bytes());
+    }
+    for (slot, value) in usage_counters.iter().enumerate() {
+        let at = 16 + slot * 8;
+        facts_layout[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    let (fact_model_offset, fact_model_len) = match model.and_then(|model| model.model.as_deref()) {
+        Some(model) => push_facts_string(&mut strings, model)?,
+        None => (0, 0),
+    };
+    facts_layout[48..52].copy_from_slice(&fact_model_offset.to_le_bytes());
+    facts_layout[52..56].copy_from_slice(&fact_model_len.to_le_bytes());
+
+    if facts.terminal_reasoning.len() > EVENT_MAX_TERMINAL_RECORDS {
+        return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
+    }
+    let mut terminal_fixed = Vec::with_capacity(
+        facts
+            .terminal_reasoning
+            .len()
+            .saturating_mul(EVENT_TERMINAL_BYTES),
+    );
+    for item in &facts.terminal_reasoning {
+        let (id_offset, id_len) = push_facts_string(&mut strings, &item.id)?;
+        let (encrypted_offset, encrypted_len) =
+            push_facts_string(&mut strings, &item.encrypted_content)?;
+        let mut layout = [0u8; EVENT_TERMINAL_BYTES];
+        layout[0..4].copy_from_slice(&id_offset.to_le_bytes());
+        layout[4..8].copy_from_slice(&id_len.to_le_bytes());
+        layout[8..12].copy_from_slice(&encrypted_offset.to_le_bytes());
+        layout[12..16].copy_from_slice(&encrypted_len.to_le_bytes());
+        layout[16..24].copy_from_slice(&item.item_index.to_le_bytes());
+        layout[24] = protocol_tag(item.origin);
+        terminal_fixed.extend_from_slice(&layout);
+    }
+    let terminal_count = u32::try_from(facts.terminal_reasoning.len())
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    facts_layout[56..60].copy_from_slice(&terminal_count.to_le_bytes());
+
     if strings.len() > EVENT_MAX_RECORDS_BLOB_BYTES {
         return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
     }
     let string_bytes = u32::try_from(strings.len())
         .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    let facts_offset = u32::try_from(facts_offset)
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    let facts_len = u32::try_from(EVENT_FACTS_BYTES.saturating_add(terminal_fixed.len()))
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
     out[8..12].copy_from_slice(&string_bytes.to_le_bytes());
     out[12..16].copy_from_slice(&model_offset.to_le_bytes());
     out[16..20].copy_from_slice(&model_len.to_le_bytes());
+    out[20..24].copy_from_slice(&facts_offset.to_le_bytes());
+    out[24..28].copy_from_slice(&facts_len.to_le_bytes());
     out.extend_from_slice(&fixed);
+    out.extend_from_slice(&facts_layout);
+    out.extend_from_slice(&terminal_fixed);
     out.extend_from_slice(&strings);
     if out.len() > EVENT_MAX_RECORDS_BLOB_BYTES {
         return Err(EventCodecError::new(EventCodecIssue::TooLarge, 0));
     }
     Ok(())
+}
+
+fn push_facts_string(strings: &mut Vec<u8>, value: &str) -> Result<(u32, u32), EventCodecError> {
+    let offset = u32::try_from(strings.len())
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    let len = u32::try_from(value.len())
+        .map_err(|_| EventCodecError::new(EventCodecIssue::TooLarge, 0))?;
+    strings.extend_from_slice(value.as_bytes());
+    Ok((offset, len))
+}
+
+fn protocol_tag(protocol: ConversationProtocol) -> u8 {
+    match protocol {
+        ConversationProtocol::OpenAiChat => EVENT_PROTOCOL_OPENAI_CHAT,
+        ConversationProtocol::OpenAiResponses => EVENT_PROTOCOL_OPENAI_RESPONSES,
+        ConversationProtocol::AnthropicMessages => EVENT_PROTOCOL_ANTHROPIC_MESSAGES,
+        ConversationProtocol::Gemini => EVENT_PROTOCOL_GEMINI,
+        ConversationProtocol::Ollama => EVENT_PROTOCOL_OLLAMA,
+    }
 }
 
 fn read_u16(blob: &[u8], offset: usize) -> u16 {
@@ -1536,20 +1685,36 @@ fn parse_records(blob: &[u8]) -> Result<Option<EventRecord>, EventCodecError> {
     let string_bytes = read_u32(blob, 8) as usize;
     let model_offset = read_u32(blob, 12);
     let model_len = read_u32(blob, 16);
-    let reserved = read_u32(blob, 20);
-    if reserved != 0 {
+    let facts_offset = read_u32(blob, 20) as usize;
+    let facts_len = read_u32(blob, 24) as usize;
+    let reserved = read_u32(blob, 28);
+    if reserved != 0 || facts_len != EVENT_FACTS_BYTES {
         return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
     }
     let fixed_bytes = EVENT_RECORDS_HEADER_BYTES
         .checked_add(EVENT_RECORD_BYTES)
         .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
-    let expected = fixed_bytes
+    if facts_offset != fixed_bytes {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let strings_offset = fixed_bytes
+        .checked_add(facts_len)
+        .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
+    let expected = strings_offset
         .checked_add(string_bytes)
         .ok_or(EventCodecError::new(EventCodecIssue::Malformed, 0))?;
     if blob.len() != expected {
         return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
     }
-    let strings = &blob[fixed_bytes..];
+    // A materialized rewrite never carries frame facts or terminal reasoning;
+    // require the fixed block to be the all-zero form this writer emits.
+    if blob[fixed_bytes..strings_offset]
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err(EventCodecError::new(EventCodecIssue::Malformed, 0));
+    }
+    let strings = &blob[strings_offset..];
     let mut copied = 0usize;
     let _ = read_record_string(
         strings,
@@ -1842,6 +2007,7 @@ pub unsafe extern "C" fn sluice_event_decode_next_v1(
                 if let Err(error) = serialize_records(
                     &frame.records,
                     frame.observed_model.as_deref(),
+                    &frame.facts,
                     &mut handle.decode_arena,
                 ) {
                     set_decode_error(out, error);
@@ -1966,6 +2132,529 @@ pub unsafe extern "C" fn sluice_event_end_output_v1(
         out.len = len;
         STATUS_OK
     })
+}
+
+// ---------------------------------------------------------------------------
+// F2b non-stream response events (inactive pilot)
+// ---------------------------------------------------------------------------
+//
+// This surface is additive. It does not change ABI_VERSION, the decision output
+// layout, the conversation request schema, or the stream event handle. The
+// response event envelope is a separate fixed little-endian layout with its own
+// startup version check.
+//
+// On a successful outcome `data`/`len` own the envelope or encoded response
+// body. On a codec failure they own a fixed UTF-8 diagnostic sentence; neither
+// the sentence nor any other field carries an upstream value. The caller copies
+// what it needs and frees the pair once with `sluice_ffi_buffer_free`.
+
+/// One response-events call result. `code` is zero on success; otherwise it is
+/// one stable `ResponseCodecIssue` code.
+#[repr(C)]
+pub struct SluiceResponseEventsOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub code: u32,
+    pub reserved: u32,
+}
+
+impl SluiceResponseEventsOutput {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            code: 0,
+            reserved: 0,
+        }
+    }
+}
+
+fn guard_response_events<F>(out: *mut SluiceResponseEventsOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceResponseEventsOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceResponseEventsOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; discard any partially written body.
+            unsafe {
+                if !(*out).data.is_null() {
+                    let len = (*out).len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).data,
+                        len,
+                    )));
+                }
+                *out = SluiceResponseEventsOutput::empty();
+            }
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn set_response_body(out: &mut SluiceResponseEventsOutput, body: Vec<u8>) {
+    let boxed = body.into_boxed_slice();
+    out.len = boxed.len();
+    out.data = Box::into_raw(boxed) as *mut u8;
+}
+
+fn set_response_error(
+    out: &mut SluiceResponseEventsOutput,
+    error: response_events_codec::ResponseCodecError,
+) {
+    out.code = error.issue.code();
+    set_response_body(out, error.detail.as_bytes().to_vec());
+}
+
+/// Byte-format version of the non-stream response event envelope. Startup
+/// compares it independently from the decision ABI and the stream event codec.
+#[no_mangle]
+pub extern "C" fn sluice_response_events_format_v1() -> u32 {
+    response_events_codec::RESPONSE_CODEC_FORMAT_VERSION
+}
+
+/// Strictly decode one complete successful response body into the fixed
+/// response event envelope.
+///
+/// # Safety
+/// `source_id` and `body` must describe readable ranges for this call, and
+/// `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_decode_v1(
+    source_id: *const u8,
+    source_id_len: usize,
+    body: *const u8,
+    body_len: usize,
+    out: *mut SluiceResponseEventsOutput,
+) -> u32 {
+    guard_response_events(out, |out| {
+        if let Err(status) = check_event_part(source_id as usize, source_id_len, EVENT_MAX_ID_BYTES)
+        {
+            return status;
+        }
+        if let Err(status) =
+            check_event_part(body as usize, body_len, RESPONSE_EVENT_MAX_BODY_BYTES)
+        {
+            return status;
+        }
+        let source = match unsafe { text(source_id as usize, source_id_len) } {
+            Ok(source) => source,
+            Err(status) => return status,
+        };
+        let source = match ConversationProtocol::from_id(source) {
+            Some(source) => source,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let body = unsafe { bytes(body as usize, body_len) };
+        match sluice_protocol::response_events::decode_response_events(source, body) {
+            Ok(events) => match response_events_codec::encode_envelope(&events) {
+                Ok(envelope) => {
+                    out.code = 0;
+                    set_response_body(out, envelope);
+                    STATUS_OK
+                }
+                Err(error) => {
+                    set_response_error(out, error);
+                    STATUS_OK
+                }
+            },
+            Err(error) => {
+                set_response_error(out, error.into());
+                STATUS_OK
+            }
+        }
+    })
+}
+
+/// Encode one fixed response event envelope for the selected target protocol.
+///
+/// # Safety
+/// `target_id` and `events` must describe readable ranges for this call, and
+/// `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_encode_v1(
+    target_id: *const u8,
+    target_id_len: usize,
+    events: *const u8,
+    events_len: usize,
+    out: *mut SluiceResponseEventsOutput,
+) -> u32 {
+    guard_response_events(out, |out| {
+        if let Err(status) = check_event_part(target_id as usize, target_id_len, EVENT_MAX_ID_BYTES)
+        {
+            return status;
+        }
+        if let Err(status) = check_event_part(
+            events as usize,
+            events_len,
+            response_events_codec::RESPONSE_CODEC_MAX_EVENTS_BYTES,
+        ) {
+            return status;
+        }
+        let target = match unsafe { text(target_id as usize, target_id_len) } {
+            Ok(target) => target,
+            Err(status) => return status,
+        };
+        let target = match ConversationProtocol::from_id(target) {
+            Some(target) => target,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let events = unsafe { bytes(events as usize, events_len) };
+        let events = match response_events_codec::decode_envelope(events) {
+            Ok(events) => events,
+            Err(error) => {
+                set_response_error(out, error);
+                return STATUS_OK;
+            }
+        };
+        match sluice_protocol::response_events::encode_response_events(target, &events) {
+            Ok(body) => {
+                out.code = 0;
+                set_response_body(out, body);
+                STATUS_OK
+            }
+            Err(error) => {
+                set_response_error(out, error.into());
+                STATUS_OK
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// F2b legacy same-wire Chat projection (inactive pilot)
+// ---------------------------------------------------------------------------
+//
+// This surface is additive. It does not change ABI_VERSION, the decision output
+// layout, the conversation request schema, the stream event handle or the
+// non-stream response event envelope. The Chat envelope is a separate fixed
+// little-endian layout with its own startup version check.
+//
+// On a successful outcome `data`/`len` own the projection envelope. On a codec
+// failure they own a fixed shape diagnostic or diagnostic sentence; neither
+// carries an upstream value. The caller copies what it needs and frees the pair
+// once with `sluice_ffi_buffer_free`.
+
+/// One Chat projection call result. `code` is zero on success; otherwise it is
+/// one stable `ChatEventIssue` code.
+#[repr(C)]
+pub struct SluiceChatResponseOutput {
+    pub data: *mut u8,
+    pub len: usize,
+    pub code: u32,
+    pub reserved: u32,
+}
+
+impl SluiceChatResponseOutput {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            code: 0,
+            reserved: 0,
+        }
+    }
+}
+
+fn guard_chat_response<F>(out: *mut SluiceChatResponseOutput, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceChatResponseOutput) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable struct of this exact layout.
+    unsafe { *out = SluiceChatResponseOutput::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; discard any partially written body.
+            unsafe {
+                if !(*out).data.is_null() {
+                    let len = (*out).len;
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        (*out).data,
+                        len,
+                    )));
+                }
+                *out = SluiceChatResponseOutput::empty();
+            }
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn set_chat_body(out: &mut SluiceChatResponseOutput, body: Vec<u8>) {
+    let boxed = body.into_boxed_slice();
+    out.len = boxed.len();
+    out.data = Box::into_raw(boxed) as *mut u8;
+}
+
+fn set_chat_error(
+    out: &mut SluiceChatResponseOutput,
+    issue: chat_response_events_codec::ChatEventIssue,
+    detail: &'static str,
+) {
+    out.code = issue.code();
+    set_chat_body(out, detail.as_bytes().to_vec());
+}
+
+fn set_chat_shape_error(
+    out: &mut SluiceChatResponseOutput,
+    shape: &sluice_protocol::cross_stream::chat_response_events::ChatShapeError,
+) {
+    out.code = chat_response_events_codec::ChatEventIssue::Shape.code();
+    match chat_response_events_codec::encode_shape_diagnostic(shape) {
+        Ok(payload) => set_chat_body(out, payload),
+        Err(error) => set_chat_error(out, error.issue, error.detail),
+    }
+}
+
+/// Byte-format version of the legacy Chat projection envelope. Startup compares
+/// it independently from the decision ABI, the stream event codec and the
+/// non-stream response event envelope.
+#[no_mangle]
+pub extern "C" fn sluice_chat_response_format_v1() -> u32 {
+    chat_response_events_codec::CHAT_EVENT_FORMAT_VERSION
+}
+
+/// Project one complete Chat body or SSE data payload into the fixed Chat event
+/// envelope. The configured reasoning member is empty for the canonical
+/// `reasoning_content` behavior. No production gateway path calls this yet.
+///
+/// # Safety
+/// `reasoning_field` and `data` must describe readable ranges for this call,
+/// and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_chat_response_project_v1(
+    stream: u32,
+    reasoning_field: *const u8,
+    reasoning_field_len: usize,
+    data: *const u8,
+    data_len: usize,
+    out: *mut SluiceChatResponseOutput,
+) -> u32 {
+    guard_chat_response(out, |out| {
+        if stream > 1 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if let Err(status) = check_event_part(
+            reasoning_field as usize,
+            reasoning_field_len,
+            chat_response_events_codec::CHAT_EVENT_MAX_REASONING_FIELD_BYTES,
+        ) {
+            return status;
+        }
+        let stream = stream == 1;
+        let limit = if stream {
+            sluice_protocol::cross_stream::chat_response_events::CHAT_STREAM_DATA_LIMIT
+        } else {
+            sluice_protocol::cross_stream::chat_response_events::CHAT_BODY_LIMIT
+        };
+        if let Err(status) = check_event_part(data as usize, data_len, limit) {
+            return status;
+        }
+        let reasoning_field = match unsafe { text(reasoning_field as usize, reasoning_field_len) } {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let data = unsafe { bytes(data as usize, data_len) };
+        let mut codec = ChatResponseCodec::new(stream, reasoning_field);
+        match codec.project(data) {
+            Ok(projection) => {
+                let event =
+                    chat_response_events_codec::ChatResponseEvent::from_projection(projection);
+                match chat_response_events_codec::encode_event(&event) {
+                    Ok(envelope) => {
+                        out.code = 0;
+                        set_chat_body(out, envelope);
+                        STATUS_OK
+                    }
+                    Err(error) => {
+                        set_chat_error(out, error.issue, error.detail);
+                        STATUS_OK
+                    }
+                }
+            }
+            Err(ChatCodecError::TooLarge) => {
+                set_chat_error(
+                    out,
+                    chat_response_events_codec::ChatEventIssue::TooLarge,
+                    "chat projection exceeds a documented bound",
+                );
+                STATUS_OK
+            }
+            Err(ChatCodecError::ReasoningFieldCollision) => {
+                set_chat_error(
+                    out,
+                    chat_response_events_codec::ChatEventIssue::ReasoningCollision,
+                    "configured reasoning field collided with an existing member",
+                );
+                STATUS_OK
+            }
+            Err(ChatCodecError::Shape(shape)) => {
+                set_chat_shape_error(out, &shape);
+                STATUS_OK
+            }
+        }
+    })
+}
+
+/// One single-owner streaming Chat projector. It preserves the cross-frame
+/// tool identity state, so callers must pass frames in order and free it
+/// exactly once.
+pub struct SluiceChatResponseStream {
+    inner: chat_response_events_codec::ChatResponseStream,
+}
+
+fn guard_chat_stream_new<F>(out: *mut *mut SluiceChatResponseStream, body: F) -> u32
+where
+    F: FnOnce() -> Result<*mut SluiceChatResponseStream, u32>,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable pointer of this exact layout.
+    unsafe { *out = ptr::null_mut() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(handle)) => {
+            // SAFETY: same writable pointer.
+            unsafe { *out = handle };
+            STATUS_OK
+        }
+        Ok(Err(status)) => status,
+        Err(_) => STATUS_PANIC,
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+/// Create one streaming Chat projector. The configured reasoning member is
+/// empty for the canonical `reasoning_content` behavior. No production gateway
+/// path calls this yet.
+///
+/// # Safety
+/// `reasoning_field` must describe a readable range for this call, and `out`
+/// must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_chat_response_stream_new_v1(
+    reasoning_field: *const u8,
+    reasoning_field_len: usize,
+    out: *mut *mut SluiceChatResponseStream,
+) -> u32 {
+    guard_chat_stream_new(out, || {
+        check_event_part(
+            reasoning_field as usize,
+            reasoning_field_len,
+            chat_response_events_codec::CHAT_EVENT_MAX_REASONING_FIELD_BYTES,
+        )?;
+        let reasoning_field = unsafe { text(reasoning_field as usize, reasoning_field_len) }
+            .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        let inner = chat_response_events_codec::ChatResponseStream::new(reasoning_field);
+        Ok(Box::into_raw(Box::new(SluiceChatResponseStream { inner })))
+    })
+}
+
+/// Project one Chat SSE data payload through a streaming handle. The handle
+/// keeps the cross-frame tool identity state.
+///
+/// # Safety
+/// `handle` must be the exact live pointer from
+/// `sluice_chat_response_stream_new_v1`, `data` must describe a readable range
+/// for this call, and `out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_chat_response_stream_project_v1(
+    handle: *mut SluiceChatResponseStream,
+    data: *const u8,
+    data_len: usize,
+    out: *mut SluiceChatResponseOutput,
+) -> u32 {
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    if handle.is_null() {
+        // SAFETY: out is non-null and writable by the caller contract.
+        unsafe { *out = SluiceChatResponseOutput::empty() };
+        return STATUS_INVALID_ARGUMENT;
+    }
+    guard_chat_response(out, |out| {
+        if let Err(status) = check_event_part(
+            data as usize,
+            data_len,
+            sluice_protocol::cross_stream::chat_response_events::CHAT_STREAM_DATA_LIMIT,
+        ) {
+            return status;
+        }
+        let data = unsafe { bytes(data as usize, data_len) };
+        // SAFETY: the caller contract supplies one live single-owner handle.
+        let handle = unsafe { &mut *handle };
+        match handle.inner.project(data) {
+            Ok(envelope) => {
+                out.code = 0;
+                set_chat_body(out, envelope);
+                STATUS_OK
+            }
+            Err(chat_response_events_codec::ChatProjectionFailure::TooLarge) => {
+                set_chat_error(
+                    out,
+                    chat_response_events_codec::ChatEventIssue::TooLarge,
+                    "chat projection exceeds a documented bound",
+                );
+                STATUS_OK
+            }
+            Err(chat_response_events_codec::ChatProjectionFailure::ReasoningCollision) => {
+                set_chat_error(
+                    out,
+                    chat_response_events_codec::ChatEventIssue::ReasoningCollision,
+                    "configured reasoning field collided with an existing member",
+                );
+                STATUS_OK
+            }
+            Err(chat_response_events_codec::ChatProjectionFailure::Shape(shape)) => {
+                set_chat_shape_error(out, &shape);
+                STATUS_OK
+            }
+            Err(chat_response_events_codec::ChatProjectionFailure::Malformed(detail)) => {
+                set_chat_error(
+                    out,
+                    chat_response_events_codec::ChatEventIssue::Malformed,
+                    detail,
+                );
+                STATUS_OK
+            }
+        }
+    })
+}
+
+/// Free one streaming Chat projector. A null pointer is a no-op.
+///
+/// # Safety
+/// `handle` must be null or the exact pointer from
+/// `sluice_chat_response_stream_new_v1` and must be freed once.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_chat_response_stream_free_v1(
+    handle: *mut SluiceChatResponseStream,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: the caller contract supplies one boxed handle.
+    drop(unsafe { Box::from_raw(handle) });
 }
 
 #[cfg(feature = "alloc-counter")]

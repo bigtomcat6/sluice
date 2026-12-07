@@ -53,13 +53,17 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 		// A native error envelope is finite health evidence, but the actual
 		// HTTP status remains the one the upstream returned. Only a validated
 		// finite envelope sets the continuation fact; malformed, truncated,
-		// unknown or over-bound bodies keep a zero Failure.
-		r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
-		if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
-			r.reportUpstreamFailure(message)
-		}
-		if r.res.Failure.Class != upstream.FailureNone {
-			r.res.declaredUpstreamFailure = true
+		// unknown or over-bound bodies keep a zero Failure. A backend that
+		// cannot prove the raw error shape fails closed instead of sharing this
+		// Go parse.
+		if codec.AllowsGoErrorClassification() {
+			r.res.Failure = r.classifier.ClassifyErrorEnvelope(nativeEnvelopeKind(r.upstreamID), r.resp.StatusCode, data)
+			if message, ok := upstream.ExtractUpstreamErrorMessage(data); ok {
+				r.reportUpstreamFailure(message)
+			}
+			if r.res.Failure.Class != upstream.FailureNone {
+				r.res.declaredUpstreamFailure = true
+			}
 		}
 		return r.failResponseLocally(CodeUpstreamProtocolMismatch, "upstream response is not a supported native representation")
 	}

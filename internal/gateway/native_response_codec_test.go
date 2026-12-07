@@ -73,6 +73,10 @@ func (c *responseSeamCodec) Encode(decoded nativeResponseDecoded) ([]byte, error
 	return c.inner.Encode(decoded)
 }
 
+func (c *responseSeamCodec) AllowsGoErrorClassification() bool {
+	return c.inner.AllowsGoErrorClassification()
+}
+
 func (c *responseSeamCodec) Release() {
 	c.releaseCalls++
 	c.inner.Release()

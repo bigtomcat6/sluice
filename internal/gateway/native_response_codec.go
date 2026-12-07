@@ -21,6 +21,12 @@ type nativeResponseCodec interface {
 	// Encode writes the restored response in the client protocol. Facts are
 	// the unchanged source observations from Decode.
 	Encode(decoded nativeResponseDecoded) ([]byte, error)
+	// AllowsGoErrorClassification reports whether the relay may parse the raw
+	// source body after Decode fails. Only the Go oracle, whose decoder owns
+	// that same raw shape validation, may do so. Another backend returns false
+	// so the relay fails closed with no failure classification instead of
+	// reusing a Go parse it cannot prove.
+	AllowsGoErrorClassification() bool
 	// Release releases any single-owner backend handle after decoder and
 	// encoder use has ended. It is safe to call more than once.
 	Release()
@@ -103,6 +109,8 @@ func (c goNativeResponseCodec) Encode(decoded nativeResponseDecoded) ([]byte, er
 	out, _, err := protocol.EncodeResponse(c.client, decoded.Response, protocol.ResponseOptions{Strict: true})
 	return out, err
 }
+
+func (goNativeResponseCodec) AllowsGoErrorClassification() bool { return true }
 
 func (goNativeResponseCodec) Release() {}
 
