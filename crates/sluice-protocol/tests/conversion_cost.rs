@@ -905,8 +905,100 @@ fn report_directed_conversion_cost() {
             .unwrap_or(0);
         let first_x_output = per_output(first_bytes, first_output);
         let first_growth_x_output = per_output(first_growth, first_output);
+        let steady_max_allocs = scopes
+            .delta_event_allocs
+            .iter()
+            .skip(1)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let steady_max_alloc_bytes = scopes
+            .delta_event_alloc_bytes
+            .iter()
+            .skip(1)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let (steady_max_x_output, steady_max_growth_x_output) = scopes
+            .delta_event_alloc_bytes
+            .iter()
+            .zip(&scopes.delta_event_growth_bytes)
+            .zip(&scopes.delta_event_output_bytes)
+            .skip(1)
+            .filter(|(_, output)| **output > 0)
+            .fold(
+                (0.0f64, 0.0f64),
+                |(full, growth), ((bytes, grow), output)| {
+                    (
+                        full.max(*bytes as f64 / *output as f64),
+                        growth.max(*grow as f64 / *output as f64),
+                    )
+                },
+            );
+        let peak_index = scopes
+            .delta_event_alloc_bytes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, bytes)| **bytes)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let peak_alloc_bytes = scopes
+            .delta_event_alloc_bytes
+            .get(peak_index)
+            .copied()
+            .unwrap_or(0);
+        let peak_alloc_output = scopes
+            .delta_event_output_bytes
+            .get(peak_index)
+            .copied()
+            .unwrap_or(0);
+        let peak_alloc_x_output = per_output(peak_alloc_bytes, peak_alloc_output);
+        let peak_growth_index = scopes
+            .delta_event_growth_bytes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, bytes)| **bytes)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let peak_growth_bytes = scopes
+            .delta_event_growth_bytes
+            .get(peak_growth_index)
+            .copied()
+            .unwrap_or(0);
+        let peak_growth_output = scopes
+            .delta_event_output_bytes
+            .get(peak_growth_index)
+            .copied()
+            .unwrap_or(0);
+        let peak_growth_x_output = per_output(peak_growth_bytes, peak_growth_output);
+        let over_5_allocs = scopes
+            .delta_event_allocs
+            .iter()
+            .filter(|allocs| **allocs > 5)
+            .count();
+        let over_2x_output = scopes
+            .delta_event_alloc_bytes
+            .iter()
+            .zip(&scopes.delta_event_output_bytes)
+            .filter(|(bytes, output)| **bytes > 2 * **output as u64)
+            .count();
+        let over_2x_growth = scopes
+            .delta_event_growth_bytes
+            .iter()
+            .zip(&scopes.delta_event_output_bytes)
+            .filter(|(bytes, output)| **bytes > 2 * **output as u64)
+            .count();
+        let first_target_ok = first_allocs <= 5
+            && first_bytes <= 2 * first_output as u64
+            && first_growth <= 2 * first_output as u64;
+        let steady_target_ok = steady_max_allocs <= 5
+            && steady_max_x_output <= 2.0
+            && steady_max_growth_x_output <= 2.0;
+        let worst_target_ok = scopes.max_delta_allocs <= 5
+            && scopes.max_delta_bytes_per_output <= 2.0
+            && scopes.max_delta_growth_per_output <= 2.0;
         println!(
-            "scope={}->{} delta_events={} delta_zero_output_events={} delta_no_frame_events={} delta_input_bytes={} delta_output_bytes={} delta_output_frames={} delta_output_events={} delta_alloc_bytes={} delta_growth_bytes={} delta_allocs={} delta_alloc_ops={} delta_realloc_ops={} delta_x_output={} delta_growth_x_output={} delta_median_allocs={} delta_median_alloc_bytes={} first_delta_allocs={} first_delta_alloc_bytes={} first_delta_growth_bytes={} first_delta_output_frames={} first_delta_output_bytes={} first_delta_x_output={} first_delta_growth_x_output={} max_event_alloc_bytes={} max_event_growth_bytes={} max_event_allocs={} max_event_x_output={} max_event_growth_x_output={} prefix_alloc_bytes={} prefix_growth_bytes={} prefix_allocs={} prefix_output_bytes={} suffix_alloc_bytes={} suffix_growth_bytes={} suffix_allocs={} suffix_output_bytes={} cold_total_alloc_bytes={} cold_total_growth_bytes={} cold_total_allocs={} scope_note=delta_subset_of_cold",
+            "scope={}->{} delta_events={} delta_zero_output_events={} delta_no_frame_events={} delta_input_bytes={} delta_output_bytes={} delta_output_frames={} delta_output_events={} delta_alloc_bytes={} delta_growth_bytes={} delta_allocs={} delta_alloc_ops={} delta_realloc_ops={} delta_x_output={} delta_growth_x_output={} delta_median_allocs={} delta_median_alloc_bytes={} first_delta_allocs={} first_delta_alloc_bytes={} first_delta_growth_bytes={} first_delta_output_frames={} first_delta_output_bytes={} first_delta_x_output={} first_delta_growth_x_output={} max_event_alloc_bytes={} max_event_growth_bytes={} max_event_allocs={} max_event_x_output={} max_event_growth_x_output={} prefix_alloc_bytes={} prefix_growth_bytes={} prefix_allocs={} prefix_output_bytes={} suffix_alloc_bytes={} suffix_growth_bytes={} suffix_allocs={} suffix_output_bytes={} cold_total_alloc_bytes={} cold_total_growth_bytes={} cold_total_allocs={} steady_max_allocs={} steady_max_alloc_bytes={} steady_max_x_output={:.2} steady_max_growth_x_output={:.2} peak_alloc_bytes={} peak_alloc_output_bytes={} peak_alloc_x_output={} peak_growth_bytes={} peak_growth_output_bytes={} peak_growth_x_output={} delta_events_over_5_allocs={} delta_events_over_2x_output={} delta_events_over_2x_growth={} first_target_ok={} steady_target_ok={} worst_target_ok={} scope_note=delta_subset_of_cold",
             from.as_str(),
             to.as_str(),
             scopes.delta_events,
@@ -948,6 +1040,22 @@ fn report_directed_conversion_cost() {
             scopes.cold.bytes,
             scopes.cold.growth_bytes,
             scopes.cold.count,
+            steady_max_allocs,
+            steady_max_alloc_bytes,
+            steady_max_x_output,
+            steady_max_growth_x_output,
+            peak_alloc_bytes,
+            peak_alloc_output,
+            peak_alloc_x_output,
+            peak_growth_bytes,
+            peak_growth_output,
+            peak_growth_x_output,
+            over_5_allocs,
+            over_2x_output,
+            over_2x_growth,
+            first_target_ok,
+            steady_target_ok,
+            worst_target_ok,
         );
     }
     println!(

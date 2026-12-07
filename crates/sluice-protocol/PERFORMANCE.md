@@ -2,24 +2,29 @@
 
 This report is the round-two allocation baseline for request and stream
 conversion inside `sluice-protocol` for every supported directed cross-protocol
-pair. It does **not** include the Go gateway, HTTP, credential, scheduler or
-upstream work, and it does not include SSE/NDJSON framing or the upstream JSON
-parse: the stream harness supplies the decoded `ParsedFrame` values that the
-runtime hands to the translator. These numbers are evidence about the Rust
-codec, not a proof about gateway or integration cost.
+pair. It compares the optimized production tree at `69ee58c` with the round-two
+production baseline `b7d3ea6`. It does **not** include the Go gateway, HTTP,
+credential, scheduler or upstream work, and it does not include SSE/NDJSON
+framing or the upstream JSON parse: the stream harness supplies the decoded
+`ParsedFrame` values that the runtime hands to the translator. These numbers are
+evidence about the Rust codec, not a proof about gateway or integration cost.
 
-Measured 2026-12-07 at base commit `b7d3ea6`, host macOS 26.7.2 arm64, pinned
-Rust 1.94.0, release test profile. CPU is thread CPU from
-`CLOCK_THREAD_CPUTIME_ID`, not wall-clock elapsed time. Allocation bytes and
-counts are deterministic for the locked dependency graph and are the CI gate.
-There are no production-code changes in this baseline commit.
+Measured 2026-12-07, host macOS 26.7.2 arm64, pinned Rust 1.94.0, release test
+profile. Allocation bytes and counts are deterministic for the locked
+dependency graph and identical between the release and debug test profiles;
+they are the CI gate. CPU is thread CPU from `CLOCK_THREAD_CPUTIME_ID`, not
+wall-clock elapsed time. The baseline and optimized trees were measured in the
+same session in five alternating rounds with two-second pauses; each conversion
+is the median of seven in-process samples and the table is the median of the
+five rounds. Unchanged conversions span 0.97–1.09x on request and 0.96–1.07x on
+stream across those rounds, which bounds the practical CPU noise. CPU is
+reported for context and is not asserted.
 
 ## Fixture
 
 The fixture is deterministic and built in process; the exact shape is in
-`crates/sluice-protocol/tests/support/fixture.rs`. It mirrors the aggregate
-shape of a private local agent request inspected locally, without copying its
-size, content or path:
+`crates/sluice-protocol/tests/support/fixture.rs`. It mirrors a generic aggregate
+agent-request shape without copying any captured request's bytes:
 
 - 210,566-byte agent-shaped Chat request
 - 442 messages: 1 system, 1 user, 220 assistant tool calls, 220 tool results
@@ -43,13 +48,12 @@ the codec under test.
 Request cost covers snapshot parse, decode into `RequestIr`, encode and
 serialization. Stream cost covers the translator only.
 
-An optional local-only comparison can read a real Chat request from the path in
+An optional local-only comparison can read a Chat request from the path in
 `SLUICE_PROTOCOL_BENCH_REQUEST` (`report_external_request_cost`). Nothing about
-that path or the captured request is built into the repository. The harness
-prints that request's generated size, output size and allocation ratios at run
-time; it fails rather than skips when the variable is set but the path is
-unreadable, non-Unicode or not a valid Chat request. The fixture above remains
-the committed baseline.
+that path or the request is built into the repository, and no result from it is
+part of this report. The harness fails rather than skips when the variable is
+set but the path is unreadable, non-Unicode or not a valid Chat request. The
+fixture above remains the committed baseline.
 
 ## Allocation metric
 
@@ -73,145 +77,330 @@ length. A growing `Vec` counts each reallocation at its resulting size in
 ### Request conversion
 
 MB of requested allocation bytes for snapshot + decode + encode. `x input`
-divides by each source body's own length (210,566 Chat, 219,547 Responses,
-208,436 Messages, 210,867 Gemini, 209,384 Ollama). CPU is thread microseconds
-per conversion, median of 7.
+divides by each source body's own length. `before` is `b7d3ea6`, `after` is
+`69ee58c`; `full change` is after/before. CPU is thread microseconds per
+conversion from the alternating A/B.
 
-| conversion | full MB | growth MB | full x input | growth x input | allocs | alloc ops | realloc ops | CPU µs |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| openai-chat → openai-responses | 0.98 | 0.91 | 4.64 | 4.31 | 3,978 | 3958 | 20 | 810 |
-| openai-chat → anthropic-messages | 3.06 | 2.95 | 14.51 | 14.02 | 18,858 | 18824 | 34 | 1336 |
-| openai-chat → gemini | 4.47 | 4.37 | 21.25 | 20.76 | 23,790 | 23756 | 34 | 1556 |
-| openai-chat → ollama | 2.22 | 2.14 | 10.55 | 10.14 | 11,912 | 11885 | 27 | 1030 |
-| openai-responses → openai-chat | 2.58 | 2.51 | 11.74 | 11.44 | 15,899 | 15877 | 22 | 1450 |
-| openai-responses → anthropic-messages | 3.56 | 3.48 | 16.20 | 15.83 | 24,818 | 24789 | 29 | 1718 |
-| openai-responses → gemini | 4.98 | 4.89 | 22.66 | 22.29 | 29,750 | 29721 | 29 | 1958 |
-| openai-responses → ollama | 2.72 | 2.66 | 12.40 | 12.11 | 17,872 | 17850 | 22 | 1473 |
-| anthropic-messages → openai-chat | 2.65 | 2.60 | 12.72 | 12.49 | 15,882 | 15861 | 21 | 1328 |
-| anthropic-messages → openai-responses | 1.68 | 1.65 | 8.06 | 7.91 | 10,142 | 10128 | 14 | 1119 |
-| anthropic-messages → gemini | 5.29 | 5.22 | 25.38 | 25.06 | 30,834 | 30806 | 28 | 2016 |
-| anthropic-messages → ollama | 2.93 | 2.88 | 14.04 | 13.80 | 17,856 | 17835 | 21 | 1423 |
-| gemini → openai-chat | 3.37 | 3.32 | 15.97 | 15.74 | 17,866 | 17845 | 21 | 1498 |
-| gemini → openai-responses | 2.40 | 2.36 | 11.37 | 11.22 | 12,130 | 12116 | 14 | 1374 |
-| gemini → anthropic-messages | 4.59 | 4.52 | 21.75 | 21.45 | 27,890 | 27862 | 28 | 1752 |
-| gemini → ollama | 3.64 | 3.59 | 17.27 | 17.04 | 19,844 | 19823 | 21 | 1566 |
-| ollama → openai-chat | 2.82 | 2.77 | 13.49 | 13.25 | 16,785 | 16764 | 21 | 1482 |
-| ollama → openai-responses | 1.87 | 1.84 | 8.93 | 8.77 | 11,045 | 11031 | 14 | 1299 |
-| ollama → anthropic-messages | 4.07 | 4.01 | 19.44 | 19.13 | 27,025 | 26997 | 28 | 1588 |
-| ollama → gemini | 5.49 | 5.42 | 26.21 | 25.90 | 31,957 | 31929 | 28 | 1882 |
+| conversion | before full MB | before growth MB | before x input | before allocs | after full MB | after growth MB | after x input | after allocs | full change | CPU before µs | CPU after µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| openai-chat → openai-responses | 0.98 | 0.91 | 4.64 | 3,978 | 0.55 | 0.28 | 2.59 | 26 | 55.8% | 982 | 1083 |
+| openai-chat → anthropic-messages | 3.06 | 2.95 | 14.51 | 18,858 | 3.06 | 2.95 | 14.51 | 18,858 | 100.0% | 1555 | 1542 |
+| openai-chat → gemini | 4.47 | 4.37 | 21.25 | 23,790 | 4.47 | 4.37 | 21.25 | 23,790 | 100.0% | 1880 | 1876 |
+| openai-chat → ollama | 2.22 | 2.14 | 10.55 | 11,912 | 2.22 | 2.14 | 10.55 | 11,912 | 100.0% | 1258 | 1330 |
+| openai-responses → openai-chat | 2.58 | 2.51 | 11.74 | 15,899 | 2.58 | 2.51 | 11.74 | 15,899 | 100.0% | 1661 | 1612 |
+| openai-responses → anthropic-messages | 3.56 | 3.48 | 16.20 | 24,818 | 3.56 | 3.48 | 16.20 | 24,818 | 100.0% | 2128 | 2086 |
+| openai-responses → gemini | 4.98 | 4.89 | 22.66 | 29,750 | 4.98 | 4.89 | 22.66 | 29,750 | 100.0% | 2312 | 2321 |
+| openai-responses → ollama | 2.72 | 2.66 | 12.40 | 17,872 | 2.72 | 2.66 | 12.40 | 17,872 | 100.0% | 1787 | 1868 |
+| anthropic-messages → openai-chat | 2.65 | 2.60 | 12.72 | 15,882 | 0.70 | 0.45 | 3.36 | 1,348 | 26.4% | 1696 | 1424 |
+| anthropic-messages → openai-responses | 1.68 | 1.65 | 8.06 | 10,142 | 1.68 | 1.65 | 8.06 | 10,142 | 100.0% | 1517 | 1522 |
+| anthropic-messages → gemini | 5.29 | 5.22 | 25.38 | 30,834 | 5.29 | 5.22 | 25.38 | 30,834 | 100.0% | 2424 | 2460 |
+| anthropic-messages → ollama | 2.93 | 2.88 | 14.04 | 17,856 | 2.93 | 2.88 | 14.04 | 17,856 | 100.0% | 1759 | 1739 |
+| gemini → openai-chat | 3.37 | 3.32 | 15.97 | 17,866 | 3.37 | 3.32 | 15.97 | 17,866 | 100.0% | 2017 | 1983 |
+| gemini → openai-responses | 2.40 | 2.36 | 11.37 | 12,130 | 2.40 | 2.36 | 11.37 | 12,130 | 100.0% | 1662 | 1712 |
+| gemini → anthropic-messages | 4.59 | 4.52 | 21.75 | 27,890 | 4.59 | 4.52 | 21.75 | 27,890 | 100.0% | 2252 | 2328 |
+| gemini → ollama | 3.64 | 3.59 | 17.27 | 19,844 | 3.64 | 3.59 | 17.27 | 19,844 | 100.0% | 1944 | 2017 |
+| ollama → openai-chat | 2.82 | 2.77 | 13.49 | 16,785 | 2.82 | 2.77 | 13.49 | 16,785 | 100.0% | 1627 | 1641 |
+| ollama → openai-responses | 1.87 | 1.84 | 8.93 | 11,045 | 1.87 | 1.84 | 8.93 | 11,045 | 100.0% | 1561 | 1532 |
+| ollama → anthropic-messages | 4.07 | 4.01 | 19.44 | 27,025 | 4.07 | 4.01 | 19.44 | 27,025 | 100.0% | 2086 | 2138 |
+| ollama → gemini | 5.49 | 5.42 | 26.21 | 31,957 | 5.49 | 5.42 | 26.21 | 31,957 | 100.0% | 2406 | 2628 |
+
+Only the two directions with changed production code move. Chat → Responses
+retains 55.8% of baseline full bytes (44.2% lower), 30.9% of growth (69.1%
+lower), and 26 allocation operations instead of 3,978. Messages → Chat retains
+26.4% of full bytes (73.6% lower), 17.2% of growth (82.8% lower), and 1,348
+operations instead of 15,882. The measured path borrows validated snapshot
+spans and writes the target body directly; the harness still prints the general
+decode (`706,026/3,752` for Chat) and value-encode (`1,025,005/6,520`) phases
+for comparison, but those are not additive to the borrowed path.
+
+The other 18 rows are byte-identical. Their full-mode cost remains 8.06×–26.21×
+input; the lowest is Messages → Responses at 8.06× and the highest Ollama →
+Gemini at 26.21×. Chat → Responses is now the cheapest request at 2.59× and
+Messages → Chat is 3.36×. Across all 20 pairs, request full bytes fall 3.6%,
+growth bytes 4.3%, and operations 4.8%, almost entirely from those two rows.
+
+Request CPU does not show a clear win from the allocation cut: Chat → Responses
+is 1.10x its baseline A/B, at the edge of the unchanged-pair spread, while
+Messages → Chat is 0.84x. The round-two claim is allocation volume and call
+count, not request CPU.
 
 ### Stream translation, cold stream
 
 Stream allocation covers translator construction plus all 160 deltas and the
 terminal. `frames` and `output bytes` are downstream SSE frame count and wire
-bytes for the same run, not allocation. `x wire` divides each allocation mode by
-those actual output wire bytes. CPU is thread microseconds per stream, median of
-7.
+bytes, not allocation. `x wire` divides each allocation mode by those actual
+output wire bytes. CPU is the same alternating A/B.
 
-| conversion | full MB | growth MB | full x wire | growth x wire | allocs | frames | output bytes | CPU µs |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| openai-chat → openai-responses | 0.61 | 0.49 | 5.85 | 4.64 | 3,587 | 168 | 105,039 | 200 |
-| openai-chat → anthropic-messages | 0.44 | 0.40 | 12.88 | 11.77 | 3,131 | 165 | 34,366 | 149 |
-| openai-chat → gemini | 0.81 | 0.76 | 21.22 | 20.03 | 5,316 | 161 | 38,164 | 236 |
-| openai-chat → ollama | 0.44 | 0.42 | 14.20 | 13.53 | 2,904 | 161 | 30,878 | 128 |
-| openai-responses → openai-chat | 0.65 | 0.58 | 14.93 | 13.41 | 4,896 | 164 | 43,439 | 228 |
-| openai-responses → anthropic-messages | 0.39 | 0.33 | 11.46 | 9.64 | 2,982 | 165 | 34,366 | 148 |
-| openai-responses → gemini | 0.76 | 0.69 | 19.94 | 18.12 | 5,167 | 161 | 38,164 | 230 |
-| openai-responses → ollama | 0.39 | 0.34 | 12.62 | 11.16 | 2,755 | 161 | 30,878 | 138 |
-| anthropic-messages → openai-chat | 0.60 | 0.56 | 13.80 | 12.84 | 4,892 | 164 | 43,483 | 210 |
-| anthropic-messages → openai-responses | 0.52 | 0.39 | 4.92 | 3.70 | 3,431 | 168 | 105,082 | 203 |
-| anthropic-messages → gemini | 0.71 | 0.67 | 18.62 | 17.43 | 5,158 | 161 | 38,192 | 228 |
-| anthropic-messages → ollama | 0.34 | 0.32 | 11.00 | 10.33 | 2,745 | 161 | 30,878 | 134 |
-| gemini → openai-chat | 0.64 | 0.60 | 14.75 | 13.79 | 4,878 | 164 | 43,394 | 232 |
-| gemini → openai-responses | 2.36 | 1.93 | 7.96 | 6.51 | 20,813 | 963 | 296,793 | 1042 |
-| gemini → anthropic-messages | 0.84 | 0.76 | 12.87 | 11.62 | 7,259 | 483 | 65,185 | 314 |
-| gemini → ollama | 0.38 | 0.36 | 12.35 | 11.68 | 2,740 | 161 | 30,860 | 132 |
-| ollama → openai-chat | 0.64 | 0.60 | 14.73 | 13.78 | 4,882 | 164 | 43,439 | 192 |
-| ollama → openai-responses | 2.36 | 1.93 | 7.95 | 6.51 | 20,815 | 963 | 296,834 | 998 |
-| ollama → anthropic-messages | 0.84 | 0.76 | 12.86 | 11.61 | 7,261 | 483 | 65,206 | 339 |
-| ollama → gemini | 0.75 | 0.71 | 19.72 | 18.53 | 5,153 | 161 | 38,164 | 219 |
+| conversion | before full MB | before growth MB | before x wire | before allocs | after full MB | after growth MB | after x wire | after allocs | full change | CPU before µs | CPU after µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| openai-chat → openai-responses | 0.61 | 0.49 | 5.85 | 3,587 | 0.32 | 0.23 | 3.04 | 600 | 52.0% | 256 | 111 |
+| openai-chat → anthropic-messages | 0.44 | 0.40 | 12.88 | 3,131 | 0.33 | 0.29 | 9.60 | 2,811 | 74.5% | 174 | 171 |
+| openai-chat → gemini | 0.81 | 0.76 | 21.22 | 5,316 | 0.70 | 0.65 | 18.27 | 4,996 | 86.1% | 296 | 265 |
+| openai-chat → ollama | 0.44 | 0.42 | 14.20 | 2,904 | 0.33 | 0.31 | 10.55 | 2,584 | 74.3% | 157 | 130 |
+| openai-responses → openai-chat | 0.65 | 0.58 | 14.93 | 4,896 | 0.14 | 0.12 | 3.31 | 712 | 22.2% | 258 | 90 |
+| openai-responses → anthropic-messages | 0.39 | 0.33 | 11.46 | 2,982 | 0.39 | 0.33 | 11.46 | 2,982 | 100.0% | 179 | 185 |
+| openai-responses → gemini | 0.76 | 0.69 | 19.94 | 5,167 | 0.76 | 0.69 | 19.94 | 5,167 | 100.0% | 285 | 290 |
+| openai-responses → ollama | 0.39 | 0.34 | 12.62 | 2,755 | 0.39 | 0.34 | 12.62 | 2,755 | 100.0% | 156 | 156 |
+| anthropic-messages → openai-chat | 0.60 | 0.56 | 13.80 | 4,892 | 0.08 | 0.08 | 1.87 | 548 | 13.5% | 246 | 75 |
+| anthropic-messages → openai-responses | 0.52 | 0.39 | 4.92 | 3,431 | 0.32 | 0.23 | 3.04 | 604 | 61.9% | 239 | 112 |
+| anthropic-messages → gemini | 0.71 | 0.67 | 18.62 | 5,158 | 0.70 | 0.65 | 18.25 | 4,998 | 98.0% | 275 | 276 |
+| anthropic-messages → ollama | 0.34 | 0.32 | 11.00 | 2,745 | 0.33 | 0.31 | 10.55 | 2,585 | 95.9% | 143 | 138 |
+| gemini → openai-chat | 0.64 | 0.60 | 14.75 | 4,878 | 0.14 | 0.13 | 3.12 | 694 | 21.1% | 257 | 96 |
+| gemini → openai-responses | 2.36 | 1.93 | 7.96 | 20,813 | 1.61 | 1.31 | 5.41 | 11,727 | 68.0% | 1369 | 909 |
+| gemini → anthropic-messages | 0.84 | 0.76 | 12.87 | 7,259 | 0.84 | 0.76 | 12.87 | 7,259 | 100.0% | 430 | 442 |
+| gemini → ollama | 0.38 | 0.36 | 12.35 | 2,740 | 0.38 | 0.36 | 12.35 | 2,740 | 100.0% | 151 | 157 |
+| ollama → openai-chat | 0.64 | 0.60 | 14.73 | 4,882 | 0.14 | 0.13 | 3.11 | 698 | 21.1% | 258 | 92 |
+| ollama → openai-responses | 2.36 | 1.93 | 7.95 | 20,815 | 1.61 | 1.31 | 5.41 | 11,729 | 68.0% | 1345 | 938 |
+| ollama → anthropic-messages | 0.84 | 0.76 | 12.86 | 7,261 | 0.84 | 0.76 | 12.86 | 7,261 | 100.0% | 430 | 433 |
+| ollama → gemini | 0.75 | 0.71 | 19.72 | 5,153 | 0.75 | 0.71 | 19.72 | 5,153 | 100.0% | 258 | 277 |
+
+Eleven cold streams move; nine are byte-identical. The four streams that target
+Chat fall to 13.5–22.2% of baseline full bytes. The four that target Responses
+fall to 52.0–68.0%. Chat source to Messages, Gemini and Ollama saves exactly
+112,640 bytes each (704 bytes per delta) from the inline decoder event list;
+their targets are unchanged. Across all 20 pairs, cold-stream full bytes fall
+28.4%, growth bytes 28.6%, and operations 34.9%. Stream CPU on every optimized
+target path falls to 0.31–0.70x its baseline A/B, outside the unchanged-pair
+spread; unchanged streams stay within 0.96–1.07x.
+
+Cold-stream total is still dominated by terminal work in the Chat → Responses
+row: its 195,647-byte suffix is 61% of the 319,345-byte cold total. That is
+covered under residuals.
 
 ### Stream translation, text-delta scope
 
 The delta scope measures translator construction and the lifecycle prefix as
 setup, then measures each of the 160 text-delta pushes and drains separately,
 then feeds the terminal/usage suffix outside the per-event numbers. `delta`
-totals are a subset of the cold stream, not an additional stream. `max
-allocs/event` is the worst single increment by allocation count; `max x out`
-is the worst per-increment allocation-to-output ratio in each mode. `x output`
-compares the delta totals with bytes emitted by the same increments. The first
-increment can own one-time target setup that later increments do not; the
-harness prints its full and growth bytes, frames, output bytes and ratios.
-`delta_zero_output_events` and `delta_no_frame_events` count pushes that emitted
-no downstream frame, and the guard fails if either is nonzero.
+totals are a subset of the cold stream, not an additional stream. `median ops`
+and `median bytes` are per text increment; `worst x` is the largest per-increment
+allocation-to-output ratio in full mode. `target now` checks first, steady-worst
+and overall-worst against at most 5 allocating operations and at most 2× the
+actual emitted wire bytes in both full and growth modes.
 
-| conversion | delta allocs | median allocs/event | max allocs/event | max full x out | max growth x out | full x output | growth x output |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| openai-chat → openai-responses | 3,486 | 21 | 139 | 102.75 | 54.76 | 9.85 | 8.34 |
-| openai-chat → anthropic-messages | 3,084 | 19 | 63 | 16.11 | 14.69 | 12.80 | 11.69 |
-| openai-chat → gemini | 5,280 | 33 | 33 | 21.23 | 20.04 | 21.23 | 20.04 |
-| openai-chat → ollama | 2,880 | 18 | 18 | 14.17 | 13.50 | 14.17 | 13.50 |
-| openai-responses → openai-chat | 4,835 | 30 | 57 | 105.46 | 58.66 | 14.90 | 13.38 |
-| openai-responses → anthropic-messages | 2,931 | 18 | 61 | 126.30 | 66.96 | 11.29 | 9.47 |
-| openai-responses → gemini | 5,129 | 32 | 33 | 122.32 | 69.29 | 19.92 | 18.09 |
-| openai-responses → ollama | 2,729 | 17 | 18 | 138.96 | 74.29 | 12.56 | 11.09 |
-| anthropic-messages → openai-chat | 4,826 | 30 | 56 | 13.76 | 12.81 | 13.76 | 12.81 |
-| anthropic-messages → openai-responses | 3,209 | 20 | 21 | 100.39 | 52.40 | 7.43 | 5.92 |
-| anthropic-messages → gemini | 5,120 | 32 | 32 | 18.63 | 17.44 | 18.63 | 17.44 |
-| anthropic-messages → ollama | 2,720 | 17 | 17 | 10.96 | 10.29 | 10.96 | 10.29 |
-| gemini → openai-chat | 4,826 | 30 | 56 | 14.75 | 13.79 | 14.74 | 13.79 |
-| gemini → openai-responses | 20,774 | 129 | 198 | 13.79 | 9.76 | 8.67 | 7.22 |
-| gemini → anthropic-messages | 7,227 | 45 | 72 | 15.06 | 13.68 | 12.84 | 11.59 |
-| gemini → ollama | 2,720 | 17 | 17 | 12.33 | 11.67 | 12.33 | 11.67 |
-| ollama → openai-chat | 4,826 | 30 | 56 | 14.75 | 13.79 | 14.74 | 13.79 |
-| ollama → openai-responses | 20,774 | 129 | 198 | 13.79 | 9.76 | 8.67 | 7.22 |
-| ollama → anthropic-messages | 7,227 | 45 | 72 | 15.06 | 13.68 | 12.84 | 11.59 |
-| ollama → gemini | 5,120 | 32 | 32 | 19.74 | 18.56 | 19.74 | 18.56 |
+| conversion | before delta full MB | before delta growth MB | before delta allocs | before median ops | before worst ops | before worst x | after delta full MB | after delta growth MB | after delta allocs | after median ops | after worst ops | after worst x | target now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| openai-chat → openai-responses | 0.42 | 0.35 | 3,486 | 21 | 139 | 102.75x | 0.12 | 0.10 | 499 | 3 | 14 | 95.90x | not met |
+| openai-chat → anthropic-messages | 0.44 | 0.40 | 3,084 | 19 | 63 | 16.11x | 0.32 | 0.29 | 2,764 | 17 | 61 | 14.79x | not met |
+| openai-chat → gemini | 0.80 | 0.76 | 5,280 | 33 | 33 | 21.23x | 0.69 | 0.65 | 4,960 | 31 | 31 | 18.26x | not met |
+| openai-chat → ollama | 0.44 | 0.41 | 2,880 | 18 | 18 | 14.17x | 0.32 | 0.30 | 2,560 | 16 | 16 | 10.50x | not met |
+| openai-responses → openai-chat | 0.64 | 0.58 | 4,835 | 30 | 57 | 105.46x | 0.14 | 0.11 | 651 | 4 | 7 | 93.75x | not met |
+| openai-responses → anthropic-messages | 0.38 | 0.32 | 2,931 | 18 | 61 | 126.30x | 0.38 | 0.32 | 2,931 | 18 | 61 | 126.30x | not met |
+| openai-responses → gemini | 0.76 | 0.69 | 5,129 | 32 | 33 | 122.32x | 0.76 | 0.69 | 5,129 | 32 | 33 | 122.32x | not met |
+| openai-responses → ollama | 0.39 | 0.34 | 2,729 | 17 | 18 | 138.96x | 0.39 | 0.34 | 2,729 | 17 | 18 | 138.96x | not met |
+| anthropic-messages → openai-chat | 0.59 | 0.55 | 4,826 | 30 | 56 | 13.76x | 0.07 | 0.07 | 482 | 3 | 5 | 1.72x | met |
+| anthropic-messages → openai-responses | 0.31 | 0.25 | 3,209 | 20 | 21 | 100.39x | 0.12 | 0.10 | 489 | 3 | 4 | 95.90x | not met |
+| anthropic-messages → gemini | 0.71 | 0.66 | 5,120 | 32 | 32 | 18.63x | 0.69 | 0.65 | 4,960 | 31 | 31 | 18.26x | not met |
+| anthropic-messages → ollama | 0.34 | 0.32 | 2,720 | 17 | 17 | 10.96x | 0.32 | 0.30 | 2,560 | 16 | 16 | 10.50x | not met |
+| gemini → openai-chat | 0.63 | 0.59 | 4,826 | 30 | 56 | 14.75x | 0.13 | 0.13 | 642 | 4 | 6 | 3.03x | not met |
+| gemini → openai-responses | 2.25 | 1.87 | 20,774 | 129 | 198 | 13.79x | 1.50 | 1.25 | 11,688 | 73 | 75 | 10.71x | not met |
+| gemini → anthropic-messages | 0.83 | 0.75 | 7,227 | 45 | 72 | 15.06x | 0.83 | 0.75 | 7,227 | 45 | 72 | 15.06x | not met |
+| gemini → ollama | 0.38 | 0.36 | 2,720 | 17 | 17 | 12.33x | 0.38 | 0.36 | 2,720 | 17 | 17 | 12.33x | not met |
+| ollama → openai-chat | 0.63 | 0.59 | 4,826 | 30 | 56 | 14.75x | 0.13 | 0.13 | 642 | 4 | 6 | 3.03x | not met |
+| ollama → openai-responses | 2.25 | 1.87 | 20,774 | 129 | 198 | 13.79x | 1.50 | 1.25 | 11,688 | 73 | 75 | 10.71x | not met |
+| ollama → anthropic-messages | 0.83 | 0.75 | 7,227 | 45 | 72 | 15.06x | 0.83 | 0.75 | 7,227 | 45 | 72 | 15.06x | not met |
+| ollama → gemini | 0.75 | 0.70 | 5,120 | 32 | 32 | 19.74x | 0.75 | 0.70 | 5,120 | 32 | 32 | 19.74x | not met |
 
-### Residual against the round-two stream target
+Across the delta scope, full bytes fall 29.7%, growth bytes 29.6%, and
+operation count 35.1%. The changes are directional:
 
-The working target is at most 5 allocating operations and at most 2× the
-emitted output bytes per text increment. No pair meets it at this baseline.
-Median allocations per increment are 17–33 for most pairs, and 129 for the two
-Responses targets from Gemini/Ollama. Every pair is above 5× output in the
-delta scope, with the lowest at 7.43× (Messages → Responses). The first
-increment also owns target setup: Chat → Responses allocates 13,022 bytes /
-139 operations for a 1,112-byte first output, while its median increment is
-2,243 bytes / 21 operations. These are measurements, not asserted guardrails
-yet.
+- Every Chat source saves one 704-byte event-vector allocation per delta from
+  the inline one/two-event decoder list. That is why Chat → Messages, Chat →
+  Gemini and Chat → Ollama drop by exactly 112,640 bytes without a target-side
+  change.
+- Every stream that targets Chat gains the exact-capacity frame writers:
+  Responses, Messages, Gemini and Ollama → Chat fall to 12.5–21.3% of baseline
+  delta full bytes.
+- Every stream that targets Responses gains exact-capacity lifecycle/text
+  writers and contiguous text retention: Chat → Responses falls to 29.5%,
+  Messages → Responses to 39.3%, and Gemini/Ollama → Responses to 66.4%.
+- The remaining pairs are unchanged or only move by the Chat-source 704-byte
+  term.
 
-Request conversion still needs a separate target decision. The headline
-Chat → Responses request is 4.64× its input body (4.31× growth), and Messages
-→ Responses is lowest at 8.06× (7.91× growth). Decode remains the dominant
-phase: for Chat → Responses it allocates 706,026 bytes / 3,752 calls, while the
-value-encoder comparison path allocates 1,025,005 bytes / 6,520 calls and its
-serialization 524,160 bytes / 12 calls. The direct writer, not the value path,
-is what the measured conversion uses; the harness prints both.
+The strict per-increment target is **not** met across all pairs. Only
+Messages → Chat meets it: first 5 ops at 1.47×, steady-worst 3 ops at 1.72×,
+overall-worst 5 ops at 1.72×, with zero of 160 increments over either bound.
+Chat → Responses has a median of 3 ops and 452 bytes for 266 bytes of median
+output (about 1.70×), but its first fan-out is 14 ops at 2.16×, 9 of 160
+increments exceed 2×, and its retained-string growth spike reaches 95.90× on a
+261-byte increment. So its aggregate 2.90× (growth 2.32×) and its steady
+reallocation spikes both fail the target. No other pair meets it. In particular,
+Messages → Responses and Anthropic → Responses have a 3-op median and a 4-op
+first increment but a 95.90× reallocation spike (48.82× in growth mode), so a
+low median does not imply the target.
+
+| conversion | before first | before steady worst | before worst | after first | after steady worst | after worst | first ≤5 and ≤2× | steady ≤5 and ≤2× | worst ≤5 and ≤2× |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| openai-chat → openai-responses | 139 / 11.71x | 22 / 102.75x | 139 / 102.75x | 14 / 2.16x | 4 / 95.90x | 14 / 95.90x | no | no | no |
+| openai-chat → anthropic-messages | 63 / 16.11x | 19 / 12.75x | 63 / 16.11x | 61 / 14.79x | 17 / 9.41x | 61 / 14.79x | no | no | no |
+| openai-chat → gemini | 33 / 21.23x | 33 / 21.23x | 33 / 21.23x | 31 / 18.26x | 31 / 18.26x | 31 / 18.26x | no | no | no |
+| openai-chat → ollama | 18 / 14.17x | 18 / 14.17x | 18 / 14.17x | 16 / 10.50x | 16 / 10.50x | 16 / 10.50x | no | no | no |
+| openai-responses → openai-chat | 57 / 13.89x | 31 / 105.46x | 57 / 105.46x | 7 / 1.87x | 5 / 93.75x | 7 / 93.75x | no | no | no |
+| openai-responses → anthropic-messages | 61 / 11.58x | 19 / 126.30x | 61 / 126.30x | 61 / 11.58x | 19 / 126.30x | 61 / 126.30x | no | no | no |
+| openai-responses → gemini | 33 / 19.03x | 33 / 122.32x | 33 / 122.32x | 33 / 19.03x | 33 / 122.32x | 33 / 122.32x | no | no | no |
+| openai-responses → ollama | 18 / 11.46x | 18 / 138.96x | 18 / 138.96x | 18 / 11.46x | 18 / 138.96x | 18 / 138.96x | no | no | no |
+| anthropic-messages → openai-chat | 56 / 13.68x | 30 / 13.76x | 56 / 13.76x | 5 / 1.47x | 3 / 1.72x | 5 / 1.72x | yes | yes | yes |
+| anthropic-messages → openai-responses | 21 / 6.65x | 21 / 100.39x | 21 / 100.39x | 4 / 2.11x | 4 / 95.90x | 4 / 95.90x | no | no | no |
+| anthropic-messages → gemini | 32 / 18.63x | 32 / 18.63x | 32 / 18.63x | 31 / 18.26x | 31 / 18.26x | 31 / 18.26x | no | no | no |
+| anthropic-messages → ollama | 17 / 10.96x | 17 / 10.96x | 17 / 10.96x | 16 / 10.50x | 16 / 10.50x | 16 / 10.50x | no | no | no |
+| gemini → openai-chat | 56 / 14.26x | 30 / 14.75x | 56 / 14.75x | 6 / 2.24x | 4 / 3.03x | 6 / 3.03x | no | no | no |
+| gemini → openai-responses | 198 / 9.82x | 131 / 13.79x | 198 / 13.79x | 75 / 4.92x | 74 / 10.71x | 75 / 10.71x | no | no | no |
+| gemini → anthropic-messages | 72 / 15.06x | 45 / 12.95x | 72 / 15.06x | 72 / 15.06x | 45 / 12.95x | 72 / 15.06x | no | no | no |
+| gemini → ollama | 17 / 12.33x | 17 / 12.33x | 17 / 12.33x | 17 / 12.33x | 17 / 12.33x | 17 / 12.33x | no | no | no |
+| ollama → openai-chat | 56 / 14.26x | 30 / 14.75x | 56 / 14.75x | 6 / 2.24x | 4 / 3.03x | 6 / 3.03x | no | no | no |
+| ollama → openai-responses | 198 / 9.82x | 131 / 13.79x | 198 / 13.79x | 75 / 4.92x | 74 / 10.71x | 75 / 10.71x | no | no | no |
+| ollama → anthropic-messages | 72 / 15.06x | 45 / 12.95x | 72 / 15.06x | 72 / 15.06x | 45 / 12.95x | 72 / 15.06x | no | no | no |
+| ollama → gemini | 32 / 19.74x | 32 / 19.74x | 32 / 19.74x | 32 / 19.74x | 32 / 19.74x | 32 / 19.74x | no | no | no |
+
+Each cell is `allocating operations / full bytes ÷ that increment's emitted wire
+bytes`. `steady worst` excludes the first increment; the overall worst and the
+first are also shown separately so a setup fan-out cannot be mistaken for steady
+cost.
+
+## Residuals
+
+### Chat → Responses
+
+The optimized delta total is 123,292 full bytes / 98,812 growth bytes / 499
+operations for 42,511 output bytes (2.90× full, 2.32× growth), down from
+418,619 / 354,600 / 3,486. Four costs remain visible:
+
+- **First fan-out.** The first text increment allocates 2,405 bytes and 14
+  operations for 1,112 output bytes (2.16×), because it emits five frames:
+  `response.created`, `response.in_progress`, `output_item.added`,
+  `content_part.added` and the first `output_text.delta`. Later increments do
+  not own that lifecycle. The first increment is the only one above five
+  operations; steady-worst is four.
+- **Steady text.** Median steady cost is 3 operations and 452 bytes; the 160
+  increments average 266 output bytes, so a typical increment is about 1.70×.
+  That is inside the 2× bound, but not uniformly: 9 of 160 increments exceed 2×
+  in both byte modes.
+- **Reallocation growth spikes.** The retained message text is one contiguous
+  `String`. When a push crosses a capacity threshold, `push_str` reallocates and
+  copies the retained prefix. On this fixture the largest doubling is 25,029
+  full bytes / 12,741 growth bytes for a 261-byte increment (95.90× / 48.82×).
+  The stream ledger charges exactly the retained payload, not the transient
+  realloc copy, so the semantic ceiling stays partition-independent; the
+  allocation metric still sees the copy. This is the reason the strict
+  per-increment target is not met even though the median is small.
+- **Cold terminal serialization.** The terminal suffix allocates 195,647 full
+  bytes / 132,169 growth bytes / 97 operations for 62,528 output bytes (3.13× /
+  2.11×) and is 61% of the entire cold stream's 319,345 bytes. The retained
+  text is serialized into `response.output_text.done`, `content_part.done`,
+  `output_item.done` and the final `response.completed` snapshot. Those paths
+  move the text into `Value` items and then serialize each event into a fresh
+  `Vec` without a capacity hint. The delta scope is now smaller than the
+  terminal; further delta tuning alone cannot bring the cold stream near the
+  per-increment target.
+
+### Messages → Chat
+
+Messages → Chat is the one pair that meets the strict per-increment target on
+this fixture:
+
+- First increment: 5 operations, 675 full / 651 growth bytes, 2 frames, 459
+  output bytes (1.47× / 1.42×). The two frames are the Chat role start and the
+  first content chunk; the operation count sits exactly at the limit.
+- Median steady increment: 3 operations and 460 bytes; output averages 269
+  bytes per delta (about 1.71×). Steady-worst is 3 operations at 1.72×. The
+  worst operation count is the first increment (5); the worst ratio is a steady
+  increment at 1.72×. Zero of 160 increments exceed 5 operations or 2× in full
+  or growth mode.
+- There is no reallocation growth spike: the Chat target retains no text, and
+  the largest full-byte increment is the first one. The delta total is 73,815 full /
+  73,791 growth bytes / 482 operations for 43,071 output bytes (1.71× both),
+  down from 592,673 / 551,601 / 4,826.
+- Cold terminal serialization is still the value path: the suffix allocates
+  6,518 full / 6,022 growth bytes / 60 operations for 412 output bytes (15.82× /
+  14.62×). The finish chunk, usage chunk and `[DONE]` are built through
+  `json!`/`json_event`, which creates map and string values and grows a fresh
+  output vector. The suffix is only 8% of the 81,179-byte cold total, but it is
+  far outside the per-wire target and is the remaining Messages → Chat
+  terminal cost.
+
+### Other stream pairs
+
+The remaining stream cost is either a source-decoder cost shared by all targets,
+a target value-encoder cost, or both:
+
+- **Responses → Chat.** Median steady cost is 4 operations and 548 bytes for
+  269 bytes of output (2.04×), but the Responses decoder retains the full
+  message text for terminal validation, so it has the same geometric realloc
+  spike as the Responses target: peak 25,124 full / 12,836 growth bytes at
+  93.75× / 47.90×; 159 of 160 increments exceed 2×. The first increment is
+  7 operations at 1.87×. The Chat writer itself is already exact-capacity.
+- **Gemini/Ollama → Chat.** The Chat writer is exact-capacity, but the source
+  decoder returns a per-frame `Vec<Event>` and clones each 96-byte text into an
+  event, before the target allocates its exact frame. Median is 4 operations
+  and 812 bytes for 269 bytes of output (3.02×); every increment exceeds 2×,
+  and the first is 6 operations at 2.24×. This is decoder cost, not writer cost.
+- **Targets Messages (Chat/Responses/Gemini/Ollama → Messages).** Every delta
+  still goes through the generic value path: decode into `Event` strings,
+  `json!` value construction for the Anthropic delta, a `BTreeMap`/serializer
+  walk and an uncapacitated `json_event` vector. Median cost is 17 operations /
+  1,986 bytes (9.32×) from Chat, 18 / 2,074 (9.74×) from Responses, and 45 /
+  5,191 (12.78×) from Gemini/Ollama. All 160 increments are over both bounds.
+  The Chat source gains its 704-byte inline event list, but the target encoder
+  is unchanged.
+- **Gemini/Ollama → Responses.** This is the largest remaining stream residual:
+  73–74 median operations and about 9,240 bytes for a 1,622-byte increment
+  (5.70× full, 4.82× growth), with all 160 increments over both bounds. The
+  source decoder opens a fresh block for each source frame, so the Responses
+  target opens and closes a new message item for each delta and emits 962
+  downstream frames from 160 source deltas. Exact lifecycle writers and
+  contiguous retention cut the baseline by a third, but per-delta item
+  creation, text retention and output-vector growth remain. The peak is 17,442
+  bytes at 10.71×.
+- **Targets Gemini and Ollama.** These remain on the generic value encoder:
+  16–17 operations and 2,016–2,368 bytes per 192-byte Ollama increment
+  (10.50–12.33×), and 31–32 operations and 4,327–4,679 bytes per 237-byte Gemini
+  increment (18.26–19.74×). The Chat-source 704-byte term is visible, but 160 of
+  160 increments remain over both bounds.
+- **Unchanged pairs.** Responses → Messages, Responses → Gemini, Responses →
+  Ollama, Messages → Gemini, Messages → Ollama, Gemini → Messages, Ollama →
+  Messages, Gemini → Ollama and Ollama → Gemini are byte-identical to the
+  baseline. They keep the same decoder/encoder/value-path costs shown in the
+  table and are outside this round's changed surface.
 
 ## Allocation regression guard
 
-`crates/sluice-protocol/tests/allocation_budget.rs` converts every directed
-pair, asserts the frozen input fingerprints first, then compares requested
-allocation bytes in **full** mode with per-pair budgets calibrated at measured
-bytes +5%. The stream budgets are unchanged from the previous baseline because
-the stream fixture and codec are unchanged; request budgets were recalibrated
-for the aggregate-agent fixture. The normal
-`cargo test --workspace --all-targets` Rust CI job runs the guard.
+`crates/sluice-protocol/tests/allocation_budget.rs` now asserts a
+`(full bytes, growth bytes, operations)` budget for every request and cold
+stream pair. Each value is the measured `69ee58c` result rounded up to the next
+integer after adding 5%. The tables were calibrated from the release harness;
+the debug test profile records identical bytes and counts, so the CI
+`cargo test --workspace --all-targets --locked` path uses the same numbers.
+CPU is not part of the guard.
 
-The two-mode counters are not asserted for growth yet. They are reported so a
-later optimization can compare heap growth with call volume without changing
-the metric under test.
+The two stream fast paths also keep their dedicated guards in
+`crates/sluice-protocol/tests/stream_regression.rs`:
+
+- Chat → Responses and Messages → Chat: median steady increments at most 5
+  operations; every steady increment at most 5 operations; aggregate growth at
+  most 2× output plus, for the Responses target, one bounded retained-prefix
+  term (2 × 160 × 96 bytes). The first increment is bounded separately at 15
+  operations and 3× its own output because it installs the target lifecycle.
+  This is the guard that permits the measured Chat → Responses first fan-out
+  (14 operations, 2.16×) and retained-string doubling spike while still keeping
+  both linear in the stream size.
+- The same file pins relay framing without a per-line copy and the
+  partitioned-text retention ceiling.
+- `crates/sluice-protocol/tests/request_borrowed_conversion.rs` pins canonical
+  request equivalence, exact argument tokens and key order, and the fallback to
+  the canonical bounded encoder when a borrowed writer overflows. The valid
+  request cap remains the canonical encoder's exact `TooLarge` boundary.
 
 ## Reproduce
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.0
 
-# Full baseline table: request (full + growth), cold stream, delta scope.
+# Full current table: request (full + growth), cold stream, delta scope,
+# first/steady-worst/worst per increment.
 cargo test -p sluice-protocol --test conversion_cost --offline --release -- \
   --ignored --nocapture report_directed_conversion_cost
 
-# Optional local-only real request; the path is supplied at runtime.
+# Optional local-only request; the path is supplied at runtime.
 SLUICE_PROTOCOL_BENCH_REQUEST=/path/to/chat-request.json \
   cargo test -p sluice-protocol --test conversion_cost --offline --release -- \
   --ignored --nocapture report_external_request_cost
@@ -222,8 +411,11 @@ cargo test -p sluice-protocol --test conversion_cost --offline --release -- \
 cargo test -p sluice-protocol --test conversion_cost --offline --release -- \
   --ignored --nocapture print_fixture_fingerprints
 
-# Regression guard.
+# Regression guards in both profiles.
 cargo test -p sluice-protocol --test allocation_budget --offline
+cargo test -p sluice-protocol --test allocation_budget --offline --release
+cargo test -p sluice-protocol --test stream_regression --offline
+cargo test -p sluice-protocol --test request_borrowed_conversion --offline
 
 # Conformance/fixture replay and the rest of the Rust workspace.
 cargo test --workspace --all-targets --locked
