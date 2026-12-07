@@ -219,7 +219,10 @@ artifacts）；下一次继续时先恢复到本地 work；依赖 Git 历史的�
 
 在已有 GitHub 登录的验证环境中，完整本地结果通过后可加 `--record-status`，自动记录
 同一提交的回归状态，供现有晋升入口读取。它只记录验证状态，不创建发布；状态上传
-失败不等于发布成功。本地通过且状态已记录后，恢复候选或正式晋升都不再跑完整回归，
+失败不等于发布成功。`gh api user` 身份核对和每次 pending/success/failure 写入都有
+有限重试与单次超时；success 上传重试耗尽时保持 pending、输出
+`regression_status_record_failed` 并以非零退出，不会改写为 failure，重跑同一入口会
+复用已通过项并补写 success。本地通过且状态已记录后，恢复候选或正式晋升都不再跑完整回归，
 直接复用同一候选包。此功能不启用新的 hosted workflow，也不创建发布；晋升使用同一 workflow run 的自动路径，手动 resume/promote 仍作为恢复入口。
 Tart guest 不接收个人 GitHub 凭据；使用 Tart 时，由主机核对取回的结果并按原有方式记录状态。`--record-status` 只写 `modelrouter/release-regression/v1`，不会写入 `ci/linux-race`，因此本地记录不能替代 Linux race 证明。
 
