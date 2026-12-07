@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from . import build_macos
 from .contract import ReleaseError
 from .github import EXTERNAL_REGRESSION_CONTEXT,EXTERNAL_REGRESSION_CREATOR
@@ -115,11 +116,45 @@ def _terminate_on_signals():
         except (OSError,ValueError):pass
 
 
+GH_RETRY_ATTEMPTS=3
+GH_RETRY_TIMEOUT_SECONDS=30
+GH_RETRY_BACKOFF_SECONDS=(1,2)
+
+
+def _gh_api(args,*,input=None,text=False):
+    """Run one bounded gh API call; transient CLI or network failures retry."""
+    for attempt in range(1,GH_RETRY_ATTEMPTS+1):
+        try:
+            return subprocess.run(['gh','api',*args],input=input,text=text,
+                                  stdout=subprocess.PIPE,check=True,
+                                  timeout=GH_RETRY_TIMEOUT_SECONDS)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError):
+            if attempt==GH_RETRY_ATTEMPTS:raise
+            delays=GH_RETRY_BACKOFF_SECONDS
+            time.sleep(delays[min(attempt-1,len(delays)-1)])
+
+
+def status_identity():
+    return _gh_api(['user','--jq','.login'],text=True).stdout.strip()
+
+
 def record_status(commit,state):
     payload={'state':state,'context':EXTERNAL_REGRESSION_CONTEXT,
              'description':'Local release regression '+state}
-    subprocess.run(['gh','api','--method','POST','repos/bigtomcat6/sluice/statuses/'+commit,
-                    '--input','-','--silent'],input=json.dumps(payload).encode(),check=True)
+    _gh_api(['--method','POST','repos/bigtomcat6/sluice/statuses/'+commit,
+             '--input','-','--silent'],input=json.dumps(payload).encode())
+
+
+def _status_record_failed():
+    print(json.dumps({'status':'failed','code':'regression_status_record_failed'}),flush=True)
+
+
+def _record_status(commit,state):
+    """Record one status; report an exhausted upload without changing the state."""
+    try:record_status(commit,state)
+    except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError):
+        _status_record_failed();return False
+    return True
 
 
 def darwin_device_width_supported(value):
@@ -178,20 +213,21 @@ def main():
         selected=args.gate or build_macos.MACOS_REGRESSION_GATES
         evidence=Evidence(repo,work,tools,context,check_source,selected if args.rerun else ())
         if args.record_status:
-            login=subprocess.check_output(['gh','api','user','--jq','.login'],text=True).strip()
+            try:login=status_identity()
+            except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError):
+                _status_record_failed();raise SystemExit(1) from None
             if login.lower()!=EXTERNAL_REGRESSION_CREATOR:raise ReleaseError('regression_status_account_mismatch')
-            record_status(commit,'pending')
+            if not _record_status(commit,'pending'):raise SystemExit(1)
         try:
             result=build_macos.verify_release(repo,tools,work,env,selected=selected,evidence=evidence)
-            if args.record_status:
-                if result['status']!='passed':raise ReleaseError('regression_incomplete')
-                record_status(commit,'success')
         except BaseException:
-            if args.record_status:
-                try:record_status(commit,'failure')
-                except subprocess.CalledProcessError:
-                    print(json.dumps({'status':'failed','code':'regression_status_record_failed'}),flush=True)
+            # Only the regression itself can turn an earlier pending record into
+            # failure. A status upload failure below must never do that.
+            if args.record_status:_record_status(commit,'failure')
             raise
+        if args.record_status:
+            if result['status']!='passed':raise ReleaseError('regression_incomplete')
+            if not _record_status(commit,'success'):raise SystemExit(1)
         print(json.dumps(result),flush=True)
 
 

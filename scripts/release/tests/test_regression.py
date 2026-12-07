@@ -4,18 +4,49 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import call,patch
-from scripts.release import build_macos
+from scripts.release import build_macos,regression
 from scripts.release.contract import ReleaseError
 from scripts.release.regression import Evidence,_work_lock,clean_commit,darwin_device_width_supported
 
 TOOLS=['go','rust','cargo','bun_root','bun_gui']
+FAKE_GH='''#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+config=json.loads(Path(os.environ['FAKE_GH_CONFIG']).read_text())
+arguments=sys.argv[1:]
+stdin=sys.stdin.read() if '--input' in arguments else ''
+with Path(os.environ['FAKE_GH_TRACE']).open('a') as trace:
+    trace.write(json.dumps({'args':arguments,'input':stdin})+'\\n')
+
+def consume(key):
+    entry=config.get(key)
+    if not isinstance(entry,dict) or not entry.get('failures'):return
+    entry['failures']-=1
+    Path(os.environ['FAKE_GH_CONFIG']).write_text(json.dumps(config))
+    if entry.get('sleep'):time.sleep(entry['sleep'])
+    raise SystemExit(1)
+
+if arguments[:2]==['api','user']:
+    consume('identity')
+    print(config.get('login','bigtomcat6'))
+elif arguments[:2]==['api','--method']:
+    consume('status_'+json.loads(stdin or '{}').get('state',''))
+else:
+    raise SystemExit(2)
+'''
 
 
 def legacy_key(tools,repo,args,cwd,env,context):
@@ -377,6 +408,143 @@ class RegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError,'checkout_dirty'):clean_commit(self.repo)
         (self.repo/'extra_test.py').unlink();(self.repo/'test.txt').write_text('changed')
         with self.assertRaisesRegex(ReleaseError,'checkout_dirty'):clean_commit(self.repo)
+
+
+@unittest.skipUnless(sys.platform=='darwin' and platform.machine()=='arm64'
+                     and darwin_device_width_supported(os.stat(os.devnull).st_dev),
+                     'the regression entrypoint requires macOS arm64 and a supported Python')
+class StatusUploadTests(unittest.TestCase):
+    """Entrypoint behavior when gh identity or status writes fail.
+
+    These run the real main() and build_macos.verify_release over a committed
+    fixture repository. Only the toolchain probe and gate processes are replaced,
+    so the second invocation proves it reused the first invocation's receipts.
+    """
+
+    def setUp(self):
+        self.temporary=tempfile.TemporaryDirectory()
+        self.root=Path(self.temporary.name)
+        self.repo=self.root/'repo';self.repo.mkdir()
+        self.work=self.root/'work';self.work.mkdir(mode=0o700)
+        self.tools={name:self.root/'tools'/name for name in [*TOOLS,'node']}
+        for path in self.tools.values():
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text('#!/bin/sh\nexit 0\n');path.chmod(0o755)
+        (self.repo/'scripts/release').mkdir(parents=True)
+        (self.repo/'scripts/release/toolchains.json').write_text('{}')
+        write_rust_ffi_artifacts(self.repo)
+        self.git('init');self.git('add','.')
+        self.git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+                 'commit','-m','fixture')
+        self.bin=self.root/'bin';self.bin.mkdir()
+        self.gh=self.bin/'gh';self.gh.write_text(FAKE_GH);self.gh.chmod(0o755)
+        self.config=self.root/'gh.json';self.trace=self.root/'gh-trace.jsonl'
+        self.configure()
+        self.runner=Runner(repo=self.repo)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def git(self,*args):
+        return subprocess.run(['git',*args],cwd=self.repo,check=True,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1',
+                                   'GIT_CONFIG_GLOBAL':os.devnull})
+
+    def configure(self,**state):
+        self.config.write_text(json.dumps({'login':'bigtomcat6',**state}))
+
+    def events(self):
+        if not self.trace.exists():return []
+        return [json.loads(line) for line in self.trace.read_text().splitlines()]
+
+    def status_payloads(self):
+        return [json.loads(event['input']) for event in self.events()
+                if event['args'][:2]==['api','--method']]
+
+    def invoke_main(self):
+        output=io.StringIO();error=None
+        argv=['regression','--repo',str(self.repo),'--work',str(self.work),'--record-status']
+        environment={'PATH':str(self.bin)+os.pathsep+os.environ.get('PATH',''),
+                     'FAKE_GH_CONFIG':str(self.config),'FAKE_GH_TRACE':str(self.trace)}
+        with patch.object(regression,'_terminate_on_signals'), \
+             patch.object(build_macos,'ensure_toolchains',return_value=self.tools), \
+             patch.object(build_macos,'_run_logged',side_effect=self.runner), \
+             patch.dict(os.environ,environment),patch.object(sys,'argv',argv), \
+             contextlib.redirect_stdout(output):
+            try:regression.main()
+            except BaseException as caught:error=caught
+        return output.getvalue(),error
+
+    def retry_timing(self):
+        return patch.multiple(regression,GH_RETRY_TIMEOUT_SECONDS=1,
+                              GH_RETRY_BACKOFF_SECONDS=(0,0))
+
+    def test_transient_success_upload_is_retried(self):
+        self.configure(status_success={'failures':1,'sleep':3})
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsNone(error)
+        self.assertEqual([payload['state'] for payload in self.status_payloads()],
+                         ['pending','success','success'])
+        self.assertIn('"status": "passed"',output)
+        self.assertTrue((self.work/'verification.json').exists())
+
+    def test_persistent_success_upload_never_writes_failure_and_rerun_records_success(self):
+        self.configure(status_success={'failures':99})
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsInstance(error,SystemExit)
+        self.assertEqual(error.code,1)
+        self.assertIn('regression_status_record_failed',output)
+        payloads=self.status_payloads()
+        self.assertEqual([payload['state'] for payload in payloads],
+                         ['pending','success','success','success'])
+        self.assertTrue([call for call in self.runner.calls if 'install' not in call])
+        self.assertTrue((self.work/'verification.json').exists())
+
+        self.runner.calls.clear();self.configure()
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsNone(error)
+        self.assertEqual([call for call in self.runner.calls if 'install' not in call],[])
+        payloads=self.status_payloads()
+        self.assertNotIn('failure',[payload['state'] for payload in payloads])
+        self.assertEqual([payload['state'] for payload in payloads[-2:]],['pending','success'])
+        result=json.loads([line for line in output.splitlines()
+                           if line.startswith('{"status"')][-1])
+        self.assertEqual(result['status'],'passed')
+        self.assertTrue(all(item['source']=='reused' for item in result['gates']))
+
+    def test_regression_failure_records_failure_status(self):
+        self.runner=Runner(lambda args:'vue-tsc' in args,repo=self.repo)
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsInstance(error,ReleaseError)
+        self.assertEqual(error.code,'release_regression_failed')
+        self.assertEqual([payload['state'] for payload in self.status_payloads()],
+                         ['pending','failure'])
+
+    def test_identity_timeout_is_retried_before_recording(self):
+        self.configure(identity={'failures':1,'sleep':3})
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsNone(error)
+        identity=[event for event in self.events() if event['args'][:2]==['api','user']]
+        self.assertEqual(len(identity),2)
+        self.assertEqual([payload['state'] for payload in self.status_payloads()],
+                         ['pending','success'])
+
+    def test_regression_interruption_records_failure_status(self):
+        def interrupt(args,**kwargs):
+            if 'install' in args:return subprocess.CompletedProcess(args,0)
+            raise KeyboardInterrupt
+        self.runner=interrupt
+        with self.retry_timing():
+            output,error=self.invoke_main()
+        self.assertIsInstance(error,KeyboardInterrupt)
+        self.assertEqual([payload['state'] for payload in self.status_payloads()],
+                         ['pending','failure'])
 
 
 if __name__=='__main__':unittest.main()
