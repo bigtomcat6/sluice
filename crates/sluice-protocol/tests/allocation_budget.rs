@@ -28,9 +28,15 @@ fn allocator_counts_a_full_realloc_size_even_when_shrinking() {
     let (shrunk, stats) = measure(|| unsafe { CountingAlloc.realloc(ptr, original, 4) });
     assert!(!shrunk.is_null());
     assert_eq!(stats.count, 1, "realloc counts as an allocation call");
+    assert_eq!(stats.realloc_count, 1);
+    assert_eq!(stats.alloc_count, 0);
     assert_eq!(
         stats.bytes, 4,
         "a shrinking realloc counts its full new size"
+    );
+    assert_eq!(
+        stats.growth_bytes, 0,
+        "a shrinking realloc has no positive growth"
     );
 
     let current = Layout::from_size_align(4, 1).expect("layout");
@@ -41,39 +47,51 @@ fn allocator_counts_a_full_realloc_size_even_when_shrinking() {
         stats.bytes, 4,
         "a same-size realloc counts its full new size"
     );
-    unsafe { System.dealloc(same, current) };
+    assert_eq!(stats.growth_bytes, 0, "a same-size realloc does not grow");
+
+    let grown_layout = Layout::from_size_align(4, 1).expect("layout");
+    let (grown, stats) = measure(|| unsafe { CountingAlloc.realloc(same, grown_layout, 9) });
+    assert!(!grown.is_null());
+    assert_eq!(stats.bytes, 9);
+    assert_eq!(
+        stats.growth_bytes, 5,
+        "a growing realloc contributes only its positive delta"
+    );
+    let grown_layout = Layout::from_size_align(9, 1).expect("layout");
+    unsafe { System.dealloc(grown, grown_layout) };
 }
 
 /// Measured request-conversion bytes (snapshot + decode + encode) plus 5%.
+/// Recalibrated at the aggregate-agent fixture baseline on Rust 1.94.0.
 const REQUEST_BUDGETS: &[(Protocol, Protocol, u64)] = &[
-    (Protocol::OpenAiChat, Protocol::OpenAiResponses, 1016092),
-    (Protocol::OpenAiChat, Protocol::AnthropicMessages, 3172473),
-    (Protocol::OpenAiChat, Protocol::Gemini, 4668945),
-    (Protocol::OpenAiChat, Protocol::Ollama, 2328428),
-    (Protocol::OpenAiResponses, Protocol::OpenAiChat, 2057300),
+    (Protocol::OpenAiChat, Protocol::OpenAiResponses, 1025231),
+    (Protocol::OpenAiChat, Protocol::AnthropicMessages, 3207946),
+    (Protocol::OpenAiChat, Protocol::Gemini, 4697431),
+    (Protocol::OpenAiChat, Protocol::Ollama, 2332859),
+    (Protocol::OpenAiResponses, Protocol::OpenAiChat, 2705934),
     (
         Protocol::OpenAiResponses,
         Protocol::AnthropicMessages,
-        3203030,
+        3734403,
     ),
-    (Protocol::OpenAiResponses, Protocol::Gemini, 4699502),
-    (Protocol::OpenAiResponses, Protocol::Ollama, 2358985),
-    (Protocol::AnthropicMessages, Protocol::OpenAiChat, 2792918),
+    (Protocol::OpenAiResponses, Protocol::Gemini, 5223888),
+    (Protocol::OpenAiResponses, Protocol::Ollama, 2859316),
+    (Protocol::AnthropicMessages, Protocol::OpenAiChat, 2784498),
     (
         Protocol::AnthropicMessages,
         Protocol::OpenAiResponses,
-        1767704,
+        1764715,
     ),
-    (Protocol::AnthropicMessages, Protocol::Gemini, 5561006),
-    (Protocol::AnthropicMessages, Protocol::Ollama, 3078020),
-    (Protocol::Gemini, Protocol::OpenAiChat, 3547278),
-    (Protocol::Gemini, Protocol::OpenAiResponses, 2522812),
-    (Protocol::Gemini, Protocol::AnthropicMessages, 4819643),
-    (Protocol::Gemini, Protocol::Ollama, 3833129),
-    (Protocol::Ollama, Protocol::OpenAiChat, 2972378),
-    (Protocol::Ollama, Protocol::OpenAiResponses, 1961747),
-    (Protocol::Ollama, Protocol::AnthropicMessages, 4273562),
-    (Protocol::Ollama, Protocol::Gemini, 5770035),
+    (Protocol::AnthropicMessages, Protocol::Gemini, 5553569),
+    (Protocol::AnthropicMessages, Protocol::Ollama, 3071881),
+    (Protocol::Gemini, Protocol::OpenAiChat, 3536419),
+    (Protocol::Gemini, Protocol::OpenAiResponses, 2517384),
+    (Protocol::Gemini, Protocol::AnthropicMessages, 4816755),
+    (Protocol::Gemini, Protocol::Ollama, 3824551),
+    (Protocol::Ollama, Protocol::OpenAiChat, 2964724),
+    (Protocol::Ollama, Protocol::OpenAiResponses, 1962959),
+    (Protocol::Ollama, Protocol::AnthropicMessages, 4273879),
+    (Protocol::Ollama, Protocol::Gemini, 5763363),
 ];
 
 /// Measured stream-translator bytes for the 160-delta response plus 5%.

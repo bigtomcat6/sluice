@@ -20,7 +20,8 @@ use sluice_protocol::{Protocol, RequestSnapshot};
 use support::alloc::{measure, AllocStats, CountingAlloc};
 use support::cost::{
     assert_every_pair_converts, measure_request as request_cost, measure_stream as stream_cost,
-    request_conversion, stream_conversion,
+    measure_stream_scopes as stream_scopes, request_conversion, request_conversion_body,
+    stream_conversion,
 };
 use support::cpu::thread_cpu_ns;
 use support::fixture;
@@ -38,6 +39,22 @@ fn request_cpu_us(from: Protocol, to: Protocol) -> Result<Option<f64>, String> {
     for _ in 0..CPU_ROUNDS {
         let started = thread_cpu_ns().expect("thread CPU clock is available");
         let out = request_conversion(from, to)?;
+        let finished = thread_cpu_ns().expect("thread CPU clock is available");
+        black_box(&out);
+        samples.push((finished.saturating_sub(started)) as f64 / 1_000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    Ok(Some(samples[samples.len() / 2]))
+}
+
+fn request_cpu_us_for(body: &[u8], to: Protocol) -> Result<Option<f64>, String> {
+    let Some(_) = thread_cpu_ns() else {
+        return Ok(None);
+    };
+    let mut samples = Vec::with_capacity(CPU_ROUNDS);
+    for _ in 0..CPU_ROUNDS {
+        let started = thread_cpu_ns().expect("thread CPU clock is available");
+        let out = request_conversion_body(body, Protocol::OpenAiChat, to)?;
         let finished = thread_cpu_ns().expect("thread CPU clock is available");
         black_box(&out);
         samples.push((finished.saturating_sub(started)) as f64 / 1_000.0);
@@ -116,6 +133,101 @@ fn fixture_is_agent_shaped_and_every_directed_pair_converts() {
 }
 
 #[test]
+fn fixture_matches_the_aggregate_agent_request_shape() {
+    let body: serde_json::Value =
+        serde_json::from_slice(fixture::chat_request_body()).expect("fixture is JSON");
+    let messages = body["messages"].as_array().expect("messages");
+    let mut assistants = 0;
+    let mut results = 0;
+    for message in messages {
+        match message["role"].as_str().expect("role") {
+            "assistant" => {
+                assistants += 1;
+                assert_eq!(message["content"].as_str(), Some(""));
+                let calls = message["tool_calls"].as_array().expect("tool calls");
+                assert_eq!(calls.len(), 1);
+                let arguments = calls[0]["function"]["arguments"]
+                    .as_str()
+                    .expect("stringified arguments");
+                assert_eq!(arguments.len(), 70);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(arguments).expect("arguments are JSON");
+                assert_eq!(parsed["path"].as_str().map(str::len), Some(42));
+                assert_eq!(parsed["pattern"].as_str().map(str::len), Some(4));
+            }
+            "tool" => {
+                let content = message["content"].as_str().expect("tool result");
+                let expected = if results % 8 == 0 {
+                    (694, 14)
+                } else {
+                    (664, 13)
+                };
+                assert_eq!(content.len(), expected.0);
+                assert_eq!(content.matches('\n').count(), expected.1);
+                results += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(assistants, fixture::TOOL_CALL_COUNT);
+    assert_eq!(results, fixture::TOOL_CALL_COUNT);
+}
+
+#[test]
+fn stream_increments_are_measured_after_lifecycle_setup() {
+    for (from, to) in fixture::pairs() {
+        let (start, count) = fixture::stream_delta_scope(from);
+        assert_eq!(count, fixture::STREAM_DELTAS);
+        let frames = fixture::stream_frames(from);
+        assert!(start + count <= frames.len());
+        let scopes = stream_scopes(from, to)
+            .unwrap_or_else(|error| panic!("{}->{}: {error}", from.as_str(), to.as_str()));
+        assert_eq!(scopes.delta_events, fixture::STREAM_DELTAS);
+        assert!(scopes.delta_input_bytes > 0);
+        assert!(
+            scopes.delta_output_bytes > 0,
+            "{}->{} produced no text output",
+            from.as_str(),
+            to.as_str()
+        );
+        assert!(
+            scopes.deltas.count > 0,
+            "{}->{} recorded no per-event allocations",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            scopes.cold_frames,
+            scopes.prefix_frames + scopes.delta_output_frames + scopes.suffix_frames,
+            "{}->{} scope frame totals must partition the cold stream",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            scopes.cold_wire_bytes,
+            scopes.prefix_wire_bytes + scopes.delta_output_bytes + scopes.suffix_wire_bytes,
+            "{}->{} scope output bytes must partition the cold stream",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            scopes.cold.bytes,
+            scopes.prefix.bytes + scopes.deltas.bytes + scopes.suffix.bytes,
+            "{}->{} setup/delta/suffix allocation bytes must partition the cold stream",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            scopes.cold.count,
+            scopes.prefix.count + scopes.deltas.count + scopes.suffix.count,
+            "{}->{} setup/delta/suffix allocation operations must partition the cold stream",
+            from.as_str(),
+            to.as_str()
+        );
+    }
+}
+
+#[test]
 fn direct_responses_encoding_matches_the_value_encoder() {
     for from in fixture::protocols() {
         let body = fixture::source_body(from);
@@ -183,11 +295,12 @@ fn chat_fast_path_decodes_the_agent_shape_and_falls_back_safely() {
             _ => None,
         })
         .expect("first tool call");
-    assert_eq!(first.id, "call_000");
+    assert_eq!(first.id, "call_000000");
     assert_eq!(first.name, "read_file");
+    assert_eq!(first.args_text.len(), 70);
     assert!(first
         .args_text
-        .starts_with(r#"{"path":"crates/core/src/module_000.rs""#));
+        .starts_with(r#"{"path":"crates/sluice-protocol/src/module_00000.rs","pattern":"p000"}"#));
     let last = ir
         .messages
         .iter()
@@ -198,8 +311,8 @@ fn chat_fast_path_decodes_the_agent_shape_and_falls_back_safely() {
         })
         .next_back()
         .expect("last tool result");
-    assert_eq!(last.call_id, "call_219");
-    assert_eq!(last.name, "write_note");
+    assert_eq!(last.call_id, "call_000219");
+    assert_eq!(last.name, "edit_file");
     assert_eq!(last.content.len(), 1);
 
     // A duplicate key must never take the fast path and keep the last value.
@@ -655,10 +768,11 @@ fn report_directed_conversion_cost() {
         // Build the fixture bodies and warm every lazy path before counting.
         let _ = request_conversion(from, to);
         let _ = stream_conversion(from, to);
+        let _ = stream_scopes(from, to);
     }
     let body_bytes = fixture::chat_request_body().len() as f64;
     println!(
-        "fixture request_bytes={} messages={} tools={} tool_calls={} stream_deltas={} delta_bytes={} cpu_clock=thread",
+        "fixture request_bytes={} messages={} tools={} tool_calls={} stream_deltas={} delta_bytes={} cpu_clock=thread alloc_mode=full_and_positive_growth",
         body_bytes,
         fixture::MESSAGE_COUNT,
         fixture::TOOL_COUNT,
@@ -680,18 +794,24 @@ fn report_directed_conversion_cost() {
             .expect("stream cpu")
             .map(|value| format!("{value:.1}"))
             .unwrap_or_else(|| "NA".into());
-        request_total.bytes += request.bytes;
-        request_total.count += request.count;
-        stream_total.bytes += stream.bytes;
-        stream_total.count += stream.count;
+        let stream_input: usize = fixture::stream_frames(from)
+            .iter()
+            .map(fixture::source_frame_bytes)
+            .sum();
+        request_total += request;
+        stream_total += stream;
         println!(
-            "pair={}->{} request_bytes={} request_x={:.2} alloc_bytes={} alloc_count={} cpu_us={} phases_decode={}/{} value={}/{} serialize={}/{} stream_bytes={} stream_count={} stream_cpu_us={} stream_frames={} stream_wire_bytes={} stream_x={:.2}",
+            "pair={}->{} request_input_bytes={} request_alloc_bytes={} request_x={:.2} request_growth_bytes={} request_growth_x={:.2} request_allocs={} request_alloc_ops={} request_realloc_ops={} cpu_us={} phases_decode_full={}/{} value_full={}/{} serialize_full={}/{}",
             from.as_str(),
             to.as_str(),
             body_bytes,
-            request.bytes as f64 / body_bytes,
             request.bytes,
+            request.bytes as f64 / body_bytes,
+            request.growth_bytes,
+            request.growth_bytes as f64 / body_bytes,
             request.count,
+            request.alloc_count,
+            request.realloc_count,
             request_cpu,
             decode.bytes,
             decode.count,
@@ -699,16 +819,157 @@ fn report_directed_conversion_cost() {
             value.count,
             write.bytes,
             write.count,
+        );
+        println!(
+            "stream={}->{} cold_alloc_bytes={} cold_growth_bytes={} cold_x={:.2} cold_growth_x={:.2} cold_allocs={} cold_alloc_ops={} cold_realloc_ops={} stream_cpu_us={} stream_frames={} stream_input_bytes={} stream_output_bytes={} stream_output_x={:.2}",
+            from.as_str(),
+            to.as_str(),
             stream.bytes,
+            stream.growth_bytes,
+            stream.bytes as f64 / body_bytes,
+            stream.growth_bytes as f64 / body_bytes,
             stream.count,
+            stream.alloc_count,
+            stream.realloc_count,
             stream_cpu,
             frames,
+            stream_input,
             wire_bytes,
             stream.bytes as f64 / wire_bytes.max(1) as f64,
         );
+        let scopes = stream_scopes(from, to).expect("stream scopes");
+        let delta_bytes_per_output = if scopes.delta_output_bytes > 0 {
+            format!(
+                "{:.2}",
+                scopes.deltas.bytes as f64 / scopes.delta_output_bytes as f64
+            )
+        } else {
+            "NA".into()
+        };
+        let delta_growth_per_output = if scopes.delta_output_bytes > 0 {
+            format!(
+                "{:.2}",
+                scopes.deltas.growth_bytes as f64 / scopes.delta_output_bytes as f64
+            )
+        } else {
+            "NA".into()
+        };
+        let max_event_per_output = if scopes.delta_output_events > 0 {
+            format!("{:.2}", scopes.max_delta_bytes_per_output)
+        } else {
+            "NA".into()
+        };
+        let max_event_growth_per_output = if scopes.delta_output_events > 0 {
+            format!("{:.2}", scopes.max_delta_growth_per_output)
+        } else {
+            "NA".into()
+        };
+        let mut event_allocs = scopes.delta_event_allocs.clone();
+        event_allocs.sort_unstable();
+        let mut event_bytes = scopes.delta_event_alloc_bytes.clone();
+        event_bytes.sort_unstable();
+        let median_allocs = event_allocs
+            .get(event_allocs.len() / 2)
+            .copied()
+            .unwrap_or(0);
+        let median_bytes = event_bytes.get(event_bytes.len() / 2).copied().unwrap_or(0);
+        let first_allocs = scopes.delta_event_allocs.first().copied().unwrap_or(0);
+        let first_bytes = scopes.delta_event_alloc_bytes.first().copied().unwrap_or(0);
+        let first_output = scopes
+            .delta_event_output_bytes
+            .first()
+            .copied()
+            .unwrap_or(0);
+        println!(
+            "scope={}->{} delta_events={} delta_input_bytes={} delta_output_bytes={} delta_output_frames={} delta_output_events={} delta_alloc_bytes={} delta_growth_bytes={} delta_allocs={} delta_alloc_ops={} delta_realloc_ops={} delta_x_output={} delta_growth_x_output={} delta_median_allocs={} delta_median_alloc_bytes={} first_delta_allocs={} first_delta_alloc_bytes={} first_delta_output_bytes={} max_event_alloc_bytes={} max_event_growth_bytes={} max_event_allocs={} max_event_x_output={} max_event_growth_x_output={} prefix_alloc_bytes={} prefix_growth_bytes={} prefix_allocs={} prefix_output_bytes={} suffix_alloc_bytes={} suffix_growth_bytes={} suffix_allocs={} suffix_output_bytes={} cold_total_alloc_bytes={} cold_total_growth_bytes={} cold_total_allocs={} scope_note=delta_subset_of_cold",
+            from.as_str(),
+            to.as_str(),
+            scopes.delta_events,
+            scopes.delta_input_bytes,
+            scopes.delta_output_bytes,
+            scopes.delta_output_frames,
+            scopes.delta_output_events,
+            scopes.deltas.bytes,
+            scopes.deltas.growth_bytes,
+            scopes.deltas.count,
+            scopes.deltas.alloc_count,
+            scopes.deltas.realloc_count,
+            delta_bytes_per_output,
+            delta_growth_per_output,
+            median_allocs,
+            median_bytes,
+            first_allocs,
+            first_bytes,
+            first_output,
+            scopes.max_delta_alloc_bytes,
+            scopes.max_delta_alloc_growth_bytes,
+            scopes.max_delta_allocs,
+            max_event_per_output,
+            max_event_growth_per_output,
+            scopes.prefix.bytes,
+            scopes.prefix.growth_bytes,
+            scopes.prefix.count,
+            scopes.prefix_wire_bytes,
+            scopes.suffix.bytes,
+            scopes.suffix.growth_bytes,
+            scopes.suffix.count,
+            scopes.suffix_wire_bytes,
+            scopes.cold.bytes,
+            scopes.cold.growth_bytes,
+            scopes.cold.count,
+        );
     }
     println!(
-        "total request_alloc_bytes={} request_alloc_count={} stream_alloc_bytes={} stream_alloc_count={}",
-        request_total.bytes, request_total.count, stream_total.bytes, stream_total.count
+        "total request_alloc_bytes={} request_growth_bytes={} request_allocs={} request_alloc_ops={} request_realloc_ops={} stream_alloc_bytes={} stream_growth_bytes={} stream_allocs={} stream_alloc_ops={} stream_realloc_ops={}",
+        request_total.bytes,
+        request_total.growth_bytes,
+        request_total.count,
+        request_total.alloc_count,
+        request_total.realloc_count,
+        stream_total.bytes,
+        stream_total.growth_bytes,
+        stream_total.count,
+        stream_total.alloc_count,
+        stream_total.realloc_count,
     );
+}
+
+#[test]
+#[ignore = "measurement harness; run with --ignored --nocapture"]
+fn report_external_request_cost() {
+    let Some(body) = fixture::external_request_body() else {
+        println!("external_request=absent env=SLUICE_PROTOCOL_BENCH_REQUEST");
+        return;
+    };
+    let body_bytes = body.len();
+    println!(
+        "external_request bytes={} source=openai-chat cpu_clock=thread alloc_mode=full_and_positive_growth",
+        body_bytes
+    );
+    for to in [
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+        Protocol::Gemini,
+        Protocol::Ollama,
+    ] {
+        let (result, stats) = measure(|| request_conversion_body(body, Protocol::OpenAiChat, to));
+        let output = result.expect("external request converts");
+        let cpu = request_cpu_us_for(body, to)
+            .expect("external cpu")
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "NA".into());
+        println!(
+            "external pair=openai-chat->{} output_bytes={} alloc_bytes={} alloc_x_input={:.2} growth_bytes={} growth_x_input={:.2} allocs={} alloc_ops={} realloc_ops={} cpu_us={}",
+            to.as_str(),
+            output.len(),
+            stats.bytes,
+            stats.bytes as f64 / body_bytes as f64,
+            stats.growth_bytes,
+            stats.growth_bytes as f64 / body_bytes as f64,
+            stats.count,
+            stats.alloc_count,
+            stats.realloc_count,
+            cpu,
+        );
+    }
 }
