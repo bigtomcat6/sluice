@@ -80,7 +80,13 @@ func TestReceiptWriteFailureCannotAuthorizeRestart(t *testing.T) {
 	if err := os.Chmod(insecure, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(insecure, "maintenance"), 0o755); err != nil {
+	maintenance := filepath.Join(insecure, "maintenance")
+	if err := os.Mkdir(maintenance, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture needs the exact permissive mode regardless of the caller's
+	// umask, which creation alone cannot guarantee.
+	if err := os.Chmod(maintenance, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeMaintenanceReceipt(insecure, receiptFixture(insecure)); err == nil {

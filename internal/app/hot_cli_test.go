@@ -584,7 +584,12 @@ func TestHotDoctorOriginalReferencesAndReadableCauses(t *testing.T) {
 					}
 				case "permission":
 					reason = "credential source is not readable or its permissions are not private"
-					if err := os.WriteFile(file, []byte("SECRET_SENTINEL"), 0644); err != nil {
+					if err := os.WriteFile(file, []byte("SECRET_SENTINEL"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					// Creation applies the caller's umask; the fixture must be
+					// exactly group/world readable so doctor reports the mode.
+					if err := os.Chmod(file, 0o644); err != nil {
 						t.Fatal(err)
 					}
 				case "oauth":

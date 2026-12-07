@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sluice/internal/catalog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sluice/internal/catalog"
 	"strings"
 	"syscall"
 	"testing"
@@ -47,7 +47,12 @@ func TestFollowupServePlatformReasons(t *testing.T) {
 				if runtime.GOOS == "windows" {
 					t.Skip("Unix mode fixture; Windows ownership/ACL policy has separate native tests")
 				}
-				if err := os.Mkdir(state, 0755); err != nil {
+				if err := os.Mkdir(state, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Creation applies the caller's umask; this fixture must have the
+				// exact permissive mode the startup guard rejects.
+				if err := os.Chmod(state, 0o755); err != nil {
 					t.Fatal(err)
 				}
 			case "locked", "invalid_secret":
