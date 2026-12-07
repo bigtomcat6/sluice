@@ -225,9 +225,7 @@ pub fn chat_request_body() -> &'static [u8] {
 pub fn external_request_body() -> Option<&'static [u8]> {
     static BODY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     BODY.get_or_init(|| {
-        if std::env::var_os("SLUICE_PROTOCOL_BENCH_REQUEST").is_none() {
-            return None;
-        }
+        std::env::var_os("SLUICE_PROTOCOL_BENCH_REQUEST")?;
         let path = std::env::var("SLUICE_PROTOCOL_BENCH_REQUEST")
             .unwrap_or_else(|_| panic!("SLUICE_PROTOCOL_BENCH_REQUEST is not valid Unicode"));
         let body = std::fs::read(path)

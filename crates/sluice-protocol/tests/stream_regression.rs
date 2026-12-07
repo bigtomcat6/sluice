@@ -658,7 +658,55 @@ fn split_sse_lines_feed_the_same_translator_events() {
         out
     };
     let expected = collected(wire.len());
+    let expected: Vec<Vec<u8>> = expected
+        .iter()
+        .map(|frame| normalize_time_fields(frame))
+        .collect();
     for split in 0..=wire.len() {
-        assert_eq!(collected(split), expected, "split at byte {split}");
+        let actual: Vec<Vec<u8>> = collected(split)
+            .iter()
+            .map(|frame| normalize_time_fields(frame))
+            .collect();
+        assert_eq!(actual, expected, "split at byte {split}");
     }
+}
+
+/// A translator reads `created` from the system clock when it is constructed,
+/// so two split results can observe adjacent seconds. Normalize only those
+/// wall-clock decimals; every other byte of a frame still compares exactly.
+fn normalize_time_fields(frame: &[u8]) -> Vec<u8> {
+    const TIME_KEYS: [&[u8]; 2] = [b"\"created\":", b"\"created_at\":"];
+    let mut out = Vec::with_capacity(frame.len());
+    let mut index = 0;
+    while index < frame.len() {
+        let Some(key) = TIME_KEYS
+            .iter()
+            .find(|key| frame[index..].starts_with(key) && !is_escaped(frame, index))
+        else {
+            out.push(frame[index]);
+            index += 1;
+            continue;
+        };
+        out.extend_from_slice(key);
+        index += key.len();
+        let digits = frame[index..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits > 0 {
+            out.push(b'0');
+            index += digits;
+        }
+    }
+    out
+}
+
+fn is_escaped(frame: &[u8], index: usize) -> bool {
+    let mut backslashes = 0;
+    let mut cursor = index;
+    while cursor > 0 && frame[cursor - 1] == b'\\' {
+        backslashes += 1;
+        cursor -= 1;
+    }
+    backslashes % 2 == 1
 }
