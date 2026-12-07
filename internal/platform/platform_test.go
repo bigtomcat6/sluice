@@ -1069,6 +1069,11 @@ func TestReadSecretRejectsReplacement(t *testing.T) {
 				if err := os.WriteFile(path, decoy, 0o644); err != nil {
 					t.Fatal(err)
 				}
+				// The invoking umask can clear group and other bits, so set
+				// the intentionally insecure mode explicitly.
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 	}

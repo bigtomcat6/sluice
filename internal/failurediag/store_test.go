@@ -297,8 +297,14 @@ func TestOpenRejectsUnsafeState(t *testing.T) {
 			t.Skip("POSIX modes are not the Windows privacy policy")
 		}
 		state := newState(t)
-		if err := os.WriteFile(filepath.Join(state, FileName), nil, 0o644); err != nil {
+		database := filepath.Join(state, FileName)
+		if err := os.WriteFile(database, nil, 0o644); err != nil {
 			t.Fatalf("write database fixture: %v", err)
+		}
+		// The invoking umask can clear group and other bits, so set the
+		// intentionally insecure mode explicitly.
+		if err := os.Chmod(database, 0o644); err != nil {
+			t.Fatalf("chmod database fixture: %v", err)
 		}
 		_, err := Open(state)
 		assertErrorCode(t, err, CodeUnsafeState)
@@ -329,8 +335,14 @@ func TestOpenRejectsUnsafeState(t *testing.T) {
 			t.Skip("POSIX modes are not the Windows privacy policy")
 		}
 		state := newState(t)
-		if err := os.WriteFile(filepath.Join(state, FileName+"-shm"), nil, 0o644); err != nil {
+		sidecar := filepath.Join(state, FileName+"-shm")
+		if err := os.WriteFile(sidecar, nil, 0o644); err != nil {
 			t.Fatalf("write shm fixture: %v", err)
+		}
+		// The invoking umask can clear group and other bits, so set the
+		// intentionally insecure mode explicitly.
+		if err := os.Chmod(sidecar, 0o644); err != nil {
+			t.Fatalf("chmod shm fixture: %v", err)
 		}
 		_, err := Open(state)
 		assertErrorCode(t, err, CodeUnsafeState)
