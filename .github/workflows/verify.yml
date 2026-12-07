@@ -370,7 +370,11 @@ jobs:
         env:
           GOFLAGS: -timeout=30m
           ROUTER_BUN_TEST_TIMEOUT_MS: "20000"
-        run: go run ./scripts/verify fast
+        # A private umask keeps the entry independent of the runner image's
+        # default and catches tests that rely on permissive file modes.
+        run: |
+          umask 077
+          go run ./scripts/verify fast
       - name: Race-test the linked decision ABI with test instrumentation
         run: |
           go run ./scripts/build-ffi --target linux/amd64 --features alloc-counter
