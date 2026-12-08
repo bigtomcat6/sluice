@@ -5,7 +5,7 @@
 //
 // Entries:
 //
-//	fast         internal Go tests (internal/app sharded) plus the Bun (>= pkgbuild.MinimumBunVersion) pure TUI tests
+//	fast         internal Go tests (internal/app and internal/supervisor sharded) plus the Bun (>= pkgbuild.MinimumBunVersion) pure TUI tests
 //	integration  the unfiltered offline configured Core fault/security suite and compatibility corpus
 //	race         internal packages plus the integration concurrency/lifecycle allowlist under the
 //	             native race toolchain; --list-units/--unit expose the same coverage as
@@ -40,10 +40,11 @@ import (
 
 const liveGateEnv = "ROUTER_ALLOW_LIVE"
 
-// tests/integration and internal/app have no t.Parallel (many tests use
-// t.Setenv), so their entries split top-level tests across this many concurrent
-// test processes instead. Each environment variable overrides its default; 1
-// runs the package in one process for local diagnosis.
+// tests/integration, internal/app and internal/supervisor have no t.Parallel
+// (many tests use t.Setenv), so their entries split top-level tests across this
+// many concurrent test processes instead. Each environment variable overrides
+// its default; 1 runs the original single-package or single-tree command for
+// local diagnosis.
 const (
 	defaultIntegrationShards = 3
 	integrationShardsEnv     = "ROUTER_INTEGRATION_SHARDS"
@@ -52,6 +53,13 @@ const (
 	// than changing the integration suite's shard count as a side effect.
 	defaultInternalAppShards = 3
 	internalAppShardsEnv     = "ROUTER_INTERNAL_APP_SHARDS"
+	// internal/supervisor also has no t.Parallel and launches real Core
+	// subprocesses. It outgrew the former whole-package timeout in release
+	// regression, so fast shards it like internal/app instead of leaving it in
+	// the aggregate. The override is separate so either package can be
+	// diagnosed without changing the other's shard count.
+	defaultInternalSupervisorShards = 3
+	internalSupervisorShardsEnv     = "ROUTER_INTERNAL_SUPERVISOR_SHARDS"
 	// shardPortsEnv hands every shard process its own "lo-hi" loopback port
 	// window (tests/integration/loopback_ports_test.go reads it). The windows
 	// split [shardPortBase, shardPortBase+shardPortSpan), which sits below the
@@ -64,14 +72,15 @@ const (
 	// outer integration job keeps its 30-minute limit; 20m leaves room for a
 	// CPU-restricted host after the former 10m Go default expired mid-suite.
 	integrationShardTimeout = "20m"
-	// defaultGoTestTimeout is `go test`'s own default. A sharded internal/app
-	// step uses it (or the GOFLAGS -timeout it inherits) instead of the integration
-	// bound, so sharding does not silently relax or shorten the former whole-package
-	// timeout.
+	// defaultGoTestTimeout is `go test`'s own default. The sharded internal/app
+	// and internal/supervisor steps use it (or the GOFLAGS -timeout they inherit)
+	// instead of the integration bound, so sharding does not silently relax or
+	// shorten the former whole-package timeout.
 	defaultGoTestTimeout = "10m"
 	// fastGoGroup marks consecutive fast steps that must run concurrently. The
-	// sharded internal/app process and the aggregate run of every other internal
-	// package overlap; the Bun step stays sequential after both succeed.
+	// sharded internal/app and internal/supervisor processes and the aggregate
+	// run of every other internal package overlap; the Bun step stays sequential
+	// after all succeed.
 	fastGoGroup = "fast-go-internal"
 )
 
@@ -469,9 +478,11 @@ func usage() {
 
 entries:
   fast         go test ./internal/... + Bun pure API/state/key/render tests;
-               internal/app runs as `+strconv.Itoa(defaultInternalAppShards)+` concurrent processes while every
-               other internal package runs concurrently in one (`+internalAppShardsEnv+`=1
-               restores the original single ./internal/... command for local diagnosis)
+               internal/app and internal/supervisor run as
+               `+strconv.Itoa(defaultInternalAppShards)+` and `+strconv.Itoa(defaultInternalSupervisorShards)+` concurrent processes, and every other internal
+               package runs concurrently in one (`+internalAppShardsEnv+`=1 or
+               `+internalSupervisorShardsEnv+`=1 restores the original single
+               ./internal/... command for local diagnosis)
   integration  go test ./tests/integration (split across `+strconv.Itoa(defaultIntegrationShards)+` processes;
                `+integrationShardsEnv+`=1 runs it in one) + go test ./tests/compatibility
   race         go test -race ./internal/... plus the integration concurrency/
@@ -488,24 +499,39 @@ The live entry is never selected by CI or by any other entry.
 `)
 }
 
-// fastSteps replaces the two concurrent fast Go steps with the original single
-// `go test ./internal/... -count=1` command when ROUTER_INTERNAL_APP_SHARDS=1
-// or GOFLAGS cannot be safely used across shards. That fallback keeps -p=1 and
-// an aggregate -coverprofile meaningful: one go test driver, exactly as before
-// sharding. The Bun step is untouched.
+// fastSteps replaces the concurrent fast Go steps with the original single
+// `go test ./internal/... -count=1` command when either per-package shard
+// override is 1 or GOFLAGS cannot be safely used across shards. That fallback
+// keeps -p=1 and an aggregate -coverprofile meaningful: one go test driver,
+// exactly as before sharding. The Bun step is untouched.
 func fastSteps(steps []step) []step {
 	if len(steps) == 0 || steps[0].name != "go-internal-app" {
 		return steps
 	}
-	n, err := shardCountFor(defaultInternalAppShards, internalAppShardsEnv)
-	if err != nil || (n != 1 && !goFlagsUnsupportedUnderShards()) {
-		// An invalid override stays for executeStepTo to report as the step's
-		// own FAIL, exactly like the integration shard knob.
+	fallback := goFlagsUnsupportedUnderShards()
+	for _, s := range steps {
+		if s.shardEnv == "" {
+			continue
+		}
+		n, err := shardCountFor(s.shards, s.shardEnv)
+		if err != nil {
+			// An invalid override stays for executeStepTo to report as the
+			// step's own FAIL, exactly like the integration shard knob.
+			return steps
+		}
+		if n == 1 {
+			fallback = true
+		}
+	}
+	if !fallback {
 		return steps
 	}
-	rest := steps[1:]
-	if len(rest) > 0 && rest[0].name == "go-internal-other" {
-		rest = rest[1:]
+	rest := make([]step, 0, len(steps))
+	for _, s := range steps {
+		if s.group == fastGoGroup {
+			continue
+		}
+		rest = append(rest, s)
 	}
 	single := step{name: "go-internal", required: true, args: []string{"go", "test", "./internal/...", "-count=1"}}
 	return append([]step{single}, rest...)
@@ -517,10 +543,11 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 	switch entry {
 	case "fast":
 		steps := []step{
-			// internal/app has no t.Parallel and waits on real clocks, so it
-			// occupies most of fast's critical path. Shard it like the
-			// integration suite while every other internal package runs in one
-			// aggregate process at the same time. The Bun step follows both.
+			// internal/app and internal/supervisor have no t.Parallel and wait
+			// on real clocks and subprocesses, so together they dominate fast's
+			// critical path. Shard both like the integration suite while every
+			// other internal package runs in one aggregate process at the same
+			// time. The Bun step follows all of them.
 			{
 				name:     "go-internal-app",
 				required: true,
@@ -533,10 +560,22 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 				group:          fastGoGroup,
 			},
 			{
+				name:     "go-internal-supervisor",
+				required: true,
+				args:     []string{"go", "test", "./internal/supervisor", "-count=1"},
+				shards:   defaultInternalSupervisorShards,
+				shardEnv: internalSupervisorShardsEnv,
+				// Keep the same GOFLAGS passthrough and output-flag fallback as
+				// internal/app so the sharded supervisor preserves its former
+				// whole-package go test semantics.
+				inheritGoFlags: true,
+				group:          fastGoGroup,
+			},
+			{
 				name:            "go-internal-other",
 				required:        true,
 				args:            []string{"go", "test", "./internal/...", "-count=1"},
-				excludePackages: []string{"./internal/app"},
+				excludePackages: []string{"./internal/app", "./internal/supervisor"},
 				group:           fastGoGroup,
 			},
 		}
@@ -985,45 +1024,100 @@ func shardCountFor(def int, envName string) (int, error) {
 	return n, nil
 }
 
+// goFlag is one parsed GOFLAGS entry. Go accepts one or two leading dashes,
+// and go test accepts its test-binary flags with or without an explicit
+// "test." prefix, so -timeout, --timeout, -test.timeout and --test.timeout
+// all name the same setting.
+type goFlag struct {
+	name         string
+	value        string
+	hasValue     bool
+	testPrefixed bool
+}
+
+// parseGoFlag splits one GOFLAGS entry into its canonical flag name and value.
+// It returns false for a non-flag field or a malformed dash prefix.
+func parseGoFlag(field string) (goFlag, bool) {
+	rest, found := strings.CutPrefix(field, "-")
+	if !found || rest == "" {
+		return goFlag{}, false
+	}
+	if strings.HasPrefix(rest, "-") {
+		rest = rest[1:]
+		if rest == "" || strings.HasPrefix(rest, "-") {
+			return goFlag{}, false
+		}
+	}
+	name, value, hasValue := strings.Cut(rest, "=")
+	flag := goFlag{name: name, value: value, hasValue: hasValue}
+	if prefixed, ok := strings.CutPrefix(name, "test."); ok {
+		flag.name = prefixed
+		flag.testPrefixed = true
+	}
+	if flag.name == "" {
+		return goFlag{}, false
+	}
+	return flag, true
+}
+
 // shardTimeout returns the per-process bound for a sharded step. An explicit
 // step value wins (integration keeps its reviewed 20m). Otherwise the former
-// whole-package `go test` timeout is preserved: the last GOFLAGS -timeout when
-// set (go's flag parsing keeps the last occurrence), else Go's 10m default.
-// GOFLAGS entries are -flag=value by definition.
+// whole-package `go test` timeout is preserved: the last GOFLAGS timeout in any
+// accepted spelling when set (go's flag parsing keeps the last occurrence),
+// else Go's 10m default. GOFLAGS entries carry their value with "=".
 func shardTimeout(s step) string {
 	if s.shardTimeout != "" {
 		return s.shardTimeout
 	}
 	timeout := defaultGoTestTimeout
-	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
-		if value, ok := strings.CutPrefix(flag, "-timeout="); ok && value != "" {
-			timeout = value
+	for _, field := range strings.Fields(os.Getenv("GOFLAGS")) {
+		flag, ok := parseGoFlag(field)
+		if ok && flag.name == "timeout" && flag.value != "" {
+			timeout = flag.value
 		}
 	}
 	return timeout
+}
+
+// forwardedShardFlag reports whether a run-only go test flag can be forwarded
+// to a directly started shard binary unchanged.
+func forwardedShardFlag(name string) bool {
+	switch name {
+	case "shuffle", "failfast", "short", "fullpath", "parallel", "v":
+		return true
+	}
+	return false
 }
 
 // inheritedShardFlags forwards the run-only go test flags GOFLAGS used to apply
 // to the whole-package process of a step that opts in (inheritGoFlags). Shard
 // binaries are started directly, so only -timeout would otherwise survive.
 // -shuffle is the documented validation switch; the others keep the former
-// GOFLAGS behavior for diagnosis. Flags that write a fixed output path are not
-// forwarded: concurrent shard processes would race on the same file, so a
-// caller that sets one keeps the single-process command.
+// GOFLAGS behavior for diagnosis. Both leading-dash and test-prefixed aliases
+// are canonicalized to the test binary's -test.* form. Flags that write a fixed
+// output path are not forwarded: concurrent shard processes would race on the
+// same file, so a caller that sets one keeps the single-process command.
 func inheritedShardFlags() []string {
 	var flags []string
-	for _, flag := range strings.Fields(os.Getenv("GOFLAGS")) {
-		for _, name := range []string{"shuffle", "failfast", "short", "fullpath", "parallel", "v"} {
-			if flag == "-"+name || strings.HasPrefix(flag, "-"+name+"=") {
-				flags = append(flags, "-test."+strings.TrimPrefix(flag, "-"))
-			}
+	for _, field := range strings.Fields(os.Getenv("GOFLAGS")) {
+		flag, ok := parseGoFlag(field)
+		if !ok || !forwardedShardFlag(flag.name) {
+			continue
 		}
+		forwarded := "-test." + flag.name
+		if flag.hasValue {
+			forwarded += "=" + flag.value
+		}
+		flags = append(flags, forwarded)
 	}
 	return flags
 }
 
 // goFlagsUnsupportedUnderShards reports whether GOFLAGS needs the original
 // single command for parsing, test selection, package concurrency, or output.
+// Test-prefixed flags we do not forward fall back too: a direct shard binary
+// would otherwise silently run with different selection or output settings.
+// The timeout alias is supported by shardTimeout instead.
 func goFlagsUnsupportedUnderShards() bool {
 	raw := os.Getenv("GOFLAGS")
 	// Go accepts quoted fields and only splits on space, tab, CR and LF.
@@ -1033,15 +1127,19 @@ func goFlagsUnsupportedUnderShards() bool {
 	}) {
 		return true
 	}
-	for _, flag := range strings.Fields(raw) {
-		for _, name := range []string{
-			"coverprofile", "cpuprofile", "memprofile", "blockprofile",
+	for _, field := range strings.Fields(raw) {
+		flag, ok := parseGoFlag(field)
+		if !ok {
+			continue
+		}
+		if flag.testPrefixed && flag.name != "timeout" && !forwardedShardFlag(flag.name) {
+			return true
+		}
+		switch flag.name {
+		case "coverprofile", "cpuprofile", "memprofile", "blockprofile",
 			"mutexprofile", "trace", "outputdir", "o", "json",
-			"bench", "benchtime", "fuzz", "fuzztime", "run", "skip", "list", "p",
-		} {
-			if flag == "-"+name || strings.HasPrefix(flag, "-"+name+"=") {
-				return true
-			}
+			"bench", "benchtime", "fuzz", "fuzztime", "run", "skip", "list", "p":
+			return true
 		}
 	}
 	return false

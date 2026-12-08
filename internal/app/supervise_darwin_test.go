@@ -466,7 +466,7 @@ func TestSuperviseRunAcceptsOnlyVerifiedVersionCopy(t *testing.T) {
 	go func() {
 		done <- runWithDeps(ctx, []string{"supervise", "run"}, &stdout, &stderr, deps)
 	}()
-	time.Sleep(150 * time.Millisecond)
+	waitSuperviseRunEndpoint(t, paths, done, &stderr)
 	cancel()
 	select {
 	case code := <-done:
@@ -479,6 +479,28 @@ func TestSuperviseRunAcceptsOnlyVerifiedVersionCopy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(paths.Root, "instance.json")); !os.IsNotExist(err) {
 		t.Fatalf("manager wrote a formal instance: %v", err)
 	}
+}
+
+// waitSuperviseRunEndpoint waits for the manager's own private endpoint. The
+// socket exists only after the locked startup decisions, so its appearance is
+// a real readiness signal. Cancelling a fixed interval after the run starts can
+// instead land during startup, where a cancelled manager lock acquisition is a
+// legitimate exit 3 rather than the clean stop this test asserts.
+func waitSuperviseRunEndpoint(t *testing.T, paths platform.RuntimePaths, done <-chan int, stderr *strings.Builder) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(paths.ManagerSocketPath); err == nil {
+			return
+		}
+		select {
+		case code := <-done:
+			// The run has returned, so its stderr writes are complete.
+			t.Fatalf("verified manager exited before serving: exit %d stderr %q", code, stderr.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatalf("verified manager did not open its private endpoint within %s", 20*time.Second)
 }
 
 func containsString(values []string, want string) bool {

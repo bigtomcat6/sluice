@@ -79,17 +79,18 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 		}
 	})
 
-	t.Run("fast shards internal/app and runs remaining internal packages", func(t *testing.T) {
+	t.Run("fast shards internal/app and internal/supervisor and runs remaining internal packages", func(t *testing.T) {
 		steps, ok := stepsFor("fast", false)
 		if !ok {
 			t.Fatal("fast entry is unknown")
 		}
-		// Task B splits fast's Go work into two parallel-capable steps plus the
-		// existing Bun TUI step: one sharded step for internal/app and one
-		// aggregate step for every other internal package. The exact ordering
-		// keeps app first because it is the critical path; bun stays last.
-		if len(steps) != 3 {
-			t.Fatalf("fast steps = %+v, want go-internal-app (sharded), go-internal-other and bun-tui", steps)
+		// Fast's Go work is three parallel-capable steps plus the existing Bun
+		// TUI step: sharded steps for internal/app and internal/supervisor and
+		// one aggregate step for every other internal package. The exact
+		// ordering keeps app first because it is the critical path; bun stays
+		// last.
+		if len(steps) != 4 {
+			t.Fatalf("fast steps = %+v, want go-internal-app, go-internal-supervisor (both sharded), go-internal-other and bun-tui", steps)
 		}
 
 		appStep := steps[0]
@@ -106,27 +107,41 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 			t.Fatal("go-internal-app must inherit GOFLAGS run-only test flags (-shuffle etc.) in its shards")
 		}
 
-		otherStep := steps[1]
+		supervisorStep := steps[1]
+		if supervisorStep.name != "go-internal-supervisor" || !supervisorStep.required {
+			t.Fatalf("second fast step = %+v, want a required go-internal-supervisor step", supervisorStep)
+		}
+		if supervisorStep.shards != defaultInternalSupervisorShards {
+			t.Fatalf("go-internal-supervisor shards = %d, want %d (override with %s)", supervisorStep.shards, defaultInternalSupervisorShards, internalSupervisorShardsEnv)
+		}
+		if !reflect.DeepEqual(supervisorStep.args, []string{"go", "test", "./internal/supervisor", "-count=1"}) {
+			t.Fatalf("go-internal-supervisor args = %v, want [go test ./internal/supervisor -count=1]", supervisorStep.args)
+		}
+		if !supervisorStep.inheritGoFlags {
+			t.Fatal("go-internal-supervisor must inherit GOFLAGS run-only test flags (-shuffle etc.) in its shards")
+		}
+
+		otherStep := steps[2]
 		if otherStep.name != "go-internal-other" || !otherStep.required {
-			t.Fatalf("second fast step = %+v, want a required go-internal-other step", otherStep)
+			t.Fatalf("third fast step = %+v, want a required go-internal-other step", otherStep)
 		}
 		if otherStep.shards != 0 {
-			t.Fatalf("go-internal-other must not be sharded (got shards=%d); only internal/app is split", otherStep.shards)
+			t.Fatalf("go-internal-other must not be sharded (got shards=%d); only internal/app and internal/supervisor are split", otherStep.shards)
 		}
 		wantOtherArgs := []string{"go", "test", "./internal/...", "-count=1"}
 		if !reflect.DeepEqual(otherStep.args, wantOtherArgs) {
 			t.Fatalf("go-internal-other args = %v, want %v", otherStep.args, wantOtherArgs)
 		}
-		if !reflect.DeepEqual(otherStep.excludePackages, []string{"./internal/app"}) {
-			t.Fatalf("go-internal-other excludePackages = %v, want [./internal/app] so internal/app is not run twice", otherStep.excludePackages)
+		if !reflect.DeepEqual(otherStep.excludePackages, []string{"./internal/app", "./internal/supervisor"}) {
+			t.Fatalf("go-internal-other excludePackages = %v, want [./internal/app ./internal/supervisor] so neither sharded package is run twice", otherStep.excludePackages)
 		}
-		if otherStep.group != appStep.group || appStep.group == "" {
-			t.Fatalf("fast Go steps must run concurrently: app group=%q other group=%q", appStep.group, otherStep.group)
+		if otherStep.group != appStep.group || supervisorStep.group != appStep.group || appStep.group == "" {
+			t.Fatalf("fast Go steps must run concurrently: app group=%q supervisor group=%q other group=%q", appStep.group, supervisorStep.group, otherStep.group)
 		}
 
-		bunStep := steps[2]
+		bunStep := steps[3]
 		if bunStep.name != "bun-tui" || !bunStep.required {
-			t.Fatalf("third fast step = %+v, want the existing required Bun entry", bunStep)
+			t.Fatalf("fourth fast step = %+v, want the existing required Bun entry", bunStep)
 		}
 
 		for _, s := range steps {
@@ -140,24 +155,35 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 		}
 	})
 
-	t.Run("fast internal/app shard override honors single-process fallback", func(t *testing.T) {
-		// ROUTER_INTERNAL_APP_SHARDS=1 must restore the original single
+	t.Run("fast shard overrides honor single-process fallback", func(t *testing.T) {
+		// Either =1 must restore the original single
 		// `go test ./internal/... -count=1` fast command (covered in depth by
-		// TestFastStepsRestoreOriginalCommand); shardCountFor resolves the knob.
-		t.Setenv(internalAppShardsEnv, "1")
-		steps, ok := stepsFor("fast", false)
-		if !ok {
-			t.Fatal("fast entry is unknown")
-		}
-		if len(steps) < 1 || steps[0].name != "go-internal-app" {
-			t.Fatalf("fast steps = %+v, want go-internal-app first", steps)
-		}
-		count, err := shardCountFor(defaultInternalAppShards, internalAppShardsEnv)
-		if err != nil {
-			t.Fatalf("shardCountFor(%s): %v", internalAppShardsEnv, err)
-		}
-		if count != 1 {
-			t.Fatalf("%s=1 must resolve to 1 shard, got %d", internalAppShardsEnv, count)
+		// TestFastStepsRestoreOriginalCommand); shardCountFor resolves each knob.
+		for _, tc := range []struct {
+			name string
+			def  int
+			env  string
+		}{
+			{name: "internal/app", def: defaultInternalAppShards, env: internalAppShardsEnv},
+			{name: "internal/supervisor", def: defaultInternalSupervisorShards, env: internalSupervisorShardsEnv},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(tc.env, "1")
+				steps, ok := stepsFor("fast", false)
+				if !ok {
+					t.Fatal("fast entry is unknown")
+				}
+				if len(steps) < 1 || steps[0].name != "go-internal-app" {
+					t.Fatalf("fast steps = %+v, want go-internal-app first", steps)
+				}
+				count, err := shardCountFor(tc.def, tc.env)
+				if err != nil {
+					t.Fatalf("shardCountFor(%s): %v", tc.env, err)
+				}
+				if count != 1 {
+					t.Fatalf("%s=1 must resolve to 1 shard, got %d", tc.env, count)
+				}
+			})
 		}
 	})
 
@@ -356,6 +382,7 @@ func TestShardCountOverride(t *testing.T) {
 	}{
 		{name: "integration", def: defaultIntegrationShards, env: integrationShardsEnv},
 		{name: "internal app", def: defaultInternalAppShards, env: internalAppShardsEnv},
+		{name: "internal supervisor", def: defaultInternalSupervisorShards, env: internalSupervisorShardsEnv},
 	} {
 		t.Run(environment.name, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -424,24 +451,46 @@ func TestShardArgsOnlyFastInheritsGoFlags(t *testing.T) {
 	if !strings.Contains(strings.Join(app, " "), "-test.timeout=30m") {
 		t.Fatalf("app shard args = %v, want the last GOFLAGS timeout 30m", app)
 	}
+
+	// Go accepts the same flags with two dashes or an explicit test-binary
+	// prefix; the shard argv must canonicalize both, including the timeout.
+	t.Setenv("GOFLAGS", "--test.shuffle=on --v --timeout=30m")
+	aliasApp := shardArgs(step{inheritGoFlags: true}, group, shardTimeout(step{}), nil)
+	wantAliasTail := []string{"-test.shuffle=on", "-test.v"}
+	if len(aliasApp) < len(wantAliasTail) || !reflect.DeepEqual(aliasApp[len(aliasApp)-len(wantAliasTail):], wantAliasTail) {
+		t.Fatalf("alias app shard args = %v, want %v tail", aliasApp, wantAliasTail)
+	}
+	if !strings.Contains(strings.Join(aliasApp, " "), "-test.timeout=30m") {
+		t.Fatalf("alias app shard args = %v, want the alias GOFLAGS timeout 30m", aliasApp)
+	}
 }
 
-// TestFastInternalAppShardsCoverEveryListedTest is the real coverage oracle:
-// every test name go test -list reports for internal/app must be matched by
-// exactly one default fast shard's actual -test.run selector. The inventory is
-// parsed independently of shardableTestNames (benchmarks and the package
-// summary line excluded explicitly) so a shared parser bug cannot hide a
-// missing or duplicated test.
+// TestFastInternalAppShardsCoverEveryListedTest and
+// TestFastInternalSupervisorShardsCoverEveryListedTest are the real coverage
+// oracles: every test name go test -list reports for the package must be
+// matched by exactly one default fast shard's actual -test.run selector. The
+// inventory is parsed independently of shardableTestNames (benchmarks and the
+// package summary line excluded explicitly) so a shared parser bug cannot hide
+// a missing or duplicated test.
 func TestFastInternalAppShardsCoverEveryListedTest(t *testing.T) {
-	if defaultInternalAppShards != 3 {
-		t.Fatalf("defaultInternalAppShards = %d, want the reviewed default 3; update this test and the PR timing evidence deliberately", defaultInternalAppShards)
+	checkFastShardCoverage(t, "./internal/app", defaultInternalAppShards, "defaultInternalAppShards", internalAppShardsEnv)
+}
+
+func TestFastInternalSupervisorShardsCoverEveryListedTest(t *testing.T) {
+	checkFastShardCoverage(t, "./internal/supervisor", defaultInternalSupervisorShards, "defaultInternalSupervisorShards", internalSupervisorShardsEnv)
+}
+
+func checkFastShardCoverage(t *testing.T, pkg string, shards int, defaultName, envName string) {
+	t.Helper()
+	if shards != 3 {
+		t.Fatalf("%s = %d, want the reviewed default 3 (override with %s); update this test and the PR timing evidence deliberately", defaultName, shards, envName)
 	}
 	root := filepath.Join("..", "..")
-	cmd := exec.Command("go", "test", "./internal/app", "-list", ".*")
+	cmd := exec.Command("go", "test", pkg, "-list", ".*")
 	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go test ./internal/app -list .*: %v\n%s", err, out)
+		t.Fatalf("go test %s -list .*: %v\n%s", pkg, err, out)
 	}
 	var names []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -454,14 +503,14 @@ func TestFastInternalAppShardsCoverEveryListedTest(t *testing.T) {
 		}
 	}
 	if len(names) == 0 {
-		t.Fatalf("go test -list .* listed no shardable tests\n%s", out)
+		t.Fatalf("go test %s -list .* listed no shardable tests\n%s", pkg, out)
 	}
 	if got := shardableTestNames(string(out)); !reflect.DeepEqual(got, names) {
 		t.Fatalf("shardableTestNames drifted from the independent inventory:\n got %d names\nwant %d", len(got), len(names))
 	}
-	groups := dealShards(names, defaultInternalAppShards)
-	if len(groups) == 0 || len(groups) > defaultInternalAppShards {
-		t.Fatalf("groups = %d for %d tests, want 1..%d", len(groups), len(names), defaultInternalAppShards)
+	groups := dealShards(names, shards)
+	if len(groups) == 0 || len(groups) > shards {
+		t.Fatalf("groups = %d for %d tests, want 1..%d", len(groups), len(names), shards)
 	}
 	covered := make(map[string]int, len(names))
 	for i, group := range groups {
@@ -492,6 +541,13 @@ func TestInheritedShardFlagsForwardValidationFlags(t *testing.T) {
 		{name: "shuffle", goflags: "-shuffle=on", want: []string{"-test.shuffle=on"}},
 		{name: "shuffle seed", goflags: "-shuffle=16777619", want: []string{"-test.shuffle=16777619"}},
 		{name: "verbose and short", goflags: "-v -short", want: []string{"-test.v", "-test.short"}},
+		{name: "release flags with verbose", goflags: "-mod=readonly -v", want: []string{"-test.v"}},
+		{name: "test-prefixed verbose", goflags: "-test.v", want: []string{"-test.v"}},
+		{name: "double-dash verbose", goflags: "--v", want: []string{"-test.v"}},
+		{name: "test-prefixed shuffle", goflags: "-test.shuffle=on", want: []string{"-test.shuffle=on"}},
+		{name: "double-dash shuffle", goflags: "--shuffle=on", want: []string{"-test.shuffle=on"}},
+		{name: "double-dash parallel", goflags: "--parallel=2", want: []string{"-test.parallel=2"}},
+		{name: "mixed aliases keep GOFLAGS order", goflags: "--short -test.parallel=2 --v", want: []string{"-test.short", "-test.parallel=2", "-test.v"}},
 		{name: "unrelated build flags", goflags: "-race -mod=readonly -timeout=30m", want: nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -520,9 +576,10 @@ func TestShardableTestNamesIgnoresBenchmarksAndStatus(t *testing.T) {
 	}
 }
 
-// TestShardTimeoutPreservesGoFlags keeps the sharded internal/app processes on
-// the same per-test timeout the previous whole-package `go test` inherited from
-// GOFLAGS. The integration step keeps its explicit 20m shard bound.
+// TestShardTimeoutPreservesGoFlags keeps the sharded internal/app and
+// internal/supervisor processes on the same per-test timeout the previous
+// whole-package `go test` inherited from GOFLAGS. The integration step keeps its
+// explicit 20m shard bound.
 func TestShardTimeoutPreservesGoFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -533,7 +590,11 @@ func TestShardTimeoutPreservesGoFlags(t *testing.T) {
 		{name: "go default", goflags: "", step: step{}, want: defaultGoTestTimeout},
 		{name: "ci GOFLAGS", goflags: "-timeout=30m", step: step{}, want: "30m"},
 		{name: "GOFLAGS with other flags", goflags: "-race -timeout=5m", step: step{}, want: "5m"},
+		{name: "double-dash timeout", goflags: "--timeout=30m", step: step{}, want: "30m"},
+		{name: "test-binary timeout", goflags: "-test.timeout=30m", step: step{}, want: "30m"},
+		{name: "double-dash test-binary timeout", goflags: "--test.timeout=30m", step: step{}, want: "30m"},
 		{name: "last timeout wins like go's flag parsing", goflags: "-timeout=1s -timeout=30m", step: step{}, want: "30m"},
+		{name: "aliases keep the last occurrence", goflags: "-timeout=1s --test.timeout=30m", step: step{}, want: "30m"},
 		{name: "only last bare value", goflags: "-timeout=30m -timeout=1s", step: step{}, want: "1s"},
 		{name: "explicit shard bound", goflags: "-timeout=30m", step: step{shardTimeout: integrationShardTimeout}, want: integrationShardTimeout},
 	} {
@@ -548,11 +609,12 @@ func TestShardTimeoutPreservesGoFlags(t *testing.T) {
 
 // TestFastStepsRestoreOriginalCommand pins the single-process fallback that
 // keeps the pre-sharding semantics of -p=1 and aggregate -coverprofile: one go
-// test driver over ./internal/... instead of two concurrent drivers.
+// test driver over ./internal/... instead of concurrent sharded drivers.
 func TestFastStepsRestoreOriginalCommand(t *testing.T) {
-	for _, goflags := range []string{"", "-timeout=30m", "-shuffle=on"} {
+	for _, goflags := range []string{"", "-timeout=30m", "--timeout=30m", "-test.timeout=30m", "-shuffle=on", "-v", "-mod=readonly -v", "--v", "-test.v"} {
 		t.Run("keep sharding with GOFLAGS="+goflags, func(t *testing.T) {
 			t.Setenv(internalAppShardsEnv, "")
+			t.Setenv(internalSupervisorShardsEnv, "")
 			t.Setenv("GOFLAGS", goflags)
 			steps, ok := stepsFor("fast", false)
 			if !ok {
@@ -565,18 +627,29 @@ func TestFastStepsRestoreOriginalCommand(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		shards  string
-		goflags string
+		name             string
+		appShards        string
+		supervisorShards string
+		goflags          string
 	}{
-		{name: "one shard", shards: "1"},
+		{name: "one app shard", appShards: "1"},
+		{name: "one supervisor shard", supervisorShards: "1"},
 		{name: "aggregate cover profile", goflags: "-timeout=30m -coverprofile=cover.out"},
+		{name: "test-binary cover profile", goflags: "-test.coverprofile=cover.out"},
+		{name: "double-dash cover profile", goflags: "--coverprofile=cover.out"},
+		{name: "double-dash test-binary cover profile", goflags: "--test.coverprofile=cover.out"},
+		{name: "test-binary cpu profile", goflags: "-test.cpuprofile=cpu.out"},
+		{name: "test-binary run filter", goflags: "-test.run=^TestThing$"},
+		{name: "double-dash run filter", goflags: "--run=^TestThing$"},
+		{name: "double-dash test-binary run filter", goflags: "--test.run=^TestThing$"},
 		{name: "json stream", goflags: "-json"},
+		{name: "double-dash json stream", goflags: "--json"},
 		{name: "run filter", goflags: "-run=^TestThing$"},
 		{name: "package serial", goflags: "-p=1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(internalAppShardsEnv, tc.shards)
+			t.Setenv(internalAppShardsEnv, tc.appShards)
+			t.Setenv(internalSupervisorShardsEnv, tc.supervisorShards)
 			t.Setenv("GOFLAGS", tc.goflags)
 			steps, ok := stepsFor("fast", false)
 			if !ok {
@@ -621,6 +694,7 @@ func TestTimeout(t *testing.T) {
 	}
 	t.Setenv("GOENV", "off")
 	t.Setenv(internalAppShardsEnv, "")
+	t.Setenv(internalSupervisorShardsEnv, "")
 	steps, _ := stepsFor("fast", false)
 	for _, tc := range []struct{ name, goflags string }{
 		{"single-quoted override", `-timeout=1ns '-timeout=30m'`},
