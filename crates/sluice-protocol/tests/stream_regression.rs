@@ -14,13 +14,12 @@
 //!   three on every steady increment, and `openai-responses -> openai-chat`
 //!   at most four on a warmed steady window.
 //!   The first increment owns target setup and is bounded separately. The
-//!   Responses target retains message text as one contiguous string, so a
-//!   capacity doubling can realloc and copy the retained prefix in one
-//!   increment; the harness allows that bounded spike instead of requiring
-//!   per-delta nodes. The Responses source also retains its full text for
-//!   completion validation; the warmed steady guard covers per-delta work, and
-//!   the retained expansion itself is deliberately left to a retained-state
-//!   budget.
+//!   Responses target retains message text in fixed pages, so a later delta
+//!   opens at most one node instead of reallocating and copying a contiguous
+//!   prefix. The Responses source also retains its full text for completion
+//!   validation; the warmed steady guard covers per-delta work, and the
+//!   retained append volume has its own default unit-test gate over the actual
+//!   translator (including first increments and page crossings).
 
 mod support;
 
@@ -105,6 +104,142 @@ fn median(values: &mut [u64]) -> u64 {
     values.get(values.len() / 2).copied().unwrap_or(0)
 }
 
+/// A pinned `(frames, bytes)` mapping for one text increment position.
+type FrameBytes = (usize, usize);
+
+/// One retained-text fixture row: source, target, and the total, first and
+/// last `(frames, bytes)` mappings that keep the measured workload from
+/// shrinking.
+type TextPair = (Protocol, Protocol, FrameBytes, FrameBytes, FrameBytes);
+
+/// Every one of the 160 text source increments in each retained-text pair must
+/// stay within twice the bytes it actually emits on the wire.
+///
+/// The scope is the whole `push` plus every `drain` of one source text event,
+/// and the denominator is the exact sum of the emitted frame lengths, so a
+/// `sequence_number` digit or an extra close frame is charged to the same
+/// increment that pays for it. `stats.bytes` is the full allocating volume: it
+/// counts every `alloc` and the complete `new_size` of every `realloc`, and it
+/// is not reduced by frees, shrinking reallocations or a warmed capacity.
+/// There is no first/lifecycle exemption: the first text increment and any
+/// increment that crosses an item or part boundary are measured like the rest.
+/// Lifecycle setup is fed before every measured scope, and terminal frames are
+/// never part of the text denominator; neither lifecycle nor terminal fan-out
+/// is required to meet this ratio.
+///
+/// The emitted totals below are pinned from `ea1f47f` so a later change cannot
+/// shrink the measured workload by dropping an increment, a fan-out frame or a
+/// byte of payload. On pristine `ea1f47f` every pair has nine violating
+/// increments; the worst is increment 128 with 25,029 full bytes for 261
+/// emitted wire bytes (`openai-chat -> openai-responses` and
+/// `anthropic-messages -> openai-responses`) and 25,052 full bytes for 268
+/// emitted wire bytes (`openai-responses -> openai-chat`).
+#[test]
+fn retained_text_increments_stay_within_twice_the_emitted_wire_bytes() {
+    // (from, to, (frames, bytes), first (frames, bytes), last (frames, bytes))
+    let pairs: [TextPair; 3] = [
+        (
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            (164, 42_511),
+            (5, 1_112),
+            (1, 261),
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiResponses,
+            (160, 41_658),
+            (1, 259),
+            (1, 261),
+        ),
+        (
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            (160, 42_880),
+            (1, 268),
+            (1, 268),
+        ),
+    ];
+
+    let mut violation_count = 0usize;
+    let mut details: Vec<String> = Vec::new();
+    let mut worst: Option<(Protocol, Protocol, usize, u64, u64)> = None;
+    for (from, to, (expected_frames, expected_bytes), first, last) in pairs {
+        let increments = measure_text_increments(from, to);
+        assert_eq!(
+            increments.len(),
+            fixture::STREAM_DELTAS,
+            "{}->{} must measure every text increment",
+            from.as_str(),
+            to.as_str()
+        );
+        let frames: usize = increments.iter().map(|step| step.output_frames).sum();
+        let bytes: usize = increments.iter().map(|step| step.output_bytes).sum();
+        assert_eq!(
+            (frames, bytes),
+            (expected_frames, expected_bytes),
+            "{}->{} emitted mapping changed from the ea1f47f totals",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            (increments[0].output_frames, increments[0].output_bytes),
+            first,
+            "{}->{} first text increment mapping changed",
+            from.as_str(),
+            to.as_str()
+        );
+        assert_eq!(
+            (
+                increments[increments.len() - 1].output_frames,
+                increments[increments.len() - 1].output_bytes,
+            ),
+            last,
+            "{}->{} last text increment mapping changed",
+            from.as_str(),
+            to.as_str()
+        );
+
+        for (index, step) in increments.iter().enumerate() {
+            let emitted = step.output_bytes as u64;
+            let allocated = step.stats.bytes;
+            if allocated <= 2 * emitted {
+                continue;
+            }
+            violation_count += 1;
+            // Keep the exact worst increment even when a later one is only
+            // slightly smaller, and report the first few alongside it.
+            let better = worst.is_none_or(|(_, _, _, worst_bytes, worst_output)| {
+                allocated * worst_output > worst_bytes * emitted
+            });
+            if better {
+                worst = Some((from, to, index, allocated, emitted));
+            }
+            if details.len() < 4 {
+                details.push(format!(
+                    "{}->{} increment {index}: {allocated} full bytes for {emitted} emitted bytes",
+                    from.as_str(),
+                    to.as_str()
+                ));
+            }
+        }
+    }
+
+    let worst = match worst {
+        Some((from, to, index, allocated, emitted)) => format!(
+            "{}->{} increment {index}: {allocated} full bytes for {emitted} emitted bytes",
+            from.as_str(),
+            to.as_str()
+        ),
+        None => "none".to_string(),
+    };
+    assert_eq!(
+        violation_count, 0,
+        "text increments exceeded twice their emitted wire bytes; {violation_count} violations, \
+         worst {worst}; first: {details:?}"
+    );
+}
+
 #[test]
 fn text_increments_stay_within_the_round_two_allocation_target() {
     for (from, to) in [
@@ -131,12 +266,10 @@ fn text_increments_stay_within_the_round_two_allocation_target() {
 
         let mut growth = 0u64;
         let mut output = 0u64;
-        // The Responses target retains the complete message text and grows it
-        // geometrically; a doubling reallocates the retained prefix, so its
-        // worst increment is not bounded by twice that increment's own output.
-        // One full payload copy (with amortized capacity under twice it) is the
-        // remaining linear term. On Rust 1.94.0 this fixture measures 2.32x
-        // aggregate growth with a 12,741-byte doubling spike.
+        // The Responses target retains the complete message text in fixed
+        // pages. This guard keeps its existing retained-state allowance for
+        // that payload, which is independent of per-delta framing; the paged
+        // append ledger itself is gated separately by the library unit tests.
         let retained = if to == Protocol::OpenAiResponses {
             2 * fixture::STREAM_DELTAS as u64 * fixture::DELTA_BYTES as u64
         } else {
@@ -880,18 +1013,16 @@ fn translated_frames(
 /// four allocating operations.
 ///
 /// The Responses decoder retains the complete output text to validate the
-/// final `response.output_text.done` snapshot. A cold stream reallocates that
-/// string when it doubles capacity; on the pinned Rust 1.94.0 fixture 8 of the
-/// 160 text increments carry such a reallocation (5 operations instead of 4).
-/// Those retained-text expansion spikes are state growth, not per-delta
-/// framing, and this guard deliberately does not bound their bytes or absolute
-/// compaction. Initialization is separate too: the first source text delta owns
-/// the Chat target start and its first fan-out. This test warms both outside
-/// every measured scope, then measures every fixture text delta, each of which
-/// appends without growing capacity.
-/// `stats.count` still includes alloc and realloc operations, so the window is
-/// not made to pass by filtering reallocations, and the expected frame and byte
-/// counts prevent shrinking the workload.
+/// final `response.output_text.done` snapshot. It stores that text in fixed
+/// pages, so an append copies no retained prefix and never reallocates; this
+/// guard requires zero reallocations and at most four operations per steady
+/// increment. Initialization is separate: the first source text delta owns the
+/// Chat target start and its first fan-out, so both are warmed outside every
+/// measured scope, and a long warm prefix leaves a non-empty page tail. With
+/// fixed pages that prefix does not change the measured per-delta cost.
+/// `stats.count` still includes alloc and realloc operations,
+/// so the window is not made to pass by filtering reallocations, and the
+/// expected frame and byte counts prevent shrinking the workload.
 #[test]
 fn responses_source_chat_target_steady_text_increments_stay_within_the_allocation_target() {
     const EXPECTED_FRAME_BYTES: usize = 268;
@@ -1317,6 +1448,414 @@ fn responses_text_retention_is_partition_independent() {
         gap <= 256,
         "the fill must stop only at the fixed per-item charge, not per delta; {gap} bytes stayed free"
     );
+}
+
+struct DrivenStep {
+    frames: Vec<Vec<u8>>,
+    semantic: bool,
+    terminal: bool,
+}
+
+fn drive_step(
+    translator: &mut StreamTranslator,
+    frame: ParsedFrame<'_>,
+) -> Result<DrivenStep, sluice_protocol::adapter::AdapterError> {
+    let step = translator.push(frame)?;
+    let mut semantic = step.semantic;
+    let mut terminal = step.terminal;
+    let mut frames = step
+        .into_frames()
+        .map(|frame| frame.to_vec())
+        .collect::<Vec<_>>();
+    while let Some(step) = translator.drain()? {
+        semantic |= step.semantic;
+        terminal |= step.terminal;
+        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+    }
+    Ok(DrivenStep {
+        frames,
+        semantic,
+        terminal,
+    })
+}
+
+fn drive_json(
+    translator: &mut StreamTranslator,
+    event: Option<&str>,
+    value: &Value,
+) -> Result<DrivenStep, sluice_protocol::adapter::AdapterError> {
+    drive_step(translator, ParsedFrame::Json { event, value })
+}
+
+/// A payload whose byte length crosses the 4096- and 8192-byte pages, with a
+/// two-byte codepoint straddling each boundary. The first codepoint also
+/// straddles the 96-byte page the retained-text storage uses, so a page split
+/// can cut a UTF-8 sequence. The chunk helper splits at codepoint edges, so
+/// every delta is valid UTF-8 while the retained prefix is not page-aligned.
+fn page_crossing_payload(fill: char, first: char, second: char, tail: &str) -> String {
+    let mut text = String::new();
+    text.extend(std::iter::repeat_n(fill, 95));
+    text.push(first);
+    text.extend(std::iter::repeat_n(fill, 4095 - text.len()));
+    text.push(second);
+    text.extend(std::iter::repeat_n(fill, 8192 - text.len()));
+    text.push(first);
+    text.push_str(tail);
+    text
+}
+
+fn page_crossing_chunks(text: &str) -> Vec<&str> {
+    for boundary in [4095, 4097, 8192, 8194] {
+        assert!(
+            text.is_char_boundary(boundary),
+            "probe split at {boundary} must be a UTF-8 boundary"
+        );
+    }
+    vec![
+        &text[..4095],
+        &text[4095..4097],
+        &text[4097..8192],
+        &text[8192..8194],
+        &text[8194..],
+    ]
+}
+
+fn chat_delta_text(frames: &[Vec<u8>]) -> String {
+    let mut text = String::new();
+    for frame in frames {
+        if !frame.starts_with(b"data: ") || frame_body(frame) == "[DONE]" {
+            continue;
+        }
+        let value: Value =
+            serde_json::from_str(frame_body(frame)).expect("Chat target frame is JSON");
+        if let Some(delta) = value
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+        {
+            text.push_str(delta);
+        }
+    }
+    text
+}
+
+fn typed_frame_name(frame: &[u8]) -> &str {
+    std::str::from_utf8(frame)
+        .expect("SSE frame is UTF-8")
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("event: "))
+        .expect("target frame names its event")
+}
+
+fn typed_frames(frames: &[Vec<u8>]) -> Vec<(String, Value)> {
+    frames
+        .iter()
+        .map(|frame| {
+            let event = typed_frame_name(frame).to_string();
+            let body = frame_body(frame);
+            let value = if body == "[DONE]" {
+                Value::Null
+            } else {
+                serde_json::from_str(body).expect("target frame is JSON")
+            };
+            (event, value)
+        })
+        .collect()
+}
+
+fn responses_message_prefix(
+    translator: &mut StreamTranslator,
+) -> Result<Vec<Vec<u8>>, sluice_protocol::adapter::AdapterError> {
+    let mut frames = Vec::new();
+    let start = drive_json(
+        translator,
+        Some("response.created"),
+        &serde_json::json!({
+            "type": "response.created",
+            "response": {
+                "id": "resp_page",
+                "object": "response",
+                "model": "wire-model",
+                "status": "in_progress",
+                "output": [],
+            },
+        }),
+    )?;
+    frames.extend(start.frames);
+    let item = drive_json(
+        translator,
+        Some("response.output_item.added"),
+        &serde_json::json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_page",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            },
+        }),
+    )?;
+    frames.extend(item.frames);
+    let part = drive_json(
+        translator,
+        Some("response.content_part.added"),
+        &serde_json::json!({
+            "type": "response.content_part.added",
+            "item_id": "msg_page",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        }),
+    )?;
+    frames.extend(part.frames);
+    Ok(frames)
+}
+
+/// Drive a complete Responses text stream and compare its terminal text
+/// snapshot to the accumulated page-crossing deltas. The exact snapshot must
+/// pass; a mismatch in the final page must fail at `response.output_text.done`.
+fn responses_text_done_frames(
+    done_text: &str,
+) -> Result<Vec<Vec<u8>>, sluice_protocol::adapter::AdapterError> {
+    let text = page_crossing_payload('a', 'α', 'β', "-tail");
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        "wire-model",
+        "resp_page",
+    );
+    let mut frames = responses_message_prefix(&mut translator)?;
+    for chunk in page_crossing_chunks(&text) {
+        let step = drive_json(
+            &mut translator,
+            Some("response.output_text.delta"),
+            &serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_page",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": chunk,
+            }),
+        )?;
+        assert!(step.semantic, "each delta is content");
+        assert!(!step.terminal);
+        frames.extend(step.frames);
+    }
+    let done = drive_json(
+        &mut translator,
+        Some("response.output_text.done"),
+        &serde_json::json!({
+            "type": "response.output_text.done",
+            "item_id": "msg_page",
+            "output_index": 0,
+            "content_index": 0,
+            "text": done_text,
+        }),
+    )?;
+    assert!(
+        !done.semantic,
+        "the done snapshot observes, it does not add"
+    );
+    frames.extend(done.frames);
+    let part = drive_json(
+        &mut translator,
+        Some("response.content_part.done"),
+        &serde_json::json!({
+            "type": "response.content_part.done",
+            "item_id": "msg_page",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": done_text, "annotations": []},
+        }),
+    )?;
+    frames.extend(part.frames);
+    let item = drive_json(
+        &mut translator,
+        Some("response.output_item.done"),
+        &serde_json::json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_page",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": done_text, "annotations": []}],
+            },
+        }),
+    )?;
+    frames.extend(item.frames);
+    let completed = drive_json(
+        &mut translator,
+        Some("response.completed"),
+        &serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_page",
+                "object": "response",
+                "status": "completed",
+                "model": "wire-model",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_page",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": done_text, "annotations": []}],
+                }],
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+            },
+        }),
+    )?;
+    assert!(completed.terminal, "response.completed is the terminal");
+    frames.extend(completed.frames);
+    Ok(frames)
+}
+
+/// Page-crossing Responses deltas must validate against their exact terminal
+/// snapshot and still reject a snapshot that differs only in the final page.
+#[test]
+fn responses_source_text_done_matches_or_rejects_page_crossing_deltas() {
+    let text = page_crossing_payload('a', 'α', 'β', "-tail");
+    let frames = responses_text_done_frames(&text).expect("the exact terminal snapshot matches");
+    assert_eq!(
+        chat_delta_text(&frames),
+        text,
+        "the Chat target must receive the exact page-crossing payload"
+    );
+
+    let mut mismatch = text.clone();
+    let final_page = mismatch.len() - 4;
+    assert!(mismatch.is_char_boundary(final_page));
+    mismatch.replace_range(final_page.., "taiL");
+    let error = responses_text_done_frames(&mismatch)
+        .expect_err("a snapshot that differs in the final page must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("complete text does not match its deltas"),
+        "the mismatch must keep the exact-text diagnostic: {error}"
+    );
+}
+
+/// The Responses target closes a page-crossing text or thinking item from its
+/// exact assembled bytes. The close chain must still advance in phase order
+/// (`output_text.done`, then `content_part.done`, then `output_item.done`) and
+/// the terminal snapshot must carry the same payload.
+#[test]
+fn responses_target_close_keeps_exact_page_crossing_text_and_thinking(
+) -> Result<(), sluice_protocol::adapter::AdapterError> {
+    let text = page_crossing_payload('a', 'α', 'β', "-tail");
+    let thinking = page_crossing_payload('t', 'γ', 'δ', "-thought");
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        "wire-model",
+        "resp_page",
+    );
+    let mut frames = drive_json(
+        &mut translator,
+        None,
+        &serde_json::json!({
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}],
+        }),
+    )?
+    .frames;
+    for chunk in page_crossing_chunks(&text) {
+        let step = drive_json(
+            &mut translator,
+            None,
+            &serde_json::json!({
+                "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}],
+            }),
+        )?;
+        assert!(step.semantic, "each text delta is content");
+        frames.extend(step.frames);
+    }
+    for chunk in page_crossing_chunks(&thinking) {
+        let step = drive_json(
+            &mut translator,
+            None,
+            &serde_json::json!({
+                "choices": [{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}],
+            }),
+        )?;
+        assert!(step.semantic, "each thinking delta is content");
+        frames.extend(step.frames);
+    }
+    let finish = drive_json(
+        &mut translator,
+        None,
+        &serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }),
+    )?;
+    frames.extend(finish.frames);
+    let terminal = drive_step(&mut translator, ParsedFrame::Done)?;
+    assert!(
+        terminal.terminal,
+        "the Chat DONE must produce the target terminal"
+    );
+    frames.extend(terminal.frames);
+
+    let typed = typed_frames(&frames);
+    let text_done = typed
+        .iter()
+        .position(|(event, _)| event == "response.output_text.done")
+        .expect("the message text close frame");
+    let part_done = typed
+        .iter()
+        .position(|(event, _)| event == "response.content_part.done")
+        .expect("the message part close frame");
+    let item_done = typed
+        .iter()
+        .position(|(event, value)| {
+            event == "response.output_item.done" && value["item"]["type"] == "message"
+        })
+        .expect("the message item close frame");
+    assert!(
+        text_done < part_done && part_done < item_done,
+        "the message close phases must stay ordered"
+    );
+    assert_eq!(typed[text_done].1["text"], Value::String(text.clone()));
+    assert_eq!(
+        typed[part_done].1["part"]["text"],
+        Value::String(text.clone())
+    );
+    assert_eq!(
+        typed[item_done].1["item"]["content"][0]["text"],
+        Value::String(text.clone())
+    );
+
+    let thinking_done = typed
+        .iter()
+        .position(|(event, _)| event == "response.reasoning_summary_text.done")
+        .expect("the thinking summary close frame");
+    assert_eq!(
+        typed[thinking_done].1["text"],
+        Value::String(thinking.clone())
+    );
+
+    let completed = typed
+        .iter()
+        .find(|(event, _)| event == "response.completed")
+        .map(|(_, value)| value)
+        .expect("the terminal snapshot");
+    let output = completed["response"]["output"]
+        .as_array()
+        .expect("the terminal snapshot lists its output");
+    let message = output
+        .iter()
+        .find(|item| item["type"] == "message")
+        .expect("the message snapshot");
+    assert_eq!(message["content"][0]["text"], Value::String(text));
+    let reasoning = output
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("the reasoning snapshot");
+    assert_eq!(reasoning["summary"][0]["text"], Value::String(thinking));
+    Ok(())
 }
 
 #[test]

@@ -28,7 +28,7 @@
 //! EOF, upstream failures and truncation are runtime decisions; this module
 //! never invents a success terminal for them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -48,7 +48,13 @@ use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
 pub mod chat_response_events;
 
 fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Count the encoded payload before allocating. Terminal frames embed the
+    // whole retained reply, so growing a fresh vector through a geometric
+    // doubling sequence would re-request and copy the payload several times.
+    let mut counted = CountWriter(0);
+    serde_json::to_writer(&mut counted, fields).expect("JSON fields serialize to a byte vector");
+    let capacity = kind.map_or(0, |kind| 7 + kind.len() + 1) + 6 + counted.0 + 2;
+    let mut out = Vec::with_capacity(capacity);
     if let Some(kind) = kind {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(kind.as_bytes());
@@ -58,6 +64,21 @@ fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
     serde_json::to_writer(&mut out, fields).expect("JSON fields serialize to a byte vector");
     out.extend_from_slice(b"\n\n");
     out
+}
+
+/// A serializer sink that only measures, so a frame can allocate its exact
+/// serialized size once.
+struct CountWriter(usize);
+
+impl std::io::Write for CountWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0 += buffer.len();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Exact serialized length of a JSON string, matching the escape table used by
@@ -273,6 +294,229 @@ impl Retained {
     }
 }
 
+/// Exact bytes accumulated across a stream, stored in fixed-size pages instead
+/// of one geometrically growing string. Appending never copies or reallocates
+/// an earlier page, so a retained prefix cannot double in a single delta. A
+/// page boundary may split a UTF-8 sequence; only byte-for-byte comparison and
+/// the final join interpret the payload, so that is safe.
+const RETAINED_TEXT_PAGE_BYTES: usize = 96;
+
+struct RetainedTextPage {
+    len: u8,
+    bytes: [u8; RETAINED_TEXT_PAGE_BYTES],
+}
+
+/// Unit-test-only ledger of allocations made by [`RetainedText::push_str`].
+///
+/// The production function has no counters. Unit tests enable the shared
+/// allocator scope, then read this window before and after one source event;
+/// the delta is exactly the requested bytes of the retained append, without
+/// the emitted frames, map startup, or the one-time close flatten.
+#[cfg(test)]
+mod retained_alloc_probe {
+    use std::cell::Cell;
+
+    use crate::test_alloc::{snapshot, AllocStats};
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct AppendStats {
+        pub(super) bytes: u64,
+        pub(super) allocations: u64,
+        pub(super) appends: u64,
+        pub(super) appended_bytes: u64,
+    }
+
+    impl std::ops::Sub for AppendStats {
+        type Output = Self;
+
+        fn sub(self, other: Self) -> Self {
+            Self {
+                bytes: self.bytes.saturating_sub(other.bytes),
+                allocations: self.allocations.saturating_sub(other.allocations),
+                appends: self.appends.saturating_sub(other.appends),
+                appended_bytes: self.appended_bytes.saturating_sub(other.appended_bytes),
+            }
+        }
+    }
+
+    thread_local! {
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+        static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+        static APPENDS: Cell<u64> = const { Cell::new(0) };
+        static APPENDED_BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn begin() -> AllocStats {
+        snapshot()
+    }
+
+    pub(super) fn record(before: AllocStats, appended: usize) {
+        let after = snapshot();
+        BYTES.with(|cell| {
+            cell.set(
+                cell.get()
+                    .saturating_add(after.bytes.saturating_sub(before.bytes)),
+            )
+        });
+        ALLOCATIONS.with(|cell| {
+            cell.set(
+                cell.get()
+                    .saturating_add(after.count.saturating_sub(before.count)),
+            )
+        });
+        APPENDS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        APPENDED_BYTES.with(|cell| {
+            cell.set(cell.get().saturating_add(appended as u64));
+        });
+    }
+
+    pub(super) fn stats() -> AppendStats {
+        AppendStats {
+            bytes: BYTES.with(Cell::get),
+            allocations: ALLOCATIONS.with(Cell::get),
+            appends: APPENDS.with(Cell::get),
+            appended_bytes: APPENDED_BYTES.with(Cell::get),
+        }
+    }
+
+    pub(super) fn reset() {
+        BYTES.with(|cell| cell.set(0));
+        ALLOCATIONS.with(|cell| cell.set(0));
+        APPENDS.with(|cell| cell.set(0));
+        APPENDED_BYTES.with(|cell| cell.set(0));
+    }
+}
+
+/// Requested bytes and operations for one charged `LinkedList` page node.
+///
+/// The test derives this from the allocator instead of assuming the 64-bit
+/// layout, so the one-node allowance and page-count assertions stay portable.
+#[cfg(test)]
+fn retained_page_charge() -> u64 {
+    let ((), stats) = crate::test_alloc::measure(|| {
+        let mut pages = LinkedList::new();
+        pages.push_back(RetainedTextPage {
+            len: RETAINED_TEXT_PAGE_BYTES as u8,
+            bytes: [0; RETAINED_TEXT_PAGE_BYTES],
+        });
+        std::hint::black_box(&pages);
+    });
+    assert_eq!(stats.count, 1, "one page node is one allocation");
+    assert_eq!(stats.realloc_count, 0, "a new page node does not realloc");
+    stats.bytes
+}
+
+/// Small replies stay in a fixed inline prefix, so a one-byte stream allocates
+/// nothing and the first page starts only when the prefix spills. The prefix
+/// is not copied into a page on spill: it remains in place and the pages hold
+/// only the bytes after it.
+const RETAINED_TEXT_PREFIX_BYTES: usize = 64;
+
+/// A page node also owns the two list links; with a 96-byte payload the whole
+/// node requests 120 bytes on a 64-bit target, so one full fixture delta
+/// allocates at most one node and no node grows later.
+struct RetainedText {
+    /// Ordered so the inline prefix is last: the list and length fit before
+    /// it and the whole value stays smaller than putting the prefix first.
+    pages: LinkedList<RetainedTextPage>,
+    /// The stream ledger caps retained bytes at 16 MiB, so a 32-bit exact
+    /// length keeps this value smaller in the item map.
+    len: u32,
+    prefix_len: u8,
+    prefix: [u8; RETAINED_TEXT_PREFIX_BYTES],
+}
+
+impl Default for RetainedText {
+    fn default() -> Self {
+        Self {
+            pages: LinkedList::new(),
+            len: 0,
+            prefix_len: 0,
+            prefix: [0; RETAINED_TEXT_PREFIX_BYTES],
+        }
+    }
+}
+
+impl RetainedText {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        let alloc_before = retained_alloc_probe::begin();
+        self.len = self
+            .len
+            .saturating_add(u32::try_from(text.len()).unwrap_or(u32::MAX));
+        let mut remaining = text.as_bytes();
+        let used = usize::from(self.prefix_len);
+        if used < RETAINED_TEXT_PREFIX_BYTES {
+            let take = (RETAINED_TEXT_PREFIX_BYTES - used).min(remaining.len());
+            self.prefix[used..used + take].copy_from_slice(&remaining[..take]);
+            self.prefix_len += take as u8;
+            remaining = &remaining[take..];
+        }
+        if let Some(page) = self.pages.back_mut() {
+            let used = usize::from(page.len);
+            let take = (RETAINED_TEXT_PAGE_BYTES - used).min(remaining.len());
+            page.bytes[used..used + take].copy_from_slice(&remaining[..take]);
+            page.len += take as u8;
+            remaining = &remaining[take..];
+        }
+        while !remaining.is_empty() {
+            let take = remaining.len().min(RETAINED_TEXT_PAGE_BYTES);
+            let mut page = RetainedTextPage {
+                len: take as u8,
+                bytes: [0; RETAINED_TEXT_PAGE_BYTES],
+            };
+            page.bytes[..take].copy_from_slice(&remaining[..take]);
+            self.pages.push_back(page);
+            remaining = &remaining[take..];
+        }
+        #[cfg(test)]
+        retained_alloc_probe::record(alloc_before, text.len());
+    }
+
+    fn eq_str(&self, other: &str) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let other = other.as_bytes();
+        let prefix = &self.prefix[..usize::from(self.prefix_len)];
+        if prefix != &other[..prefix.len()] {
+            return false;
+        }
+        let mut offset = prefix.len();
+        for page in &self.pages {
+            let len = usize::from(page.len);
+            if page.bytes[..len] != other[offset..offset + len] {
+                return false;
+            }
+            offset += len;
+        }
+        offset == other.len()
+    }
+
+    /// Join the prefix and pages once, only where a contiguous string is
+    /// required. The pages are released as soon as the joined string takes
+    /// ownership.
+    fn into_string(self) -> String {
+        let mut bytes = Vec::with_capacity(self.len());
+        bytes.extend_from_slice(&self.prefix[..usize::from(self.prefix_len)]);
+        for page in self.pages {
+            bytes.extend_from_slice(&page.bytes[..usize::from(page.len)]);
+        }
+        String::from_utf8(bytes).expect("retained text pages hold valid UTF-8")
+    }
+}
+
 /// One runtime-decoded source frame or end of stream. The runtime has already
 /// removed SSE framing and parsed the JSON exactly once.
 pub enum ParsedFrame<'a> {
@@ -286,28 +530,143 @@ pub enum ParsedFrame<'a> {
     CleanEof,
 }
 
+/// One target-encoder output batch. The overwhelmingly common call is a single
+/// frame (one text delta, one done record), so one frame is stored inline and
+/// no `Vec` container is allocated for it. Multiple frames keep the general
+/// vector shape.
+#[derive(Debug, Default)]
+pub(crate) struct FrameBatch {
+    one: Option<Vec<u8>>,
+    many: Vec<Vec<u8>>,
+}
+
+impl FrameBatch {
+    fn is_empty(&self) -> bool {
+        self.one.is_none() && self.many.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.one.is_some()) + self.many.len()
+    }
+
+    fn push(&mut self, frame: Vec<u8>) {
+        if let Some(first) = self.one.take() {
+            // Four slots cover the Responses lifecycle plus one item's open
+            // frames without a second growth on the first text event.
+            let mut many = Vec::with_capacity(4);
+            many.push(first);
+            many.push(frame);
+            self.many = many;
+        } else if self.many.is_empty() {
+            self.one = Some(frame);
+        } else {
+            self.many.push(frame);
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Vec<u8>> {
+        match self.one {
+            Some(frame) => vec![frame],
+            None => self.many,
+        }
+    }
+
+    fn wire_bytes(&self) -> usize {
+        self.one.iter().chain(self.many.iter()).map(Vec::len).sum()
+    }
+}
+
+impl From<Vec<Vec<u8>>> for FrameBatch {
+    fn from(mut frames: Vec<Vec<u8>>) -> Self {
+        if frames.is_empty() {
+            Self::default()
+        } else if frames.len() == 1 {
+            Self {
+                one: frames.pop(),
+                many: Vec::new(),
+            }
+        } else {
+            Self {
+                one: None,
+                many: frames,
+            }
+        }
+    }
+}
+
+impl IntoIterator for FrameBatch {
+    type Item = Vec<u8>;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<Vec<u8>>, std::vec::IntoIter<Vec<u8>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.one.into_iter().chain(self.many)
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameBatch {
+    type Item = &'a Vec<u8>;
+    type IntoIter = std::iter::Chain<std::option::Iter<'a, Vec<u8>>, std::slice::Iter<'a, Vec<u8>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.one.iter().chain(self.many.iter())
+    }
+}
+
+impl Extend<Vec<u8>> for FrameBatch {
+    fn extend<T: IntoIterator<Item = Vec<u8>>>(&mut self, frames: T) {
+        for frame in frames {
+            self.push(frame);
+        }
+    }
+}
+
+impl std::ops::Index<usize> for FrameBatch {
+    type Output = Vec<u8>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match &self.one {
+            Some(frame) => {
+                assert_eq!(index, 0, "single-frame batch has one index");
+                frame
+            }
+            None => &self.many[index],
+        }
+    }
+}
+
 /// Output of one target-encoder operation. `semantic` is true only when the
 /// frames carry actual downstream content (or the genuine terminal); a FIFO
 /// placeholder or a usage-only observation is not safe to commit.
 #[derive(Debug, Default)]
 pub(crate) struct Encoded {
-    pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) frames: FrameBatch,
     pub(crate) semantic: bool,
     pub(crate) terminal: bool,
 }
 
 impl Encoded {
-    fn new(frames: Vec<Vec<u8>>, semantic: bool) -> Self {
+    fn new(frames: impl Into<FrameBatch>, semantic: bool) -> Self {
         Self {
-            frames,
+            frames: frames.into(),
             semantic,
             terminal: false,
         }
     }
 
-    fn terminal(frames: Vec<Vec<u8>>) -> Self {
+    fn one(frame: Vec<u8>, semantic: bool) -> Self {
         Self {
-            frames,
+            frames: FrameBatch {
+                one: Some(frame),
+                many: Vec::new(),
+            },
+            semantic,
+            terminal: false,
+        }
+    }
+
+    fn terminal(frames: impl Into<FrameBatch>) -> Self {
+        Self {
+            frames: frames.into(),
             semantic: true,
             terminal: true,
         }
@@ -325,7 +684,7 @@ impl Encoded {
 /// emitted.
 #[derive(Debug, Default)]
 pub struct StreamStep {
-    frames: Vec<Vec<u8>>,
+    frames: FrameBatch,
     pub semantic: bool,
     pub terminal: bool,
     /// Only the final frame in a Messages step carries deferred content.
@@ -334,7 +693,7 @@ pub struct StreamStep {
 
 impl StreamStep {
     pub fn wire_len(&self) -> usize {
-        self.frames.iter().map(Vec::len).sum()
+        self.frames.wire_bytes()
     }
 
     /// Transfer the reservation without copying; slicing/cloning the Bytes
@@ -685,6 +1044,7 @@ pub(crate) enum Event {
 /// A decoder's ordered events for one source frame. Text deltas are by far the
 /// common case, so one or two events stay inline and avoid a per-frame `Vec`
 /// allocation. Larger fan-out keeps the general vector shape.
+#[derive(Debug)]
 pub(crate) enum EventList {
     None,
     One(Event),
@@ -703,6 +1063,10 @@ impl EventList {
 
     fn two(first: Event, second: Event) -> Self {
         Self::Two(first, second)
+    }
+
+    fn optional(event: Option<Event>) -> Self {
+        event.map_or(Self::None, Self::One)
     }
 
     fn many(events: Vec<Event>) -> Self {
@@ -790,9 +1154,7 @@ impl Decoder {
     ) -> Result<(EventList, bool), AdapterError> {
         match self {
             Decoder::Chat(d) => d.decode(event, value),
-            Decoder::Responses(d) => d
-                .decode(event, value)
-                .map(|(events, terminal)| (EventList::many(events), terminal)),
+            Decoder::Responses(d) => d.decode(event, value),
             Decoder::Messages(d) => d.decode(event, value),
             Decoder::Gemini(d) => d
                 .decode(event, value)
@@ -1596,7 +1958,10 @@ pub(crate) struct ResponsesDecoder {
     next_block: u64,
     /// Responses item id -> stable internal tool ordinal.
     tools: BTreeMap<String, usize>,
-    items: BTreeMap<String, ResponsesItem>,
+    /// Boxed for the same reason as the target message map: one item carries
+    /// two inline retained-text prefixes, and inlining them into the map node
+    /// would move the lifecycle node to a larger allocation class.
+    items: BTreeMap<String, Box<ResponsesItem>>,
     retained: Retained,
 }
 
@@ -1626,13 +1991,13 @@ struct ResponsesItem {
     block: Option<BlockId>,
     block_kind: Option<BlockKind>,
     block_ended: bool,
-    text: String,
+    text: RetainedText,
     text_seen: bool,
     text_refusal: Option<bool>,
     /// The assistant-message phase last observed for this item. An absent
     /// member keeps `present == false`; an explicit null is preserved.
     phase: ResponsePhase,
-    thinking: String,
+    thinking: RetainedText,
     thinking_seen: bool,
     thinking_channel: Option<bool>,
     /// Function arguments are validated without retaining a second copy: a
@@ -1718,7 +2083,7 @@ impl ResponsesDecoder {
         &mut self,
         event: Option<&str>,
         value: &Value,
-    ) -> Result<(Vec<Event>, bool), AdapterError> {
+    ) -> Result<(EventList, bool), AdapterError> {
         let object = as_object(value, "openai-responses stream event")?;
         let kind = req_str(object, "type")?;
         if let Some(name) = event {
@@ -1735,33 +2100,51 @@ impl ResponsesDecoder {
                 ));
             }
             self.started = true;
-            return Ok((vec![Event::Start], false));
+            return Ok((EventList::one(Event::Start), false));
         }
         match kind {
-            "response.created" | "response.in_progress" => Ok((Vec::new(), false)),
-            "response.output_item.added" => self.item_added(object).map(|e| (e, false)),
+            "response.created" | "response.in_progress" => Ok((EventList::none(), false)),
+            "response.output_item.added" => {
+                self.item_added(object).map(|e| (EventList::many(e), false))
+            }
             "response.content_part.added" | "response.content_part.done" => {
                 check_responses_part(object, kind)?;
-                Ok((Vec::new(), false))
+                Ok((EventList::none(), false))
             }
-            "response.output_text.delta" => self.text_delta(object, false).map(|e| (e, false)),
-            "response.refusal.delta" => self.text_delta(object, true).map(|e| (e, false)),
-            "response.output_text.done" => self.text_done(object, false).map(|e| (e, false)),
-            "response.refusal.done" => self.text_done(object, true).map(|e| (e, false)),
+            "response.output_text.delta" => self
+                .text_delta(object, false)
+                .map(|e| (EventList::optional(e), false)),
+            "response.refusal.delta" => self
+                .text_delta(object, true)
+                .map(|e| (EventList::optional(e), false)),
+            "response.output_text.done" => self
+                .text_done(object, false)
+                .map(|e| (EventList::optional(e), false)),
+            "response.refusal.done" => self
+                .text_done(object, true)
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => self
                 .thinking_delta(object, kind == "response.reasoning_text.delta")
-                .map(|e| (e, false)),
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_text.done" | "response.reasoning_text.done" => self
                 .thinking_done(object, kind == "response.reasoning_text.done")
-                .map(|e| (e, false)),
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
                 check_responses_reasoning_part(object)?;
-                Ok((Vec::new(), false))
+                Ok((EventList::none(), false))
             }
-            "response.function_call_arguments.delta" => self.args_delta(object).map(|e| (e, false)),
-            "response.function_call_arguments.done" => self.args_done(object).map(|e| (e, false)),
-            "response.output_item.done" => self.item_done(object).map(|e| (e, false)),
-            "response.completed" | "response.incomplete" => self.terminal(object, kind),
+            "response.function_call_arguments.delta" => {
+                self.args_delta(object).map(|e| (EventList::many(e), false))
+            }
+            "response.function_call_arguments.done" => {
+                self.args_done(object).map(|e| (EventList::many(e), false))
+            }
+            "response.output_item.done" => {
+                self.item_done(object).map(|e| (EventList::many(e), false))
+            }
+            "response.completed" | "response.incomplete" => self
+                .terminal(object, kind)
+                .map(|(events, terminal)| (EventList::many(events), terminal)),
             "response.failed" => Err(AdapterError::upstream_failed(
                 "upstream reported a failed openai-responses stream",
             )),
@@ -1780,10 +2163,12 @@ impl ResponsesDecoder {
     fn item(&mut self, id: &str) -> Result<&mut ResponsesItem, AdapterError> {
         if !self.items.contains_key(id) {
             self.retained.reserve_item(id)?;
-            self.items.insert(id.to_string(), ResponsesItem::default());
+            self.items
+                .insert(id.to_string(), Box::new(ResponsesItem::default()));
         }
         self.items
             .get_mut(id)
+            .map(|item| &mut **item)
             .ok_or_else(|| AdapterError::new("responses item state disappeared"))
     }
 
@@ -1923,7 +2308,7 @@ impl ResponsesDecoder {
         &mut self,
         event: &Map<String, Value>,
         refusal: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Text)?;
@@ -1941,24 +2326,24 @@ impl ResponsesDecoder {
             self.refusal = true;
         }
         if delta.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.text.push_str(delta);
         item.text_seen = true;
-        Ok(vec![Event::Text {
+        Ok(Some(Event::Text {
             block,
             text: delta.to_string(),
             signature: None,
-        }])
+        }))
     }
 
     fn text_done(
         &mut self,
         event: &Map<String, Value>,
         refusal: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let key = if refusal { "refusal" } else { "text" };
         let text = opt_str(event, key)?.unwrap_or("");
@@ -1977,25 +2362,25 @@ impl ResponsesDecoder {
             _ => {}
         }
         if item.text_seen {
-            if item.text != text {
+            if !item.text.eq_str(text) {
                 return Err(AdapterError::new(
                     "openai-responses complete text does not match its deltas",
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(text.len())?;
         let item = self.item(item_id)?;
         item.text_seen = true;
         item.text.push_str(text);
         if text.is_empty() {
-            Ok(Vec::new())
+            Ok(None)
         } else {
-            Ok(vec![Event::Text {
+            Ok(Some(Event::Text {
                 block,
                 text: text.to_string(),
                 signature: None,
-            }])
+            }))
         }
     }
 
@@ -2003,7 +2388,7 @@ impl ResponsesDecoder {
         &mut self,
         event: &Map<String, Value>,
         content: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
@@ -2018,23 +2403,23 @@ impl ResponsesDecoder {
             _ => {}
         }
         if delta.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.thinking.push_str(delta);
         item.thinking_seen = true;
-        Ok(vec![Event::Thinking {
+        Ok(Some(Event::Thinking {
             block,
             text: delta.to_string(),
-        }])
+        }))
     }
 
     fn thinking_done(
         &mut self,
         event: &Map<String, Value>,
         content: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let text = opt_str(event, "text")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
@@ -2049,24 +2434,24 @@ impl ResponsesDecoder {
             _ => {}
         }
         if item.thinking_seen {
-            if item.thinking != text {
+            if !item.thinking.eq_str(text) {
                 return Err(AdapterError::new(
                     "openai-responses complete reasoning does not match its deltas",
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(text.len())?;
         let item = self.item(item_id)?;
         item.thinking_seen = true;
         item.thinking.push_str(text);
         if text.is_empty() {
-            Ok(Vec::new())
+            Ok(None)
         } else {
-            Ok(vec![Event::Thinking {
+            Ok(Some(Event::Thinking {
                 block,
                 text: text.to_string(),
-            }])
+            }))
         }
     }
 
@@ -2185,7 +2570,7 @@ impl ResponsesDecoder {
                     let text = opt_str(part, key)?.unwrap_or("");
                     if let Some(state) = self.items.get(id) {
                         if state.text_seen {
-                            if state.text != text {
+                            if !state.text.eq_str(text) {
                                 return Err(AdapterError::new(
                                     "openai-responses final content does not match its deltas",
                                 ));
@@ -2270,7 +2655,7 @@ impl ResponsesDecoder {
                 let thinking_seen = prior.is_some_and(|state| state.thinking_seen);
                 let opaque_seen = prior.is_some_and(|state| state.opaque_seen);
                 if thinking_seen {
-                    if prior.is_some_and(|state| state.thinking != text) {
+                    if prior.is_some_and(|state| !state.thinking.eq_str(&text)) {
                         return Err(AdapterError::new(
                             "openai-responses final reasoning does not match its deltas",
                         ));
@@ -3192,6 +3577,11 @@ impl ChatEncoder {
                     ));
                 }
                 let semantic = !text.is_empty();
+                if self.started {
+                    // Steady Chat delta: one frame, so no batch container is
+                    // allocated for it.
+                    return Ok(Encoded::one(self.content_frame(&text), semantic));
+                }
                 self.text_chunk(&text)
                     .map(|frames| Encoded::new(frames, semantic))
             }
@@ -4235,7 +4625,10 @@ pub(crate) struct ResponsesEncoder {
     seq: u64,
     started: bool,
     outputs: Vec<Option<Value>>,
-    messages: BTreeMap<BlockId, ResponsesMessage>,
+    /// A message value is boxed so a one-item map does not inline the retained
+    /// page list and phase payload into a BTreeMap node; that node allocation
+    /// lands on the first text event and would dominate its 2x output bound.
+    messages: BTreeMap<BlockId, Box<ResponsesMessage>>,
     /// Output slot of every message already closed into `outputs`. A later
     /// phase update still reaches the terminal snapshot through this map.
     message_indices: BTreeMap<BlockId, usize>,
@@ -4286,21 +4679,20 @@ enum ResponsesCloseKind {
 struct ResponsesMessage {
     output_index: usize,
     id: String,
-    /// Exact payload retained until the item closes. The ledger charges the
-    /// bytes, never a per-delta fragment, so the accepted ceiling is the same
-    /// for every source partition. Growth is geometric: a push that doubles
-    /// capacity reallocates and copies the retained text so far. That transient
-    /// copy is not charged to the ledger, so the measured worst-case allocation
-    /// can exceed the retained payload by roughly the current capacity; the
-    /// semantic ceiling still counts only exact bytes.
-    text: String,
+    /// Exact payload retained until the item closes. It is stored in fixed
+    /// pages so a later delta cannot reallocate and copy the retained prefix;
+    /// the pages are joined into one string only at the close, which needs a
+    /// contiguous value for the done record and terminal snapshot. The ledger
+    /// charges exact source bytes, so the retained bound is independent of
+    /// source partitioning.
+    text: RetainedText,
     phase: ResponsePhase,
 }
 
 struct ResponsesReasoning {
     output_index: usize,
     id: String,
-    text: String,
+    text: RetainedText,
     part_started: bool,
 }
 
@@ -4491,12 +4883,12 @@ impl ResponsesEncoder {
         let phase = self.pending_phases.remove(&block).unwrap_or_default();
         self.messages.insert(
             block,
-            ResponsesMessage {
+            Box::new(ResponsesMessage {
                 output_index,
                 id,
-                text: String::new(),
+                text: RetainedText::default(),
                 phase: phase.clone(),
-            },
+            }),
         );
         Ok(vec![
             self.item_added_frame(output_index, &item_id, &phase),
@@ -4596,7 +4988,7 @@ impl ResponsesEncoder {
             ResponsesReasoning {
                 output_index,
                 id,
-                text: String::new(),
+                text: RetainedText::default(),
                 part_started: false,
             },
         );
@@ -4611,23 +5003,23 @@ impl ResponsesEncoder {
 
     fn close_message(&mut self, block: BlockId, message: ResponsesMessage) -> Encoded {
         let semantic = !message.text.is_empty();
-        self.message_indices.insert(block, message.output_index);
+        let ResponsesMessage {
+            output_index,
+            id,
+            text,
+            phase,
+        } = message;
+        self.message_indices.insert(block, output_index);
         let mut item = json!({
             "type": "message",
-            "id": message.id,
+            "id": id,
             "status": "completed",
             "role": "assistant",
             "content": [{"type": "output_text", "annotations": []}],
         });
-        item["content"][0]["text"] = Value::String(message.text);
-        set_responses_phase(&mut item, &message.phase);
-        self.begin_close(
-            message.output_index,
-            item,
-            ResponsesCloseKind::Message,
-            0,
-            semantic,
-        )
+        item["content"][0]["text"] = Value::String(text.into_string());
+        set_responses_phase(&mut item, &phase);
+        self.begin_close(output_index, item, ResponsesCloseKind::Message, 0, semantic)
     }
 
     /// Apply a Responses assistant-message phase to the item it identifies.
@@ -4674,7 +5066,7 @@ impl ResponsesEncoder {
         });
         if reasoning.part_started {
             let mut part = json!({"type": "summary_text"});
-            part["text"] = Value::String(reasoning.text);
+            part["text"] = Value::String(reasoning.text.into_string());
             item["summary"] = Value::Array(vec![part]);
         }
         self.begin_close(
@@ -4772,7 +5164,7 @@ impl ResponsesEncoder {
             close.phase += 1;
             self.close = Some(close);
         }
-        Some(Encoded::new(vec![frame], semantic))
+        Some(Encoded::one(frame, semantic))
     }
 
     /// Go's Responses target accepts thinking only from its own protocol or a
@@ -4860,6 +5252,22 @@ impl ResponsesEncoder {
                         "Gemini text signatures cannot be represented in openai-responses",
                     ));
                 }
+                // Steady delta: the item is already open, so this step owns
+                // exactly one frame. Allocate that batch at its exact size
+                // instead of growing a generic frame vector from capacity four.
+                if self.started && !text.is_empty() {
+                    if let Some(message) = self.messages.get_mut(&block) {
+                        self.retained.reserve(text.len())?;
+                        let frame = Self::text_delta_frame(
+                            &mut self.seq,
+                            &message.id,
+                            message.output_index,
+                            &text,
+                        );
+                        message.text.push_str(&text);
+                        return Ok(Encoded::one(frame, true));
+                    }
+                }
                 let mut frames = self.ensure_started();
                 if !self.messages.contains_key(&block) {
                     frames.extend(self.open_message(block)?);
@@ -4885,6 +5293,26 @@ impl ResponsesEncoder {
                 Ok(Encoded::new(frames, semantic))
             }
             Event::Thinking { block, text } => {
+                if self.started && !text.is_empty() {
+                    if let Some(reasoning) = self.reasonings.get_mut(&block) {
+                        if reasoning.part_started {
+                            self.retained.reserve(text.len())?;
+                            let item_id = reasoning.id.clone();
+                            let output_index = reasoning.output_index;
+                            reasoning.text.push_str(&text);
+                            let frame = self.event(
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "summary_index": 0,
+                                    "delta": text,
+                                }),
+                            );
+                            return Ok(Encoded::one(frame, true));
+                        }
+                    }
+                }
                 let mut frames = self.ensure_started();
                 if !self.reasonings.contains_key(&block) {
                     frames.extend(self.open_reasoning(block)?);
@@ -5037,7 +5465,7 @@ impl ResponsesEncoder {
             }
             Event::BlockEnd { block } => {
                 if let Some(message) = self.messages.remove(&block) {
-                    Ok(self.close_message(block, message))
+                    Ok(self.close_message(block, *message))
                 } else if let Some(reasoning) = self.reasonings.remove(&block) {
                     Ok(self.close_reasoning(reasoning))
                 } else {
@@ -5129,7 +5557,7 @@ impl ResponsesEncoder {
                     }
                 }
             } else if let Some(message) = self.messages.remove(&block) {
-                return Ok(self.close_message(block, message));
+                return Ok(self.close_message(block, *message));
             }
         }
         while let Some(index) = self.tool_order.pop_front() {
@@ -5189,7 +5617,7 @@ impl ResponsesEncoder {
             &json!({"output_index": index}),
             ("item", item),
         );
-        Some(Encoded::new(vec![frame], done.semantic))
+        Some(Encoded::one(frame, done.semantic))
     }
 
     fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
@@ -9079,7 +9507,7 @@ mod tests {
             })
             .expect("a prompt block is a legal frame");
         assert!(!step.terminal);
-        let mut frames = step.frames;
+        let mut frames = step.frames.into_vec();
         drain_steps(&mut translator, &mut frames, &mut false, &mut false)
             .expect("drain the start prefix");
         let step = translator
@@ -9375,5 +9803,811 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_page_tests {
+    use super::*;
+
+    #[test]
+    fn retained_text_pages_hold_exact_bytes_without_a_page_aligned_prefix() {
+        let mut text = RetainedText::default();
+        let mut expected = String::new();
+        // The inline prefix holds the first 64 bytes, so the first page covers
+        // bytes 64..=159. A two-byte codepoint at bytes 159/160 straddles that
+        // page boundary; neither half is valid UTF-8 on its own, so only byte
+        // concatenation is legal.
+        for chunk in ["a".repeat(159), "é".into(), "b".repeat(129)] {
+            text.push_str(&chunk);
+            expected.push_str(&chunk);
+        }
+        assert_eq!(
+            text.pages.len(),
+            3,
+            "96-byte pages after the 64-byte inline prefix, including a split codepoint"
+        );
+        assert!(text.eq_str(&expected));
+        assert_eq!(text.into_string(), expected);
+    }
+
+    #[test]
+    fn retained_text_does_not_grow_a_prefix_when_its_tail_is_full() {
+        let mut text = RetainedText::default();
+        let payload = "x".repeat(RETAINED_TEXT_PAGE_BYTES);
+        for _ in 0..160 {
+            text.push_str(&payload);
+        }
+        // The prefix holds the first 64 bytes. Each later full-size delta
+        // fills the current page and opens exactly one fixed node for the
+        // remainder; no page grows or copies an earlier page.
+        assert_eq!(text.pages.len(), 160);
+        for page in text.pages.iter().take(159) {
+            assert_eq!(usize::from(page.len), RETAINED_TEXT_PAGE_BYTES);
+        }
+        assert_eq!(
+            usize::from(text.pages.back().expect("last page").len),
+            32,
+            "the final page holds the tail after 160 x 96 bytes"
+        );
+        assert_eq!(text.len(), 160 * RETAINED_TEXT_PAGE_BYTES);
+        assert!(text.eq_str(&payload.repeat(160)));
+    }
+
+    #[test]
+    fn retained_text_fills_a_partial_tail_before_opening_another_page() {
+        let mut text = RetainedText::default();
+        text.push_str(&"a".repeat(64));
+        assert_eq!(text.pages.len(), 0, "64 bytes stay in the inline prefix");
+        text.push_str(&"b".repeat(20));
+        assert_eq!(text.pages.len(), 1);
+        assert_eq!(usize::from(text.pages.front().expect("one page").len), 20);
+        text.push_str(&"c".repeat(76));
+        assert_eq!(text.pages.len(), 1);
+        assert_eq!(usize::from(text.pages.front().expect("one page").len), 96);
+        text.push_str(&"d".repeat(30));
+        assert_eq!(text.pages.len(), 2);
+        assert_eq!(
+            text.into_string(),
+            format!(
+                "{}{}{}{}",
+                "a".repeat(64),
+                "b".repeat(20),
+                "c".repeat(76),
+                "d".repeat(30)
+            )
+        );
+    }
+
+    #[test]
+    fn retained_text_small_prefixes_charge_only_after_the_inline_prefix() {
+        let node = retained_page_charge();
+        for (length, pages, bytes) in [
+            (0usize, 0usize, 0u64),
+            (1, 0, 0),
+            (64, 0, 0),
+            (65, 1, node),
+            (160, 1, node),
+            (161, 2, 2 * node),
+        ] {
+            let payload = "x".repeat(length);
+            let mut text = RetainedText::default();
+            let stats = push_stats(&mut text, &payload);
+            assert_eq!(stats.realloc_count, 0, "{length}B append reallocated");
+            assert_eq!(
+                stats.bytes, bytes,
+                "{length}B append charged {} bytes instead of {bytes}",
+                stats.bytes
+            );
+            assert_eq!(text.pages.len(), pages, "{length}B page count");
+            assert_eq!(text.len(), length);
+            assert!(text.eq_str(&payload));
+            assert_eq!(text.into_string(), payload);
+        }
+    }
+
+    #[test]
+    fn retained_text_97_byte_streams_charge_one_page_at_most() {
+        let node = retained_page_charge();
+        for partition in [vec![97usize], vec![1usize; 97]] {
+            let mut text = RetainedText::default();
+            let mut allocated = 0u64;
+            let mut appended = 0usize;
+            for size in partition {
+                let chunk = "x".repeat(size);
+                let stats = push_stats(&mut text, &chunk);
+                assert_eq!(stats.realloc_count, 0, "append reallocated");
+                allocated += stats.bytes;
+                appended += chunk.len();
+            }
+            assert_eq!(appended, 97);
+            assert_eq!(
+                allocated, node,
+                "64 inline bytes and 33 in one page must charge one node"
+            );
+            assert!(
+                allocated <= 2 * appended as u64,
+                "97 appended bytes charged {allocated} bytes"
+            );
+            assert_eq!(text.into_string(), "x".repeat(97));
+        }
+    }
+
+    fn push_stats(text: &mut RetainedText, payload: &str) -> crate::test_alloc::AllocStats {
+        let ((), stats) = crate::test_alloc::measure(|| text.push_str(payload));
+        stats
+    }
+
+    #[test]
+    fn retained_text_append_inside_a_page_never_allocates_or_reallocs() {
+        let node = retained_page_charge();
+        let mut text = RetainedText::default();
+        text.push_str(&"a".repeat(65));
+        assert_eq!(text.pages.len(), 1);
+        let fill = push_stats(&mut text, &"b".repeat(95));
+        assert_eq!(fill.count, 0, "a fitting append must not allocate");
+        assert_eq!(fill.realloc_count, 0, "a fitting append must not realloc");
+        assert_eq!(text.pages.len(), 1);
+        let spill = push_stats(&mut text, "c");
+        assert_eq!(spill.bytes, node, "the next byte opens one page");
+        assert_eq!(spill.alloc_count, 1);
+        assert_eq!(spill.realloc_count, 0);
+        assert_eq!(text.pages.len(), 2);
+        assert_eq!(
+            text.into_string(),
+            format!("{}{}{}", "a".repeat(65), "b".repeat(95), "c")
+        );
+    }
+
+    #[test]
+    fn retained_text_spill_keeps_the_prefix_and_older_pages_in_place() {
+        let node = retained_page_charge();
+        let mut text = RetainedText::default();
+        let prefix = "p".repeat(64);
+        text.push_str(&prefix);
+        assert_eq!(text.pages.len(), 0);
+        let prefix_address = text.prefix.as_ptr();
+        let prefix_bytes = text.prefix;
+
+        let spill = push_stats(&mut text, "q");
+        assert_eq!(spill.bytes, node, "spill opens exactly one page");
+        assert_eq!(spill.alloc_count, 1);
+        assert_eq!(spill.realloc_count, 0);
+        assert_eq!(
+            text.prefix.as_ptr(),
+            prefix_address,
+            "the inline prefix must stay in place after spill"
+        );
+        assert_eq!(text.prefix, prefix_bytes);
+        assert_eq!(text.prefix_len, 64);
+        assert_eq!(text.pages.len(), 1);
+        let page = text.pages.front().expect("one page");
+        assert_eq!(
+            usize::from(page.len),
+            1,
+            "the new page holds only the spilled byte, not a copied prefix"
+        );
+        assert_eq!(&page.bytes[..1], b"q");
+        text.push_str(&"r".repeat(95));
+        let page = text.pages.front().expect("full page");
+        assert_eq!(usize::from(page.len), 96);
+        let page_address = page as *const RetainedTextPage;
+        let page_bytes = page.bytes;
+
+        text.push_str(&"s".repeat(200));
+        let older = text.pages.front().expect("older page");
+        assert_eq!(
+            older as *const RetainedTextPage, page_address,
+            "an older page must not move"
+        );
+        assert_eq!(older.bytes, page_bytes, "an older page must not change");
+        assert_eq!(usize::from(older.len), RETAINED_TEXT_PAGE_BYTES);
+        assert!(text.eq_str(&format!("{prefix}q{}{}", "r".repeat(95), "s".repeat(200))));
+    }
+
+    #[test]
+    fn retained_text_varied_utf8_partitions_join_to_the_same_text() {
+        let payload = format!(
+            "{}é{}β{}γtail-☃",
+            "a".repeat(63),
+            "b".repeat(94),
+            "c".repeat(94)
+        );
+        // The first codepoint straddles the 64-byte prefix/page boundary, the
+        // next straddles the page 1/2 boundary at 160, and the last straddles
+        // page 2/3 at 256.
+        let mut expected = "a".repeat(63);
+        expected.push('é');
+        expected.push_str(&"b".repeat(94));
+        expected.push('β');
+        expected.push_str(&"c".repeat(94));
+        expected.push('γ');
+        expected.push_str("tail-☃");
+        assert_eq!(payload, expected);
+        assert!(!payload.is_char_boundary(64));
+        assert!(!payload.is_char_boundary(160));
+        assert!(!payload.is_char_boundary(256));
+
+        let chars: Vec<char> = payload.chars().collect();
+        for step in [1usize, 5, chars.len()] {
+            let mut text = RetainedText::default();
+            for chunk in chars.chunks(step) {
+                let piece: String = chunk.iter().collect();
+                text.push_str(&piece);
+            }
+            assert!(text.eq_str(&payload), "UTF-8 partition step {step}");
+            assert_eq!(text.into_string(), payload, "UTF-8 partition step {step}");
+        }
+    }
+
+    #[test]
+    fn frame_batch_keeps_a_single_frame_inline_and_preserves_order() {
+        let single = FrameBatch {
+            one: Some(b"one".to_vec()),
+            many: Vec::new(),
+        };
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.wire_bytes(), 3);
+        assert_eq!(
+            single.into_iter().collect::<Vec<_>>(),
+            vec![b"one".to_vec()]
+        );
+
+        let mut batch = FrameBatch::default();
+        batch.push(b"a".to_vec());
+        batch.push(b"bb".to_vec());
+        batch.push(b"ccc".to_vec());
+        assert_eq!(batch.len(), 3);
+        assert_eq!(&batch[0], b"a");
+        assert_eq!(&batch[2], b"ccc");
+        assert_eq!(batch.wire_bytes(), 6);
+        assert_eq!(
+            batch.into_iter().collect::<Vec<_>>(),
+            vec![b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]
+        );
+    }
+}
+
+/// Default CI guard for the retained-text and retained-thinking append
+/// buffers themselves, not for whole translation.
+///
+/// Scope: the three emitting cross-protocol text lanes and the emitting
+/// thinking lanes. A source path that retains text but emits no downstream
+/// bytes has no wire denominator and is not asserted here; its append volume
+/// is still bounded by the buffer-level 2x UTF-8 rule. Map startup, output
+/// frame construction, and the one-time close flatten are outside the probe.
+#[cfg(test)]
+mod retained_append_gate_tests {
+    use super::*;
+    use crate::test_alloc::measure;
+    use crate::test_fixture as fixture;
+
+    fn feed_one(
+        translator: &mut StreamTranslator,
+        frame: &fixture::Frame,
+    ) -> Result<(usize, usize), String> {
+        let step = match frame {
+            fixture::Frame::Json(frame) => translator.push(ParsedFrame::Json {
+                event: frame.event,
+                value: &frame.value,
+            }),
+            fixture::Frame::Done => translator.push(ParsedFrame::Done),
+            fixture::Frame::CleanEof => translator.push(ParsedFrame::CleanEof),
+        }
+        .map_err(|error| error.to_string())?;
+        let mut frames = 0;
+        let mut wire_bytes = 0;
+        wire_bytes += step.wire_len();
+        frames += step.into_frames().count();
+        while let Some(step) = translator.drain().map_err(|error| error.to_string())? {
+            wire_bytes += step.wire_len();
+            frames += step.into_frames().count();
+        }
+        Ok((frames, wire_bytes))
+    }
+
+    fn feed_frames(
+        translator: &mut StreamTranslator,
+        frames: &[fixture::Frame],
+    ) -> Result<usize, String> {
+        let mut wire_bytes = 0;
+        for frame in frames {
+            wire_bytes += feed_one(translator, frame)?.1;
+        }
+        Ok(wire_bytes)
+    }
+
+    fn text_frame(from: Protocol, text: &str) -> fixture::Frame {
+        let (event, value) = match from {
+            Protocol::OpenAiChat => (
+                None,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": text},
+                        "finish_reason": null
+                    }]
+                }),
+            ),
+            Protocol::OpenAiResponses => (
+                Some("response.output_text.delta"),
+                json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_fixture",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": text,
+                }),
+            ),
+            Protocol::AnthropicMessages => (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text}
+                }),
+            ),
+            _ => panic!("the retained-text gate covers Chat, Responses and Messages sources"),
+        };
+        fixture::Frame::Json(fixture::SourceFrame { event, value })
+    }
+
+    fn thinking_frame(from: Protocol, text: &str) -> fixture::Frame {
+        let (event, value) = match from {
+            Protocol::OpenAiChat => (
+                None,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"reasoning_content": text},
+                        "finish_reason": null
+                    }]
+                }),
+            ),
+            Protocol::OpenAiResponses => (
+                Some("response.reasoning_summary_text.delta"),
+                json!({
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": "reasoning_fixture",
+                    "output_index": 1,
+                    "summary_index": 0,
+                    "delta": text,
+                }),
+            ),
+            Protocol::AnthropicMessages => (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": text}
+                }),
+            ),
+            _ => panic!("the retained-thinking gate covers Chat, Responses and Messages sources"),
+        };
+        fixture::Frame::Json(fixture::SourceFrame { event, value })
+    }
+
+    /// Drive one emitting source lane and check the retained-append ledger.
+    ///
+    /// `expected_pages` is the exact number of 96-byte page nodes opened by
+    /// each source text event; the inline 64-byte prefix is free. The page
+    /// charge is measured from the allocator, not assumed from the payload
+    /// size. Emitted bytes are the whole `push + drain` wire sum and are
+    /// pinned by the caller so a lane that stops emitting or drops an event
+    /// cannot make the ratio pass by shrinking its denominator.
+    fn drive_retained_lane(
+        from: Protocol,
+        to: Protocol,
+        lifecycle: &[fixture::Frame],
+        frames: &[fixture::Frame],
+        expected_lengths: &[usize],
+        expected_pages: &[u64],
+        expected_emitted: usize,
+    ) -> retained_alloc_probe::AppendStats {
+        assert_eq!(frames.len(), expected_lengths.len());
+        assert_eq!(frames.len(), expected_pages.len());
+        let node = retained_page_charge();
+        let mut translator = StreamTranslator::new(from, to, fixture::MODEL, "resp_fixture");
+        feed_frames(&mut translator, lifecycle).expect("lifecycle converts");
+        retained_alloc_probe::reset();
+        let mut total_emitted = 0usize;
+        for (index, frame) in frames.iter().enumerate() {
+            let before = retained_alloc_probe::stats();
+            let (result, _) = measure(|| feed_one(&mut translator, frame));
+            let after = retained_alloc_probe::stats();
+            let delta = after - before;
+            let (output_frames, emitted) = result.expect("retained text converts");
+            assert!(
+                output_frames > 0 && emitted > 0,
+                "{}->{} increment {index} emitted no wire bytes",
+                from.as_str(),
+                to.as_str()
+            );
+            assert_eq!(
+                delta.appends,
+                1,
+                "{}->{} increment {index} must append exactly once",
+                from.as_str(),
+                to.as_str()
+            );
+            assert_eq!(
+                delta.appended_bytes,
+                expected_lengths[index] as u64,
+                "{}->{} increment {index} appended the wrong text volume",
+                from.as_str(),
+                to.as_str()
+            );
+            assert_eq!(
+                delta.allocations,
+                expected_pages[index],
+                "{}->{} increment {index} page allocation count",
+                from.as_str(),
+                to.as_str()
+            );
+            assert_eq!(
+                delta.bytes,
+                expected_pages[index] * node,
+                "{}->{} increment {index} page allocation bytes",
+                from.as_str(),
+                to.as_str()
+            );
+            assert!(
+                delta.bytes <= (2 * emitted as u64).max(node),
+                "{}->{} increment {index} retained append charged {} bytes for {emitted} emitted \
+                 bytes and a {node}-byte node",
+                from.as_str(),
+                to.as_str(),
+                delta.bytes,
+            );
+            total_emitted += emitted;
+        }
+        let total = retained_alloc_probe::stats();
+        let appended: usize = expected_lengths.iter().sum();
+        let pages: u64 = expected_pages.iter().sum();
+        assert_eq!(total.appends, frames.len() as u64);
+        assert_eq!(total.appended_bytes, appended as u64);
+        assert_eq!(total.allocations, pages);
+        assert_eq!(total.bytes, pages * node);
+        assert!(
+            total.bytes <= 2 * appended as u64,
+            "{}->{} retained append charged {} bytes for {appended} UTF-8 bytes",
+            from.as_str(),
+            to.as_str(),
+            total.bytes,
+        );
+        assert_eq!(
+            total_emitted,
+            expected_emitted,
+            "{}->{} emitted mapping changed; the pinned denominator no longer matches",
+            from.as_str(),
+            to.as_str()
+        );
+        total
+    }
+
+    /// The frozen 160 x 96-byte streams: every text event appends exactly one
+    /// 96-byte page after the inline prefix, and the aggregate page charge is
+    /// 160 nodes for 15,360 UTF-8 bytes (1.25x, under the 2x text bound).
+    ///
+    /// The 42,511 / 41,658 / 42,880 emitted totals are pinned from the
+    /// `ea1f47f` fixture and match the active end-to-end guard. They are the
+    /// denominator for the per-increment `max(2 x emitted, one node)` rule, so
+    /// dropping a frame cannot shrink the workload.
+    #[test]
+    fn retained_text_append_gate_covers_the_frozen_160_increment_streams() {
+        for (from, to, expected_emitted) in [
+            (Protocol::OpenAiChat, Protocol::OpenAiResponses, 42_511usize),
+            (
+                Protocol::AnthropicMessages,
+                Protocol::OpenAiResponses,
+                41_658,
+            ),
+            (Protocol::OpenAiResponses, Protocol::OpenAiChat, 42_880),
+        ] {
+            let frames = fixture::stream_frames(from);
+            let (start, count) = fixture::stream_delta_scope(from);
+            assert_eq!(count, fixture::STREAM_DELTAS);
+            let lengths = vec![fixture::DELTA_BYTES; count];
+            let pages = vec![1u64; count];
+            let total = drive_retained_lane(
+                from,
+                to,
+                &frames[..start],
+                &frames[start..start + count],
+                &lengths,
+                &pages,
+                expected_emitted,
+            );
+            assert_eq!(
+                total.appended_bytes,
+                (fixture::STREAM_DELTAS * fixture::DELTA_BYTES) as u64
+            );
+        }
+    }
+
+    /// Page-boundary scenarios after the inline prefix: `96/96/256` exercises
+    /// a tail fill plus two pages in the 256-byte increment, and `64/96/97`
+    /// fills the prefix, fills one page, then charges exactly two pages for 97
+    /// bytes. Both use the actual translator rather than a buffer mirror.
+    ///
+    /// These are the emitting lanes only. A path that retains text but emits
+    /// no downstream bytes has no wire denominator and is not asserted here;
+    /// the buffer-level 2x text guard still covers its append volume.
+    #[test]
+    fn retained_text_append_gate_covers_page_boundary_scenarios() {
+        let scenarios = [
+            (vec![96usize, 96, 256], vec![1u64, 1, 2]),
+            (vec![64usize, 96, 97], vec![0u64, 1, 2]),
+        ];
+        for (from, to) in [
+            (Protocol::OpenAiChat, Protocol::OpenAiResponses),
+            (Protocol::AnthropicMessages, Protocol::OpenAiResponses),
+            (Protocol::OpenAiResponses, Protocol::OpenAiChat),
+        ] {
+            let source = fixture::stream_frames(from);
+            let start = fixture::stream_delta_scope(from).0;
+            for (lengths, pages) in &scenarios {
+                let chunks: Vec<String> = lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, length)| {
+                        std::iter::repeat_n(char::from(b'a' + index as u8), *length).collect()
+                    })
+                    .collect();
+                let frames: Vec<fixture::Frame> =
+                    chunks.iter().map(|text| text_frame(from, text)).collect();
+                let expected_emitted = page_scenario_emitted(from, to, lengths);
+                let total = drive_retained_lane(
+                    from,
+                    to,
+                    &source[..start],
+                    &frames,
+                    lengths,
+                    pages,
+                    expected_emitted,
+                );
+                assert_eq!(
+                    total.bytes,
+                    pages.iter().sum::<u64>() * retained_page_charge()
+                );
+            }
+        }
+    }
+
+    fn page_scenario_emitted(from: Protocol, to: Protocol, lengths: &[usize]) -> usize {
+        match (from, to, lengths) {
+            (Protocol::OpenAiChat, Protocol::OpenAiResponses, [96, 96, 256]) => 1_790,
+            (Protocol::OpenAiChat, Protocol::OpenAiResponses, [64, 96, 97]) => 1_599,
+            (Protocol::AnthropicMessages, Protocol::OpenAiResponses, [96, 96, 256]) => 937,
+            (Protocol::AnthropicMessages, Protocol::OpenAiResponses, [64, 96, 97]) => 746,
+            (Protocol::OpenAiResponses, Protocol::OpenAiChat, [96, 96, 256]) => 964,
+            (Protocol::OpenAiResponses, Protocol::OpenAiChat, [64, 96, 97]) => 773,
+            _ => panic!(
+                "{}->{} has no pinned page-scenario emitted bytes",
+                from.as_str(),
+                to.as_str()
+            ),
+        }
+    }
+
+    /// The same append ledger covers the thinking buffers, which use the same
+    /// `RetainedText`. Every lane below emits target reasoning frames, so the
+    /// per-increment emitted-byte denominator is real.
+    #[test]
+    fn retained_thinking_append_gate_covers_page_boundaries() {
+        let lengths = [96usize, 96, 256];
+        let pages = [1u64, 1, 2];
+        let chunks: Vec<String> = lengths
+            .iter()
+            .enumerate()
+            .map(|(index, length)| {
+                std::iter::repeat_n(char::from(b'm' + index as u8), *length).collect()
+            })
+            .collect();
+        let frames: Vec<fixture::Frame> = chunks
+            .iter()
+            .map(|text| thinking_frame(Protocol::OpenAiChat, text))
+            .collect();
+        let chat = fixture::stream_frames(Protocol::OpenAiChat);
+        drive_retained_lane(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            &chat[..1],
+            &frames,
+            &lengths,
+            &pages,
+            thinking_scenario_emitted(Protocol::OpenAiChat, Protocol::OpenAiResponses),
+        );
+
+        let frames: Vec<fixture::Frame> = chunks
+            .iter()
+            .map(|text| thinking_frame(Protocol::OpenAiResponses, text))
+            .collect();
+        let responses = fixture::stream_frames(Protocol::OpenAiResponses);
+        drive_retained_lane(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &responses[..3],
+            &frames,
+            &lengths,
+            &pages,
+            thinking_scenario_emitted(Protocol::OpenAiResponses, Protocol::OpenAiChat),
+        );
+
+        let lifecycle = vec![
+            fixture::Frame::Json(fixture::SourceFrame {
+                event: Some("message_start"),
+                value: json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_fixture",
+                        "model": fixture::MODEL,
+                        "role": "assistant",
+                        "content": [],
+                        "usage": {"input_tokens": 100, "output_tokens": 1},
+                    }
+                }),
+            }),
+            fixture::Frame::Json(fixture::SourceFrame {
+                event: Some("content_block_start"),
+                value: json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "thinking", "thinking": ""}
+                }),
+            }),
+        ];
+        let frames: Vec<fixture::Frame> = chunks
+            .iter()
+            .map(|text| thinking_frame(Protocol::AnthropicMessages, text))
+            .collect();
+        drive_retained_lane(
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiResponses,
+            &lifecycle,
+            &frames,
+            &lengths,
+            &pages,
+            thinking_scenario_emitted(Protocol::AnthropicMessages, Protocol::OpenAiResponses),
+        );
+    }
+
+    fn thinking_scenario_emitted(from: Protocol, to: Protocol) -> usize {
+        match (from, to) {
+            (Protocol::OpenAiChat, Protocol::OpenAiResponses) => 1_815,
+            (Protocol::OpenAiResponses, Protocol::OpenAiChat) => 994,
+            (Protocol::AnthropicMessages, Protocol::OpenAiResponses) => 1_214,
+            _ => panic!(
+                "{}->{} has no pinned thinking-scenario emitted bytes",
+                from.as_str(),
+                to.as_str()
+            ),
+        }
+    }
+
+    /// A `done`/final record that carries otherwise unseen text charges the
+    /// append (one page for 97 bytes), while map startup and the one-time
+    /// close flatten stay outside the append ledger.
+    #[test]
+    fn retained_done_append_and_close_flatten_are_separate() {
+        let node = retained_page_charge();
+        let text = "d".repeat(97);
+
+        // Map startup: the Responses item is inserted while lifecycle frames
+        // convert, before the append ledger starts.
+        let mut responses = StreamTranslator::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            fixture::MODEL,
+            "resp_fixture",
+        );
+        retained_alloc_probe::reset();
+        let (lifecycle, lifecycle_stats) = measure(|| {
+            feed_frames(
+                &mut responses,
+                &fixture::stream_frames(Protocol::OpenAiResponses)[..3],
+            )
+        });
+        lifecycle.expect("lifecycle converts");
+        assert!(
+            lifecycle_stats.bytes > 0,
+            "map startup must still allocate outside the append ledger"
+        );
+        assert_eq!(
+            retained_alloc_probe::stats(),
+            retained_alloc_probe::AppendStats::default(),
+            "map startup is not a retained-text append"
+        );
+
+        // A done record with no prior deltas appends the unseen text.
+        let done = fixture::Frame::Json(fixture::SourceFrame {
+            event: Some("response.output_text.done"),
+            value: json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_fixture",
+                "output_index": 0,
+                "content_index": 0,
+                "text": text,
+            }),
+        });
+        let (done, done_stats) = measure(|| feed_one(&mut responses, &done));
+        let (_, done_wire) = done.expect("done converts");
+        assert!(done_wire > 0);
+        assert!(
+            done_stats.bytes > 0,
+            "the done event must allocate its output frame"
+        );
+        let appended = retained_alloc_probe::stats();
+        assert_eq!(appended.appends, 1);
+        assert_eq!(appended.appended_bytes, 97);
+        assert_eq!(appended.allocations, 1);
+        assert_eq!(appended.bytes, node);
+        assert!(appended.bytes <= 2 * appended.appended_bytes);
+        assert!(
+            appended.bytes <= (2 * done_wire as u64).max(node),
+            "the unseen done append must fit its emitted bytes or one node"
+        );
+
+        // The close and terminal frames do not append text.
+        let close = fixture::Frame::Json(fixture::SourceFrame {
+            event: Some("response.content_part.done"),
+            value: json!({
+                "type": "response.content_part.done",
+                "item_id": "msg_fixture",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": text, "annotations": []},
+            }),
+        });
+        let before_close = retained_alloc_probe::stats();
+        let (close, _) = measure(|| feed_one(&mut responses, &close));
+        close.expect("close converts");
+        assert_eq!(
+            retained_alloc_probe::stats(),
+            before_close,
+            "the close record must not be charged as a retained append"
+        );
+
+        // The target Responses close flattens the page buffer once. That
+        // allocation belongs to the terminal suffix, not to the append ledger.
+        let mut chat = StreamTranslator::new(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            fixture::MODEL,
+            "resp_fixture",
+        );
+        let chat_frames = fixture::stream_frames(Protocol::OpenAiChat);
+        feed_frames(&mut chat, &chat_frames[..1]).expect("chat lifecycle");
+        retained_alloc_probe::reset();
+        let delta = text_frame(Protocol::OpenAiChat, &text);
+        let (delta, _) = measure(|| feed_one(&mut chat, &delta));
+        delta.expect("text converts");
+        let appended = retained_alloc_probe::stats();
+        assert_eq!(appended.appended_bytes, 97);
+
+        let finish = fixture::Frame::Json(fixture::SourceFrame {
+            event: None,
+            value: json!({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            }),
+        });
+        let (finish, _) = measure(|| feed_one(&mut chat, &finish));
+        finish.expect("finish converts");
+        assert_eq!(retained_alloc_probe::stats(), appended);
+        let (terminal, terminal_stats) = measure(|| feed_one(&mut chat, &fixture::Frame::Done));
+        let (_, terminal_wire) = terminal.expect("done converts");
+        assert!(
+            terminal_wire > 0,
+            "the terminal must still serialize the close and snapshot"
+        );
+        assert!(
+            terminal_stats.bytes > 0,
+            "the one-time close flatten must still allocate"
+        );
+        assert_eq!(
+            retained_alloc_probe::stats(),
+            appended,
+            "the one-time close flatten must not be charged as an append"
+        );
     }
 }

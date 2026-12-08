@@ -201,6 +201,22 @@ impl Drop for CaptureGuard {
     }
 }
 
+/// Current counters without resetting capture or changing its state.
+///
+/// This is used by code that needs a before/after window inside an already
+/// enabled [`measure`] scope, such as the retained-append probe in the library
+/// unit tests. When accounting is disabled the cells are stale but unchanged,
+/// so a window around an unmeasured call still observes a zero delta.
+pub fn snapshot() -> AllocStats {
+    AllocStats {
+        bytes: BYTES.with(Cell::get),
+        growth_bytes: GROWTH_BYTES.with(Cell::get),
+        count: COUNT.with(Cell::get),
+        alloc_count: ALLOC_COUNT.with(Cell::get),
+        realloc_count: REALLOC_COUNT.with(Cell::get),
+    }
+}
+
 /// Run one closure with allocation accounting enabled on this thread.
 pub fn measure<T>(f: impl FnOnce() -> T) -> (T, AllocStats) {
     let already = ENABLED.with(Cell::get);
