@@ -1590,7 +1590,7 @@ fn request_override_budget_rejects_a_one_operation_regression() {
 }
 
 #[test]
-#[ignore = "strict output-relative per-event target: 19 of 20 pairs still exceed it"]
+#[ignore = "original strict whole-pipeline all-pair experiment; the active suite enforces the per-phase bounds instead"]
 fn every_text_source_event_meets_the_output_relative_target() {
     warm_fixture();
     let mut failures = Vec::new();

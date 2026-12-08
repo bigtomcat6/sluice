@@ -579,9 +579,15 @@ terminal rows they pin still describe the same fixture and are unchanged.
 
 The Responses source decoder and target encoder both need the whole reply text
 for completion validation and terminal snapshots. The final tree stores it in
-`RetainedText`: fixed 96-byte pages (`RETAINED_TEXT_PAGE_BYTES`) linked in a
-`LinkedList`, so an append fills the tail page or opens a new page and never
-reallocates or copies an earlier page. Text and thinking use the same structure.
+`RetainedText`: a 64-byte inline prefix (`RETAINED_TEXT_PREFIX_BYTES`) followed
+by fixed 96-byte pages (`RETAINED_TEXT_PAGE_BYTES`) linked in a `LinkedList`.
+The prefix stays in place and is not copied into a page on spill; an append
+fills the prefix, then the tail page, and only opens a new page when both are
+full. A page is never resized, moved, freed or copied by a later append. On this
+64-bit test host one page node requests 120 bytes (the 96-byte payload plus a
+length byte, two list links and alignment padding); the tests measure that
+charge from the allocator rather than assuming the layout. Text and thinking use
+the same structure.
 The ledger still charges exact source bytes, so the accepted 16 MiB ceiling is
 unchanged and independent of how the source partitioned the same text.
 `eq_str` compares page by page for the done/final validation without joining;
@@ -592,14 +598,18 @@ bytes. `responses_text_retention_is_partition_independent`,
 `responses_source_text_done_matches_or_rejects_page_crossing_deltas` and
 `responses_target_close_keeps_exact_page_crossing_text_and_thinking` pin the
 exact text and thinking payloads across the 96-, 4,096- and 8,192-byte page and
-UTF-8 boundaries.
+UTF-8 boundaries. The page-unit tests also pin that a spill keeps the 64-byte
+prefix at the same address and contents, that a later append does not move or
+change an older page, and that every fitting, spilling or new-page append
+performs no reallocation.
 
 The retained-state change is one part of the final diff over `ea1f47f` (the
-working tree also carries it into `cross_events.rs`), which touches only the
+final diff also carries it into `cross_events.rs`), which touches only the
 protocol stream path:
 
-- `RetainedText` fixed 96-byte pages for Responses source text/thinking and
-  Responses target text, joined only at close.
+- `RetainedText` with a 64-byte inline prefix and fixed 96-byte pages for
+  Responses source text/thinking and Responses target text, joined only at
+  close; the prefix and older pages are never moved or copied by an append.
 - `FrameBatch` keeps the common single frame inline instead of allocating a
   `Vec` for it.
 - `json_event` counts the serialized payload first and reserves the exact frame
@@ -617,22 +627,22 @@ state allowance. The guard runs the default 160-delta split and chunked splits
 of 16, 48, 96, 384, 1,536 and 15,360 bytes. All 20 pairs stay under the ceiling
 for every split, and the split peak is now exactly the default peak at every
 split for every pair. The eight pairs that retain text (Responses source or
-Responses target) peak at 19,646–21,129 bytes; the other twelve peak at 10–54
+Responses target) peak at 19,710–19,905 bytes; the other twelve peak at 10–54
 bytes. The page high-water for a 15,360-byte reply is 160 pages × 120 requested
-bytes = 19,200 bytes, independent of the split; the live gauge adds 446 bytes on
-the Responses-target side and 1,885–1,929 bytes on the Responses-source side for
+bytes = 19,200 bytes, independent of the split; the live gauge adds 510 bytes on
+the Responses-target side and 661–705 bytes on the Responses-source side for
 the item/state maps and other retained bookkeeping:
 
 | conversion | live peak B | page high-water B | ceiling | after drop |
 |---|---:|---:|---:|---:|
-| Chat → Responses | 19,646 | 19,200 | 47,104 | 0 |
-| Messages → Responses | 19,646 | 19,200 | 47,104 | 0 |
-| Gemini → Responses | 19,646 | 19,200 | 47,104 | 0 |
-| Ollama → Responses | 19,646 | 19,200 | 47,104 | 0 |
-| Responses → Chat | 21,097 | 19,200 | 47,104 | 0 |
-| Responses → Messages | 21,129 | 19,200 | 47,104 | 0 |
-| Responses → Gemini | 21,097 | 19,200 | 47,104 | 0 |
-| Responses → Ollama | 21,085 | 19,200 | 47,104 | 0 |
+| Chat → Responses | 19,710 | 19,200 | 47,104 | 0 |
+| Messages → Responses | 19,710 | 19,200 | 47,104 | 0 |
+| Gemini → Responses | 19,710 | 19,200 | 47,104 | 0 |
+| Ollama → Responses | 19,710 | 19,200 | 47,104 | 0 |
+| Responses → Chat | 19,873 | 19,200 | 47,104 | 0 |
+| Responses → Messages | 19,905 | 19,200 | 47,104 | 0 |
+| Responses → Gemini | 19,873 | 19,200 | 47,104 | 0 |
+| Responses → Ollama | 19,861 | 19,200 | 47,104 | 0 |
 
 The other twelve pairs are byte-identical to the contiguous-string tree:
 Chat → Messages 54, Chat → Gemini 22, Chat → Ollama 10, Messages → Chat 22,
@@ -666,13 +676,64 @@ bytes for 1,112 emitted bytes (1.71×) because it opens five frames. Every
 increment is at most 2× on all three paths. The paged representation removes
 the geometric retained-prefix spike that set the old worst events at `ea1f47f`
 (25,029 / 261 = 95.90× on Chat → Responses and Messages → Responses, 25,052 /
-268 = 93.48× on Responses → Chat, with 9 of 160 over 2× on each). It does not
-make the ratio arbitrarily small: a valid 256-byte ASCII delta appended after
-two 96-byte deltas allocates 1,035 bytes for 419 emitted bytes (2.47×) in both
-Responses-target directions and 1,044 / 428 (2.44×) in Responses → Chat. The 2×
-result is therefore a property of the frozen 160 × 96-byte fixture and the exact
-emitted bytes of each measured event, not a guarantee for arbitrary delta
-sizes.
+268 = 93.48× on Responses → Chat, with 9 of 160 over 2× on each). This guard is
+the whole-`push`/`drain` full-pipeline check for these three selected paths on
+the frozen fixture; it is not a universal per-delta guarantee for other streams
+or arbitrary delta sizes.
+
+#### Retained-append bound
+
+`RetainedText::push_str` has a separate default unit-test gate. It measures the
+append-only full allocated bytes (requested sizes, not growth): every requested
+page-node allocation; no free, shrinking reallocation or later capacity change
+is netted out. The mandatory bounds are:
+
+- aggregate append charge at most 2× the exact UTF-8 bytes appended to the
+  retained stream; and
+- each source text or thinking increment at most
+  `max(2 × its actual emitted wire bytes, one actual charged page)`.
+
+The gate excludes map startup, lifecycle frames, output-frame construction and
+the one-time close flatten. It does not measure the whole translation pipeline.
+It covers the three emitting text lanes and the emitting thinking lanes. A
+retaining path that emits no downstream bytes has no wire denominator and is
+not asserted; the wider value-encoded paths below are not covered by the
+per-increment bound. The gate also asserts exactly one append per measured
+source event and pins each lane's emitted byte total, so it cannot pass by
+dropping an increment or a frame.
+
+The buffer is a 64-byte inline prefix followed by fixed 96-byte pages. The
+prefix stays in place; an append fills it first, then the tail page, and only
+opens a new page when both are full. On this 64-bit test host one page node
+requests 120 bytes (the 96-byte payload plus a length byte, two list links and
+alignment padding), and the tests derive that charge from the allocator instead
+of assuming the layout. On the frozen 160 × 96-byte stream, 15,360 UTF-8 bytes
+are retained in 160 page nodes: 160 × 120 = 19,200 requested bytes, 1.25×. The
+`96/96/256` scenario retains 448 bytes in four pages (480 requested bytes,
+1.07×), with the final 256-byte increment opening two pages (240 bytes). The
+`64/96/97` scenario retains 257 bytes for 360 requested bytes, and its largest
+single increment also charges 240 bytes. An append within the 64-byte prefix
+allocates nothing; a 97-byte stream charges one 120-byte page in total.
+
+Default unit tests pin the stable layout: a spill keeps the inline prefix at the
+same address and contents, a later append does not move or change an older page,
+and every fitting, spilling or new-page append performs no reallocation.
+`retained_text_spill_keeps_the_prefix_and_older_pages_in_place`,
+`retained_text_append_inside_a_page_never_allocates_or_reallocs` and
+`retained_text_varied_utf8_partitions_join_to_the_same_text` cover the buffer;
+`retained_text_append_gate_covers_the_frozen_160_increment_streams`,
+`retained_text_append_gate_covers_page_boundary_scenarios` and
+`retained_thinking_append_gate_covers_page_boundaries` cover the emitting lanes,
+and `retained_done_append_and_close_flatten_are_separate` keeps the done append
+in the ledger while map startup and the close flatten stay out.
+
+The earlier paged draft measured a 256-byte ASCII delta after two 96-byte
+deltas at 1,035 bytes for 419 emitted bytes (2.47×) in both Responses-target
+directions and 1,044 / 428 (2.44×) in Responses → Chat. Those are historical
+whole-`push`/`drain` measurements from that draft and are conceptually accepted
+as context, but they are not a rerun on the final guards; fixed map, lifecycle
+and frame work can dominate a small increment, which is why the mandatory rule
+above is scoped to the append ledger.
 
 #### Wider paths and the ignored all-pair experiment
 
@@ -686,12 +747,12 @@ events just over 2× (4 operations, about 2.14× bytes), which more than offsets
 the 27 spike events removed from Chat → Responses, Messages → Responses and
 Responses → Chat; the two first-event operation failures on Gemini/Ollama → Chat
 also disappear (both drop from 6 to 5 operations), giving 3,687 total. This
-report does not claim a universal ≤2× text target: only
-the three scoped directions are clean on the byte bound on this fixture, and
-Chat → Responses still exceeds five operations on its first event (14 operations
-for 1,112 emitted bytes, 1.71×). Gemini/Ollama → Responses and the value-encoded targets
-remain far outside the target for the source-decoder, value-encoder and
-per-frame item reasons recorded above.
+report does not claim a universal ≤2× text target: only the three scoped
+directions and Chat → Messages are clean on the byte bound on this fixture;
+Chat → Responses and Chat → Messages still exceed five operations on their first
+event (14 operations at 1.71× and 6 at 1.83×). Gemini/Ollama → Responses and the
+value-encoded targets remain far outside the target for the source-decoder,
+value-encoder and per-frame item reasons recorded above.
 
 #### Representative CPU
 
@@ -970,12 +1031,18 @@ across both bounds, Chat → Responses fails only the 5-operation bound on its
 first event (14 operations at 1.71×), and Chat → Messages fails only the same
 bound (6 operations at 1.83×; pre-port #68 measured 36). The retained ceiling
 passes for all 20 pairs at the default and every 16–15,360-byte split (peak
-19,646–21,129 bytes for the eight retaining pairs, page high-water 19,200 bytes,
+19,710–19,905 bytes for the eight retaining pairs, page high-water 19,200 bytes,
 against the 47,104-byte ceiling) and is kept as a manual absolute-ceiling
 experiment rather than an active CI guard. The three retained-text directions
 also have an active per-event 2× guard on the frozen 160 × 96-byte fixture (0 of
-160 events over 2× on each). The request **encoder** target and the full public rich workflow
-target are active and pass: all three view lanes use a borrowed writer, stay at
+160 events over 2× on each). The retained append itself has a default library
+unit-test gate: aggregate append charge at most 2× the exact UTF-8 bytes
+appended to the retained stream, and each emitting text or thinking increment
+at most max(2× its emitted wire bytes, one charged page), excluding map,
+lifecycle, frame and close-flatten allocation; it does not replace the
+whole-pipeline guard.
+The request **encoder** target and the full public rich workflow target are
+active and pass: all three view lanes use a borrowed writer, stay at
 1.231–1.360× input growth and use 27–30 allocating operations including the
 caller parse. The full workflow also has a one-operation negative control. None
 of the failing stream experiments is replaced by a looser active budget. The two
@@ -1159,7 +1226,7 @@ cargo test -p sluice-protocol --test conversion_cost --offline \
 cargo test -p sluice-protocol --test conversion_cost --offline \
   one_validated_view_serves_an_optional_second_target
 
-# Stream strict experiments. The all-pair per-text-event target still fails 19
+# Stream strict experiments. The all-pair per-text-event target still fails 17
 # of 20 pairs; the retained-text ceiling now passes. Both stay manual and are
 # not part of the default CI selection.
 cargo test -p sluice-protocol --test allocation_budget --offline -- \

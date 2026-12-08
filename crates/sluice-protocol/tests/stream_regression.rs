@@ -14,13 +14,12 @@
 //!   three on every steady increment, and `openai-responses -> openai-chat`
 //!   at most four on a warmed steady window.
 //!   The first increment owns target setup and is bounded separately. The
-//!   Responses target retains message text as one contiguous string, so a
-//!   capacity doubling can realloc and copy the retained prefix in one
-//!   increment; the harness allows that bounded spike instead of requiring
-//!   per-delta nodes. The Responses source also retains its full text for
-//!   completion validation; the warmed steady guard covers per-delta work, and
-//!   the retained expansion itself is deliberately left to a retained-state
-//!   budget.
+//!   Responses target retains message text in fixed pages, so a later delta
+//!   opens at most one node instead of reallocating and copying a contiguous
+//!   prefix. The Responses source also retains its full text for completion
+//!   validation; the warmed steady guard covers per-delta work, and the
+//!   retained append volume has its own default unit-test gate over the actual
+//!   translator (including first increments and page crossings).
 
 mod support;
 
@@ -267,12 +266,10 @@ fn text_increments_stay_within_the_round_two_allocation_target() {
 
         let mut growth = 0u64;
         let mut output = 0u64;
-        // The Responses target retains the complete message text and grows it
-        // geometrically; a doubling reallocates the retained prefix, so its
-        // worst increment is not bounded by twice that increment's own output.
-        // One full payload copy (with amortized capacity under twice it) is the
-        // remaining linear term. On Rust 1.94.0 this fixture measures 2.32x
-        // aggregate growth with a 12,741-byte doubling spike.
+        // The Responses target retains the complete message text in fixed
+        // pages. This guard keeps its existing retained-state allowance for
+        // that payload, which is independent of per-delta framing; the paged
+        // append ledger itself is gated separately by the library unit tests.
         let retained = if to == Protocol::OpenAiResponses {
             2 * fixture::STREAM_DELTAS as u64 * fixture::DELTA_BYTES as u64
         } else {
@@ -1016,18 +1013,16 @@ fn translated_frames(
 /// four allocating operations.
 ///
 /// The Responses decoder retains the complete output text to validate the
-/// final `response.output_text.done` snapshot. A cold stream reallocates that
-/// string when it doubles capacity; on the pinned Rust 1.94.0 fixture 8 of the
-/// 160 text increments carry such a reallocation (5 operations instead of 4).
-/// Those retained-text expansion spikes are state growth, not per-delta
-/// framing, and this guard deliberately does not bound their bytes or absolute
-/// compaction. Initialization is separate too: the first source text delta owns
-/// the Chat target start and its first fan-out. This test warms both outside
-/// every measured scope, then measures every fixture text delta, each of which
-/// appends without growing capacity.
-/// `stats.count` still includes alloc and realloc operations, so the window is
-/// not made to pass by filtering reallocations, and the expected frame and byte
-/// counts prevent shrinking the workload.
+/// final `response.output_text.done` snapshot. It stores that text in fixed
+/// pages, so an append copies no retained prefix and never reallocates; this
+/// guard requires zero reallocations and at most four operations per steady
+/// increment. Initialization is separate: the first source text delta owns the
+/// Chat target start and its first fan-out, so both are warmed outside every
+/// measured scope, and a long warm prefix leaves a non-empty page tail. With
+/// fixed pages that prefix does not change the measured per-delta cost.
+/// `stats.count` still includes alloc and realloc operations,
+/// so the window is not made to pass by filtering reallocations, and the
+/// expected frame and byte counts prevent shrinking the workload.
 #[test]
 fn responses_source_chat_target_steady_text_increments_stay_within_the_allocation_target() {
     const EXPECTED_FRAME_BYTES: usize = 268;
