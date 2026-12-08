@@ -59,6 +59,10 @@ func TestNativeRequestShapeAndTurn(t *testing.T) {
 		{"responses stream", configured.RequestContext{Resource: "responses", Protocol: protocol.OpenAIResponses}, `{"model":"build","stream":true,"input":[{"type":"message","role":"assistant","content":"done"}]}`, "build", protocol.OpenAIResponses, true, "continuation"},
 		{"messages default", configured.RequestContext{Resource: "messages", Protocol: protocol.AnthropicMessages}, `{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"new"}]}`, "build", protocol.AnthropicMessages, false, "new_turn"},
 		{"messages stream", configured.RequestContext{Resource: "messages", Protocol: protocol.AnthropicMessages}, `{"model":"build","stream":true,"max_tokens":10,"messages":[{"role":"assistant","content":"done"}]}`, "build", protocol.AnthropicMessages, true, "continuation"},
+		{"messages mid system", configured.RequestContext{Resource: "messages", Protocol: protocol.AnthropicMessages}, `{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"system","content":"reminder"}]}`, "build", protocol.AnthropicMessages, false, "new_turn"},
+		{"messages mid system continuation", configured.RequestContext{Resource: "messages", Protocol: protocol.AnthropicMessages}, `{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"q"},{"role":"system","content":"reminder"},{"role":"assistant","content":"a"}]}`, "build", protocol.AnthropicMessages, false, "continuation"},
+		{"responses compaction", configured.RequestContext{Resource: "responses", Protocol: protocol.OpenAIResponses}, `{"model":"build","input":[{"type":"compaction","encrypted_content":"synthetic-sealed"},{"role":"user","content":"next"}]}`, "build", protocol.OpenAIResponses, false, "new_turn"},
+		{"responses compaction only", configured.RequestContext{Resource: "responses", Protocol: protocol.OpenAIResponses}, `{"model":"build","input":[{"type":"message","role":"user","content":"q"},{"type":"compaction","encrypted_content":"synthetic-sealed"}]}`, "build", protocol.OpenAIResponses, false, "continuation"},
 		{"gemini generate", configured.RequestContext{Resource: "gemini", Protocol: protocol.Gemini, EndpointID: "build"}, `{"contents":[{"role":"user","parts":[{"text":"new"}]}]}`, "build", protocol.Gemini, false, "new_turn"},
 		{"gemini stream", configured.RequestContext{Resource: "gemini", Protocol: protocol.Gemini, EndpointID: "build", Stream: true}, `{"contents":[{"role":"user","parts":[{"text":"new"}]}]}`, "build", protocol.Gemini, true, "new_turn"},
 		{"ollama default", configured.RequestContext{Resource: "ollama", Protocol: protocol.Ollama}, `{"model":"build","messages":[{"role":"user","content":"new"}]}`, "build", protocol.Ollama, true, "new_turn"},
@@ -253,6 +257,43 @@ func TestNativeToolContinuation(t *testing.T) {
 			req := nativeRequest(t, ollama, body)
 			if req.TurnKind != tc.turn {
 				t.Fatalf("got=%+v want turn=%s", req, tc.turn)
+			}
+		})
+	}
+}
+
+// TestNativeRequestSpecificClientRefusals pins the two Responses server-state
+// shapes that stay refused with a named category instead of a generic item
+// error.
+func TestNativeRequestSpecificClientRefusals(t *testing.T) {
+	responses := configured.RequestContext{Resource: "responses", Protocol: protocol.OpenAIResponses}
+	for _, tc := range []struct {
+		name  string
+		body  string
+		field string
+		text  string
+	}{
+		{
+			name:  "item reference",
+			body:  `{"model":"build","input":[{"type":"item_reference","id":"synthetic-item"}]}`,
+			field: "item_reference",
+			text:  "item_reference",
+		},
+		{
+			name:  "web search item",
+			body:  `{"model":"build","input":[{"type":"web_search_call","id":"synthetic-search"}]}`,
+			field: "input",
+			text:  "web search",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateNativeRequest(responses, []byte(tc.body))
+			var gatewayError *Error
+			if !errors.As(err, &gatewayError) || gatewayError.Code != CodeUnsupportedFeature {
+				t.Fatalf("error = %v", err)
+			}
+			if gatewayError.SafeField() != tc.field || !strings.Contains(gatewayError.SafeReason(), tc.text) {
+				t.Fatalf("refusal = field %q reason %q", gatewayError.SafeField(), gatewayError.SafeReason())
 			}
 		})
 	}

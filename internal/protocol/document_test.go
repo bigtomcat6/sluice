@@ -420,10 +420,10 @@ func TestMediaDocumentSources(t *testing.T) {
 				code: CodeUnsupported,
 			},
 			{
-				name: "anthropic cache control",
-				id:   AnthropicMessages,
-				body: `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"cache_control":{"type":"ephemeral"}}]}]}`,
-				code: CodeUnsupported,
+				name:      "anthropic cache control",
+				id:        AnthropicMessages,
+				body:      `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"cache_control":{"type":"ephemeral"}}]}]}`,
+				documents: 1,
 			},
 			{
 				name: "anthropic title null",

@@ -6,12 +6,14 @@ import (
 	"strings"
 )
 
-// Role is a conversation turn's author. System instructions live in
-// Request.System; tool results are parts of a user turn.
+// Role is a conversation turn's author. Leading system instructions live in
+// Request.System; a system entry that appears after a conversation turn keeps
+// its position as a RoleSystem message. Tool results are parts of a user turn.
 type Role string
 
 const (
 	RoleUser      Role = "user"
+	RoleSystem    Role = "system"
 	RoleAssistant Role = "assistant"
 )
 
@@ -62,7 +64,10 @@ type Part struct {
 	// text or thinking, ID identifies its original output item.
 	ID   string
 	Name string
-	Args json.RawMessage
+	// Namespace is the original Responses function-call namespace carried with
+	// a tool call. Ordinary flat tools leave it empty.
+	Namespace string
+	Args      json.RawMessage
 	// ArgsText is the exact tool-argument string a string-argument protocol
 	// (Chat) supplied. Chat encoders emit it byte for byte, including empty
 	// and non-object strings; cross-protocol encoders use Args instead.
@@ -84,10 +89,13 @@ type Part struct {
 	// Signature is an opaque thinking signature (Anthropic thinking block,
 	// Gemini thoughtSignature on any part). Opaque is sealed reasoning
 	// (Anthropic redacted_thinking data, Responses encrypted_content).
+	// Compaction marks a Responses sealed compaction item, whose origin-bound
+	// history is counted separately from a sealed reasoning item.
 	// Origin is the protocol family that produced either.
-	Signature string
-	Opaque    string
-	Origin    ID
+	Signature  string
+	Opaque     string
+	Compaction bool
+	Origin     ID
 }
 
 // Message is one turn.
@@ -256,6 +264,7 @@ type Response struct {
 const (
 	LossThinking          = "thinking"
 	LossThinkingSignature = "thinking_signature"
+	LossCompaction        = "compaction"
 	LossImage             = "image"
 	LossImageURL          = "image_url"
 	LossDocument          = "document"
@@ -278,6 +287,10 @@ const (
 	LossToolError         = "tool_error_flag"
 	LossToolStrict        = "tool_strict"
 	LossCitations         = "citations"
+	// Rust request conversion's typed prompt-cache observations. They are
+	// separate from hint_field so a whole dropped field is not double-counted.
+	LossPromptCacheOptions   = "prompt_cache_options"
+	LossPromptCacheRetention = "prompt_cache_retention"
 )
 
 // losses collects Loss labels. In strict mode add turns the first loss into an

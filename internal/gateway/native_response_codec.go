@@ -72,7 +72,7 @@ type nativeResponseFacts struct {
 // resolves to the linked Rust event codec; the variable is a test-only
 // selection point, never a user or configuration setting.
 var nativeResponseCodecFactory = func(r *relayRun) nativeResponseCodec {
-	return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID}
+	return rustNativeResponseCodec{upstream: r.upstreamID, client: r.clientID, toolNames: r.toolNames}
 }
 
 type goNativeResponseCodec struct {

@@ -2550,8 +2550,9 @@ fn view_validation_matches_the_canonical_source_decoder() {
             Protocol::OpenAiResponses,
             r#"{"model":"wire","stream":false,"max_output_tokens":64,"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"a"},{"type":"summary_text","text":"b"}]},{"role":"user","content":"q"}]}"#,
         ),
-        // Canonical source refusals. None of these may be widened or stripped
-        // by a borrowed validator; a fallback still ends in the old refusal.
+        // C2 accepted drops/maps: cache markers, user metadata, a
+        // mid-conversation system entry and a foreign compaction item. The
+        // validated view and the canonical decoder must agree on every one.
         (
             Protocol::AnthropicMessages,
             r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral"}}]}]}"#,
@@ -2566,15 +2567,13 @@ fn view_validation_matches_the_canonical_source_decoder() {
         ),
         (
             Protocol::OpenAiResponses,
-            r#"{"model":"wire","stream":false,"input":[{"type":"namespace","name":"n"},{"role":"user","content":"q"}]}"#,
+            r#"{"model":"wire","stream":false,"input":[{"type":"compaction","encrypted_content":"synthetic"},{"role":"user","content":"q"}]}"#,
         ),
+        // Canonical source refusals. None of these may be widened or stripped
+        // by a borrowed validator; a fallback still ends in the old refusal.
         (
             Protocol::OpenAiResponses,
             r#"{"model":"wire","stream":false,"input":[{"type":"custom","name":"c"},{"role":"user","content":"q"}]}"#,
-        ),
-        (
-            Protocol::OpenAiResponses,
-            r#"{"model":"wire","stream":false,"input":[{"type":"compaction","id":"c"},{"role":"user","content":"q"}]}"#,
         ),
         (
             Protocol::OpenAiResponses,

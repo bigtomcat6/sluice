@@ -47,6 +47,7 @@ use serde_json::value::RawValue;
 
 use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
+use crate::tool_names::ToolNameMap;
 
 /// Largest source body accepted by [`decode_response_events`].
 pub const RESPONSE_EVENT_MAX_BODY_BYTES: usize = 32 << 20;
@@ -436,6 +437,10 @@ pub struct ResponsePart {
     pub text: String,
     pub id: String,
     pub name: String,
+    /// Original Responses function-call namespace. A native Responses source
+    /// keeps it so re-encoding to Responses restores it ahead of any alias
+    /// lookup. A flat alias from another source leaves it `None`.
+    pub namespace: Option<String>,
     pub arguments: ResponseArguments,
     /// A Gemini `thoughtSignature` (any part) or Anthropic thinking signature.
     pub signature: String,
@@ -454,6 +459,7 @@ impl ResponsePart {
             self.text.len()
                 + self.id.len()
                 + self.name.len()
+                + self.namespace.as_ref().map_or(0, String::len)
                 + self.arguments.text.as_ref().map_or(0, String::len)
                 + self.arguments.json.as_ref().map_or(0, String::len)
                 + self.signature.len()
@@ -606,12 +612,44 @@ pub fn encode_response_events_with_context(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
 ) -> Result<Vec<u8>, ResponseEventError> {
+    encode_response_events_with_context_and_tool_names(
+        target,
+        events,
+        context,
+        &ToolNameMap::default(),
+    )
+}
+
+/// Encode one event response with deterministic identity and clock defaults,
+/// restoring namespace-tool metadata from the selected attempt's map.
+pub fn encode_response_events_with_tool_names(
+    target: Protocol,
+    events: &ResponseEvents,
+    tool_names: &ToolNameMap,
+) -> Result<Vec<u8>, ResponseEventError> {
+    encode_response_events_with_context_and_tool_names(
+        target,
+        events,
+        &ResponseEncodeContext::default(),
+        tool_names,
+    )
+}
+
+/// Encode one event response using caller-supplied wire identities and clock
+/// values plus the selected attempt's namespace-tool map. The events
+/// themselves are never mutated.
+pub fn encode_response_events_with_context_and_tool_names(
+    target: Protocol,
+    events: &ResponseEvents,
+    context: &ResponseEncodeContext,
+    tool_names: &ToolNameMap,
+) -> Result<Vec<u8>, ResponseEventError> {
     ensure_part_limits(&events.parts)?;
     ensure_arguments(&events.parts)?;
     ensure_signatures(target, &events.parts)?;
     let encoded = match target {
         Protocol::OpenAiChat => encode_chat(events, context),
-        Protocol::OpenAiResponses => encode_responses(events, context),
+        Protocol::OpenAiResponses => encode_responses(events, context, tool_names),
         Protocol::AnthropicMessages => encode_messages(events, context),
         Protocol::Gemini => encode_gemini(events, context),
         Protocol::Ollama => encode_ollama(events, context),
@@ -1845,6 +1883,7 @@ fn decode_responses_call(
             "id",
             "call_id",
             "name",
+            "namespace",
             "arguments",
             "status",
             "async",
@@ -1855,17 +1894,24 @@ fn decode_responses_call(
     check_responses_call_metadata(item)?;
     let call_id = required_string(item, "call_id", "function_call call_id is required")?;
     let name = required_string(item, "name", "function_call name is required")?;
+    let namespace = opt_string(
+        item,
+        "namespace",
+        "function_call namespace must be a string",
+    )?;
     let text = opt_string(
         item,
         "arguments",
         "function_call arguments must be a string",
     )?
     .unwrap_or_default();
-    parts.push(ResponsePart::tool_event(
+    let mut part = ResponsePart::tool_event(
         call_id,
         name,
         ResponseArguments::from_text_with_empty_object(text),
-    ))
+    );
+    part.namespace = namespace;
+    parts.push(part)
 }
 
 fn decode_responses_reasoning(
@@ -3085,6 +3131,7 @@ fn anthropic_id_byte_is_valid(byte: u8) -> bool {
 fn encode_responses(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
+    tool_names: &ToolNameMap,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
     let mut generated = GeneratedIds::new(context);
@@ -3147,8 +3194,24 @@ fn encode_responses(
                 generated.write(&mut out, "fc_")?;
                 out.extend(br#","call_id":"#)?;
                 ids.write(&part.id, &mut out)?;
-                out.extend(br#","name":"#)?;
-                out.push_string(&part.name)?;
+                // A native Responses namespace came with the source item and
+                // wins over the attempt map. Otherwise a flattened alias is
+                // restored from the selected attempt, and an ordinary or
+                // unknown name stays unchanged.
+                if let Some(namespace) = &part.namespace {
+                    out.extend(br#","name":"#)?;
+                    out.push_string(&part.name)?;
+                    out.extend(br#","namespace":"#)?;
+                    out.push_string(namespace)?;
+                } else if let Some((namespace, name)) = tool_names.restore(&part.name) {
+                    out.extend(br#","name":"#)?;
+                    out.push_string(name)?;
+                    out.extend(br#","namespace":"#)?;
+                    out.push_string(namespace)?;
+                } else {
+                    out.extend(br#","name":"#)?;
+                    out.push_string(&part.name)?;
+                }
                 out.extend(br#","arguments":"#)?;
                 out.push_string(part.arguments.wire_text())?;
                 out.extend(br#","status":"completed"}"#)?;

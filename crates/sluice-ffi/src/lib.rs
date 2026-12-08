@@ -35,13 +35,14 @@ use sluice_protocol::cross_events::{
     EVENT_STREAM_MAX_FRAME_RECORDS, EVENT_STREAM_MAX_STEP_BYTES,
 };
 use sluice_protocol::cross_request::{
-    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLosses, RequestOptions,
-    RequestPhase,
+    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLoss, RequestLosses,
+    RequestOptions, RequestPhase,
 };
 use sluice_protocol::cross_stream::chat_response_events::{ChatCodecError, ChatResponseCodec};
 use sluice_protocol::response_events::InputTransformation;
 use sluice_protocol::response_events::RESPONSE_EVENT_MAX_BODY_BYTES;
 use sluice_protocol::snapshot::{RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
+use sluice_protocol::tool_names::ToolNameMap;
 use sluice_protocol::FailureOrigin;
 use sluice_protocol::Protocol as ConversationProtocol;
 
@@ -51,6 +52,8 @@ pub mod chat_response_events_codec;
 pub mod failure_codec;
 #[doc(hidden)]
 pub mod response_events_codec;
+#[doc(hidden)]
+pub mod tool_names_codec;
 
 /// Incremented only for an incompatible C layout or semantic change.
 pub const ABI_VERSION: u32 = 1;
@@ -566,7 +569,65 @@ impl SluiceConversationOutput {
     }
 }
 
-fn set_conversation_body(out: &mut SluiceConversationOutput, body: Vec<u8>) {
+/// The additive v2 conversation result. The first eight members are the v1
+/// layout; the trailing names pair and exact loss counts never change the v1
+/// struct. A content outcome still uses `status`/`code` exactly like v1; an
+/// empty alias table has count 0 and a null pair, and a zero loss count means
+/// that category did not occur.
+#[repr(C)]
+pub struct SluiceConversationOutputV2 {
+    pub data: *mut u8,
+    pub len: usize,
+    pub field: *mut u8,
+    pub field_len: usize,
+    pub status: u16,
+    pub code: u32,
+    pub flags: u32,
+    pub losses: u32,
+    pub names: *mut u8,
+    pub names_len: usize,
+    pub names_count: u32,
+    pub reserved: u32,
+    /// Exact occurrence counts for the fixed request-loss categories. The v1
+    /// struct and symbols never carried these; a zero count is absent.
+    pub thinking_losses: u32,
+    pub thinking_signature_losses: u32,
+    pub hint_field_losses: u32,
+    pub cache_control_losses: u32,
+    pub tool_error_losses: u32,
+    pub compaction_losses: u32,
+    pub prompt_cache_options_losses: u32,
+    pub prompt_cache_retention_losses: u32,
+}
+
+impl SluiceConversationOutputV2 {
+    fn empty() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            field: ptr::null_mut(),
+            field_len: 0,
+            status: 0,
+            code: 0,
+            flags: 0,
+            losses: 0,
+            names: ptr::null_mut(),
+            names_len: 0,
+            names_count: 0,
+            reserved: 0,
+            thinking_losses: 0,
+            thinking_signature_losses: 0,
+            hint_field_losses: 0,
+            cache_control_losses: 0,
+            tool_error_losses: 0,
+            compaction_losses: 0,
+            prompt_cache_options_losses: 0,
+            prompt_cache_retention_losses: 0,
+        }
+    }
+}
+
+fn set_conversation_body(out: &mut SluiceConversationOutputV2, body: Vec<u8>) {
     if body.is_empty() {
         return;
     }
@@ -575,13 +636,47 @@ fn set_conversation_body(out: &mut SluiceConversationOutput, body: Vec<u8>) {
     out.data = Box::into_raw(boxed) as *mut u8;
 }
 
-fn set_conversation_field(out: &mut SluiceConversationOutput, field: String) {
+fn set_conversation_field(out: &mut SluiceConversationOutputV2, field: String) {
     if field.is_empty() {
         return;
     }
     let boxed = field.into_bytes().into_boxed_slice();
     out.field_len = boxed.len();
     out.field = Box::into_raw(boxed) as *mut u8;
+}
+
+fn set_conversation_names(out: &mut SluiceConversationOutputV2, names: &ToolNameMap) {
+    if names.is_empty() {
+        return;
+    }
+    match tool_names_codec::encode(names) {
+        Ok(encoded) => {
+            let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
+            let boxed = encoded.into_boxed_slice();
+            out.names_len = boxed.len();
+            out.names = Box::into_raw(boxed) as *mut u8;
+            out.names_count = count;
+        }
+        Err(_) => {
+            // The map was built by this crate's own conversion, so an encode
+            // failure can only be the fixed bound. Report presence without a
+            // pair; the caller treats a non-zero count without bytes as
+            // invalid rather than inventing names.
+            out.names_count = u32::MAX;
+        }
+    }
+}
+
+fn set_conversation_loss_counts(out: &mut SluiceConversationOutputV2, losses: &RequestLosses) {
+    let count = |loss: RequestLoss| -> u32 { losses.count(loss) };
+    out.thinking_losses = count(RequestLoss::Thinking);
+    out.thinking_signature_losses = count(RequestLoss::ThinkingSignature);
+    out.hint_field_losses = count(RequestLoss::HintField);
+    out.cache_control_losses = count(RequestLoss::CacheControl);
+    out.tool_error_losses = count(RequestLoss::ToolError);
+    out.compaction_losses = count(RequestLoss::Compaction);
+    out.prompt_cache_options_losses = count(RequestLoss::PromptCacheOptions);
+    out.prompt_cache_retention_losses = count(RequestLoss::PromptCacheRetention);
 }
 
 fn guard_conversation<F>(out: *mut SluiceConversationOutput, body: F) -> u32
@@ -615,6 +710,42 @@ where
                     )));
                 }
                 *out = SluiceConversationOutput::empty();
+            }
+            STATUS_PANIC
+        }
+    };
+    INSIDE_FFI.with(|active| active.set(inside));
+    status
+}
+
+fn guard_conversation_v2<F>(out: *mut SluiceConversationOutputV2, body: F) -> u32
+where
+    F: FnOnce(&mut SluiceConversationOutputV2) -> u32,
+{
+    if out.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller passed a writable SluiceConversationOutputV2 pointer.
+    unsafe { *out = SluiceConversationOutputV2::empty() };
+    install_panic_hook();
+    let inside = INSIDE_FFI.with(|active| active.replace(true));
+    let status = match catch_unwind(AssertUnwindSafe(|| body(unsafe { &mut *out }))) {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: same writable pointer; discard every partially written pair.
+            unsafe {
+                for (pointer, length) in [
+                    ((*out).data, (*out).len),
+                    ((*out).field, (*out).field_len),
+                    ((*out).names, (*out).names_len),
+                ] {
+                    if !pointer.is_null() {
+                        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                            pointer, length,
+                        )));
+                    }
+                }
+                *out = SluiceConversationOutputV2::empty();
             }
             STATUS_PANIC
         }
@@ -719,7 +850,7 @@ struct CarryJson {
     items: Vec<ItemJson>,
 }
 
-fn conversation_error(out: &mut SluiceConversationOutput, error: RequestConversionError) -> u32 {
+fn conversation_error(out: &mut SluiceConversationOutputV2, error: RequestConversionError) -> u32 {
     out.status = 400;
     match error {
         RequestConversionError::UnsupportedFeature {
@@ -781,143 +912,240 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
     out: *mut SluiceConversationOutput,
 ) -> u32 {
     guard_conversation(out, |out| {
-        if hard_cap == 0 || hard_cap > CONVERSATION_MAX_IO_BYTES {
-            return STATUS_INVALID_ARGUMENT;
-        }
-        let addresses = [
-            source_id as usize,
-            target_id as usize,
-            options_json as usize,
-            carry_json as usize,
-            body as usize,
-        ];
-        let lengths = [
-            source_id_len,
-            target_id_len,
-            options_json_len,
-            carry_json_len,
-            body_len,
-        ];
-        if let Err(status) = check_conversation_parts(lengths, addresses, hard_cap) {
-            return status;
-        }
-        let (source, target, options_bytes, carry_bytes, body) = unsafe {
-            (
-                text(source_id as usize, source_id_len),
-                text(target_id as usize, target_id_len),
-                bytes(options_json as usize, options_json_len),
-                bytes(carry_json as usize, carry_json_len),
-                bytes(body as usize, body_len),
+        let mut full = SluiceConversationOutputV2::empty();
+        let status = unsafe {
+            conversation_request_inner(
+                source_id,
+                source_id_len,
+                target_id,
+                target_id_len,
+                options_json,
+                options_json_len,
+                carry_json,
+                carry_json_len,
+                body,
+                body_len,
+                hard_cap,
+                &mut full,
+                false,
             )
         };
-        let (source, target) = match (source, target) {
-            (Ok(source), Ok(target)) => (source, target),
-            _ => return STATUS_INVALID_ARGUMENT,
-        };
-        let (source, target) = match (
-            ConversationProtocol::from_id(source),
-            ConversationProtocol::from_id(target),
-        ) {
-            (Some(source), Some(target)) => (source, target),
-            _ => return STATUS_INVALID_ARGUMENT,
-        };
-        let options: OptionsJson = match serde_json::from_slice(options_bytes) {
-            Ok(options) => options,
-            Err(_) => return STATUS_INVALID_ARGUMENT,
-        };
-        let carry: Vec<CarryJson> = if carry_bytes.is_empty() {
-            Vec::new()
-        } else {
-            match serde_json::from_slice(carry_bytes) {
-                Ok(carry) => carry,
-                Err(_) => return STATUS_INVALID_ARGUMENT,
-            }
-        };
-        let (snapshot, parsed_stream) =
-            match RequestSnapshot::parse_selected(body, source, hard_cap) {
-                Ok((snapshot, _, parsed_stream)) => (snapshot, parsed_stream),
-                Err(_) => {
-                    out.status = 400;
-                    out.code = CONVERSATION_CODE_INVALID_BODY;
-                    return STATUS_OK;
-                }
-            };
-        let intent = options.intent.as_ref().map(|intent| {
-            if intent.disabled {
-                sluice_protocol::cross_request::RequestReasoning::Disabled
-            } else if let Some(budget) = intent.budget_tokens {
-                sluice_protocol::cross_request::RequestReasoning::Budget(budget)
-            } else if let Some(effort) = &intent.effort {
-                sluice_protocol::cross_request::RequestReasoning::Effort(effort.clone())
-            } else {
-                sluice_protocol::cross_request::RequestReasoning::Adaptive
-            }
-        });
-        let mut carry_records = Vec::with_capacity(carry.len());
-        for record in &carry {
-            let phase = match &record.phase {
-                None => None,
-                Some(phase) if !phase.set => None,
-                Some(phase) if phase.null => Some(RequestPhase::Null),
-                Some(phase) => match &phase.value {
-                    Some(value) => Some(RequestPhase::Value(value.clone())),
-                    None => return STATUS_INVALID_ARGUMENT,
-                },
-            };
-            carry_records.push(CarryRecord {
-                replacement: record.replacement.clone(),
-                original: record.original.clone(),
-                round: record.round.clone(),
-                before_call: record.before_call,
-                has_text: record.has_text,
-                sealed: record.sealed,
-                phase,
-                items: record
-                    .items
-                    .iter()
-                    .map(|item| CarryItem {
-                        id: item.id.clone(),
-                        summary: item.summary.clone(),
-                        ciphertext: item.ciphertext.clone(),
-                    })
-                    .collect(),
-            });
-        }
-        let request_options = RequestOptions {
-            model: &options.model,
-            stream: options.stream,
-            body_stream: parsed_stream,
-            default_max_tokens: options.default_max_tokens,
-            max_tokens_override: options.max_tokens_override,
-            intent,
-            allow_max_effort: options.allow_max_effort,
-            strict: options.strict,
-            chat_reasoning_field: &options.chat_reasoning_field,
-            output_limit: options.output_limit,
-            hard_cap,
-            carry: &carry_records,
-        };
-        match convert_request(source, target, &snapshot, &request_options) {
-            Ok(converted) => {
-                out.status = 200;
-                out.code = CONVERSATION_CODE_NONE;
-                if converted.dropped_hints {
-                    out.flags |= CONVERSATION_FLAG_HINT_DROPPED;
-                }
-                out.losses = conversation_loss_bits(converted.losses);
-                set_conversation_body(out, converted.body);
-                STATUS_OK
-            }
-            Err(failure) => {
-                // A restore failure carries no completed losses; a later
-                // bound/encode failure keeps them.
-                out.losses = conversation_loss_bits(failure.restore_losses);
-                conversation_error(out, failure.error)
-            }
-        }
+        // The v1 layout never carries a names pair; an inactive request leaves
+        // it empty. Copy only the stable prefix.
+        out.data = full.data;
+        out.len = full.len;
+        out.field = full.field;
+        out.field_len = full.field_len;
+        out.status = full.status;
+        out.code = full.code;
+        out.flags = full.flags;
+        out.losses = full.losses;
+        status
     })
 }
 
+/// Decode, adjust, restore and encode one conversation request and return the
+/// exact attempt-local namespace-tool alias table. This symbol is additive; the
+/// v1 layout and symbol above stay unchanged and are still the ordinary call.
+///
+/// # Safety
+/// Every pointer/length pair must describe a readable range for this call, and
+/// `out` must be null or point to a writable [`SluiceConversationOutputV2`] that
+/// overlaps no input range. Inputs are borrowed only for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_conversation_request_v2(
+    source_id: *const u8,
+    source_id_len: usize,
+    target_id: *const u8,
+    target_id_len: usize,
+    options_json: *const u8,
+    options_json_len: usize,
+    carry_json: *const u8,
+    carry_json_len: usize,
+    body: *const u8,
+    body_len: usize,
+    hard_cap: usize,
+    out: *mut SluiceConversationOutputV2,
+) -> u32 {
+    guard_conversation_v2(out, |out| unsafe {
+        conversation_request_inner(
+            source_id,
+            source_id_len,
+            target_id,
+            target_id_len,
+            options_json,
+            options_json_len,
+            carry_json,
+            carry_json_len,
+            body,
+            body_len,
+            hard_cap,
+            out,
+            true,
+        )
+    })
+}
+
+/// Shared body for the v1 and v2 conversation request exports. The v1 caller
+/// discards the alias table by passing `want_names = false`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn conversation_request_inner(
+    source_id: *const u8,
+    source_id_len: usize,
+    target_id: *const u8,
+    target_id_len: usize,
+    options_json: *const u8,
+    options_json_len: usize,
+    carry_json: *const u8,
+    carry_json_len: usize,
+    body: *const u8,
+    body_len: usize,
+    hard_cap: usize,
+    out: &mut SluiceConversationOutputV2,
+    want_names: bool,
+) -> u32 {
+    if hard_cap == 0 || hard_cap > CONVERSATION_MAX_IO_BYTES {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    let addresses = [
+        source_id as usize,
+        target_id as usize,
+        options_json as usize,
+        carry_json as usize,
+        body as usize,
+    ];
+    let lengths = [
+        source_id_len,
+        target_id_len,
+        options_json_len,
+        carry_json_len,
+        body_len,
+    ];
+    if let Err(status) = check_conversation_parts(lengths, addresses, hard_cap) {
+        return status;
+    }
+    let (source, target, options_bytes, carry_bytes, body) = unsafe {
+        (
+            text(source_id as usize, source_id_len),
+            text(target_id as usize, target_id_len),
+            bytes(options_json as usize, options_json_len),
+            bytes(carry_json as usize, carry_json_len),
+            bytes(body as usize, body_len),
+        )
+    };
+    let (source, target) = match (source, target) {
+        (Ok(source), Ok(target)) => (source, target),
+        _ => return STATUS_INVALID_ARGUMENT,
+    };
+    let (source, target) = match (
+        ConversationProtocol::from_id(source),
+        ConversationProtocol::from_id(target),
+    ) {
+        (Some(source), Some(target)) => (source, target),
+        _ => return STATUS_INVALID_ARGUMENT,
+    };
+    let options: OptionsJson = match serde_json::from_slice(options_bytes) {
+        Ok(options) => options,
+        Err(_) => return STATUS_INVALID_ARGUMENT,
+    };
+    let carry: Vec<CarryJson> = if carry_bytes.is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_slice(carry_bytes) {
+            Ok(carry) => carry,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        }
+    };
+    let (snapshot, parsed_stream) = match RequestSnapshot::parse_selected(body, source, hard_cap) {
+        Ok((snapshot, _, parsed_stream)) => (snapshot, parsed_stream),
+        Err(_) => {
+            out.status = 400;
+            out.code = CONVERSATION_CODE_INVALID_BODY;
+            return STATUS_OK;
+        }
+    };
+    let intent = options.intent.as_ref().map(|intent| {
+        if intent.disabled {
+            sluice_protocol::cross_request::RequestReasoning::Disabled
+        } else if let Some(budget) = intent.budget_tokens {
+            sluice_protocol::cross_request::RequestReasoning::Budget(budget)
+        } else if let Some(effort) = &intent.effort {
+            sluice_protocol::cross_request::RequestReasoning::Effort(effort.clone())
+        } else {
+            sluice_protocol::cross_request::RequestReasoning::Adaptive
+        }
+    });
+    let mut carry_records = Vec::with_capacity(carry.len());
+    for record in &carry {
+        let phase = match &record.phase {
+            None => None,
+            Some(phase) if !phase.set => None,
+            Some(phase) if phase.null => Some(RequestPhase::Null),
+            Some(phase) => match &phase.value {
+                Some(value) => Some(RequestPhase::Value(value.clone())),
+                None => return STATUS_INVALID_ARGUMENT,
+            },
+        };
+        carry_records.push(CarryRecord {
+            replacement: record.replacement.clone(),
+            original: record.original.clone(),
+            round: record.round.clone(),
+            before_call: record.before_call,
+            has_text: record.has_text,
+            sealed: record.sealed,
+            phase,
+            items: record
+                .items
+                .iter()
+                .map(|item| CarryItem {
+                    id: item.id.clone(),
+                    summary: item.summary.clone(),
+                    ciphertext: item.ciphertext.clone(),
+                })
+                .collect(),
+        });
+    }
+    let request_options = RequestOptions {
+        model: &options.model,
+        stream: options.stream,
+        body_stream: parsed_stream,
+        default_max_tokens: options.default_max_tokens,
+        max_tokens_override: options.max_tokens_override,
+        intent,
+        allow_max_effort: options.allow_max_effort,
+        strict: options.strict,
+        chat_reasoning_field: &options.chat_reasoning_field,
+        output_limit: options.output_limit,
+        hard_cap,
+        carry: &carry_records,
+    };
+    match convert_request(source, target, &snapshot, &request_options) {
+        Ok(converted) => {
+            out.status = 200;
+            out.code = CONVERSATION_CODE_NONE;
+            if converted.dropped_hints {
+                out.flags |= CONVERSATION_FLAG_HINT_DROPPED;
+            }
+            out.losses = conversation_loss_bits(converted.losses);
+            set_conversation_loss_counts(out, &converted.losses);
+            if want_names {
+                // The conversion itself owns the exact flattening map. It is
+                // already immutable and attempt-local; no second decode or source
+                // byte scan is involved.
+                set_conversation_names(out, &converted.tool_names);
+            }
+            set_conversation_body(out, converted.body);
+            STATUS_OK
+        }
+        Err(failure) => {
+            // A restore failure carries no completed losses; a later
+            // bound/encode failure keeps them.
+            out.losses = conversation_loss_bits(failure.restore_losses);
+            set_conversation_loss_counts(out, &failure.restore_losses);
+            conversation_error(out, failure.error)
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // Bounded typed failure evidence (ordinary non-stream rejection support)
 // ---------------------------------------------------------------------------
@@ -2759,6 +2987,13 @@ pub extern "C" fn sluice_response_events_format_v1() -> u32 {
     response_events_codec::RESPONSE_CODEC_FORMAT_VERSION
 }
 
+/// Version of the additive namespace-carrying response envelope. Startup
+/// checks it independently from the v1 format and the decision ABI.
+#[no_mangle]
+pub extern "C" fn sluice_response_events_format_v2() -> u32 {
+    response_events_codec::RESPONSE_CODEC_FORMAT_VERSION_V2
+}
+
 /// Strictly decode one complete successful response body into the fixed
 /// response event envelope.
 ///
@@ -2772,6 +3007,35 @@ pub unsafe extern "C" fn sluice_response_events_decode_v1(
     body: *const u8,
     body_len: usize,
     out: *mut SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, false) }
+}
+
+/// Additive v2 decode that accepts the namespace lane. The v1 export above
+/// keeps its original layout and rejects a v2 envelope.
+///
+/// # Safety
+/// `source_id` and `body` must describe readable ranges for this call, `out`
+/// must be null or writable, and `out` must not overlap either input range.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_decode_v2(
+    source_id: *const u8,
+    source_id_len: usize,
+    body: *const u8,
+    body_len: usize,
+    out: *mut SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, true) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn response_events_decode(
+    source_id: *const u8,
+    source_id_len: usize,
+    body: *const u8,
+    body_len: usize,
+    out: *mut SluiceResponseEventsOutput,
+    names: bool,
 ) -> u32 {
     guard_response_events(out, |out| {
         if let Err(status) = check_event_part(source_id as usize, source_id_len, EVENT_MAX_ID_BYTES)
@@ -2793,17 +3057,24 @@ pub unsafe extern "C" fn sluice_response_events_decode_v1(
         };
         let body = unsafe { bytes(body as usize, body_len) };
         match sluice_protocol::response_events::decode_response_events(source, body) {
-            Ok(events) => match response_events_codec::encode_envelope(&events) {
-                Ok(envelope) => {
-                    out.code = 0;
-                    set_response_body(out, envelope);
-                    STATUS_OK
+            Ok(events) => {
+                let encoded = if names {
+                    response_events_codec::encode_envelope_v2(&events)
+                } else {
+                    response_events_codec::encode_envelope(&events)
+                };
+                match encoded {
+                    Ok(envelope) => {
+                        out.code = 0;
+                        set_response_body(out, envelope);
+                        STATUS_OK
+                    }
+                    Err(error) => {
+                        set_response_error(out, error);
+                        STATUS_OK
+                    }
                 }
-                Err(error) => {
-                    set_response_error(out, error);
-                    STATUS_OK
-                }
-            },
+            }
             Err(error) => {
                 set_response_error(out, error.into());
                 STATUS_OK

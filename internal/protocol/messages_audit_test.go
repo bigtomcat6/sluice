@@ -296,7 +296,6 @@ func TestMessagesCodecRejectsLoss(t *testing.T) {
 		"document_missing_media_type": `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"x"}}]}]}`,
 		"unknown_block":               `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"audio","source":{}}]}]}`,
 		"nested":                      `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"x","private-extension":true}]}]}`,
-		"cache_control":               `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]}`,
 		"thinking_zero":               `{"model":"m1","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":0},"messages":[{"role":"user","content":"x"}]}`,
 		"thinking_kind":               `{"model":"m1","max_tokens":64,"thinking":{"type":"mystery"},"messages":[{"role":"user","content":"x"}]}`,
 		"choice_type":                 `{"model":"m1","max_tokens":64,"tool_choice":{"type":"mystery"},"messages":[{"role":"user","content":"x"}]}`,

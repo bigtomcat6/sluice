@@ -20,11 +20,14 @@ import (
 	"sluice/internal/protocol"
 )
 
-// ResponseEventsFormatVersion is the fixed response event envelope version
-// this Go wrapper and the linked Rust codec agree on. It is independent of
-// ABIVersion, of the stream event format, and of the conversation request
-// schema.
+// ResponseEventsFormatVersion is the original fixed response event envelope
+// version. It stays 1 for the v1 exports and callers that pinned it.
 const ResponseEventsFormatVersion uint32 = 1
+
+// ResponseEventsFormatVersionV2 is the additive envelope version that carries
+// the tool-call namespace lane. The ordinary gateway path uses it; the v1
+// export remains available and unchanged.
+const ResponseEventsFormatVersionV2 uint32 = 2
 
 // The response event envelope mirrors the Rust protocol bounds. They are
 // independent of the decision codec's 32 MiB aggregate and of every
@@ -91,6 +94,7 @@ const (
 	responsePartPresenceOpaque
 	responsePartPresencePhaseValue
 	responsePartPresenceGeminiRaw
+	responsePartPresenceNamespace
 	responsePartPresenceMask = responsePartPresenceText |
 		responsePartPresenceID |
 		responsePartPresenceName |
@@ -99,7 +103,8 @@ const (
 		responsePartPresenceSignature |
 		responsePartPresenceOpaque |
 		responsePartPresencePhaseValue |
-		responsePartPresenceGeminiRaw
+		responsePartPresenceGeminiRaw |
+		responsePartPresenceNamespace
 )
 
 const (
@@ -302,6 +307,9 @@ type ResponsePart struct {
 	Text string
 	ID   string
 	Name string
+	// Namespace is the original Responses function-call namespace. A native
+	// Responses source keeps it so a same-wire re-encode restores it.
+	Namespace string
 
 	Arguments ResponseArguments
 	Signature string
@@ -342,17 +350,34 @@ type ResponseEvents struct {
 	RawResponses ResponseBypass
 }
 
-// ResponseEventsFormat reports the linked library's response event envelope
-// version.
+// ResponseEventsFormat reports the linked library's original response event
+// envelope version.
 func ResponseEventsFormat() uint32 {
 	return uint32(C.sluice_response_events_format_v1())
+}
+
+// ResponseEventsFormatV2 reports the linked library's namespace-carrying
+// response envelope version.
+func ResponseEventsFormatV2() uint32 {
+	return uint32(C.sluice_response_events_format_v2())
 }
 
 func verifyResponseEventsFormat(actual uint32) error {
 	if actual == ResponseEventsFormatVersion {
 		return nil
 	}
-	return fmt.Errorf("response events format mismatch: Core requires %d, linked sluice-ffi reports %d; rebuild the Rust static library and Core from the same commit (go run ./scripts/build-ffi --target <host>)", ResponseEventsFormatVersion, actual)
+	return responseEventsFormatError(ResponseEventsFormatVersion, actual)
+}
+
+func verifyResponseEventsFormatV2(actual uint32) error {
+	if actual == ResponseEventsFormatVersionV2 {
+		return nil
+	}
+	return responseEventsFormatError(ResponseEventsFormatVersionV2, actual)
+}
+
+func responseEventsFormatError(want, actual uint32) error {
+	return fmt.Errorf("response events format mismatch: Core requires %d, linked sluice-ffi reports %d; rebuild the Rust static library and Core from the same commit (go run ./scripts/build-ffi --target <host>)", want, actual)
 }
 
 // DecodeResponseEvents strictly decodes one complete successful response body.
@@ -365,7 +390,7 @@ func DecodeResponseEvents(source protocol.ID, body []byte) (ResponseEvents, erro
 	}
 	sourceText := string(source)
 	var out C.SluiceResponseEventsOutput
-	transport := C.sluice_response_events_decode_v1(
+	transport := C.sluice_response_events_decode_v2(
 		stringPointer(sourceText), C.size_t(len(sourceText)),
 		bytePointer(body), C.size_t(len(body)),
 		&out,
@@ -412,6 +437,21 @@ func responseEncodeSeed() (uint64, uint64, error) {
 // reads the clock. The raw Responses bypass metadata is accepted and ignored by
 // the encoder; it exists so a decode result can be sent back unchanged.
 func EncodeResponseEvents(target protocol.ID, events ResponseEvents) ([]byte, error) {
+	return encodeResponseEvents(target, events, nil)
+}
+
+// EncodeResponseEventsWithToolNames is EncodeResponseEvents with the selected
+// attempt's immutable namespace-tool map. The map is used only by a Responses
+// target and is never consulted by another target. A nil or empty map takes
+// the ordinary path with no alias allocation.
+func EncodeResponseEventsWithToolNames(target protocol.ID, events ResponseEvents, names *protocol.ToolNameMap) ([]byte, error) {
+	if names.Len() == 0 {
+		return EncodeResponseEvents(target, events)
+	}
+	return encodeResponseEvents(target, events, names)
+}
+
+func encodeResponseEvents(target protocol.ID, events ResponseEvents, names *protocol.ToolNameMap) ([]byte, error) {
 	if len(events.Parts) > ResponseEventMaxParts {
 		return nil, ErrResponseEventsTooLarge
 	}
@@ -425,24 +465,34 @@ func EncodeResponseEvents(target protocol.ID, events ResponseEvents) ([]byte, er
 	}
 	createdAt := time.Now().UTC().Format(time.RFC3339Nano)
 	targetText := string(target)
+	namesBlob, err := encodeToolNameBlob(names)
+	if err != nil {
+		return nil, err
+	}
 	var out C.SluiceResponseEventsOutput
-	transport := C.sluice_response_events_encode_seeded_clock_v1(
+	transport := C.sluice_response_events_encode_seeded_clock_names_v1(
 		stringPointer(targetText), C.size_t(len(targetText)),
 		bytePointer(envelope), C.size_t(len(envelope)),
 		C.uint64_t(seedHigh), C.uint64_t(seedLow),
 		stringPointer(createdAt), C.size_t(len(createdAt)),
+		bytePointer(namesBlob), C.size_t(len(namesBlob)),
 		&out,
 	)
 	runtime.KeepAlive(targetText)
 	runtime.KeepAlive(envelope)
 	runtime.KeepAlive(createdAt)
+	runtime.KeepAlive(namesBlob)
 	if err := classifyResponseTransport(transport); err != nil {
 		releaseResponseEvents(&out)
 		return nil, err
 	}
-	defer releaseResponseEvents(&out)
+	return copyEncodedResponseEvents(&out)
+}
+
+func copyEncodedResponseEvents(out *C.SluiceResponseEventsOutput) ([]byte, error) {
+	defer releaseResponseEvents(out)
 	if out.code != 0 {
-		return nil, responseEventsFailure(&out)
+		return nil, responseEventsFailure(out)
 	}
 	if out.len > C.SLUICE_RESPONSE_EVENTS_MAX_ENCODED_BYTES {
 		return nil, ErrResponseEventsTooLarge
@@ -752,7 +802,7 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 		default:
 			return nil, ErrInvalidArgument
 		}
-		if part.Name != "" || part.Arguments.HasText || part.Arguments.HasJSON ||
+		if part.Name != "" || part.Namespace != "" || part.Arguments.HasText || part.Arguments.HasJSON ||
 			part.Arguments.Text != "" || part.Arguments.JSON != "" || part.Opaque != "" || part.GeminiRaw != "" {
 			return nil, ErrInvalidArgument
 		}
@@ -772,7 +822,7 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 		if err := putResponsePartString(record, &presence, strings, responsePartPresenceOpaque, part.Opaque, part.Opaque != "", 64, 68); err != nil {
 			return nil, err
 		}
-		if part.Name != "" || part.Arguments.HasText || part.Arguments.HasJSON ||
+		if part.Name != "" || part.Namespace != "" || part.Arguments.HasText || part.Arguments.HasJSON ||
 			part.Arguments.Text != "" || part.Arguments.JSON != "" || part.GeminiRaw != "" {
 			return nil, ErrInvalidArgument
 		}
@@ -789,6 +839,9 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 		if err := putResponsePartString(record, &presence, strings, responsePartPresenceName, part.Name, true, 32, 36); err != nil {
 			return nil, err
 		}
+		if err := putResponsePartString(record, &presence, strings, responsePartPresenceNamespace, part.Namespace, part.Namespace != "", 88, 92); err != nil {
+			return nil, err
+		}
 		if err := putResponsePartString(record, &presence, strings, responsePartPresenceArgumentsText, part.Arguments.Text, part.Arguments.HasText, 40, 44); err != nil {
 			return nil, err
 		}
@@ -800,7 +853,7 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 		}
 	case ResponsePartGeminiOpaque:
 		if part.Phase.State != ResponsePhaseAbsent || part.Phase.Value != "" ||
-			part.Text != "" || part.ID != "" || part.Name != "" ||
+			part.Text != "" || part.ID != "" || part.Name != "" || part.Namespace != "" ||
 			part.Arguments.HasText || part.Arguments.HasJSON ||
 			part.Arguments.Text != "" || part.Arguments.JSON != "" ||
 			part.Signature != "" || part.Opaque != "" {
@@ -904,7 +957,7 @@ func encodeResponseEventsBlob(events ResponseEvents) ([]byte, error) {
 		return nil, ErrResponseEventsTooLarge
 	}
 	blob := make([]byte, 0, total)
-	blob = binary.LittleEndian.AppendUint32(blob, ResponseEventsFormatVersion)
+	blob = binary.LittleEndian.AppendUint32(blob, ResponseEventsFormatVersionV2)
 	blob = binary.LittleEndian.AppendUint32(blob, uint32(len(events.Parts)))
 	blob = binary.LittleEndian.AppendUint32(blob, uint32(len(strings.bytes)))
 	blob = binary.LittleEndian.AppendUint32(blob, uint32(len(transformations)))
@@ -976,7 +1029,7 @@ func parseResponseEvents(blob []byte) (ResponseEvents, error) {
 	if len(blob) < responseCodecHeaderBytes {
 		return ResponseEvents{}, responseMalformed("response event envelope is truncated")
 	}
-	if binary.LittleEndian.Uint32(blob[0:4]) != ResponseEventsFormatVersion {
+	if binary.LittleEndian.Uint32(blob[0:4]) != ResponseEventsFormatVersionV2 {
 		return ResponseEvents{}, &ResponseCodecError{
 			Issue:  ResponseCodecVersion,
 			Detail: "response event envelope version is not supported",
@@ -1140,7 +1193,7 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 	if len(record) != responseCodecPartBytes {
 		return ResponsePart{}, responseMalformed("response part record is truncated")
 	}
-	if record[3] != 0 || record[6] != 0 || record[7] != 0 || !allZero(record[88:]) {
+	if record[3] != 0 || record[6] != 0 || record[7] != 0 || !allZero(record[96:]) {
 		return ResponsePart{}, responseMalformed("response part reserved bytes are not zero")
 	}
 	kind, ok := responsePartFromTag(record[0])
@@ -1174,6 +1227,13 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 	name, hasName, err := responseString(strings, binary.LittleEndian.Uint32(record[32:36]), binary.LittleEndian.Uint32(record[36:40]), presence&responsePartPresenceName != 0, copied)
 	if err != nil {
 		return ResponsePart{}, err
+	}
+	namespace, hasNamespace, err := responseString(strings, binary.LittleEndian.Uint32(record[88:92]), binary.LittleEndian.Uint32(record[92:96]), presence&responsePartPresenceNamespace != 0, copied)
+	if err != nil {
+		return ResponsePart{}, err
+	}
+	if !hasNamespace && (binary.LittleEndian.Uint32(record[88:92]) != 0 || binary.LittleEndian.Uint32(record[92:96]) != 0) {
+		return ResponsePart{}, responseMalformed("response part namespace bytes are not zero")
 	}
 	argumentsText, hasArgumentsText, err := responseString(strings, binary.LittleEndian.Uint32(record[40:44]), binary.LittleEndian.Uint32(record[44:48]), presence&responsePartPresenceArgumentsText != 0, copied)
 	if err != nil {
@@ -1215,7 +1275,7 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 		part.Text = text
 		part.ID = id
 		part.Signature = signature
-		if hasName || hasArgumentsText || hasArgumentsJSON || hasOpaque || hasGeminiRaw {
+		if hasName || hasNamespace || hasArgumentsText || hasArgumentsJSON || hasOpaque || hasGeminiRaw {
 			return ResponsePart{}, responseMalformed("text part carried kind-inappropriate fields")
 		}
 		switch phaseState {
@@ -1246,12 +1306,12 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 		part.ID = id
 		part.Signature = signature
 		part.Opaque = opaque
-		if hasName || hasArgumentsText || hasArgumentsJSON || hasPhaseValue || hasGeminiRaw {
+		if hasName || hasNamespace || hasArgumentsText || hasArgumentsJSON || hasPhaseValue || hasGeminiRaw {
 			return ResponsePart{}, responseMalformed("thinking part carried kind-inappropriate fields")
 		}
 	case ResponsePartToolCall:
 		if phaseState != responsePhaseAbsent ||
-			presence&^(responsePartPresenceID|responsePartPresenceName|responsePartPresenceArgumentsText|
+			presence&^(responsePartPresenceID|responsePartPresenceName|responsePartPresenceNamespace|responsePartPresenceArgumentsText|
 				responsePartPresenceArgumentsJSON|responsePartPresenceSignature) != 0 {
 			return ResponsePart{}, responseMalformed("tool part carried kind-inappropriate fields")
 		}
@@ -1260,6 +1320,7 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 		}
 		part.ID = id
 		part.Name = name
+		part.Namespace = namespace
 		part.Arguments = ResponseArguments{
 			Text:    argumentsText,
 			HasText: hasArgumentsText,

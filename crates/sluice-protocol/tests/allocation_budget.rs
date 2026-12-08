@@ -69,6 +69,21 @@ fn allocator_counts_a_full_realloc_size_even_when_shrinking() {
     unsafe { System.dealloc(grown, grown_layout) };
 }
 
+#[test]
+fn empty_tool_name_map_lookups_do_not_allocate() {
+    let map = sluice_protocol::tool_names::ToolNameMap::default();
+    assert!(map.is_empty());
+    let (restored, stats) = measure(|| map.restore("unknown_alias"));
+    assert!(restored.is_none());
+    assert_eq!(stats.count, 0, "an empty map lookup must not allocate");
+    let (alias, stats) = measure(|| map.alias("synthetic_namespace", "lookup"));
+    assert!(alias.is_none());
+    assert_eq!(stats.count, 0, "an empty reverse lookup must not allocate");
+    let (entries, stats) = measure(|| map.iter().count());
+    assert_eq!(entries, 0);
+    assert_eq!(stats.count, 0, "iterating an empty map must not allocate");
+}
+
 /// One measured budget in the two byte modes plus allocation operations.
 #[derive(Clone, Copy)]
 struct Budget {

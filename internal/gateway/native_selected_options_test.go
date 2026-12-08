@@ -64,7 +64,7 @@ func selectedOptionJSONEqual(t *testing.T, got, want string) {
 func selectedOptionBody(t *testing.T, req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (json.RawMessage, []string, error) {
 	t.Helper()
 	var lossy []string
-	body, _, err := validateSelectedNative(req, route, checkOutputBound, output, nil, &lossy)
+	body, _, _, err := validateSelectedNative(req, route, checkOutputBound, output, nil, &lossy)
 	return body, lossy, err
 }
 

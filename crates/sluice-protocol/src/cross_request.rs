@@ -176,6 +176,7 @@ pub struct RequestMessage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestRole {
+    System,
     User,
     Assistant,
 }
@@ -331,6 +332,13 @@ pub struct RequestIr {
     /// Shared OpenAI hint fields. They are carried where the target spells
     /// them and dropped, never reinterpreted, where it has no member.
     pub prompt_cache_key: Option<String>,
+    /// Responses/Chat prompt-cache options object. A Chat target keeps only the
+    /// wire-common `mode` and `ttl:"30m"` members; a Responses target keeps the
+    /// whole object. Empty objects are omitted from the IR.
+    pub prompt_cache_options: Option<Value>,
+    /// Deprecated OpenAI prompt-cache retention. Both OpenAI targets that this
+    /// codec writes carry it; every other target drops it.
+    pub prompt_cache_retention: Option<String>,
     pub safety_identifier: Option<String>,
     pub user: Option<String>,
     pub metadata: Option<Value>,
@@ -340,6 +348,9 @@ pub struct RequestIr {
     pub store: Option<bool>,
     /// The only Responses `include` member this codec accepts.
     pub include_encrypted: bool,
+    /// The reversible flattening map built while decoding Responses namespace
+    /// tools. Empty for every request without namespaced functions.
+    pub tool_names: crate::tool_names::ToolNameMap,
 }
 
 impl RequestIr {
@@ -378,6 +389,8 @@ const CHAT_REQUEST_FIELDS: &[&str] = &[
     "verbosity",
     "textVerbosity",
     "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
     "safety_identifier",
     "user",
     "metadata",
@@ -410,6 +423,8 @@ const RESPONSES_REQUEST_FIELDS: &[&str] = &[
     "verbosity",
     "textVerbosity",
     "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
     "safety_identifier",
     "user",
     "metadata",
@@ -431,6 +446,8 @@ const MESSAGES_REQUEST_FIELDS: &[&str] = &[
     "top_p",
     "top_k",
     "stop_sequences",
+    "metadata",
+    "safety_identifier",
 ];
 
 const GEMINI_REQUEST_FIELDS: &[&str] = &[
@@ -478,6 +495,8 @@ const KNOWN_REQUEST_FIELDS: &[&str] = &[
     "verbosity",
     "textVerbosity",
     "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
     "safety_identifier",
     "user",
     "metadata",
@@ -491,6 +510,7 @@ const KNOWN_REQUEST_FIELDS: &[&str] = &[
     "background",
     "item_reference",
     "stream_options",
+    "web_search_options",
 ];
 
 fn ensure_supported_top_level(
@@ -508,6 +528,12 @@ fn ensure_supported_top_level(
     for key in snapshot.field_names() {
         if allowed.contains(&key) {
             continue;
+        }
+        if from == Protocol::OpenAiChat && key == "web_search_options" {
+            return Err(AdapterError::unsupported_field(
+                "web_search_options",
+                "web_search_options is a semantic tool and cannot be converted",
+            ));
         }
         // Only Chat and Responses name a known leftover field. The other
         // source codecs reject the first leftover member as one anonymous
@@ -545,6 +571,7 @@ pub fn decode_request(
     snapshot: &RequestSnapshot<'_>,
     stream: bool,
 ) -> Result<RequestIr, AdapterError> {
+    let mut losses = RequestLosses::default();
     decode_request_with(
         from,
         &RequestFields {
@@ -553,6 +580,7 @@ pub fn decode_request(
         },
         stream,
         true,
+        &mut losses,
     )
 }
 
@@ -561,6 +589,7 @@ fn decode_request_with(
     snapshot: &RequestFields<'_, '_>,
     stream: bool,
     admission: bool,
+    losses: &mut RequestLosses,
 ) -> Result<RequestIr, AdapterError> {
     let model = snapshot.model().unwrap_or_default();
     let mut ir = RequestIr::from_source(stream, model);
@@ -588,11 +617,12 @@ fn decode_request_with(
                 snapshot,
                 &mut ir,
                 responses_input.expect("Responses input was read"),
+                losses,
             )?;
             false
         }
         Protocol::AnthropicMessages => {
-            decode_messages(snapshot, &mut ir)?;
+            decode_messages(snapshot, &mut ir, losses)?;
             false
         }
         Protocol::Gemini => {
@@ -815,6 +845,7 @@ fn encode_responses_plain<'a>(
         let mut first_item = true;
         for message in &ir.messages {
             match message.role {
+                RequestRole::System => direct_system_items(out, &mut first_item, &message.parts)?,
                 RequestRole::User => direct_user_items(out, &mut first_item, &message.parts)?,
                 RequestRole::Assistant => {
                     direct_assistant_items(out, &mut first_item, &message.parts)?
@@ -954,6 +985,17 @@ fn encode_responses_plain<'a>(
             Ok(())
         })?;
     }
+    if let Some(options) = &ir.prompt_cache_options {
+        write_direct_field(&mut out, &mut first, "prompt_cache_options", |out| {
+            write_direct_value(out, options)
+        })?;
+    }
+    if let Some(retention) = &ir.prompt_cache_retention {
+        write_direct_field(&mut out, &mut first, "prompt_cache_retention", |out| {
+            write_direct_str(out, retention);
+            Ok(())
+        })?;
+    }
     if let Some(value) = &ir.safety_identifier {
         write_direct_field(&mut out, &mut first, "safety_identifier", |out| {
             write_direct_str(out, value);
@@ -1002,6 +1044,36 @@ fn encode_responses_plain<'a>(
     })?;
     out.push(b'}');
     Ok(out)
+}
+
+fn direct_system_items(
+    out: &mut LimitedOutput<'_>,
+    first_item: &mut bool,
+    parts: &[RequestPart],
+) -> Result<(), AdapterError> {
+    if parts
+        .iter()
+        .any(|part| !matches!(part, RequestPart::Text { .. }))
+    {
+        return Err(AdapterError::new("system content cannot be represented"));
+    }
+    write_direct_item_sep(out, first_item);
+    out.extend_from_slice(b"{\"type\":\"message\",\"role\":\"system\",\"content\":[");
+    let mut first_part = true;
+    for part in parts {
+        let RequestPart::Text { text, .. } = part else {
+            return Err(AdapterError::new("system content cannot be represented"));
+        };
+        if !first_part {
+            out.push(b',');
+        }
+        first_part = false;
+        out.extend_from_slice(b"{\"type\":\"input_text\",\"text\":");
+        write_direct_str(out, text);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    Ok(())
 }
 
 fn direct_user_items(
@@ -1447,6 +1519,12 @@ const RESPONSES_CONTROL_FIELDS: &[&str] =
     &["store", "background", "include", "stream", "stream_options"];
 
 fn reject_responses_stateful_field(key: &str) -> Result<(), AdapterError> {
+    if key == "item_reference" {
+        return Err(AdapterError::unsupported_field(
+            "item_reference",
+            "item_reference requires server state and cannot be converted",
+        ));
+    }
     if RESPONSES_STATEFUL_FIELDS.contains(&key) {
         return Err(AdapterError::invalid(
             "stateful Responses requests cannot be passed through",
@@ -1617,9 +1695,42 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                 validate_native_responses_content(item.get("output"), false)?;
             }
             "item_reference" => {
-                return Err(AdapterError::invalid(
-                    "stateful Responses requests cannot be passed through",
+                return Err(AdapterError::unsupported_field(
+                    "item_reference",
+                    "item_reference requires server state and cannot be converted",
                 ))
+            }
+            "compaction" => {
+                let encrypted = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AdapterError::invalid(
+                            "compaction item requires an encrypted_content string",
+                        )
+                    })?;
+                if encrypted.is_empty() {
+                    return Err(AdapterError::invalid(
+                        "compaction item requires a non-empty encrypted_content string",
+                    ));
+                }
+                if let Some(id) = item.get("id") {
+                    if !id.is_null() && !id.is_string() {
+                        return Err(AdapterError::invalid(
+                            "compaction id must be a string or null",
+                        ));
+                    }
+                }
+                let mut extra = item.clone();
+                extra.remove("type");
+                extra.remove("encrypted_content");
+                extra.remove("id");
+                if !extra.is_empty() {
+                    return Err(AdapterError::unsupported_field(
+                        "input",
+                        "compaction item contains an unsupported field",
+                    ));
+                }
             }
             _ => {
                 return Err(AdapterError::unsupported(
@@ -1892,7 +2003,7 @@ fn decode_chat(snapshot: &RequestFields<'_, '_>, ir: &mut RequestIr) -> Result<b
         ir.tools = decode_chat_tools(&raw)?;
     }
     if let Some(raw) = json_field(snapshot, "tool_choice")? {
-        ir.tool_choice = Some(decode_openai_tool_choice(&raw, true)?);
+        ir.tool_choice = Some(decode_openai_tool_choice(&raw, true, None)?);
     }
     ir.parallel_tool_calls = present_bool(snapshot, "parallel_tool_calls")?;
 
@@ -1940,6 +2051,8 @@ fn decode_chat(snapshot: &RequestFields<'_, '_>, ir: &mut RequestIr) -> Result<b
         ir.verbosity = Some(value);
     }
     ir.prompt_cache_key = optional_text(snapshot, "prompt_cache_key")?;
+    ir.prompt_cache_options = decode_prompt_cache_options(snapshot)?;
+    ir.prompt_cache_retention = optional_text(snapshot, "prompt_cache_retention")?;
     ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
     ir.user = optional_text(snapshot, "user")?;
     ir.metadata = optional_object(snapshot, "metadata")?;
@@ -1962,12 +2075,21 @@ fn decode_chat_message(
             ensure_only(message, &["role", "content"], "message")?;
             let content = content
                 .ok_or_else(|| AdapterError::invalid("system message content is required"))?;
-            if !ir.messages.is_empty() {
-                return Err(AdapterError::unsupported(
-                    "system content after a conversation turn cannot be converted",
-                ));
+            let parts = decode_chat_content(content, false)?;
+            if parts
+                .iter()
+                .any(|part| !matches!(part, RequestPart::Text { .. }))
+            {
+                return Err(AdapterError::invalid("system content must be text"));
             }
-            ir.system.extend(decode_chat_content(content, false)?);
+            if ir.messages.is_empty() {
+                ir.system.extend(parts);
+            } else {
+                ir.messages.push(RequestMessage {
+                    role: RequestRole::System,
+                    parts,
+                });
+            }
         }
         "user" => {
             ensure_only(message, &["role", "content"], "message")?;
@@ -2533,7 +2655,11 @@ fn decode_tool_definition(
     })
 }
 
-fn decode_openai_tool_choice(raw: &Value, nested: bool) -> Result<RequestToolChoice, AdapterError> {
+fn decode_openai_tool_choice(
+    raw: &Value,
+    nested: bool,
+    tool_names: Option<&crate::tool_names::ToolNameMap>,
+) -> Result<RequestToolChoice, AdapterError> {
     if let Some(mode) = raw.as_str() {
         return match mode {
             "auto" => Ok(RequestToolChoice::Auto),
@@ -2546,7 +2672,7 @@ fn decode_openai_tool_choice(raw: &Value, nested: bool) -> Result<RequestToolCho
     if nested {
         ensure_only(choice, &["type", "function"], "tool_choice")?;
     } else {
-        ensure_only(choice, &["type", "name"], "tool_choice")?;
+        ensure_only(choice, &["type", "name", "namespace"], "tool_choice")?;
     }
     let kind = required_str(choice, "type", "tool_choice type")?;
     if kind != "function" {
@@ -2561,7 +2687,21 @@ fn decode_openai_tool_choice(raw: &Value, nested: bool) -> Result<RequestToolCho
         ensure_only(function, &["name"], "tool_choice function")?;
         required_str(function, "name", "tool_choice name")?
     } else {
-        required_str(choice, "name", "tool_choice name")?
+        let namespace = optional_str(choice, "namespace", "tool_choice namespace")?;
+        let name = required_str(choice, "name", "tool_choice name")?;
+        if namespace.is_empty() {
+            name
+        } else {
+            tool_names
+                .and_then(|names| names.alias(&namespace, &name))
+                .ok_or_else(|| {
+                    AdapterError::unsupported_field(
+                        "tool_choice",
+                        "namespaced tool_choice names an undeclared function",
+                    )
+                })?
+                .to_string()
+        }
     };
     Ok(RequestToolChoice::Tool(name))
 }
@@ -2613,6 +2753,7 @@ fn decode_responses(
     snapshot: &RequestFields<'_, '_>,
     ir: &mut RequestIr,
     raw_input: Value,
+    losses: &mut RequestLosses,
 ) -> Result<(), AdapterError> {
     for key in ["previous_response_id", "conversation", "prompt"] {
         if snapshot.raw_field(key).is_some() {
@@ -2625,8 +2766,15 @@ fn decode_responses(
     if snapshot.raw_field("item_reference").is_some() {
         return Err(AdapterError::unsupported_field(
             "item_reference",
-            "stateful Responses field item_reference cannot be converted",
+            "item_reference requires server state and cannot be converted",
         ));
+    }
+    // Tools are decoded first because namespace declarations own the
+    // reversible alias map that function-call history and tool choice use.
+    if let Some(raw) = json_field(snapshot, "tools")? {
+        let (tools, tool_names) = decode_responses_tools(&raw)?;
+        ir.tools = tools;
+        ir.tool_names = tool_names;
     }
     if let Some(raw) = snapshot.raw_field("store") {
         // `store` is a retention control, not a state reference: an explicit
@@ -2689,6 +2837,7 @@ fn decode_responses(
         }
     }
 
+    let tool_names = ir.tool_names.clone();
     match raw_input {
         Value::String(text) => ir.messages.push(RequestMessage {
             role: RequestRole::User,
@@ -2696,7 +2845,7 @@ fn decode_responses(
         }),
         Value::Array(items) => {
             for raw in items {
-                decode_responses_item(raw, ir)?;
+                decode_responses_item(raw, ir, losses, &tool_names)?;
             }
         }
         _ => return Err(AdapterError::invalid("input must be an array")),
@@ -2707,11 +2856,12 @@ fn decode_responses(
         ));
     }
 
-    if let Some(raw) = json_field(snapshot, "tools")? {
-        ir.tools = decode_responses_tools(&raw)?;
-    }
     if let Some(raw) = json_field(snapshot, "tool_choice")? {
-        ir.tool_choice = Some(decode_openai_tool_choice(&raw, false)?);
+        ir.tool_choice = Some(decode_openai_tool_choice(
+            &raw,
+            false,
+            Some(&ir.tool_names),
+        )?);
     }
     if snapshot.raw_field("parallel_tool_calls").is_some() {
         ir.parallel_tool_calls = present_bool(snapshot, "parallel_tool_calls")?;
@@ -2773,6 +2923,8 @@ fn decode_responses(
         ir.verbosity = Some(value);
     }
     ir.prompt_cache_key = optional_text(snapshot, "prompt_cache_key")?;
+    ir.prompt_cache_options = decode_prompt_cache_options(snapshot)?;
+    ir.prompt_cache_retention = optional_text(snapshot, "prompt_cache_retention")?;
     ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
     ir.user = optional_text(snapshot, "user")?;
     ir.metadata = optional_object(snapshot, "metadata")?;
@@ -2781,7 +2933,35 @@ fn decode_responses(
     Ok(())
 }
 
-fn decode_responses_item(raw: Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
+/// Decode the optional prompt-cache options object. Empty objects are omitted
+/// so a target never materializes an empty member. Unknown members are kept
+/// here; the target encoder decides whether they are portable.
+fn decode_prompt_cache_options(
+    snapshot: &RequestFields<'_, '_>,
+) -> Result<Option<Value>, AdapterError> {
+    let Some(raw) = snapshot.raw_field("prompt_cache_options") else {
+        return Ok(None);
+    };
+    if raw_is_null(raw) {
+        return Err(AdapterError::invalid(
+            "prompt_cache_options must be an object",
+        ));
+    }
+    let options = parse_json_value_with(raw, "prompt_cache_options", snapshot.numbers)?;
+    if !options.is_object() {
+        return Err(AdapterError::invalid(
+            "prompt_cache_options must be an object",
+        ));
+    }
+    Ok((!options.as_object().is_some_and(Map::is_empty)).then_some(options))
+}
+
+fn decode_responses_item(
+    raw: Value,
+    ir: &mut RequestIr,
+    losses: &mut RequestLosses,
+    tool_names: &crate::tool_names::ToolNameMap,
+) -> Result<(), AdapterError> {
     let mut item = match raw {
         Value::Object(item) => item,
         _ => return Err(AdapterError::invalid("input item must be an object")),
@@ -2792,16 +2972,41 @@ fn decode_responses_item(raw: Value, ir: &mut RequestIr) -> Result<(), AdapterEr
     }
     match kind.as_str() {
         "message" => decode_responses_message(&mut item, ir),
-        "function_call" => decode_responses_call(&item, ir),
+        "function_call" => decode_responses_call(&item, ir, tool_names),
         "function_call_output" => decode_responses_call_output(&mut item, ir),
         "reasoning" => {
             let part = decode_responses_reasoning_item(&item)?;
             append_assistant_part(ir, part);
             Ok(())
         }
+        "compaction" => {
+            ensure_only(
+                &item,
+                &["type", "encrypted_content", "id"],
+                "compaction item",
+            )?;
+            let encrypted =
+                required_str(&item, "encrypted_content", "compaction encrypted_content")?;
+            if encrypted.is_empty() {
+                return Err(AdapterError::invalid(
+                    "compaction encrypted_content must not be empty",
+                ));
+            }
+            if let Some(id) = member(&item, "id") {
+                if !id.is_null() {
+                    as_str(id, "compaction id")?;
+                }
+            }
+            losses.add(RequestLoss::Compaction, 1);
+            Ok(())
+        }
         "item_reference" => Err(AdapterError::unsupported_field(
             "item_reference",
-            "stateful Responses field item_reference cannot be converted",
+            "item_reference requires server state and cannot be converted",
+        )),
+        "namespace" => Err(AdapterError::unsupported_field(
+            "input",
+            "namespace input items cannot be converted",
         )),
         _ => Err(AdapterError::unsupported_field(
             "input",
@@ -2861,18 +3066,20 @@ fn decode_responses_message(
     }
     match role.as_str() {
         "system" | "developer" => {
-            if !ir.messages.is_empty() {
-                return Err(AdapterError::unsupported(
-                    "system content after a conversation turn cannot be converted",
-                ));
-            }
             if parts
                 .iter()
                 .any(|part| !matches!(part, RequestPart::Text { .. }))
             {
                 return Err(AdapterError::invalid("system content must be text"));
             }
-            ir.system.extend(parts);
+            if ir.messages.is_empty() {
+                ir.system.extend(parts);
+            } else {
+                ir.messages.push(RequestMessage {
+                    role: RequestRole::System,
+                    parts,
+                });
+            }
         }
         "user" => ir.messages.push(RequestMessage {
             role: RequestRole::User,
@@ -3195,14 +3402,37 @@ fn responses_document_extension(extension: &str) -> bool {
 fn decode_responses_call(
     item: &Map<String, Value>,
     ir: &mut RequestIr,
+    tool_names: &crate::tool_names::ToolNameMap,
 ) -> Result<(), AdapterError> {
     ensure_only(
         item,
-        &["type", "id", "call_id", "name", "arguments", "status"],
+        &[
+            "type",
+            "id",
+            "call_id",
+            "name",
+            "namespace",
+            "arguments",
+            "status",
+        ],
         "function call",
     )?;
     let call_id = required_str(item, "call_id", "function_call call_id")?;
     let name = required_str(item, "name", "function_call name")?;
+    let namespace = optional_str(item, "namespace", "function_call namespace")?;
+    let name = if namespace.is_empty() {
+        name
+    } else {
+        tool_names
+            .alias(&namespace, &name)
+            .ok_or_else(|| {
+                AdapterError::unsupported_field(
+                    "input",
+                    "namespaced function call names an undeclared function",
+                )
+            })?
+            .to_string()
+    };
     let arguments = optional_str(item, "arguments", "function_call arguments")?;
     append_assistant_part(
         ir,
@@ -3332,29 +3562,98 @@ fn decode_responses_reasoning_text(
     Ok(Some(text_of(&text, "\n\n")))
 }
 
-fn decode_responses_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
+fn decode_responses_tools(
+    raw: &Value,
+) -> Result<(Vec<RequestTool>, crate::tool_names::ToolNameMap), AdapterError> {
     let tools = as_array(raw, "tools")?;
     let mut out = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut tool_names = crate::tool_names::ToolNameMap::default();
     for raw_tool in tools {
         let tool = as_object(raw_tool, "tool")?;
         // The Go Responses decoder requires the type before it checks the
         // remaining member set, so a missing type stays invalid_body even when
         // another unknown key is present.
         let kind = required_str(tool, "type", "tool type")?;
-        if kind != "function" {
-            return Err(AdapterError::unsupported_field(
-                "tools",
-                "only client function tools can be converted",
-            ));
+        match kind.as_str() {
+            "function" => {
+                ensure_only(
+                    tool,
+                    &["type", "name", "description", "parameters", "strict"],
+                    "tool function",
+                )?;
+                let decoded = decode_tool_definition(tool, "parameters")?;
+                if !names.insert(decoded.name.clone()) {
+                    return Err(AdapterError::unsupported_field(
+                        "tools",
+                        "duplicate tool names cannot be represented",
+                    ));
+                }
+                out.push(decoded);
+            }
+            "namespace" => {
+                ensure_only(
+                    tool,
+                    &["type", "name", "description", "tools"],
+                    "namespace tool",
+                )?;
+                let namespace = required_str(tool, "name", "namespace name")?;
+                if namespace.is_empty() {
+                    return Err(AdapterError::invalid("namespace name is required"));
+                }
+                if let Some(description) = member(tool, "description") {
+                    as_str(description, "namespace description")?;
+                }
+                let nested = tool
+                    .get("tools")
+                    .ok_or_else(|| AdapterError::invalid("namespace tools are required"))?;
+                for raw_nested in as_array(nested, "namespace tools")? {
+                    let nested = as_object(raw_nested, "namespace function")?;
+                    let nested_kind = required_str(nested, "type", "namespace function type")?;
+                    if nested_kind != "function" {
+                        return Err(AdapterError::unsupported_field(
+                            "tools",
+                            "only namespace function tools can be flattened",
+                        ));
+                    }
+                    ensure_only(
+                        nested,
+                        &["type", "name", "description", "parameters", "strict"],
+                        "namespace function",
+                    )?;
+                    let mut decoded = decode_tool_definition(nested, "parameters")?;
+                    let alias = crate::tool_names::flatten_tool_name(&namespace, &decoded.name)
+                        .ok_or_else(|| {
+                            AdapterError::unsupported_field(
+                                "tools",
+                                "namespace function name cannot be represented in a flat tool name",
+                            )
+                        })?;
+                    if !tool_names.insert(alias.clone(), namespace.clone(), decoded.name.clone()) {
+                        return Err(AdapterError::unsupported_field(
+                            "tools",
+                            "namespace functions collapse to duplicate or ambiguous tool names",
+                        ));
+                    }
+                    if !names.insert(alias.clone()) {
+                        return Err(AdapterError::unsupported_field(
+                            "tools",
+                            "namespace functions collide with an existing tool name",
+                        ));
+                    }
+                    decoded.name = alias;
+                    out.push(decoded);
+                }
+            }
+            _ => {
+                return Err(AdapterError::unsupported_field(
+                    "tools",
+                    "only client function tools and namespace function tools can be converted",
+                ))
+            }
         }
-        ensure_only(
-            tool,
-            &["type", "name", "description", "parameters", "strict"],
-            "tool function",
-        )?;
-        out.push(decode_tool_definition(tool, "parameters")?);
     }
-    Ok(out)
+    Ok((out, tool_names))
 }
 
 fn decode_responses_text(
@@ -3400,7 +3699,7 @@ fn decode_responses_text(
                 strict: None,
             })
         }
-        "json_schema" => Some(decode_schema_format(raw_format)?),
+        "json_schema" => Some(decode_flat_schema_format(raw_format)?),
         _ => return Err(AdapterError::invalid("text format type is not recognized")),
     };
     Ok((format, verbosity))
@@ -3434,9 +3733,42 @@ fn decode_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
     })
 }
 
+/// The Responses wire spells `text.format` as a flat JSON-schema object
+/// (`type` beside `name`/`schema`/`strict`), unlike Chat's nested
+/// `response_format.json_schema`. Both spellings describe the same format.
+fn decode_flat_schema_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
+    let spec = as_object(raw, "text format")?;
+    ensure_only(
+        spec,
+        &["type", "name", "description", "schema", "strict"],
+        "text format",
+    )?;
+    required_str(spec, "type", "text format type")?;
+    let name = optional_str(spec, "name", "text format name")?;
+    let description = optional_str(spec, "description", "text format description")?;
+    let schema = match member(spec, "schema") {
+        Some(raw) if !raw.is_object() => {
+            return Err(AdapterError::invalid(
+                "text format schema must be an object",
+            ))
+        }
+        Some(raw) => Some(raw.clone()),
+        None => None,
+    };
+    let strict = optional_bool(spec, "strict", "text format strict")?;
+    Ok(RequestFormat {
+        kind: RequestFormatKind::JsonSchema,
+        name,
+        description,
+        schema,
+        strict,
+    })
+}
+
 fn decode_messages(
     snapshot: &RequestFields<'_, '_>,
     ir: &mut RequestIr,
+    losses: &mut RequestLosses,
 ) -> Result<(), AdapterError> {
     let raw_max = json_field(snapshot, "max_tokens")?
         .ok_or_else(|| AdapterError::invalid("max_tokens is required"))?;
@@ -3448,8 +3780,29 @@ fn decode_messages(
     }
     ir.max_tokens = Some(max_tokens);
 
+    // An internal top-level overlay may preapply `safety_identifier` before the
+    // Messages source is decoded. A present key, even an explicit null, is the
+    // configured control and wins over the client's metadata.user_id.
+    let safety_explicit = snapshot.raw_field("safety_identifier").is_some();
+    ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
+    if let Some(raw) = json_field(snapshot, "metadata")? {
+        let metadata = as_object(&raw, "metadata")?;
+        ensure_only(metadata, &["user_id"], "metadata")?;
+        if let Some(raw_user) = member(metadata, "user_id") {
+            let user_id = as_str(raw_user, "metadata user_id")?;
+            if user_id.len() > 512 {
+                return Err(AdapterError::invalid(
+                    "metadata user_id is longer than 512 bytes",
+                ));
+            }
+            if !safety_explicit && ir.safety_identifier.is_none() && !user_id.is_empty() {
+                ir.safety_identifier = Some(user_id.to_string());
+            }
+        }
+    }
+
     if let Some(raw) = json_field(snapshot, "system")? {
-        ir.system = decode_messages_system(&raw)?;
+        ir.system = decode_messages_system(&raw, losses)?;
     }
 
     let raw_messages = json_field(snapshot, "messages")?
@@ -3462,14 +3815,14 @@ fn decode_messages(
         return Err(AdapterError::invalid("messages must not be empty"));
     }
     for raw in messages {
-        let message = decode_messages_message(raw)?;
+        let message = decode_messages_message(raw, losses)?;
         if !message.parts.is_empty() {
             ir.messages.push(message);
         }
     }
 
     if let Some(raw) = json_field(snapshot, "tools")? {
-        ir.tools = decode_messages_tools(&raw)?;
+        ir.tools = decode_messages_tools(&raw, losses)?;
     }
     if let Some(raw) = json_field(snapshot, "tool_choice")? {
         decode_messages_tool_choice(&raw, ir)?;
@@ -3489,26 +3842,53 @@ fn decode_messages(
     Ok(())
 }
 
-fn decode_messages_system(raw: &Value) -> Result<Vec<RequestPart>, AdapterError> {
+fn decode_messages_system(
+    raw: &Value,
+    losses: &mut RequestLosses,
+) -> Result<Vec<RequestPart>, AdapterError> {
     if let Some(text) = raw.as_str() {
         return Ok(vec![RequestPart::text(text.to_string())]);
     }
     let blocks = as_array(raw, "system")?;
     let mut parts = Vec::new();
     for raw_block in blocks {
-        let block = as_object(raw_block, "system block")?;
-        ensure_only(block, &["type", "text"], "system block")?;
-        let kind = required_str(block, "type", "system block type")?;
+        let mut block = as_object(raw_block, "system block")?.clone();
+        ensure_only(&block, &["type", "text", "cache_control"], "system block")?;
+        take_cache_control(&mut block, "system block", losses)?;
+        let kind = required_str(&block, "type", "system block type")?;
         if kind != "text" {
             return Err(AdapterError::invalid("system blocks must be text"));
         }
-        let text = required_str(block, "text", "system text")?;
+        let text = required_str(&block, "text", "system text")?;
         parts.push(RequestPart::text(text));
     }
     Ok(parts)
 }
 
-fn decode_messages_message(raw: Value) -> Result<RequestMessage, AdapterError> {
+/// Drop one Messages `cache_control` marker, validating only that it is a JSON
+/// object. Every target this crate writes treats caching as a hint; the marker
+/// is never reinterpreted as content.
+fn take_cache_control(
+    object: &mut Map<String, Value>,
+    what: &str,
+    losses: &mut RequestLosses,
+) -> Result<(), AdapterError> {
+    let Some(raw) = object.remove("cache_control") else {
+        return Ok(());
+    };
+    if !raw.is_object() {
+        return Err(AdapterError::invalid(format!(
+            "{what} cache_control must be an object"
+        )));
+    }
+    losses.add(RequestLoss::CacheControl, 1);
+    Ok(())
+}
+
+fn decode_messages_message(
+    raw: Value,
+    losses: &mut RequestLosses,
+) -> Result<RequestMessage, AdapterError> {
     let mut message = match raw {
         Value::Object(message) => message,
         _ => return Err(AdapterError::invalid("message must be an object")),
@@ -3516,6 +3896,7 @@ fn decode_messages_message(raw: Value) -> Result<RequestMessage, AdapterError> {
     ensure_only(&message, &["role", "content"], "message")?;
     let role = required_str(&message, "role", "message role")?;
     let role = match role.as_str() {
+        "system" => RequestRole::System,
         "user" => RequestRole::User,
         "assistant" => RequestRole::Assistant,
         _ => return Err(AdapterError::unsupported("message role is not recognized")),
@@ -3524,13 +3905,21 @@ fn decode_messages_message(raw: Value) -> Result<RequestMessage, AdapterError> {
         .remove("content")
         .filter(|value| !value.is_null())
         .ok_or_else(|| AdapterError::invalid("message content is required"))?;
-    let parts = decode_messages_content(raw_content, role == RequestRole::User)?;
+    let parts = decode_messages_content(raw_content, role == RequestRole::User, losses)?;
+    if role == RequestRole::System
+        && parts
+            .iter()
+            .any(|part| !matches!(part, RequestPart::Text { .. }))
+    {
+        return Err(AdapterError::invalid("system content must be text"));
+    }
     Ok(RequestMessage { role, parts })
 }
 
 fn decode_messages_content(
     raw: Value,
     allow_media: bool,
+    losses: &mut RequestLosses,
 ) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
         return Ok(vec![RequestPart::text(text)]);
@@ -3541,13 +3930,17 @@ fn decode_messages_content(
     };
     let mut parts = Vec::new();
     for raw_block in blocks.drain(..) {
-        let part = decode_messages_block(raw_block, allow_media)?;
+        let part = decode_messages_block(raw_block, allow_media, losses)?;
         parts.push(part);
     }
     Ok(parts)
 }
 
-fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, AdapterError> {
+fn decode_messages_block(
+    raw: Value,
+    allow_media: bool,
+    losses: &mut RequestLosses,
+) -> Result<RequestPart, AdapterError> {
     let mut block = match raw {
         Value::Object(block) => block,
         _ => return Err(AdapterError::invalid("content block must be an object")),
@@ -3555,7 +3948,8 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
     let kind = required_str(&block, "type", "content block type")?;
     match kind.as_str() {
         "text" => {
-            ensure_only(&block, &["type", "text"], "text block")?;
+            ensure_only(&block, &["type", "text", "cache_control"], "text block")?;
+            take_cache_control(&mut block, "text block", losses)?;
             Ok(RequestPart::text(take_required_string(
                 &mut block,
                 "text",
@@ -3563,7 +3957,12 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
             )?))
         }
         "tool_use" => {
-            ensure_only(&block, &["type", "id", "name", "input"], "tool_use")?;
+            ensure_only(
+                &block,
+                &["type", "id", "name", "input", "cache_control"],
+                "tool_use",
+            )?;
+            take_cache_control(&mut block, "tool_use", losses)?;
             let id = required_str(&block, "id", "tool_use id")?;
             let name = required_str(&block, "name", "tool_use name")?;
             let input = block
@@ -3583,12 +3982,19 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
         "tool_result" => {
             ensure_only(
                 &block,
-                &["type", "tool_use_id", "content", "is_error"],
+                &[
+                    "type",
+                    "tool_use_id",
+                    "content",
+                    "is_error",
+                    "cache_control",
+                ],
                 "tool_result",
             )?;
+            take_cache_control(&mut block, "tool_result", losses)?;
             let call_id = required_str(&block, "tool_use_id", "tool_result tool_use_id")?;
             let content = match block.remove("content") {
-                Some(raw) => decode_messages_tool_content(raw)?,
+                Some(raw) => decode_messages_tool_content(raw, losses)?,
                 None => Vec::new(),
             };
             let is_error =
@@ -3602,7 +4008,12 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
             }))
         }
         "thinking" => {
-            ensure_only(&block, &["type", "thinking", "signature"], "thinking block")?;
+            ensure_only(
+                &block,
+                &["type", "thinking", "signature", "cache_control"],
+                "thinking block",
+            )?;
+            take_cache_control(&mut block, "thinking block", losses)?;
             let text = optional_str(&block, "thinking", "thinking text")?;
             let signature = optional_str(&block, "signature", "thinking signature")?;
             Ok(RequestPart::Thinking(ThinkingPart {
@@ -3614,7 +4025,12 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
             }))
         }
         "redacted_thinking" => {
-            ensure_only(&block, &["type", "data"], "redacted_thinking")?;
+            ensure_only(
+                &block,
+                &["type", "data", "cache_control"],
+                "redacted_thinking",
+            )?;
+            take_cache_control(&mut block, "redacted_thinking", losses)?;
             let data = required_str(&block, "data", "redacted_thinking data")?;
             Ok(RequestPart::Thinking(ThinkingPart {
                 text: String::new(),
@@ -3624,8 +4040,12 @@ fn decode_messages_block(raw: Value, allow_media: bool) -> Result<RequestPart, A
                 origin: Some(Protocol::AnthropicMessages),
             }))
         }
-        "image" if allow_media => Ok(RequestPart::Image(decode_messages_image(&mut block)?)),
+        "image" if allow_media => {
+            take_cache_control(&mut block, "image block", losses)?;
+            Ok(RequestPart::Image(decode_messages_image(&mut block)?))
+        }
         "document" if allow_media => {
+            take_cache_control(&mut block, "document block", losses)?;
             Ok(RequestPart::Document(decode_messages_document(&mut block)?))
         }
         "image" | "document" | "search_result" => Err(AdapterError::unsupported(
@@ -3725,7 +4145,10 @@ fn decode_messages_document(block: &mut Map<String, Value>) -> Result<DocumentPa
     Ok(document)
 }
 
-fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterError> {
+fn decode_messages_tool_content(
+    raw: Value,
+    losses: &mut RequestLosses,
+) -> Result<Vec<RequestPart>, AdapterError> {
     if let Value::String(text) = raw {
         return Ok(vec![RequestPart::text(text)]);
     }
@@ -3740,7 +4163,12 @@ fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterE
     let mut parts = Vec::new();
     for mut raw_block in blocks.drain(..) {
         let block = as_object_mut(&mut raw_block, "tool result block")?;
-        ensure_only(block, &["type", "text"], "tool result block")?;
+        ensure_only(
+            block,
+            &["type", "text", "cache_control"],
+            "tool result block",
+        )?;
+        take_cache_control(block, "tool result block", losses)?;
         let kind = required_str(block, "type", "tool result block type")?;
         if kind != "text" {
             return Err(AdapterError::unsupported(
@@ -3756,23 +4184,34 @@ fn decode_messages_tool_content(raw: Value) -> Result<Vec<RequestPart>, AdapterE
     Ok(parts)
 }
 
-fn decode_messages_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
+fn decode_messages_tools(
+    raw: &Value,
+    losses: &mut RequestLosses,
+) -> Result<Vec<RequestTool>, AdapterError> {
     let tools = as_array(raw, "tools")?;
     let mut out = Vec::new();
     for raw_tool in tools {
-        let tool = as_object(raw_tool, "tool")?;
-        let kind = optional_str(tool, "type", "tool type")?;
+        let mut tool = as_object(raw_tool, "tool")?.clone();
+        let kind = optional_str(&tool, "type", "tool type")?;
         if !kind.is_empty() && kind != "custom" {
             return Err(AdapterError::unsupported(
                 "only client function tools can be converted",
             ));
         }
         ensure_only(
-            tool,
-            &["type", "name", "description", "input_schema", "strict"],
+            &tool,
+            &[
+                "type",
+                "name",
+                "description",
+                "input_schema",
+                "strict",
+                "cache_control",
+            ],
             "tool function",
         )?;
-        out.push(decode_tool_definition(tool, "input_schema")?);
+        take_cache_control(&mut tool, "tool function", losses)?;
+        out.push(decode_tool_definition(&tool, "input_schema")?);
     }
     Ok(out)
 }
@@ -3843,7 +4282,10 @@ fn decode_messages_thinking(
 
 fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
     let output = as_object(raw, "output_config")?;
-    ensure_only(output, &["effort"], "output_config")?;
+    ensure_only(output, &["effort", "format"], "output_config")?;
+    if let Some(raw_format) = member(output, "format") {
+        ir.response_format = Some(decode_messages_output_format(raw_format)?);
+    }
     let Some(raw_effort) = member(output, "effort") else {
         return Ok(());
     };
@@ -3863,6 +4305,34 @@ fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), 
     }
     ir.reasoning = Some(RequestReasoning::Effort(effort));
     Ok(())
+}
+
+/// Anthropic's structured-output shape is exactly
+/// `{type:"json_schema", schema:<object>}`. It has no name or strict member;
+/// Chat and Responses receive the shared deterministic name instead.
+fn decode_messages_output_format(raw: &Value) -> Result<RequestFormat, AdapterError> {
+    let format = as_object(raw, "output_config format")?;
+    ensure_only(format, &["type", "schema"], "output_config format")?;
+    let kind = required_str(format, "type", "output_config format type")?;
+    if kind != "json_schema" {
+        return Err(AdapterError::invalid(
+            "output_config format type is not recognized",
+        ));
+    }
+    let schema = member(format, "schema")
+        .ok_or_else(|| AdapterError::invalid("output_config format schema is required"))?;
+    if !schema.is_object() {
+        return Err(AdapterError::invalid(
+            "output_config format schema must be an object",
+        ));
+    }
+    Ok(RequestFormat {
+        kind: RequestFormatKind::JsonSchema,
+        name: String::new(),
+        description: String::new(),
+        schema: Some(schema.clone()),
+        strict: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4510,6 +4980,11 @@ fn encode_gemini(ir: &RequestIr, numbers: &RequestNumbers) -> Result<Value, Adap
     let mut contents = Vec::new();
     for message in merge_turns(&ir.messages) {
         let role = match message.role {
+            RequestRole::System => {
+                return Err(AdapterError::unsupported(
+                    "mid-history system content cannot be represented in Gemini",
+                ))
+            }
             RequestRole::User => "user",
             RequestRole::Assistant => "model",
         };
@@ -5034,6 +5509,20 @@ fn encode_ollama(
     }
     for message in &ir.messages {
         match message.role {
+            RequestRole::System => {
+                let mut text = Vec::new();
+                for part in &message.parts {
+                    match part {
+                        RequestPart::Text { text: value, .. } => text.push(value.as_str()),
+                        _ => {
+                            return Err(AdapterError::unsupported(
+                                "system content cannot be represented",
+                            ))
+                        }
+                    }
+                }
+                messages.push(json!({"role": "system", "content": text.join("\n\n")}));
+            }
             RequestRole::User => {
                 let mut text = Vec::new();
                 for part in &message.parts {
@@ -5371,6 +5860,21 @@ fn encode_chat(
 
     for message in &ir.messages {
         match message.role {
+            RequestRole::System => {
+                if message
+                    .parts
+                    .iter()
+                    .any(|part| !matches!(part, RequestPart::Text { .. }))
+                {
+                    return Err(AdapterError::unsupported(
+                        "system content cannot be represented",
+                    ));
+                }
+                messages.push(json!({
+                    "role": "system",
+                    "content": text_of(&message.parts, "\n\n"),
+                }));
+            }
             RequestRole::User => {
                 let mut content = Vec::new();
                 let mut text = String::new();
@@ -5492,6 +5996,17 @@ fn encode_chat(
     }
     if let Some(key) = &ir.prompt_cache_key {
         out.insert("prompt_cache_key".into(), Value::String(key.clone()));
+    }
+    if let Some(options) = &ir.prompt_cache_options {
+        if let Some(options) = portable_prompt_cache_options(options) {
+            out.insert("prompt_cache_options".into(), options);
+        }
+    }
+    if let Some(retention) = &ir.prompt_cache_retention {
+        out.insert(
+            "prompt_cache_retention".into(),
+            Value::String(retention.clone()),
+        );
     }
     if let Some(value) = &ir.safety_identifier {
         out.insert("safety_identifier".into(), Value::String(value.clone()));
@@ -5653,11 +6168,6 @@ fn chat_tool_message(result: &ToolResultPart) -> Result<Value, AdapterError> {
             "tool result content cannot be represented",
         ));
     }
-    if result.is_error {
-        return Err(AdapterError::unsupported(
-            "tool error flag has no exact Chat spelling",
-        ));
-    }
     let content = if result.content_is_array {
         let mut parts = Vec::new();
         for part in &result.content {
@@ -5773,6 +6283,7 @@ fn encode_responses(
     let mut input = Vec::new();
     for message in &ir.messages {
         match message.role {
+            RequestRole::System => responses_system_items(&mut input, &message.parts)?,
             RequestRole::User => responses_user_items(&mut input, &message.parts)?,
             RequestRole::Assistant => {
                 responses_assistant_items(&mut input, &message.parts, numbers)?
@@ -5878,6 +6389,15 @@ fn encode_responses(
     if let Some(key) = &ir.prompt_cache_key {
         out.insert("prompt_cache_key".into(), Value::String(key.clone()));
     }
+    if let Some(options) = &ir.prompt_cache_options {
+        out.insert("prompt_cache_options".into(), options.clone());
+    }
+    if let Some(retention) = &ir.prompt_cache_retention {
+        out.insert(
+            "prompt_cache_retention".into(),
+            Value::String(retention.clone()),
+        );
+    }
     if let Some(value) = &ir.safety_identifier {
         out.insert("safety_identifier".into(), Value::String(value.clone()));
     }
@@ -5899,6 +6419,33 @@ fn encode_responses(
     out.insert("stream".into(), Value::Bool(ir.stream));
     out.insert("store".into(), Value::Bool(ir.store.unwrap_or(false)));
     Ok(Value::Object(out))
+}
+
+fn responses_system_items(
+    input: &mut Vec<Value>,
+    parts: &[RequestPart],
+) -> Result<(), AdapterError> {
+    if parts
+        .iter()
+        .any(|part| !matches!(part, RequestPart::Text { .. }))
+    {
+        return Err(AdapterError::unsupported(
+            "system content cannot be represented",
+        ));
+    }
+    let content: Vec<Value> = parts
+        .iter()
+        .filter_map(|part| match part {
+            RequestPart::Text { text, .. } => Some(json!({"type": "input_text", "text": text})),
+            _ => None,
+        })
+        .collect();
+    input.push(json!({
+        "type": "message",
+        "role": "system",
+        "content": content,
+    }));
+    Ok(())
 }
 
 fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result<(), AdapterError> {
@@ -6215,10 +6762,21 @@ fn encode_messages(
 
     let mut messages = Vec::new();
     for message in merge_turns(&ir.messages) {
+        if message.role == RequestRole::System
+            && message
+                .parts
+                .iter()
+                .any(|part| !matches!(part, RequestPart::Text { .. }))
+        {
+            return Err(AdapterError::unsupported(
+                "system content cannot be represented",
+            ));
+        }
         let blocks = messages_blocks(&message, numbers)?;
         if !blocks.is_empty() {
             messages.push(json!({
                 "role": match message.role {
+                    RequestRole::System => "system",
                     RequestRole::User => "user",
                     RequestRole::Assistant => "assistant",
                 },
@@ -6263,6 +6821,7 @@ fn encode_messages(
     }
 
     let mut thinking_on = false;
+    let mut output_config = Map::new();
     match &ir.reasoning {
         Some(RequestReasoning::Disabled) => {
             out.insert("thinking".into(), json!({"type": "disabled"}));
@@ -6289,7 +6848,7 @@ fn encode_messages(
                 ));
             }
             out.insert("thinking".into(), json!({"type": "adaptive"}));
-            out.insert("output_config".into(), json!({"effort": effort}));
+            output_config.insert("effort".into(), Value::String(effort.clone()));
             thinking_on = true;
         }
         Some(RequestReasoning::Adaptive) => {
@@ -6297,6 +6856,27 @@ fn encode_messages(
             thinking_on = true;
         }
         None => {}
+    }
+    if let Some(format) = &ir.response_format {
+        match format.kind {
+            RequestFormatKind::Text => {}
+            RequestFormatKind::JsonSchema => {
+                let mut spec = Map::new();
+                spec.insert("type".into(), Value::String("json_schema".into()));
+                if let Some(schema) = &format.schema {
+                    spec.insert("schema".into(), schema.clone());
+                }
+                output_config.insert("format".into(), Value::Object(spec));
+            }
+            RequestFormatKind::JsonObject => {
+                return Err(AdapterError::unsupported(
+                    "response format cannot be represented",
+                ))
+            }
+        }
+    }
+    if !output_config.is_empty() {
+        out.insert("output_config".into(), Value::Object(output_config));
     }
 
     if thinking_on && (ir.temperature.is_some() || ir.top_p.is_some() || ir.top_k.is_some()) {
@@ -6312,13 +6892,6 @@ fn encode_messages(
     }
     if ir.seed.is_some() || ir.presence_penalty.is_some() || ir.frequency_penalty.is_some() {
         return Err(AdapterError::unsupported("sampling cannot be represented"));
-    }
-    if let Some(format) = &ir.response_format {
-        if format.kind != RequestFormatKind::Text {
-            return Err(AdapterError::unsupported(
-                "response format cannot be represented",
-            ));
-        }
     }
     out.insert("stream".into(), Value::Bool(ir.stream));
     Ok(Value::Object(out))
@@ -7321,21 +7894,170 @@ impl RequestConversionError {
     }
 }
 
+/// One exact request-loss category. Counts are occurrences of the named
+/// member or source marker, never bytes or tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RequestLoss {
+    /// Thinking text the target has no exact history member for.
+    Thinking,
+    /// Reasoning signature or sealed bytes the target cannot receive.
+    ThinkingSignature,
+    /// Top-level hint members the target drops.
+    HintField,
+    /// Messages `cache_control` markers dropped from system, content, nested
+    /// tool-result content or tool definitions.
+    CacheControl,
+    /// `tool_result.is_error` flags a target cannot spell.
+    ToolError,
+    /// Responses compaction items dropped from a cross-target history.
+    Compaction,
+    /// `prompt_cache_options` members a target cannot express. The count is
+    /// the number of dropped option members.
+    PromptCacheOptions,
+    /// A dropped `prompt_cache_retention` field, counted once.
+    PromptCacheRetention,
+}
+
+/// Exact per-category counts carried by [`RequestLosses`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestLossCounts {
+    pub thinking: u32,
+    pub thinking_signature: u32,
+    pub hint_field: u32,
+    pub cache_control: u32,
+    pub tool_error: u32,
+    pub compaction: u32,
+    pub prompt_cache_options: u32,
+    pub prompt_cache_retention: u32,
+}
+
+impl RequestLossCounts {
+    fn get(self, loss: RequestLoss) -> u32 {
+        match loss {
+            RequestLoss::Thinking => self.thinking,
+            RequestLoss::ThinkingSignature => self.thinking_signature,
+            RequestLoss::HintField => self.hint_field,
+            RequestLoss::CacheControl => self.cache_control,
+            RequestLoss::ToolError => self.tool_error,
+            RequestLoss::Compaction => self.compaction,
+            RequestLoss::PromptCacheOptions => self.prompt_cache_options,
+            RequestLoss::PromptCacheRetention => self.prompt_cache_retention,
+        }
+    }
+
+    fn get_mut(&mut self, loss: RequestLoss) -> &mut u32 {
+        match loss {
+            RequestLoss::Thinking => &mut self.thinking,
+            RequestLoss::ThinkingSignature => &mut self.thinking_signature,
+            RequestLoss::HintField => &mut self.hint_field,
+            RequestLoss::CacheControl => &mut self.cache_control,
+            RequestLoss::ToolError => &mut self.tool_error,
+            RequestLoss::Compaction => &mut self.compaction,
+            RequestLoss::PromptCacheOptions => &mut self.prompt_cache_options,
+            RequestLoss::PromptCacheRetention => &mut self.prompt_cache_retention,
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = (RequestLoss, u32)> {
+        [
+            RequestLoss::Thinking,
+            RequestLoss::ThinkingSignature,
+            RequestLoss::HintField,
+            RequestLoss::CacheControl,
+            RequestLoss::ToolError,
+            RequestLoss::Compaction,
+            RequestLoss::PromptCacheOptions,
+            RequestLoss::PromptCacheRetention,
+        ]
+        .into_iter()
+        .map(move |loss| (loss, self.get(loss)))
+        .filter(|(_, count)| *count != 0)
+    }
+}
+
 /// Fixed request-loss observations. They are never failures: a target may drop
-/// another protocol's reasoning signature or text that its wire cannot spell.
+/// another protocol's reasoning signature, a caching hint or a client shape
+/// that its wire cannot spell. The three public flags keep the v1 conversion
+/// ABI stable; [`RequestLosses::counts`] and [`RequestLosses::iter`] expose the
+/// exact occurrence counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestLosses {
     pub thinking: bool,
     pub thinking_signature: bool,
     pub hint_field: bool,
+    counts: RequestLossCounts,
 }
 
 impl RequestLosses {
+    /// Add `count` new observations of one category.
+    pub fn add(&mut self, loss: RequestLoss, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let slot = self.counts.get_mut(loss);
+        *slot = slot.saturating_add(count);
+        self.sync_flag(loss);
+    }
+
+    /// The exact number of observations of one category.
+    pub fn count(&self, loss: RequestLoss) -> u32 {
+        self.counts.get(loss)
+    }
+
+    /// Iterate non-zero categories with their exact counts.
+    pub fn iter(&self) -> impl Iterator<Item = (RequestLoss, u32)> {
+        self.counts.iter()
+    }
+
+    pub fn counts(&self) -> RequestLossCounts {
+        self.counts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
+    /// Merge independent observations. The same item can be observed by the
+    /// restore layer and the target encoder, so each category keeps the
+    /// larger count instead of double-counting it.
     fn union(self, other: Self) -> Self {
-        Self {
-            thinking: self.thinking || other.thinking,
-            thinking_signature: self.thinking_signature || other.thinking_signature,
-            hint_field: self.hint_field || other.hint_field,
+        let mut counts = self.counts;
+        for (loss, count) in other.iter() {
+            let slot = counts.get_mut(loss);
+            *slot = (*slot).max(count);
+        }
+        let mut merged = Self {
+            counts,
+            ..Self::default()
+        };
+        for loss in [
+            RequestLoss::Thinking,
+            RequestLoss::ThinkingSignature,
+            RequestLoss::HintField,
+        ] {
+            merged.sync_flag(loss);
+        }
+        merged.hint_field |= self.hint_field || other.hint_field;
+        merged
+    }
+
+    fn set_exact(&mut self, loss: RequestLoss, count: usize) {
+        *self.counts.get_mut(loss) = u32::try_from(count).unwrap_or(u32::MAX);
+        self.sync_flag(loss);
+    }
+
+    fn sync_flag(&mut self, loss: RequestLoss) {
+        let count = self.counts.get(loss);
+        match loss {
+            RequestLoss::Thinking => self.thinking = count != 0,
+            RequestLoss::ThinkingSignature => self.thinking_signature = count != 0,
+            RequestLoss::HintField => self.hint_field = count != 0,
+            RequestLoss::CacheControl
+            | RequestLoss::ToolError
+            | RequestLoss::Compaction
+            | RequestLoss::PromptCacheOptions
+            | RequestLoss::PromptCacheRetention => {}
         }
     }
 }
@@ -7348,6 +8070,9 @@ pub struct ConvertedRequest {
     pub body: Vec<u8>,
     pub dropped_hints: bool,
     pub losses: RequestLosses,
+    /// Reversible namespace aliases used by this conversion. Empty for every
+    /// request that did not declare namespace tools.
+    pub tool_names: crate::tool_names::ToolNameMap,
 }
 
 /// A conversion failure plus the restore losses that were already completed.
@@ -7407,7 +8132,12 @@ pub(crate) fn convert_request_with_policy(
         }
     }
     let numbers = RequestNumbers::exact();
-    let (ir, restore_losses) = prepare_request_ir(source, snapshot, options, &numbers)?;
+    let (mut ir, restore_losses) = prepare_request_ir(source, snapshot, options, &numbers)?;
+    if removed.contains(&"safety_identifier") {
+        // A configured removal owns the field; never revive the Messages
+        // metadata.user_id fallback for this target.
+        ir.safety_identifier = None;
+    }
     let encode_options = EncodeOptions {
         chat_reasoning_field: options.chat_reasoning_field,
         allow_max_effort: options.allow_max_effort,
@@ -7448,6 +8178,7 @@ pub(crate) fn convert_request_with_policy(
         body,
         dropped_hints: losses.hint_field,
         losses,
+        tool_names: ir.tool_names.clone(),
     })
 }
 
@@ -7458,9 +8189,11 @@ fn prepare_request_ir(
     numbers: &RequestNumbers,
 ) -> Result<(RequestIr, RequestLosses), RequestConversionFailure> {
     let fields = RequestFields { snapshot, numbers };
-    let mut ir = decode_request_with(source, &fields, options.stream, false).map_err(|error| {
-        RequestConversionFailure::from(RequestConversionError::from_adapter(error))
-    })?;
+    let mut source_losses = RequestLosses::default();
+    let mut ir = decode_request_with(source, &fields, options.stream, false, &mut source_losses)
+        .map_err(|error| {
+            RequestConversionFailure::from(RequestConversionError::from_adapter(error))
+        })?;
     // Every conversation source except Gemini carries its stream flag in the
     // body, and the decoded request is compared against the frozen mode after
     // the source shape is accepted. Gemini selects the mode in the path.
@@ -7471,7 +8204,7 @@ fn prepare_request_ir(
         ir.max_tokens = Some(override_max);
     }
     ir.reasoning = options.intent.clone();
-    let mut restore_losses = RequestLosses::default();
+    let mut restore_losses = source_losses;
     restore_carry(&mut ir, options.carry, &mut restore_losses)
         .map_err(RequestConversionFailure::from)?;
     if let Some(max) = ir.max_tokens {
@@ -7492,7 +8225,14 @@ fn completed_request_losses(
     restore_losses: RequestLosses,
 ) -> RequestLosses {
     let mut losses = restore_losses.union(encoder_losses(target, ir, options));
-    losses.hint_field = hint_dropped(target, ir);
+    losses.set_exact(RequestLoss::HintField, hint_loss_count(target, ir));
+    if losses.count(RequestLoss::PromptCacheOptions) != 0
+        || losses.count(RequestLoss::PromptCacheRetention) != 0
+    {
+        // The v1 flag historically reported any dropped hint, including the
+        // prompt-cache fields that now have their own exact counters.
+        losses.hint_field = true;
+    }
     losses
 }
 
@@ -7504,20 +8244,85 @@ fn encoder_losses(target: Protocol, ir: &RequestIr, options: &EncodeOptions<'_>)
     let mut losses = RequestLosses::default();
     for message in &ir.messages {
         for part in &message.parts {
-            let RequestPart::Thinking(thinking) = part else {
-                continue;
-            };
-            if thinking.origin != Some(target)
-                && (!thinking.signature.is_empty() || !thinking.opaque.is_empty())
-            {
-                losses.thinking_signature = true;
-            }
-            if !thinking_text_representable(target, thinking, options) {
-                losses.thinking = true;
+            match part {
+                RequestPart::Thinking(thinking) => {
+                    if thinking.origin != Some(target)
+                        && (!thinking.signature.is_empty() || !thinking.opaque.is_empty())
+                    {
+                        losses.add(RequestLoss::ThinkingSignature, 1);
+                    }
+                    if !thinking_text_representable(target, thinking, options) {
+                        losses.add(RequestLoss::Thinking, 1);
+                    }
+                }
+                RequestPart::ToolResult(result) => {
+                    if result.is_error && target != Protocol::AnthropicMessages {
+                        losses.add(RequestLoss::ToolError, 1);
+                    }
+                }
+                _ => {}
             }
         }
     }
+    let (options, retention) = prompt_cache_loss_counts(target, ir);
+    losses.add(RequestLoss::PromptCacheOptions, options);
+    losses.add(RequestLoss::PromptCacheRetention, retention);
     losses
+}
+
+/// Prompt-cache controls the target cannot express. A whole dropped
+/// `prompt_cache_retention` counts one; a dropped `prompt_cache_options`
+/// counts each option member it carried.
+fn prompt_cache_loss_counts(target: Protocol, ir: &RequestIr) -> (usize, usize) {
+    match target {
+        Protocol::OpenAiChat => (
+            ir.prompt_cache_options
+                .as_ref()
+                .map(prompt_cache_options_loss_count)
+                .unwrap_or(0),
+            0,
+        ),
+        Protocol::OpenAiResponses => (0, 0),
+        Protocol::AnthropicMessages | Protocol::Gemini | Protocol::Ollama => (
+            ir.prompt_cache_options
+                .as_ref()
+                .and_then(Value::as_object)
+                .map(Map::len)
+                .unwrap_or(0),
+            usize::from(ir.prompt_cache_retention.is_some()),
+        ),
+    }
+}
+
+fn prompt_cache_options_loss_count(options: &Value) -> usize {
+    let Some(options) = options.as_object() else {
+        return 0;
+    };
+    options
+        .iter()
+        .filter(|(key, value)| !prompt_cache_option_portable(key, value))
+        .count()
+}
+
+fn prompt_cache_option_portable(key: &str, value: &Value) -> bool {
+    match key {
+        "mode" => matches!(value.as_str(), Some("implicit" | "explicit")),
+        "ttl" => value.as_str() == Some("30m"),
+        _ => false,
+    }
+}
+
+/// The wire-common subset of `prompt_cache_options` a Chat destination can
+/// carry. An object with no portable member is omitted entirely.
+fn portable_prompt_cache_options(options: &Value) -> Option<Value> {
+    let options = options.as_object()?;
+    let mut out = Map::new();
+    for (key, value) in options {
+        if prompt_cache_option_portable(key, value) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Whether a target can spell this thinking part's text without losing it.
@@ -7613,7 +8418,7 @@ fn restore_carry(
                         if !record.sealed && !record.items.is_empty() {
                             // The summaries remain representable, but this
                             // target can never receive the sealed ciphertext.
-                            losses.thinking_signature = true;
+                            losses.add(RequestLoss::ThinkingSignature, 1);
                         }
                         for item in &record.items {
                             out.push(RequestPart::Thinking(ThinkingPart {
@@ -7746,26 +8551,31 @@ fn serialize_bounded(
     writer.finish()
 }
 
-/// True when the target drops at least one OpenAI hint member. These are
+/// Number of top-level OpenAI hint members the target drops. These are
 /// observational losses, not failures, even in strict mode.
-fn hint_dropped(target: Protocol, ir: &RequestIr) -> bool {
-    let any_hint = ir.verbosity.is_some()
-        || ir.prompt_cache_key.is_some()
-        || ir.safety_identifier.is_some()
-        || ir.user.is_some()
-        || ir.metadata.is_some()
-        || ir.service_tier.is_some()
-        || ir.store.is_some()
-        || ir.include_encrypted
-        || ir.client_metadata.is_some()
-        || ir.reasoning_summary.is_some();
+fn hint_loss_count(target: Protocol, ir: &RequestIr) -> usize {
+    let mut count = 0usize;
     match target {
-        Protocol::AnthropicMessages | Protocol::Gemini | Protocol::Ollama => any_hint,
-        Protocol::OpenAiChat => {
-            ir.reasoning_summary.is_some() || ir.include_encrypted || ir.client_metadata.is_some()
+        Protocol::AnthropicMessages | Protocol::Gemini | Protocol::Ollama => {
+            count += usize::from(ir.verbosity.is_some());
+            count += usize::from(ir.prompt_cache_key.is_some());
+            count += usize::from(ir.safety_identifier.is_some());
+            count += usize::from(ir.user.is_some());
+            count += usize::from(ir.metadata.is_some());
+            count += usize::from(ir.service_tier.is_some());
+            count += usize::from(ir.store.is_some());
+            count += usize::from(ir.include_encrypted);
+            count += usize::from(ir.client_metadata.is_some());
+            count += usize::from(ir.reasoning_summary.is_some());
         }
-        Protocol::OpenAiResponses => false,
+        Protocol::OpenAiChat => {
+            count += usize::from(ir.reasoning_summary.is_some());
+            count += usize::from(ir.include_encrypted);
+            count += usize::from(ir.client_metadata.is_some());
+        }
+        Protocol::OpenAiResponses => {}
     }
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -9431,6 +10241,8 @@ struct ChatResponsesShape<'a> {
     response_format: Option<OpenAiFormat<'a>>,
     verbosity: Option<Cow<'a, str>>,
     prompt_cache_key: Option<Cow<'a, str>>,
+    prompt_cache_options: Option<Value>,
+    prompt_cache_retention: Option<Cow<'a, str>>,
     safety_identifier: Option<Cow<'a, str>>,
     user: Option<Cow<'a, str>>,
     metadata: Option<&'a str>,
@@ -9463,11 +10275,7 @@ fn validate_chat_messages<'a>(raw: &'a str, rich: bool) -> Option<ChatShapeParts
         let message_index = messages.len();
         match message.role {
             ChatMessageRole::System => {
-                if conversation
-                    || message.tool_calls_present
-                    || message.tool_call_id_present
-                    || refusal.is_some()
-                {
+                if message.tool_calls_present || message.tool_call_id_present || refusal.is_some() {
                     return None;
                 }
                 if message.content_other {
@@ -9477,7 +10285,11 @@ fn validate_chat_messages<'a>(raw: &'a str, rich: bool) -> Option<ChatShapeParts
                 if !json_string_literal_valid(raw) {
                     return None;
                 }
-                system_parts += 1;
+                if conversation {
+                    input_items += 1;
+                } else {
+                    system_parts += 1;
+                }
             }
             ChatMessageRole::User => {
                 if message.tool_calls_present || message.tool_call_id_present || refusal.is_some() {
@@ -9704,6 +10516,8 @@ fn validate_chat_responses<'a>(
                 | "verbosity"
                 | "textVerbosity"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
+                | "prompt_cache_retention"
                 | "safety_identifier"
                 | "user"
                 | "metadata"
@@ -9787,6 +10601,7 @@ fn validate_chat_responses<'a>(
         }
     }
     let prompt_cache_key = optional_raw_text(snapshot.raw_field("prompt_cache_key"))?;
+    let (prompt_cache_options, prompt_cache_retention) = validate_prompt_cache_views(snapshot)?;
     let safety_identifier = optional_raw_text(snapshot.raw_field("safety_identifier"))?;
     let user = optional_raw_text(snapshot.raw_field("user"))?;
     let metadata = match snapshot.raw_field("metadata") {
@@ -9829,6 +10644,8 @@ fn validate_chat_responses<'a>(
         response_format,
         verbosity,
         prompt_cache_key,
+        prompt_cache_options,
+        prompt_cache_retention,
         safety_identifier,
         user,
         metadata,
@@ -9843,6 +10660,25 @@ fn optional_raw_text<'a>(raw: Option<&'a str>) -> Option<Option<Cow<'a, str>>> {
         None | Some("null") => Some(None),
         Some(raw) => Some(Some(raw_text_value(raw)?)),
     }
+}
+
+/// Validate the two OpenAI prompt-cache controls for a borrowed shape. Empty
+/// options are omitted, matching the canonical IR.
+fn validate_prompt_cache_views<'a>(
+    snapshot: &'a RequestSnapshot<'a>,
+) -> Option<(Option<Value>, Option<Cow<'a, str>>)> {
+    let options = match snapshot.raw_field("prompt_cache_options") {
+        None | Some("null") => None,
+        Some(raw) => {
+            let value = parse_json_value(raw, "prompt_cache_options").ok()?;
+            if !value.is_object() {
+                return None;
+            }
+            (!value.as_object().is_some_and(Map::is_empty)).then_some(value)
+        }
+    };
+    let retention = optional_raw_text(snapshot.raw_field("prompt_cache_retention"))?;
+    Some((options, retention))
 }
 
 fn parse_stop_view(raw: &str) -> Option<Vec<Cow<'_, str>>> {
@@ -9889,10 +10725,25 @@ fn write_chat_response_items<W: std::io::Write>(
 ) -> Option<()> {
     out.write_all(b"[").ok()?;
     let mut first_item = true;
+    let mut seen_conversation = false;
     for (index, message) in messages.iter().enumerate() {
         match message.role {
-            ChatMessageRole::System => {}
+            ChatMessageRole::System => {
+                if !seen_conversation {
+                    continue;
+                }
+                let raw = message.content?;
+                if !first_item {
+                    out.write_all(b",").ok()?;
+                }
+                first_item = false;
+                out.write_all(b"{\"type\":\"message\",\"role\":\"system\",\"content\":[")
+                    .ok()?;
+                write_text_part(out, raw, true)?;
+                out.write_all(b"]}").ok()?;
+            }
             ChatMessageRole::User => {
+                seen_conversation = true;
                 let raw = message.content?;
                 if !first_item {
                     out.write_all(b",").ok()?;
@@ -9910,6 +10761,7 @@ fn write_chat_response_items<W: std::io::Write>(
                 out.write_all(b"]}").ok()?;
             }
             ChatMessageRole::Assistant => {
+                seen_conversation = true;
                 let refusal = refusals
                     .iter()
                     .find_map(|(message, text)| (*message == index).then_some(*text));
@@ -9957,6 +10809,7 @@ fn write_chat_response_items<W: std::io::Write>(
                 }
             }
             ChatMessageRole::Tool => {
+                seen_conversation = true;
                 let raw_id = message.tool_call_id?;
                 if !first_item {
                     out.write_all(b",").ok()?;
@@ -10130,6 +10983,17 @@ fn write_chat_responses<W: std::io::Write>(
     if let Some(value) = &shape.prompt_cache_key {
         fields.generated("prompt_cache_key", |out| write_json_string(out, value))?;
     }
+    if let Some(options) = &shape.prompt_cache_options {
+        fields.generated("prompt_cache_options", |out| {
+            serde_json::to_writer(&mut *out, options).ok()?;
+            Some(())
+        })?;
+    }
+    if let Some(value) = &shape.prompt_cache_retention {
+        fields.generated("prompt_cache_retention", |out| {
+            write_json_string(out, value)
+        })?;
+    }
     if let Some(value) = &shape.safety_identifier {
         fields.generated("safety_identifier", |out| write_json_string(out, value))?;
     }
@@ -10235,11 +11099,10 @@ fn write_responses_reasoning<W: std::io::Write>(
     })
 }
 
-fn chat_to_responses_checked<W: std::io::Write>(
-    out: &mut W,
-    snapshot: &RequestSnapshot<'_>,
+fn chat_to_responses_shape<'a>(
+    snapshot: &'a RequestSnapshot<'_>,
     policy: &TargetPolicy<'_>,
-) -> Option<Result<(), RequestConversionError>> {
+) -> Option<Result<ChatResponsesShape<'a>, RequestConversionError>> {
     let shape = validate_chat_responses(snapshot, false)?;
     if policy.body_stream != policy.stream {
         return Some(Err(RequestConversionError::StreamChanged));
@@ -10249,30 +11112,33 @@ fn chat_to_responses_checked<W: std::io::Write>(
             return Some(Err(RequestConversionError::MissingMaxTokens));
         }
     }
-    write_chat_responses(out, snapshot, policy, &shape)?;
-    Some(Ok(()))
+    Some(Ok(shape))
 }
 
 fn convert_chat_to_responses_raw(
     snapshot: &RequestSnapshot<'_>,
     policy: &TargetPolicy<'_>,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    let shape = match chat_to_responses_shape(snapshot, policy)? {
+        Ok(shape) => shape,
+        Err(error) => return Some(Err(error.into())),
+    };
     let mut body = RawOutput::new(snapshot.body_len(), policy.hard_cap);
-    match chat_to_responses_checked(&mut body, snapshot, policy)? {
-        Ok(()) => {
-            // The borrowed writer forwards escapes and padded schemas verbatim,
-            // so it can be longer than the canonical encoder. Let the general
-            // converter decide whether the encoded output actually exceeds the
-            // cap.
-            let body = body.finish()?;
-            Some(Ok(ConvertedRequest {
-                body,
-                dropped_hints: false,
-                losses: RequestLosses::default(),
-            }))
-        }
-        Err(error) => Some(Err(error.into())),
+    write_chat_responses(&mut body, snapshot, policy, &shape)?;
+    // The borrowed writer forwards escapes and padded schemas verbatim, so it
+    // can be longer than the canonical encoder. Let the general converter
+    // decide whether the encoded output actually exceeds the cap.
+    let body = body.finish()?;
+    let mut losses = RequestLosses::default();
+    if shape.has_thinking {
+        losses.add(RequestLoss::Thinking, 1);
     }
+    Some(Ok(ConvertedRequest {
+        body,
+        dropped_hints: losses.hint_field,
+        losses,
+        tool_names: crate::tool_names::ToolNameMap::default(),
+    }))
 }
 
 fn convert_request_borrowed(
@@ -10308,6 +11174,7 @@ fn convert_request_borrowed(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessagesRole {
+    System,
     User,
     Assistant,
 }
@@ -10351,9 +11218,10 @@ struct MessagesBlockView<'a> {
     kind: MessagesBlockKind<'a>,
 }
 
-fn parse_messages_text_block(raw: &str) -> Option<&str> {
+fn parse_messages_text_block(raw: &str) -> Option<(&str, bool)> {
     let mut kind = None;
     let mut text = RawField::Missing;
+    let mut cache_control = false;
     for_each_member(raw, |key, value| {
         match key {
             "\"type\"" => {
@@ -10363,6 +11231,12 @@ fn parse_messages_text_block(raw: &str) -> Option<&str> {
                 kind = Some(raw_kind);
             }
             "\"text\"" => text = RawField::parse(Some(value)),
+            "\"cache_control\"" => {
+                if !value.starts_with('{') {
+                    return None;
+                }
+                cache_control = true;
+            }
             _ => return None,
         }
         Some(())
@@ -10373,14 +11247,20 @@ fn parse_messages_text_block(raw: &str) -> Option<&str> {
     let RawField::String(text) = text else {
         return None;
     };
-    Some(text)
+    Some((text, cache_control))
 }
 
-fn validate_messages_text_blocks(raw: &str) -> Option<()> {
+fn validate_messages_text_blocks(raw: &str) -> Option<usize> {
+    let mut cache_control = 0usize;
     for_each_element(raw, |element| {
-        let text = parse_messages_text_block(element)?;
-        json_string_literal_valid(text).then_some(())
-    })
+        let (text, cached) = parse_messages_text_block(element)?;
+        cache_control += usize::from(cached);
+        if !json_string_literal_valid(text) {
+            return None;
+        }
+        Some(())
+    })?;
+    Some(cache_control)
 }
 
 fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
@@ -10393,6 +11273,7 @@ fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
                     return None;
                 };
                 role = Some(match simple_string_value(raw_role)? {
+                    "system" => MessagesRole::System,
                     "user" => MessagesRole::User,
                     "assistant" => MessagesRole::Assistant,
                     _ => return None,
@@ -10409,7 +11290,7 @@ fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
     Some((role?, content))
 }
 
-fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> {
+fn parse_messages_block(raw: &str, rich: bool) -> Option<(MessagesBlockView<'_>, usize)> {
     let mut kind = None;
     let mut text = RawField::Missing;
     let mut id = RawField::Missing;
@@ -10422,6 +11303,7 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
     let mut signature = None;
     let mut source = None;
     let mut data = None;
+    let mut cache_control = 0usize;
     for_each_member(raw, |key, value| {
         match key {
             "\"type\"" => {
@@ -10437,6 +11319,12 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             "\"tool_use_id\"" => tool_use_id = RawField::parse(Some(value)),
             "\"content\"" => content = RawField::parse(Some(value)),
             "\"is_error\"" => is_error = Some(raw_bool(value)?),
+            "\"cache_control\"" => {
+                if !value.starts_with('{') {
+                    return None;
+                }
+                cache_control += 1;
+            }
             "\"thinking\"" if rich => history = Some(value),
             "\"signature\"" if rich => signature = Some(value),
             "\"source\"" if rich => source = Some(value),
@@ -10460,9 +11348,12 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
         {
             return None;
         }
-        return Some(MessagesBlockView {
-            kind: parse_direct_messages_document(source?)?,
-        });
+        return Some((
+            MessagesBlockView {
+                kind: parse_direct_messages_document(source?)?,
+            },
+            cache_control,
+        ));
     }
     if matches!(kind, "image" | "thinking" | "redacted_thinking") {
         if text.present()
@@ -10503,7 +11394,7 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             }
             _ => return None,
         };
-        return Some(MessagesBlockView { kind });
+        return Some((MessagesBlockView { kind }, cache_control));
     }
     if history.is_some() || signature.is_some() || source.is_some() || data.is_some() {
         return None;
@@ -10522,9 +11413,12 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             let RawField::String(text) = text else {
                 return None;
             };
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::Text(text),
-            })
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::Text(text),
+                },
+                cache_control,
+            ))
         }
         "tool_use" => {
             if text.present() || tool_use_id.present() || content.present() || is_error.is_some() {
@@ -10542,13 +11436,16 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             let RawField::Object(input) = input else {
                 return None;
             };
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::ToolCall {
-                    id: raw_id,
-                    name,
-                    input,
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::ToolCall {
+                        id: raw_id,
+                        name,
+                        input,
+                    },
                 },
-            })
+                cache_control,
+            ))
         }
         "tool_result" => {
             if text.present() || id.present() || name.present() || input.present() {
@@ -10562,16 +11459,21 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             }
             match content {
                 RawField::Missing | RawField::String(_) => {}
-                RawField::Array(raw) => validate_messages_text_blocks(raw)?,
+                RawField::Array(raw) => {
+                    cache_control += validate_messages_text_blocks(raw)?;
+                }
                 _ => return None,
             }
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::ToolResult {
-                    id: raw_id,
-                    content,
-                    is_error: is_error.unwrap_or(false),
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::ToolResult {
+                        id: raw_id,
+                        content,
+                        is_error: is_error.unwrap_or(false),
+                    },
                 },
-            })
+                cache_control,
+            ))
         }
         _ => None,
     }
@@ -10649,22 +11551,26 @@ fn parse_direct_messages_document(raw: &str) -> Option<MessagesBlockKind<'_>> {
 fn for_each_messages_block<'a>(
     content: RawField<'a>,
     rich: bool,
-    mut block: impl FnMut(MessagesBlockView<'a>) -> Option<()>,
+    mut block: impl FnMut(MessagesBlockView<'a>, usize) -> Option<()>,
 ) -> Option<()> {
     match content {
         RawField::String(raw) => {
             if !json_string_literal_valid(raw) {
                 return None;
             }
-            block(MessagesBlockView {
-                kind: MessagesBlockKind::Text(raw),
-            })
+            block(
+                MessagesBlockView {
+                    kind: MessagesBlockKind::Text(raw),
+                },
+                0,
+            )
         }
         RawField::Array(raw) => {
             let mut any = false;
             for_each_element(raw, |element| {
                 any = true;
-                block(parse_messages_block(element, rich)?)
+                let (view, cache_control) = parse_messages_block(element, rich)?;
+                block(view, cache_control)
             })?;
             any.then_some(())
         }
@@ -10672,14 +11578,17 @@ fn for_each_messages_block<'a>(
     }
 }
 
-fn validate_messages_system(raw: Option<&str>) -> Option<usize> {
+fn validate_messages_system(raw: Option<&str>, losses: &mut RequestLosses) -> Option<usize> {
     match raw {
         None => Some(0),
         Some(raw) if raw.starts_with('"') => json_string_literal_valid(raw).then_some(1),
         Some(raw) if raw.starts_with('[') => {
             let mut count = 0usize;
             for_each_element(raw, |element| {
-                let text = parse_messages_text_block(element)?;
+                let (text, cache_control) = parse_messages_text_block(element)?;
+                if cache_control {
+                    losses.add(RequestLoss::CacheControl, 1);
+                }
                 if !json_string_literal_valid(text) {
                     return None;
                 }
@@ -10692,7 +11601,7 @@ fn validate_messages_system(raw: Option<&str>) -> Option<usize> {
     }
 }
 
-fn validate_messages_tools(raw: &str) -> Option<bool> {
+fn validate_messages_tools(raw: &str, losses: &mut RequestLosses) -> Option<bool> {
     let mut count = 0usize;
     for_each_element(raw, |element| {
         let mut kind = RawField::Missing;
@@ -10707,6 +11616,12 @@ fn validate_messages_tools(raw: &str) -> Option<bool> {
                 "\"input_schema\"" => input_schema = RawField::parse(Some(value)),
                 "\"strict\"" => {
                     raw_bool(value)?;
+                }
+                "\"cache_control\"" => {
+                    if !value.starts_with('{') {
+                        return None;
+                    }
+                    losses.add(RequestLoss::CacheControl, 1);
                 }
                 _ => return None,
             }
@@ -10760,6 +11675,9 @@ struct MessagesChatShape<'a> {
     messages: Vec<MessagesMessageView>,
     blocks: Vec<MessagesBlockView<'a>>,
     system_parts: usize,
+    source_losses: RequestLosses,
+    safety_identifier: Option<Cow<'a, str>>,
+    response_format: Option<RequestFormat>,
     has_tools: bool,
     tool_choice: Option<MessagesToolChoiceView<'a>>,
     parallel_tool_calls: Option<bool>,
@@ -10768,7 +11686,7 @@ struct MessagesChatShape<'a> {
     stop: Option<Vec<Cow<'a, str>>>,
     has_thinking_text: bool,
     has_sealed_thinking: bool,
-    has_tool_error: bool,
+    tool_error_count: usize,
     temperature: Option<&'a str>,
     top_p: Option<&'a str>,
 }
@@ -10818,6 +11736,8 @@ fn validate_messages_chat<'a>(
                 | "top_p"
                 | "top_k"
                 | "stop_sequences"
+                | "metadata"
+                | "safety_identifier"
         )
     }) {
         return None;
@@ -10826,10 +11746,11 @@ fn validate_messages_chat<'a>(
     if max_tokens <= 0 {
         return None;
     }
-    let system_parts = validate_messages_system(snapshot.raw_field("system"))?;
+    let mut source_losses = RequestLosses::default();
+    let system_parts = validate_messages_system(snapshot.raw_field("system"), &mut source_losses)?;
     let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
         RawField::Missing => false,
-        RawField::Array(raw) => validate_messages_tools(raw)?,
+        RawField::Array(raw) => validate_messages_tools(raw, &mut source_losses)?,
         _ => return None,
     };
     let (tool_choice, parallel_tool_calls) = match snapshot.raw_field("tool_choice") {
@@ -10846,6 +11767,7 @@ fn validate_messages_chat<'a>(
             thinking = Some(decode_messages_thinking(&value, &RequestNumbers::exact()).ok()?);
         }
     }
+    let mut response_format = None;
     if let Some(raw) = snapshot.raw_field("output_config") {
         if raw != "null" {
             let value = parse_json_value(raw, "output_config").ok()?;
@@ -10854,6 +11776,30 @@ fn validate_messages_chat<'a>(
                 ..RequestIr::default()
             };
             decode_messages_output_config(&value, &mut ir).ok()?;
+            response_format = ir.response_format;
+        }
+    }
+    let safety_explicit = snapshot.raw_field("safety_identifier").is_some();
+    let mut safety_identifier = optional_raw_text(snapshot.raw_field("safety_identifier"))?;
+    if let Some(raw) = snapshot.raw_field("metadata") {
+        if raw != "null" {
+            let metadata = parse_json_value(raw, "metadata").ok()?;
+            let metadata = metadata.as_object()?;
+            if !only_keys(metadata, &["user_id"]) {
+                return None;
+            }
+            if let Some(user_id) = metadata.get("user_id") {
+                let user_id = user_id.as_str()?;
+                if user_id.len() > 512 {
+                    return None;
+                }
+                // The metadata member is validated even when an explicit
+                // top-level overlay value already won. A present top-level key,
+                // including null, always wins over this fallback.
+                if !safety_explicit && safety_identifier.is_none() && !user_id.is_empty() {
+                    safety_identifier = Some(Cow::Owned(user_id.to_string()));
+                }
+            }
         }
     }
     let top_k = raw_i64(snapshot.raw_field("top_k")).ok()?;
@@ -10875,15 +11821,36 @@ fn validate_messages_chat<'a>(
     let mut blocks = Vec::new();
     let mut any = false;
     let (mut has_thinking_text, mut has_sealed_thinking) = (false, false);
-    let mut has_tool_error = false;
+    let mut tool_error_count = 0usize;
     for_each_element(raw_messages, |element| {
         any = true;
         let (role, content) = parse_messages_message(element)?;
         let block_start = blocks.len();
         match role {
-            MessagesRole::User => {
-                for_each_messages_block(content, rich, |block| {
+            MessagesRole::System => {
+                let mut parts = 0usize;
+                for_each_messages_block(content, rich, |block, cache_control| {
                     blocks.push(block);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
+                    match block.kind {
+                        MessagesBlockKind::Text(raw) => {
+                            if !json_string_literal_valid(raw) {
+                                return None;
+                            }
+                            parts += 1;
+                        }
+                        _ => return None,
+                    }
+                    Some(())
+                })?;
+                if parts == 0 {
+                    return None;
+                }
+            }
+            MessagesRole::User => {
+                for_each_messages_block(content, rich, |block, cache_control| {
+                    blocks.push(block);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -10895,7 +11862,7 @@ fn validate_messages_chat<'a>(
                             content,
                             is_error,
                         } => {
-                            has_tool_error |= is_error;
+                            tool_error_count += usize::from(is_error);
                             let id = simple_string_value(id)?;
                             let position = open_calls.iter().position(|open| *open == id)?;
                             open_calls.remove(position);
@@ -10906,7 +11873,7 @@ fn validate_messages_chat<'a>(
                                         return None;
                                     }
                                 }
-                                RawField::Array(raw) => validate_messages_text_blocks(raw)?,
+                                RawField::Array(_) => {}
                                 _ => return None,
                             }
                         }
@@ -10920,8 +11887,9 @@ fn validate_messages_chat<'a>(
             }
             MessagesRole::Assistant => {
                 let mut parts = 0usize;
-                for_each_messages_block(content, rich, |block| {
+                for_each_messages_block(content, rich, |block, cache_control| {
                     blocks.push(block);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -10975,6 +11943,9 @@ fn validate_messages_chat<'a>(
         messages,
         blocks,
         system_parts,
+        source_losses,
+        safety_identifier,
+        response_format,
         has_tools,
         tool_choice,
         parallel_tool_calls,
@@ -10983,7 +11954,7 @@ fn validate_messages_chat<'a>(
         stop,
         has_thinking_text,
         has_sealed_thinking,
-        has_tool_error,
+        tool_error_count,
         temperature,
         top_p,
     })
@@ -11001,7 +11972,7 @@ fn write_messages_text_blocks_joined<W: std::io::Write>(
     out.write_all(b"\"").ok()?;
     let mut first = true;
     for_each_element(raw, |element| {
-        let raw = parse_messages_text_block(element)?;
+        let (raw, _) = parse_messages_text_block(element)?;
         if !first {
             out.write_all(separator).ok()?;
         }
@@ -11057,6 +12028,30 @@ fn write_messages_system<W: std::io::Write>(
     Some(())
 }
 
+fn write_messages_system_turn<W: std::io::Write>(
+    out: &mut W,
+    blocks: &[MessagesBlockView<'_>],
+    first_message: &mut bool,
+) -> Option<()> {
+    if !*first_message {
+        out.write_all(b",").ok()?;
+    }
+    *first_message = false;
+    out.write_all(b"{\"role\":\"system\",\"content\":\"").ok()?;
+    let mut first = true;
+    for block in blocks {
+        let MessagesBlockKind::Text(raw) = block.kind else {
+            return None;
+        };
+        if !first {
+            out.write_all(b"\\n\\n").ok()?;
+        }
+        first = false;
+        out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+    }
+    out.write_all(b"\"}").ok()
+}
+
 fn write_messages_user<W: std::io::Write>(
     out: &mut W,
     blocks: &[MessagesBlockView<'_>],
@@ -11069,11 +12064,8 @@ fn write_messages_user<W: std::io::Write>(
             MessagesBlockKind::ToolResult {
                 id,
                 content,
-                is_error,
+                is_error: _,
             } => {
-                if is_error {
-                    return None;
-                }
                 if !*first_message {
                     out.write_all(b",").ok()?;
                 }
@@ -11349,6 +12341,11 @@ fn write_messages_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Opti
                 "\"description\"" => description = RawField::parse(Some(value)),
                 "\"input_schema\"" => input_schema = RawField::parse(Some(value)),
                 "\"strict\"" => strict = Some(raw_bool(value)?),
+                "\"cache_control\"" => {
+                    if !value.starts_with('{') {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
             Some(())
@@ -11498,6 +12495,11 @@ fn write_messages_tools_to_responses<W: std::io::Write>(
                 "\"description\"" => description = RawField::parse(Some(value)),
                 "\"input_schema\"" => parameters = RawField::parse(Some(value)),
                 "\"strict\"" => strict = Some(raw_bool(value)?),
+                "\"cache_control\"" => {
+                    if !value.starts_with('{') {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
             Some(())
@@ -11574,6 +12576,28 @@ fn write_messages_responses_input<W: std::io::Write>(
     for message in &shape.messages {
         let blocks = &shape.blocks[message.blocks.clone()];
         match message.role {
+            MessagesRole::System => {
+                if !first_item {
+                    out.write_all(b",").ok()?;
+                }
+                first_item = false;
+                out.write_all(b"{\"type\":\"message\",\"role\":\"system\",\"content\":[")
+                    .ok()?;
+                let mut first_part = true;
+                for block in blocks {
+                    let MessagesBlockKind::Text(raw) = block.kind else {
+                        return None;
+                    };
+                    if !first_part {
+                        out.write_all(b",").ok()?;
+                    }
+                    first_part = false;
+                    out.write_all(b"{\"type\":\"input_text\",\"text\":").ok()?;
+                    out.write_all(raw.as_bytes()).ok()?;
+                    out.write_all(b"}").ok()?;
+                }
+                out.write_all(b"]}").ok()?;
+            }
             MessagesRole::User => {
                 let mut content_open = false;
                 for block in blocks {
@@ -11769,6 +12793,16 @@ fn write_messages_responses<W: std::io::Write>(
         "max_output_tokens",
         Some(policy.max_tokens_override.unwrap_or(shape.max_tokens)),
     )?;
+    if let Some(value) = &shape.safety_identifier {
+        fields.generated("safety_identifier", |out| write_json_string(out, value))?;
+    }
+    if let Some(format) = &shape.response_format {
+        fields.generated("text", |out| {
+            out.write_all(b"{\"format\":").ok()?;
+            write_request_format_responses(out, format)?;
+            out.write_all(b"}").ok()
+        })?;
+    }
     if let Some(raw) = shape.temperature {
         fields.generated_raw("temperature", raw)?;
     }
@@ -11782,6 +12816,46 @@ fn write_messages_responses<W: std::io::Write>(
     out.write_all(b"}").ok()
 }
 
+fn write_request_format_chat<W: std::io::Write>(out: &mut W, format: &RequestFormat) -> Option<()> {
+    out.write_all(b"{\"type\":\"json_schema\",\"json_schema\":{\"name\":")
+        .ok()?;
+    write_json_string(out, &schema_name(format))?;
+    if !format.description.is_empty() {
+        out.write_all(b",\"description\":").ok()?;
+        write_json_string(out, &format.description)?;
+    }
+    if let Some(schema) = &format.schema {
+        out.write_all(b",\"schema\":").ok()?;
+        serde_json::to_writer(&mut *out, schema).ok()?;
+    }
+    if let Some(strict) = format.strict {
+        out.write_all(b",\"strict\":").ok()?;
+        write_bool(out, strict)?;
+    }
+    out.write_all(b"}}").ok()
+}
+
+fn write_request_format_responses<W: std::io::Write>(
+    out: &mut W,
+    format: &RequestFormat,
+) -> Option<()> {
+    out.write_all(b"{\"type\":\"json_schema\",\"name\":").ok()?;
+    write_json_string(out, &schema_name(format))?;
+    if !format.description.is_empty() {
+        out.write_all(b",\"description\":").ok()?;
+        write_json_string(out, &format.description)?;
+    }
+    if let Some(schema) = &format.schema {
+        out.write_all(b",\"schema\":").ok()?;
+        serde_json::to_writer(&mut *out, schema).ok()?;
+    }
+    if let Some(strict) = format.strict {
+        out.write_all(b",\"strict\":").ok()?;
+        write_bool(out, strict)?;
+    }
+    out.write_all(b"}").ok()
+}
+
 fn write_messages_chat<W: std::io::Write>(
     out: &mut W,
     snapshot: &RequestSnapshot<'_>,
@@ -11789,8 +12863,8 @@ fn write_messages_chat<W: std::io::Write>(
     numbers: &RequestNumbers,
     shape: &MessagesChatShape<'_>,
 ) -> Option<()> {
-    // Chat has no spelling for a failed tool result or top-k sampling.
-    if shape.has_tool_error || shape.top_k.is_some() {
+    // Chat has no exact spelling for top-k sampling.
+    if shape.top_k.is_some() {
         return None;
     }
     out.write_all(b"{").ok()?;
@@ -11803,6 +12877,9 @@ fn write_messages_chat<W: std::io::Write>(
         for message in &shape.messages {
             let blocks = &shape.blocks[message.blocks.clone()];
             match message.role {
+                MessagesRole::System => {
+                    write_messages_system_turn(out, blocks, &mut first_message)?;
+                }
                 MessagesRole::User => {
                     write_messages_user(out, blocks, &mut first_message)?;
                 }
@@ -11831,6 +12908,14 @@ fn write_messages_chat<W: std::io::Write>(
         "max_tokens",
         Some(policy.max_tokens_override.unwrap_or(shape.max_tokens)),
     )?;
+    if let Some(value) = &shape.safety_identifier {
+        fields.generated("safety_identifier", |out| write_json_string(out, value))?;
+    }
+    if let Some(format) = &shape.response_format {
+        fields.generated("response_format", |out| {
+            write_request_format_chat(out, format)
+        })?;
+    }
     if let Some(raw) = shape.temperature {
         fields.generated_raw("temperature", raw)?;
     }
@@ -12134,15 +13219,16 @@ fn write_messages_tool_choice<W: std::io::Write>(
 fn write_messages_reasoning<W: std::io::Write>(
     fields: &mut TargetWriter<'_, '_, W>,
     policy: &TargetPolicy<'_>,
+    format: Option<&OpenAiFormat<'_>>,
 ) -> Option<()> {
-    let Some(intent) = policy.intent else {
-        return Some(());
-    };
-    match intent {
-        RequestReasoning::Disabled => fields.generated("thinking", |out| {
-            out.write_all(b"{\"type\":\"disabled\"}").ok()
-        }),
-        RequestReasoning::Budget(budget) => {
+    let mut needs_output_config = false;
+    match policy.intent {
+        Some(RequestReasoning::Disabled) => {
+            fields.generated("thinking", |out| {
+                out.write_all(b"{\"type\":\"disabled\"}").ok()
+            })?;
+        }
+        Some(RequestReasoning::Budget(budget)) => {
             if *budget < 1024 {
                 return None;
             }
@@ -12151,29 +13237,56 @@ fn write_messages_reasoning<W: std::io::Write>(
                     .ok()?;
                 write_i64(out, *budget)?;
                 out.write_all(b"}").ok()
-            })
+            })?;
         }
-        RequestReasoning::Effort(effort) if effort == "none" => fields
-            .generated("thinking", |out| {
+        Some(RequestReasoning::Effort(effort)) if effort == "none" => {
+            fields.generated("thinking", |out| {
                 out.write_all(b"{\"type\":\"disabled\"}").ok()
-            }),
-        RequestReasoning::Effort(effort) => {
+            })?;
+        }
+        Some(RequestReasoning::Effort(effort)) => {
             if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
                 return None;
             }
             fields.generated("thinking", |out| {
                 out.write_all(b"{\"type\":\"adaptive\"}").ok()
             })?;
-            fields.generated("output_config", |out| {
-                out.write_all(b"{\"effort\":").ok()?;
-                write_json_string(out, effort)?;
-                out.write_all(b"}").ok()
-            })
+            needs_output_config = true;
         }
-        RequestReasoning::Adaptive => fields.generated("thinking", |out| {
-            out.write_all(b"{\"type\":\"adaptive\"}").ok()
-        }),
+        Some(RequestReasoning::Adaptive) => {
+            fields.generated("thinking", |out| {
+                out.write_all(b"{\"type\":\"adaptive\"}").ok()
+            })?;
+        }
+        None => {}
     }
+    let format = match format {
+        Some(format) if format.kind == RequestFormatKind::JsonSchema => Some(format),
+        Some(format) if format.kind == RequestFormatKind::Text => None,
+        Some(_) => return None,
+        None => None,
+    };
+    if !needs_output_config && format.is_none() {
+        return Some(());
+    }
+    fields.generated("output_config", |out| {
+        out.write_all(b"{").ok()?;
+        let mut first = true;
+        if let Some(RequestReasoning::Effort(effort)) = policy.intent {
+            write_key(out, &mut first, "effort")?;
+            write_json_string(out, effort)?;
+        }
+        if let Some(format) = format {
+            write_key(out, &mut first, "format")?;
+            out.write_all(b"{\"type\":\"json_schema\"").ok()?;
+            if let Some(schema) = format.schema {
+                out.write_all(b",\"schema\":").ok()?;
+                public::raw::write_compact_value(out, schema)?;
+            }
+            out.write_all(b"}").ok()?;
+        }
+        out.write_all(b"}").ok()
+    })
 }
 
 fn messages_reasoning_on(policy: &TargetPolicy<'_>) -> bool {
@@ -12205,6 +13318,7 @@ impl<'a, W: std::io::Write> ChatMessagesWriter<'a, W> {
         write_json_string(
             self.out,
             match role {
+                MessagesRole::System => "system",
                 MessagesRole::User => "user",
                 MessagesRole::Assistant => "assistant",
             },
@@ -12238,8 +13352,23 @@ fn write_chat_to_messages_messages<W: std::io::Write>(
         open: None,
     };
     for (index, message) in shape.messages.iter().enumerate() {
+        let seen_conversation = shape.messages[..index]
+            .iter()
+            .any(|message| message.role != ChatMessageRole::System);
         match message.role {
-            ChatMessageRole::System => {}
+            ChatMessageRole::System => {
+                if !seen_conversation {
+                    continue;
+                }
+                let raw = message.content?;
+                if !json_string_literal_valid(raw) {
+                    return None;
+                }
+                writer.begin(MessagesRole::System)?;
+                writer.out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                writer.out.write_all(raw.as_bytes()).ok()?;
+                writer.out.write_all(b"}").ok()?;
+            }
             ChatMessageRole::User => {
                 let raw = message.content?;
                 let start = message.parts_start as usize;
@@ -12449,17 +13578,16 @@ fn write_chat_messages<W: std::io::Write>(
             out.write_all(b"]").ok()
         })?;
     }
-    write_messages_reasoning(&mut fields, policy)?;
+    write_messages_reasoning(&mut fields, policy, shape.response_format.as_ref())?;
     fields.required("stream", |out| write_bool(out, policy.stream))?;
     fields.finish()?;
     out.write_all(b"}").ok()
 }
 
-fn messages_to_chat_checked<W: std::io::Write>(
-    out: &mut W,
-    snapshot: &RequestSnapshot<'_>,
+fn messages_to_chat_shape<'a>(
+    snapshot: &'a RequestSnapshot<'_>,
     policy: &TargetPolicy<'_>,
-) -> Option<Result<(), RequestConversionError>> {
+) -> Option<Result<MessagesChatShape<'a>, RequestConversionError>> {
     let shape = validate_messages_chat(snapshot, false)?;
     if policy.body_stream != policy.stream {
         return Some(Err(RequestConversionError::StreamChanged));
@@ -12468,28 +13596,62 @@ fn messages_to_chat_checked<W: std::io::Write>(
     if max_tokens < 1 || policy.output_limit.is_some_and(|limit| max_tokens > limit) {
         return Some(Err(RequestConversionError::MissingMaxTokens));
     }
-    let numbers = RequestNumbers::exact();
-    write_messages_chat(out, snapshot, policy, &numbers, &shape)?;
-    Some(Ok(()))
+    Some(Ok(shape))
 }
 
 fn convert_messages_to_chat_raw(
     snapshot: &RequestSnapshot<'_>,
     policy: &TargetPolicy<'_>,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    let shape = match messages_to_chat_shape(snapshot, policy)? {
+        Ok(shape) => shape,
+        Err(error) => return Some(Err(error.into())),
+    };
     let mut body = RawOutput::new(snapshot.body_len(), policy.hard_cap);
-    match messages_to_chat_checked(&mut body, snapshot, policy)? {
-        Ok(()) => {
-            // See the Chat writer: only the general encoder may decide TooLarge
-            // once the canonical form is shorter than the borrowed spans.
-            let body = body.finish()?;
-            Some(Ok(ConvertedRequest {
-                body,
-                dropped_hints: false,
-                losses: RequestLosses::default(),
-            }))
+    let numbers = RequestNumbers::exact();
+    write_messages_chat(&mut body, snapshot, policy, &numbers, &shape)?;
+    // See the Chat writer: only the general encoder may decide TooLarge once
+    // the canonical form is shorter than the borrowed spans.
+    let body = body.finish()?;
+    let mut losses = shape.source_losses;
+    if shape.has_thinking_text && policy.chat_reasoning_field.is_empty() {
+        losses.add(RequestLoss::Thinking, 1);
+    }
+    if shape.has_sealed_thinking {
+        losses.add(RequestLoss::ThinkingSignature, 1);
+    }
+    losses.add(RequestLoss::ToolError, shape.tool_error_count);
+    Some(Ok(ConvertedRequest {
+        body,
+        dropped_hints: losses.hint_field,
+        losses,
+        tool_names: crate::tool_names::ToolNameMap::default(),
+    }))
+}
+
+#[derive(Clone)]
+struct BorrowedFunctionTool<'a> {
+    name: Cow<'a, str>,
+    description: Option<&'a str>,
+    parameters: Option<&'a str>,
+    strict: Option<bool>,
+}
+
+#[derive(Clone)]
+enum ResponsesTools<'a> {
+    /// Ordinary function tools keep their admitted raw array. This is the
+    /// zero-allocation fast lane; the flattened representation is used only
+    /// when a namespace declaration requires an alias mapping.
+    Raw(&'a str),
+    Flattened(Vec<BorrowedFunctionTool<'a>>),
+}
+
+impl ResponsesTools<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Raw(raw) => raw.is_empty(),
+            Self::Flattened(tools) => tools.is_empty(),
         }
-        Err(error) => Some(Err(error.into())),
     }
 }
 
@@ -12508,13 +13670,16 @@ enum ResponsesChatItem<'a> {
     },
     Call {
         id: &'a str,
-        name: &'a str,
+        name: Cow<'a, str>,
         arguments: Option<&'a str>,
     },
     Output {
         call_id: &'a str,
         output: &'a str,
     },
+    /// A compaction item. It is dropped and counted, and stays invisible to
+    /// every message writer.
+    Compaction,
 }
 
 struct ResponsesChatShape<'a> {
@@ -12522,7 +13687,7 @@ struct ResponsesChatShape<'a> {
     /// Parsed user content parts, indexed by each `User` item's range.
     user_parts: Vec<OpenAiUserPart<'a>>,
     instructions: Option<&'a str>,
-    tools: Option<&'a str>,
+    tools: Option<ResponsesTools<'a>>,
     tool_choice: Option<ToolChoiceView<'a>>,
     max_tokens: Option<i64>,
     temperature: Option<&'a str>,
@@ -12533,6 +13698,8 @@ struct ResponsesChatShape<'a> {
     response_format: Option<OpenAiFormat<'a>>,
     verbosity: Option<Cow<'a, str>>,
     prompt_cache_key: Option<Cow<'a, str>>,
+    prompt_cache_options: Option<Value>,
+    prompt_cache_retention: Option<Cow<'a, str>>,
     safety_identifier: Option<Cow<'a, str>>,
     user: Option<Cow<'a, str>>,
     metadata: Option<&'a str>,
@@ -12541,6 +13708,8 @@ struct ResponsesChatShape<'a> {
     include_encrypted: bool,
     has_thinking_text: bool,
     has_sealed_thinking: bool,
+    tool_names: crate::tool_names::ToolNameMap,
+    source_losses: RequestLosses,
 }
 
 fn empty_array_raw(raw: &str) -> Option<()> {
@@ -12602,6 +13771,7 @@ fn parse_responses_chat_item<'a>(
     raw: &'a str,
     rich: bool,
     user_parts: &mut Vec<OpenAiUserPart<'a>>,
+    tool_names: &crate::tool_names::ToolNameMap,
 ) -> Option<ResponsesChatItem<'a>> {
     let mut kind = RawField::Missing;
     let mut role = RawField::Missing;
@@ -12729,6 +13899,7 @@ fn parse_responses_chat_item<'a>(
         "function_call" => {
             let mut call_id = RawField::Missing;
             let mut name = RawField::Missing;
+            let mut namespace = RawField::Missing;
             let mut arguments = RawField::Missing;
             for_each_member(raw, |key, value| {
                 match key {
@@ -12743,6 +13914,7 @@ fn parse_responses_chat_item<'a>(
                     }
                     "\"call_id\"" => call_id = RawField::parse(Some(value)),
                     "\"name\"" => name = RawField::parse(Some(value)),
+                    "\"namespace\"" => namespace = RawField::parse(Some(value)),
                     "\"arguments\"" => arguments = RawField::parse(Some(value)),
                     _ => return None,
                 }
@@ -12760,6 +13932,18 @@ fn parse_responses_chat_item<'a>(
             {
                 return None;
             }
+            let name = match namespace {
+                RawField::Missing | RawField::Null => Cow::Borrowed(simple_string_value(name)?),
+                RawField::String(namespace) => {
+                    let namespace = simple_string_value(namespace)?;
+                    Cow::Owned(
+                        tool_names
+                            .alias(namespace, simple_string_value(name)?)?
+                            .to_string(),
+                    )
+                }
+                _ => return None,
+            };
             let arguments = match arguments {
                 RawField::Missing => None,
                 RawField::String(raw) if json_string_literal_valid(raw) => Some(raw),
@@ -12803,6 +13987,28 @@ fn parse_responses_chat_item<'a>(
             validate_responses_chat_content(output)?;
             Some(ResponsesChatItem::Output { call_id, output })
         }
+        "compaction" => {
+            for_each_member(raw, |key, value| {
+                match key {
+                    "\"type\"" => {}
+                    "\"encrypted_content\"" => {
+                        if !json_string_literal_valid(value)
+                            || simple_string_value(value)?.is_empty()
+                        {
+                            return None;
+                        }
+                    }
+                    "\"id\"" => {
+                        if value != "null" && !json_string_literal_valid(value) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                Some(())
+            })?;
+            Some(ResponsesChatItem::Compaction)
+        }
         _ => None,
     }
 }
@@ -12845,6 +14051,7 @@ fn parse_reasoning_text_join<'a>(raw: &'a str, kind: &str) -> Option<Option<Cow<
 fn validate_responses_chat_input<'a>(
     raw: &'a str,
     rich: bool,
+    tool_names: &crate::tool_names::ToolNameMap,
 ) -> Option<(Vec<ResponsesChatItem<'a>>, Vec<OpenAiUserPart<'a>>)> {
     if raw.starts_with('"') {
         if !json_string_literal_valid(raw) {
@@ -12861,26 +14068,26 @@ fn validate_responses_chat_input<'a>(
     let mut seen_calls: Vec<&str> = Vec::new();
     let mut open_calls: Vec<&str> = Vec::new();
     for_each_element(raw, |element| {
-        let item = parse_responses_chat_item(element, rich, &mut user_parts)?;
+        let item = parse_responses_chat_item(element, rich, &mut user_parts, tool_names)?;
         // The admission profile requires every open call to be closed before
         // a message or reasoning item. Only another call may follow a call.
         if !open_calls.is_empty()
             && !matches!(
                 item,
-                ResponsesChatItem::Call { .. } | ResponsesChatItem::Output { .. }
+                ResponsesChatItem::Call { .. }
+                    | ResponsesChatItem::Output { .. }
+                    | ResponsesChatItem::Compaction
             )
         {
             return None;
         }
         match &item {
             ResponsesChatItem::System(_) => {
-                if conversation {
-                    return None;
-                }
-                // System/developer messages become `instructions`, not an
-                // input turn, so they cannot satisfy the canonical decoder's
-                // "input must contain a conversation turn" requirement.
+                // Leading system/developer messages become `instructions`;
+                // later ones stay in the item stream and are placed back at
+                // their original position by the target writers.
             }
+            ResponsesChatItem::Compaction => {}
             ResponsesChatItem::Call { id, .. } => {
                 let id = simple_string_value(id)?;
                 if id.is_empty() || seen_calls.contains(&id) {
@@ -12908,59 +14115,167 @@ fn validate_responses_chat_input<'a>(
     conversation.then_some((items, user_parts))
 }
 
-fn validate_responses_chat_tools(raw: &str) -> Option<()> {
+fn parse_borrowed_function_tool<'a>(element: &'a str) -> Option<BorrowedFunctionTool<'a>> {
+    let mut kind = RawField::Missing;
+    let mut name = RawField::Missing;
+    let mut description = RawField::Missing;
+    let mut parameters = RawField::Missing;
+    let mut strict = None;
+    for_each_member(element, |key, value| {
+        match key {
+            "\"type\"" => kind = RawField::parse(Some(value)),
+            "\"name\"" => name = RawField::parse(Some(value)),
+            "\"description\"" => description = RawField::parse(Some(value)),
+            "\"parameters\"" => parameters = RawField::parse(Some(value)),
+            "\"strict\"" => strict = Some(raw_bool(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let RawField::String(raw_kind) = kind else {
+        return None;
+    };
+    if simple_string_value(raw_kind)? != "function" {
+        return None;
+    }
+    let RawField::String(raw_name) = name else {
+        return None;
+    };
+    if !json_string_literal_valid(raw_name) || simple_string_value(raw_name)?.is_empty() {
+        return None;
+    }
+    let description = match description {
+        RawField::Missing => None,
+        RawField::String(raw) if json_string_literal_valid(raw) => Some(raw),
+        _ => return None,
+    };
+    let parameters = match parameters {
+        RawField::Missing => None,
+        RawField::Object(raw) if validate_json_strings(raw) => Some(raw),
+        _ => return None,
+    };
+    Some(BorrowedFunctionTool {
+        name: Cow::Borrowed(simple_string_value(raw_name)?),
+        description,
+        parameters,
+        strict,
+    })
+}
+
+fn validate_responses_plain_tools(raw: &str) -> Option<()> {
     let mut any = false;
     for_each_element(raw, |element| {
         any = true;
-        let mut kind = RawField::Missing;
-        let mut name = RawField::Missing;
-        let mut description = RawField::Missing;
-        let mut parameters = RawField::Missing;
-        for_each_member(element, |key, value| {
-            match key {
-                "\"type\"" => kind = RawField::parse(Some(value)),
-                "\"name\"" => name = RawField::parse(Some(value)),
-                "\"description\"" => description = RawField::parse(Some(value)),
-                "\"parameters\"" => parameters = RawField::parse(Some(value)),
-                "\"strict\"" => {
-                    raw_bool(value)?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        let RawField::String(raw_kind) = kind else {
-            return None;
-        };
-        if simple_string_value(raw_kind)? != "function" {
-            return None;
-        }
-        let RawField::String(raw_name) = name else {
-            return None;
-        };
-        if !json_string_literal_valid(raw_name) || simple_string_value(raw_name)?.is_empty() {
-            return None;
-        }
-        match description {
-            RawField::Missing => {}
-            RawField::String(raw) if json_string_literal_valid(raw) => {}
-            _ => return None,
-        }
-        match parameters {
-            RawField::Missing => {}
-            RawField::Object(raw) => {
-                if !validate_json_strings(raw) {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
+        parse_borrowed_function_tool(element)?;
         Some(())
     })?;
     any.then_some(())
 }
 
-fn parse_responses_tool_choice(raw: &str) -> Option<ToolChoiceView<'_>> {
+fn has_namespace_tool(raw: &str) -> Option<bool> {
+    let mut found = false;
+    for_each_element(raw, |element| {
+        let mut kind = None;
+        for_each_member(element, |key, value| {
+            if key == "\"type\"" {
+                kind = Some(simple_string_value(value)?);
+            }
+            Some(())
+        })?;
+        found |= kind == Some("namespace");
+        // Keep scanning so a malformed later element still falls to the
+        // authoritative validator.
+        Some(())
+    })?;
+    Some(found)
+}
+
+fn validate_responses_chat_tools<'a>(
+    raw: &'a str,
+) -> Option<(ResponsesTools<'a>, crate::tool_names::ToolNameMap)> {
+    if !has_namespace_tool(raw)? {
+        validate_responses_plain_tools(raw)?;
+        return Some((
+            ResponsesTools::Raw(raw),
+            crate::tool_names::ToolNameMap::default(),
+        ));
+    }
+    let mut tools = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut tool_names = crate::tool_names::ToolNameMap::default();
+    for_each_element(raw, |element| {
+        let mut kind = None;
+        for_each_member(element, |key, value| {
+            if key == "\"type\"" {
+                kind = Some(simple_string_value(value)?);
+            }
+            Some(())
+        })?;
+        match kind? {
+            "function" => {
+                let tool = parse_borrowed_function_tool(element)?;
+                if !names.insert(tool.name.to_string()) {
+                    return None;
+                }
+                tools.push(tool);
+            }
+            "namespace" => {
+                let mut namespace = None;
+                let mut nested = None;
+                for_each_member(element, |key, value| {
+                    match key {
+                        "\"type\"" => {}
+                        "\"name\"" => namespace = Some(simple_string_value(value)?),
+                        "\"description\"" => {
+                            if !validate_json_strings(value) {
+                                return None;
+                            }
+                        }
+                        "\"tools\"" => {
+                            if !value.starts_with('[') {
+                                return None;
+                            }
+                            nested = Some(value);
+                        }
+                        _ => return None,
+                    }
+                    Some(())
+                })?;
+                let namespace = namespace?;
+                if namespace.is_empty() {
+                    return None;
+                }
+                for_each_element(nested?, |nested| {
+                    let tool = parse_borrowed_function_tool(nested)?;
+                    let alias = crate::tool_names::flatten_tool_name(namespace, &tool.name)?;
+                    if !tool_names.insert(
+                        alias.clone(),
+                        namespace.to_string(),
+                        tool.name.to_string(),
+                    ) {
+                        return None;
+                    }
+                    if !names.insert(alias.clone()) {
+                        return None;
+                    }
+                    tools.push(BorrowedFunctionTool {
+                        name: Cow::Owned(alias),
+                        ..tool
+                    });
+                    Some(())
+                })?;
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some((ResponsesTools::Flattened(tools), tool_names))
+}
+
+fn parse_responses_tool_choice<'a>(
+    raw: &'a str,
+    tool_names: &crate::tool_names::ToolNameMap,
+) -> Option<ToolChoiceView<'a>> {
     if let Some(mode) = simple_string_value(raw) {
         return match mode {
             "auto" => Some(ToolChoiceView::Auto),
@@ -12969,11 +14284,12 @@ fn parse_responses_tool_choice(raw: &str) -> Option<ToolChoiceView<'_>> {
             _ => None,
         };
     }
-    let (mut kind, mut name) = (None, None);
+    let (mut kind, mut name, mut namespace) = (None, None, None);
     for_each_member(raw, |key, value| {
         match key {
             "\"type\"" => kind = Some(raw_text_value(value)?),
             "\"name\"" => name = Some(raw_text_value(value)?),
+            "\"namespace\"" => namespace = Some(raw_text_value(value)?),
             _ => return None,
         }
         Some(())
@@ -12981,7 +14297,13 @@ fn parse_responses_tool_choice(raw: &str) -> Option<ToolChoiceView<'_>> {
     if kind.as_deref() != Some("function") {
         return None;
     }
-    Some(ToolChoiceView::Tool(name?))
+    let name = name?;
+    match namespace {
+        Some(namespace) => tool_names
+            .alias(&namespace, &name)
+            .map(|alias| ToolChoiceView::Tool(Cow::Owned(alias.to_string()))),
+        None => Some(ToolChoiceView::Tool(name)),
+    }
 }
 
 fn parse_responses_reasoning_view(raw: &str) -> Option<Option<Cow<'_, str>>> {
@@ -13027,9 +14349,9 @@ fn parse_responses_text_view(
                         }
                         Some(())
                     })?;
-                    // The canonical Responses source reuses the Chat nested
-                    // schema parser and therefore refuses every flat JSON
-                    // schema spelling here. Preserve that incompatibility.
+                    // Flat Responses JSON-schema formats stay on the canonical
+                    // fallback; the compact writer covers only plain text and
+                    // json_object formats.
                     if extra {
                         return None;
                     }
@@ -13089,6 +14411,8 @@ fn validate_responses_chat<'a>(
                 | "verbosity"
                 | "textVerbosity"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
+                | "prompt_cache_retention"
                 | "safety_identifier"
                 | "user"
                 | "metadata"
@@ -13104,17 +14428,23 @@ fn validate_responses_chat<'a>(
         RawField::String(raw) if json_string_literal_valid(raw) => Some(raw),
         _ => return None,
     };
-    let tools = match RawField::parse(snapshot.raw_field("tools")) {
-        RawField::Missing => None,
+    let (tools, tool_names) = match RawField::parse(snapshot.raw_field("tools")) {
+        RawField::Missing => (None, crate::tool_names::ToolNameMap::default()),
         RawField::Array(raw) => {
-            validate_responses_chat_tools(raw)?;
-            Some(raw)
+            if has_namespace_tool(raw)? {
+                // Namespace flattening is canonical-only in this batch. The
+                // borrowed writer deliberately falls back so the reversible
+                // map and alias validation have one authority.
+                return None;
+            }
+            let (tools, names) = validate_responses_chat_tools(raw)?;
+            (Some(tools), names)
         }
         _ => return None,
     };
     let tool_choice = match snapshot.raw_field("tool_choice") {
         None | Some("null") => None,
-        Some(raw) => Some(parse_responses_tool_choice(raw)?),
+        Some(raw) => Some(parse_responses_tool_choice(raw, &tool_names)?),
     };
     if matches!(snapshot.raw_field("max_output_tokens"), Some("null"))
         || matches!(snapshot.raw_field("temperature"), Some("null"))
@@ -13170,6 +14500,7 @@ fn validate_responses_chat<'a>(
         }
     }
     let prompt_cache_key = optional_raw_text(snapshot.raw_field("prompt_cache_key"))?;
+    let (prompt_cache_options, prompt_cache_retention) = validate_prompt_cache_views(snapshot)?;
     let safety_identifier = optional_raw_text(snapshot.raw_field("safety_identifier"))?;
     let user = optional_raw_text(snapshot.raw_field("user"))?;
     let metadata = match snapshot.raw_field("metadata") {
@@ -13198,15 +14529,22 @@ fn validate_responses_chat<'a>(
         }
         Some(_) => return None,
     };
-    let (items, user_parts) = validate_responses_chat_input(snapshot.raw_field("input")?, rich)?;
+    let (items, user_parts) =
+        validate_responses_chat_input(snapshot.raw_field("input")?, rich, &tool_names)?;
     let mut has_thinking_text = false;
     let mut has_sealed_thinking = false;
+    let mut source_losses = RequestLosses::default();
     if rich {
         for item in &items {
             if let ResponsesChatItem::Thinking { text, sealed, .. } = item {
                 has_thinking_text |= text.is_some();
                 has_sealed_thinking |= sealed;
             }
+        }
+    }
+    for item in &items {
+        if matches!(item, ResponsesChatItem::Compaction) {
+            source_losses.add(RequestLoss::Compaction, 1);
         }
     }
     Some(ResponsesChatShape {
@@ -13224,6 +14562,8 @@ fn validate_responses_chat<'a>(
         response_format: response_format.take(),
         verbosity,
         prompt_cache_key,
+        prompt_cache_options,
+        prompt_cache_retention,
         safety_identifier,
         user,
         metadata,
@@ -13232,6 +14572,8 @@ fn validate_responses_chat<'a>(
         include_encrypted,
         has_thinking_text,
         has_sealed_thinking,
+        tool_names,
+        source_losses,
     })
 }
 
@@ -13308,19 +14650,27 @@ fn write_responses_chat_messages<W: std::io::Write>(
     let mut has_system = shape
         .instructions
         .is_some_and(|instructions| instructions.len() > 2);
-    if !has_system {
-        has_system = shape.items.iter().any(|item| {
-            matches!(item, ResponsesChatItem::System(content) if responses_chat_content_has_parts(content))
-        });
+    let mut leading = true;
+    for item in &shape.items {
+        match item {
+            ResponsesChatItem::System(content) => {
+                if leading && responses_chat_content_has_parts(content) {
+                    has_system = true;
+                }
+            }
+            ResponsesChatItem::Compaction => {}
+            _ => leading = false,
+        }
     }
     let has_message = has_system
         || shape.items.iter().any(|item| match item {
-            ResponsesChatItem::System(_) => false,
+            ResponsesChatItem::System(content) => responses_chat_content_has_parts(content),
             ResponsesChatItem::User(content, _) => responses_chat_content_has_parts(content),
             ResponsesChatItem::Assistant(_)
             | ResponsesChatItem::Thinking { .. }
             | ResponsesChatItem::Call { .. }
             | ResponsesChatItem::Output { .. } => true,
+            ResponsesChatItem::Compaction => false,
         });
     if !has_message {
         // The Chat encoder writes a null messages member when no user,
@@ -13344,21 +14694,46 @@ fn write_responses_chat_messages<W: std::io::Write>(
                 first_system = false;
             }
         }
+        let mut leading = true;
         for item in &shape.items {
-            let ResponsesChatItem::System(content) = item else {
-                continue;
-            };
-            if responses_chat_content_has_parts(content) {
-                write_responses_chat_text_contents(out, content, b"\\n\\n", &mut first_system)?;
+            match item {
+                ResponsesChatItem::System(content) if leading => {
+                    if responses_chat_content_has_parts(content) {
+                        write_responses_chat_text_contents(
+                            out,
+                            content,
+                            b"\\n\\n",
+                            &mut first_system,
+                        )?;
+                    }
+                }
+                ResponsesChatItem::System(_) => {}
+                ResponsesChatItem::Compaction => {}
+                _ => leading = false,
             }
         }
         out.write_all(b"\"}").ok()?;
     }
     let mut index = 0usize;
+    let mut seen_conversation = false;
     while index < shape.items.len() {
         match &shape.items[index] {
-            ResponsesChatItem::System(_) => index += 1,
+            ResponsesChatItem::System(content) => {
+                if seen_conversation && responses_chat_content_has_parts(content) {
+                    if !first_message {
+                        out.write_all(b",").ok()?;
+                    }
+                    first_message = false;
+                    out.write_all(b"{\"role\":\"system\",\"content\":\"").ok()?;
+                    let mut first = true;
+                    write_responses_chat_text_contents(out, content, b"\\n\\n", &mut first)?;
+                    out.write_all(b"\"}").ok()?;
+                }
+                index += 1;
+            }
+            ResponsesChatItem::Compaction => index += 1,
             ResponsesChatItem::User(content, parts) => {
+                seen_conversation = true;
                 if !responses_chat_content_has_parts(content) {
                     index += 1;
                     continue;
@@ -13384,6 +14759,7 @@ fn write_responses_chat_messages<W: std::io::Write>(
                 index += 1;
             }
             ResponsesChatItem::Output { call_id, output } => {
+                seen_conversation = true;
                 if !first_message {
                     out.write_all(b",").ok()?;
                 }
@@ -13400,6 +14776,7 @@ fn write_responses_chat_messages<W: std::io::Write>(
             ResponsesChatItem::Assistant(_)
             | ResponsesChatItem::Thinking { .. }
             | ResponsesChatItem::Call { .. } => {
+                seen_conversation = true;
                 let start = index;
                 while index < shape.items.len()
                     && matches!(
@@ -13483,7 +14860,7 @@ fn write_responses_chat_messages<W: std::io::Write>(
                     out.write_all(id.as_bytes()).ok()?;
                     out.write_all(b",\"type\":\"function\",\"function\":{\"name\":")
                         .ok()?;
-                    out.write_all(name.as_bytes()).ok()?;
+                    write_json_string(out, name)?;
                     out.write_all(b",\"arguments\":").ok()?;
                     // The canonical decoder materializes an empty or absent
                     // Responses argument string as an empty object.
@@ -13503,54 +14880,50 @@ fn write_responses_chat_messages<W: std::io::Write>(
     out.write_all(b"]").ok()
 }
 
-fn write_responses_chat_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<()> {
+fn write_responses_chat_tools<W: std::io::Write>(
+    out: &mut W,
+    tools: &ResponsesTools<'_>,
+) -> Option<()> {
     out.write_all(b"[").ok()?;
     let mut first = true;
-    for_each_element(raw_tools, |element| {
-        let mut name = RawField::Missing;
-        let mut description = RawField::Missing;
-        let mut parameters = RawField::Missing;
-        let mut strict = None;
-        for_each_member(element, |key, value| {
-            match key {
-                "\"type\"" => {}
-                "\"name\"" => name = RawField::parse(Some(value)),
-                "\"description\"" => description = RawField::parse(Some(value)),
-                "\"parameters\"" => parameters = RawField::parse(Some(value)),
-                "\"strict\"" => strict = Some(raw_bool(value)?),
-                _ => return None,
-            }
-            Some(())
-        })?;
-        let RawField::String(name) = name else {
-            return None;
-        };
+    let mut write_tool = |tool: &BorrowedFunctionTool<'_>| -> Option<()> {
         if !first {
             out.write_all(b",").ok()?;
         }
         first = false;
         out.write_all(b"{\"type\":\"function\",\"function\":{\"name\":")
             .ok()?;
-        out.write_all(name.as_bytes()).ok()?;
-        if let RawField::String(raw) = description {
+        write_json_string(out, &tool.name)?;
+        if let Some(raw) = tool.description {
             if raw.len() > 2 {
                 out.write_all(b",\"description\":").ok()?;
                 out.write_all(raw.as_bytes()).ok()?;
             }
         }
         out.write_all(b",\"parameters\":").ok()?;
-        match parameters {
-            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
-            RawField::Object(raw) => out.write_all(raw.as_bytes()).ok()?,
-            _ => return None,
+        match tool.parameters {
+            None => out.write_all(EMPTY_SCHEMA).ok()?,
+            Some(raw) => out.write_all(raw.as_bytes()).ok()?,
         }
-        if let Some(strict) = strict {
+        if let Some(strict) = tool.strict {
             out.write_all(b",\"strict\":").ok()?;
             write_bool(out, strict)?;
         }
-        out.write_all(b"}}").ok()?;
-        Some(())
-    })?;
+        out.write_all(b"}}").ok()
+    };
+    match tools {
+        ResponsesTools::Raw(raw) => {
+            for_each_element(raw, |element| {
+                let tool = parse_borrowed_function_tool(element)?;
+                write_tool(&tool)
+            })?;
+        }
+        ResponsesTools::Flattened(tools) => {
+            for tool in tools {
+                write_tool(tool)?;
+            }
+        }
+    }
     out.write_all(b"]").ok()
 }
 
@@ -13565,8 +14938,8 @@ fn write_responses_chat<W: std::io::Write>(
     fields.generated("messages", |out| {
         write_responses_chat_messages(out, shape, policy.chat_reasoning_field)
     })?;
-    if let Some(raw_tools) = shape.tools {
-        fields.generated("tools", |out| write_responses_chat_tools(out, raw_tools))?;
+    if let Some(tools) = &shape.tools {
+        fields.generated("tools", |out| write_responses_chat_tools(out, tools))?;
     }
     if let Some(choice) = &shape.tool_choice {
         fields.generated("tool_choice", |out| {
@@ -13596,6 +14969,19 @@ fn write_responses_chat<W: std::io::Write>(
     }
     if let Some(value) = &shape.prompt_cache_key {
         fields.generated("prompt_cache_key", |out| write_json_string(out, value))?;
+    }
+    if let Some(options) = &shape.prompt_cache_options {
+        if let Some(options) = portable_prompt_cache_options(options) {
+            fields.generated("prompt_cache_options", |out| {
+                serde_json::to_writer(&mut *out, &options).ok()?;
+                Some(())
+            })?;
+        }
+    }
+    if let Some(value) = &shape.prompt_cache_retention {
+        fields.generated("prompt_cache_retention", |out| {
+            write_json_string(out, value)
+        })?;
     }
     if let Some(value) = &shape.safety_identifier {
         fields.generated("safety_identifier", |out| write_json_string(out, value))?;
@@ -13720,64 +15106,46 @@ fn write_responses_user_messages_blocks<W: std::io::Write>(
 
 fn write_responses_tools_to_messages<W: std::io::Write>(
     out: &mut W,
-    raw_tools: &str,
+    tools: &ResponsesTools<'_>,
 ) -> Option<()> {
     out.write_all(b"[").ok()?;
     let mut first = true;
-    for_each_element(raw_tools, |element| {
-        let mut kind = RawField::Missing;
-        let mut name = RawField::Missing;
-        let mut description = RawField::Missing;
-        let mut parameters = RawField::Missing;
-        let mut strict = None;
-        for_each_member(element, |key, value| {
-            match key {
-                "\"type\"" => kind = RawField::parse(Some(value)),
-                "\"name\"" => name = RawField::parse(Some(value)),
-                "\"description\"" => description = RawField::parse(Some(value)),
-                "\"parameters\"" => parameters = RawField::parse(Some(value)),
-                "\"strict\"" => strict = Some(raw_bool(value)?),
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if !matches!(kind, RawField::Missing | RawField::String(_))
-            || !matches!(name, RawField::String(_))
-        {
+    let mut write_tool = |tool: &BorrowedFunctionTool<'_>| -> Option<()> {
+        if tool.strict == Some(true) {
             return None;
         }
-        if let RawField::String(raw) = kind {
-            if !matches!(simple_string_value(raw)?, "" | "function") {
-                return None;
-            }
-        }
-        if strict == Some(true) {
-            return None;
-        }
-        let RawField::String(name) = name else {
-            return None;
-        };
         if !first {
             out.write_all(b",").ok()?;
         }
         first = false;
         out.write_all(b"{\"name\":").ok()?;
-        out.write_all(name.as_bytes()).ok()?;
-        if let RawField::String(raw) = description {
+        write_json_string(out, &tool.name)?;
+        if let Some(raw) = tool.description {
             if raw.len() > 2 {
                 out.write_all(b",\"description\":").ok()?;
                 out.write_all(raw.as_bytes()).ok()?;
             }
         }
         out.write_all(b",\"input_schema\":").ok()?;
-        match parameters {
-            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
-            RawField::Object(raw) => public::raw::write_compact_value(out, raw)?,
-            _ => return None,
+        match tool.parameters {
+            None => out.write_all(EMPTY_SCHEMA).ok()?,
+            Some(raw) => public::raw::write_compact_value(out, raw)?,
         }
-        out.write_all(b"}").ok()?;
-        Some(())
-    })?;
+        out.write_all(b"}").ok()
+    };
+    match tools {
+        ResponsesTools::Raw(raw) => {
+            for_each_element(raw, |element| {
+                let tool = parse_borrowed_function_tool(element)?;
+                write_tool(&tool)
+            })?;
+        }
+        ResponsesTools::Flattened(tools) => {
+            for tool in tools {
+                write_tool(tool)?;
+            }
+        }
+    }
     out.write_all(b"]").ok()
 }
 
@@ -13794,19 +15162,24 @@ fn write_responses_system_messages<W: std::io::Write>(
             first = false;
         }
     }
+    let mut leading = true;
     for item in &shape.items {
-        let ResponsesChatItem::System(content) = item else {
-            continue;
-        };
-        if !responses_chat_content_has_parts(content) {
-            continue;
+        match item {
+            ResponsesChatItem::System(content) if leading => {
+                if !responses_chat_content_has_parts(content) {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b"\\n\\n").ok()?;
+                }
+                first = false;
+                let mut part_first = true;
+                write_responses_chat_text_contents(out, content, b"\\n\\n", &mut part_first)?;
+            }
+            ResponsesChatItem::System(_) => {}
+            ResponsesChatItem::Compaction => {}
+            _ => leading = false,
         }
-        if !first {
-            out.write_all(b"\\n\\n").ok()?;
-        }
-        first = false;
-        let mut part_first = true;
-        write_responses_chat_text_contents(out, content, b"\\n\\n", &mut part_first)?;
     }
     out.write_all(b"\"").ok()
 }
@@ -13822,10 +15195,19 @@ fn write_responses_to_messages_messages<W: std::io::Write>(
         first_message: true,
         open: None,
     };
+    let mut seen_conversation = false;
     for item in &shape.items {
         match item {
-            ResponsesChatItem::System(_) => {}
+            ResponsesChatItem::System(content) => {
+                if seen_conversation && responses_chat_content_has_parts(content) {
+                    writer.begin(MessagesRole::System)?;
+                    let mut first_block = true;
+                    write_responses_text_blocks(writer.out, content, &mut first_block)?;
+                }
+            }
+            ResponsesChatItem::Compaction => {}
             ResponsesChatItem::User(content, parts) => {
+                seen_conversation = true;
                 let parts = &shape.user_parts[parts.clone()];
                 if !responses_user_parts_nonempty(content, parts) {
                     continue;
@@ -13835,6 +15217,7 @@ fn write_responses_to_messages_messages<W: std::io::Write>(
                 write_responses_user_messages_blocks(writer.out, content, parts, &mut first_block)?;
             }
             ResponsesChatItem::Output { call_id, output } => {
+                seen_conversation = true;
                 writer.begin(MessagesRole::User)?;
                 writer
                     .out
@@ -13847,6 +15230,7 @@ fn write_responses_to_messages_messages<W: std::io::Write>(
                 writer.out.write_all(b"\"}").ok()?;
             }
             ResponsesChatItem::Assistant(content) => {
+                seen_conversation = true;
                 if !responses_text_content_nonempty(content) {
                     continue;
                 }
@@ -13860,6 +15244,7 @@ fn write_responses_to_messages_messages<W: std::io::Write>(
                 name,
                 arguments,
             } => {
+                seen_conversation = true;
                 writer.begin(MessagesRole::Assistant)?;
                 writer
                     .out
@@ -13867,7 +15252,7 @@ fn write_responses_to_messages_messages<W: std::io::Write>(
                     .ok()?;
                 write_json_string(writer.out, simple_string_value(id)?)?;
                 writer.out.write_all(b",\"name\":").ok()?;
-                write_json_string(writer.out, simple_string_value(name)?)?;
+                write_json_string(writer.out, name)?;
                 writer.out.write_all(b",\"input\":").ok()?;
                 write_chat_arguments_object(writer.out, *arguments, &mut scratch)?;
                 writer.out.write_all(b"}").ok()?;
@@ -13883,12 +15268,7 @@ fn write_responses_messages<W: std::io::Write>(
     policy: &TargetPolicy<'_>,
     shape: &ResponsesChatShape<'_>,
 ) -> Option<()> {
-    if shape
-        .response_format
-        .as_ref()
-        .is_some_and(|format| format.kind != RequestFormatKind::Text)
-        || (messages_reasoning_on(policy) && (shape.temperature.is_some() || shape.top_p.is_some()))
-    {
+    if messages_reasoning_on(policy) && (shape.temperature.is_some() || shape.top_p.is_some()) {
         return None;
     }
     let max_tokens = policy
@@ -13898,20 +15278,25 @@ fn write_responses_messages<W: std::io::Write>(
     out.write_all(b"{").ok()?;
     let mut fields = TargetWriter::new(out, policy, MESSAGES_TARGET_KEYS);
     fields.required("model", |out| write_json_string(out, policy.model))?;
-    if shape.instructions.is_some()
-        || shape
-            .items
-            .iter()
-            .any(|item| matches!(item, ResponsesChatItem::System(content) if responses_chat_content_has_parts(content)))
-    {
-        fields.generated("system", |out| {
-            write_responses_system_messages(out, shape)
-        })?;
+    let mut leading_system = shape.instructions.is_some();
+    let mut leading = true;
+    for item in &shape.items {
+        match item {
+            ResponsesChatItem::System(content) if leading => {
+                leading_system |= responses_chat_content_has_parts(content);
+            }
+            ResponsesChatItem::System(_) => {}
+            ResponsesChatItem::Compaction => {}
+            _ => leading = false,
+        }
+    }
+    if leading_system {
+        fields.generated("system", |out| write_responses_system_messages(out, shape))?;
     }
     fields.generated("messages", |out| {
         write_responses_to_messages_messages(out, shape)
     })?;
-    if let Some(tools) = shape.tools {
+    if let Some(tools) = &shape.tools {
         fields.generated("tools", |out| write_responses_tools_to_messages(out, tools))?;
     }
     if let Some(choice) = &shape.tool_choice {
@@ -13930,7 +15315,7 @@ fn write_responses_messages<W: std::io::Write>(
     if let Some(raw) = shape.top_p {
         fields.generated_raw("top_p", raw)?;
     }
-    write_messages_reasoning(&mut fields, policy)?;
+    write_messages_reasoning(&mut fields, policy, shape.response_format.as_ref())?;
     fields.required("stream", |out| write_bool(out, policy.stream))?;
     fields.finish()?;
     out.write_all(b"}").ok()
@@ -13942,7 +15327,7 @@ fn write_messages_tool_choice_from_responses<W: std::io::Write>(
     shape: &ResponsesChatShape<'_>,
 ) -> Option<()> {
     let disable_parallel = shape.parallel_tool_calls == Some(false)
-        && shape.tools.is_some_and(|tools| !tools.is_empty());
+        && shape.tools.as_ref().is_some_and(|tools| !tools.is_empty());
     let (kind, name) = match choice {
         ToolChoiceView::Auto => ("auto", None),
         ToolChoiceView::None => ("none", None),

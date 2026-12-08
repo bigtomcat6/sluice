@@ -88,6 +88,9 @@ type RequestSelection struct {
 	// hint_field) of the frozen body for request-log diagnostics. It never
 	// carries a client key or value and is not persisted with completion rows.
 	ConversionLossy []string
+	// ToolNames is the admission attempt's immutable namespace-tool map. A
+	// later candidate replaces it with its own map; it is never merged.
+	ToolNames       *protocol.ToolNameMap
 	completed       *atomic.Bool // Shared by value copies; only a successful Begin owns completion.
 	state           *turnState
 	cell            *selectionCell
@@ -1539,7 +1542,7 @@ func (r *Router) beginLocked(ctx context.Context, endpointID, hash string, reque
 	// start point may be skipped before any real send.
 	r.runtime.logicalInflight.Add(1)
 	frozen.initialKey, frozen.initialOrder = key, credentialOrder
-	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ClientBody: append(json.RawMessage(nil), request.Body...), ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
+	return &RequestSelection{CredentialOrder: credentialOrder, failover: frozen, frozenView: view, Route: route, ViewRevision: view.Revision(), ClientProtocol: request.Protocol, Current: current, SessionHMAC: hash, RequestID: id, TurnKind: request.TurnKind, Decision: decision, StartedAt: receipt, Seq: seq, Body: selected.Body, ClientBody: append(json.RawMessage(nil), request.Body...), ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, ToolNames: selected.ToolNames, completed: new(atomic.Bool), state: state, cell: cell, allocationRules: allocationRules, allocationSources: allocationSources, allocationOutsidePin: allocationOutsidePin, managed: fixed != nil, eligibility: eligibility}, key, nil
 }
 
 // validateAdmissionFamilies checks the actual frozen start point and every

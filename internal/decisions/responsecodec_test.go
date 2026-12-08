@@ -616,7 +616,7 @@ func TestResponseEventsMalformedEnvelopeAndCaps(t *testing.T) {
 	}
 
 	future := append([]byte(nil), blob...)
-	binary.LittleEndian.PutUint32(future[0:4], ResponseEventsFormatVersion+1)
+	binary.LittleEndian.PutUint32(future[0:4], ResponseEventsFormatVersionV2+1)
 	if _, err := parseResponseEvents(future); !responseCodecCode(err, ResponseCodecVersion) {
 		t.Fatalf("future version = %v", err)
 	}
@@ -666,7 +666,7 @@ func TestResponseEventsMalformedEnvelopeAndCaps(t *testing.T) {
 	}
 
 	oversizedStrings := make([]byte, responseCodecHeaderBytes)
-	binary.LittleEndian.PutUint32(oversizedStrings[0:4], ResponseEventsFormatVersion)
+	binary.LittleEndian.PutUint32(oversizedStrings[0:4], ResponseEventsFormatVersionV2)
 	binary.LittleEndian.PutUint32(oversizedStrings[8:12], ResponseEventMaxRetainedBytes+1)
 	if _, err := parseResponseEvents(oversizedStrings); !errors.Is(err, ErrResponseEventsTooLarge) {
 		t.Fatalf("oversized string section = %v", err)
@@ -721,7 +721,7 @@ func TestResponseEventsTransformationSectionBound(t *testing.T) {
 
 	oversized := ResponseEventMaxBodyBytes + 1
 	reader := make([]byte, responseCodecHeaderBytes+oversized)
-	binary.LittleEndian.PutUint32(reader[0:4], ResponseEventsFormatVersion)
+	binary.LittleEndian.PutUint32(reader[0:4], ResponseEventsFormatVersionV2)
 	binary.LittleEndian.PutUint32(reader[12:16], uint32(oversized))
 	if _, err := parseResponseEvents(reader); !errors.Is(err, ErrResponseEventsTooLarge) {
 		t.Fatalf("reader oversized transformation section = %v", err)
@@ -844,6 +844,12 @@ func TestResponseEventsFormatVersionIsVerified(t *testing.T) {
 	if got := ResponseEventsFormat(); got != ResponseEventsFormatVersion {
 		t.Fatalf("format = %d", got)
 	}
+	if got := ResponseEventsFormatV2(); got != ResponseEventsFormatVersionV2 {
+		t.Fatalf("format v2 = %d", got)
+	}
+	if err := verifyResponseEventsFormatV2(ResponseEventsFormatVersionV2 + 1); err == nil {
+		t.Fatal("v2 version mismatch was accepted")
+	}
 	err := verifyResponseEventsFormat(ResponseEventsFormatVersion + 1)
 	if err == nil || !strings.Contains(err.Error(), "response events format mismatch") || !strings.Contains(err.Error(), "rebuild") {
 		t.Fatalf("version error = %v", err)
@@ -862,4 +868,57 @@ func mustEncodeResponseEventsBlob(t *testing.T, events ResponseEvents) []byte {
 func responseCodecCode(err error, code ResponseCodecIssue) bool {
 	var failure *ResponseCodecError
 	return errors.As(err, &failure) && failure.Issue == code
+}
+
+// TestResponseEventsV2PreservesToolNamespaceAcrossAnArgumentEdit covers the
+// privacy reverse path: an upstream Responses function call with a namespace is
+// decoded into the additive v2 envelope, its arguments are edited in Go, and
+// the re-encoded Responses item must still name the original namespace.
+func TestResponseEventsV2PreservesToolNamespaceAcrossAnArgumentEdit(t *testing.T) {
+	const body = `{"id":"resp_1","object":"response","status":"completed","model":"wire","output":[{"type":"function_call","id":"fc_1","call_id":"call_a","namespace":"synthetic_namespace","name":"lookup","arguments":"{\"q\":1}","status":"completed"}]}`
+	events := mustDecodeResponseEvents(t, protocol.OpenAIResponses, body)
+	if len(events.Parts) != 1 || events.Parts[0].Namespace != "synthetic_namespace" {
+		t.Fatalf("decoded namespace = %+v", events.Parts)
+	}
+	events.Parts[0].Arguments.Text = `{"q":2}`
+	events.Parts[0].Arguments.HasText = true
+	events.Parts[0].Arguments.JSON = `{"q":2}`
+	events.Parts[0].Arguments.HasJSON = true
+
+	encoded, err := EncodeResponseEvents(protocol.OpenAIResponses, events)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var response struct {
+		Output []struct {
+			Type      string `json:"type"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+			Arguments string `json:"arguments"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(encoded, &response); err != nil {
+		t.Fatalf("encoded response: %v", err)
+	}
+	if len(response.Output) != 1 {
+		t.Fatalf("output = %+v", response.Output)
+	}
+	item := response.Output[0]
+	if item.Type != "function_call" || item.Name != "lookup" ||
+		item.Namespace != "synthetic_namespace" || item.Arguments != `{"q":2}` {
+		t.Fatalf("encoded item = %+v", item)
+	}
+
+	// The envelope itself carries the namespace through a parse/rewrite.
+	blob, err := encodeResponseEventsBlob(events)
+	if err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+	parsed, err := parseResponseEvents(blob)
+	if err != nil {
+		t.Fatalf("parse envelope: %v", err)
+	}
+	if parsed.Parts[0].Namespace != "synthetic_namespace" {
+		t.Fatalf("round-trip namespace = %+v", parsed.Parts[0])
+	}
 }

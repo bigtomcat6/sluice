@@ -108,6 +108,9 @@ type RelayOptions struct {
 	DecisionModel        string
 	DecisionCapabilities decisions.Capabilities
 	ClientBody           []byte
+	// ToolNames is the selected attempt's immutable namespace-tool map for a
+	// Responses client. Nil keeps the ordinary path unchanged.
+	ToolNames *protocol.ToolNameMap
 	// Provisional allows this stream to write its 200 header and buffer every
 	// non-semantic frame until the first semantic frame or completion. The
 	// dispatcher sets it only while another candidate and an attempt remain.
@@ -393,6 +396,7 @@ func relayWith(ctx context.Context, w http.ResponseWriter, resp *http.Response, 
 		decisionModel:           options.DecisionModel,
 		decisionCapabilities:    options.DecisionCapabilities,
 		clientBody:              append([]byte(nil), options.ClientBody...),
+		toolNames:               options.ToolNames,
 	}
 	if err := run.bindProtocols(options); err != nil {
 		run.res.ErrorCode = CodeTransformFailed
@@ -472,6 +476,9 @@ type relayRun struct {
 	decisionModel           string
 	decisionCapabilities    decisions.Capabilities
 	clientBody              []byte
+	// toolNames is the selected attempt's immutable namespace-tool map. Nil is
+	// the ordinary path: no map, no lookup, no allocation.
+	toolNames *protocol.ToolNameMap
 
 	res             RelayResult
 	pendingRecovery upstream.RecoveryEvidence

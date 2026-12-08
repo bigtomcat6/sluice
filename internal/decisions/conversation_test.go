@@ -149,3 +149,83 @@ func TestConversationSerializedOverflowKeepsCompletedRestoreLosses(t *testing.T)
 		t.Fatalf("completed restore losses = %v, want %v", ConversationLosses(err), want)
 	}
 }
+
+// TestConversationRequestReturnsTheConversionToolNames covers the additive v2
+// bridge: the alias table is the one the Rust conversion built, including when
+// the namespace tool type is spelled with a JSON escape. A byte pre-scan would
+// miss the escaped value; decoding the conversion result must not.
+func TestConversationRequestReturnsTheConversionToolNames(t *testing.T) {
+	body := []byte(`{"model":"build","input":[{"type":"function_call","call_id":"call_a","namespace":"synthetic_namespace","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":"ok"}],"tools":[{"type":"namespac\u0065","name":"synthetic_namespace","description":"Synthetic namespace.","tools":[{"type":"function","name":"lookup","description":"Look up a synthetic record.","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]}]}`)
+	result, err := ConvertRequest(protocol.OpenAIResponses, protocol.OpenAIChat, body, conversationOptions(1<<20), nil)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	defer result.Release()
+	if result.ToolNames == nil || result.ToolNames.Len() != 1 {
+		t.Fatalf("tool names = %#v, want one entry", result.ToolNames)
+	}
+	namespace, name, ok := result.ToolNames.Restore("synthetic_namespace__lookup")
+	if !ok || namespace != "synthetic_namespace" || name != "lookup" {
+		t.Fatalf("restore = %q/%q/%v", namespace, name, ok)
+	}
+	var converted struct {
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(result.Body, &converted); err != nil {
+		t.Fatalf("converted body: %v", err)
+	}
+	if len(converted.Tools) != 1 || converted.Tools[0].Function.Name != "synthetic_namespace__lookup" {
+		t.Fatalf("converted tools = %+v", converted.Tools)
+	}
+	// A second conversion is an independent attempt map, not shared state.
+	other, err := ConvertRequest(protocol.OpenAIChat, protocol.OpenAIResponses, []byte(`{"model":"build","messages":[{"role":"user","content":"hi"}]}`), conversationOptions(1<<20), nil)
+	if err != nil {
+		t.Fatalf("plain convert: %v", err)
+	}
+	defer other.Release()
+	if other.ToolNames != nil {
+		t.Fatalf("plain conversion carried tool names: %#v", other.ToolNames)
+	}
+}
+
+// TestConversationRequestReturnsExactLossCounts pins the additive v2 count
+// fields: two dropped prompt_cache_options members remain two occurrences of
+// one distinct category, not a boolean or a byte count.
+func TestConversationRequestReturnsExactLossCounts(t *testing.T) {
+	body := []byte(`{"model":"build","input":"Synthetic question.","prompt_cache_options":{"mode":"explicit","ttl":"30m"}}`)
+	options := conversationOptions(1 << 20)
+	options.DefaultMaxTokens = func() *int64 { value := int64(4096); return &value }()
+	result, err := ConvertRequest(protocol.OpenAIResponses, protocol.AnthropicMessages, body, options, nil)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	defer result.Release()
+	if result.LossCounts.PromptCacheOptions != 2 {
+		t.Fatalf("prompt cache option count = %d, want 2", result.LossCounts.PromptCacheOptions)
+	}
+	if result.LossCounts.Total() != 2 {
+		t.Fatalf("total loss count = %d", result.LossCounts.Total())
+	}
+	found := false
+	for _, label := range result.Losses {
+		if label == protocol.LossPromptCacheOptions {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("loss labels = %v, want %s", result.Losses, protocol.LossPromptCacheOptions)
+	}
+	// The common unaffected path carries the zero value, not a map or a slice.
+	plain, err := ConvertRequest(protocol.OpenAIChat, protocol.OpenAIResponses, []byte(`{"model":"build","messages":[{"role":"user","content":"hi"}]}`), conversationOptions(1<<20), nil)
+	if err != nil {
+		t.Fatalf("plain convert: %v", err)
+	}
+	defer plain.Release()
+	if plain.LossCounts != (ConversationLossCounts{}) || plain.Losses != nil {
+		t.Fatalf("plain losses = %+v/%v", plain.LossCounts, plain.Losses)
+	}
+}

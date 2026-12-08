@@ -472,9 +472,36 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
 			}
 			lastNew = false
+		case "compaction":
+			// A sealed compaction item replays origin-bound history. It is
+			// never new input, and it cannot stand between a tool call and its
+			// result.
+			if calls.pending() > 0 {
+				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
+			}
+			raw, ok := item["encrypted_content"]
+			if !ok || !nativeIsString(raw) {
+				return "", errf(CodeInvalidMessages, "compaction encrypted_content is required")
+			}
+			var encrypted string
+			if json.Unmarshal(raw, &encrypted) != nil || encrypted == "" {
+				return "", errf(CodeInvalidMessages, "compaction encrypted_content is required")
+			}
+			if _, err := nativeOptionalString(item, "id"); err != nil {
+				return "", err
+			}
+			for key := range item {
+				if key != "type" && key != "id" && key != "encrypted_content" {
+					return "", unsupportedFieldErr("input", "compaction item contains an unsupported field")
+				}
+			}
+			lastNew = false
 		case "item_reference":
 			return "", unsupportedFieldErr("item_reference", "stateful Responses field item_reference cannot be converted")
 		default:
+			if kind == "web_search_call" || kind == "web_search_call_output" {
+				return "", unsupportedFieldErr("input", "web search items cannot be converted")
+			}
 			// The item type is client-chosen, so only the owning known field is
 			// named; the key itself is never echoed.
 			return "", unsupportedFieldErr("input", "input contains an unsupported item type")
@@ -524,6 +551,24 @@ func messagesTurn(top map[string]json.RawMessage) (string, error) {
 					return "", err
 				}
 			}
+		case "system":
+			// A system entry after a conversation turn is a real client shape.
+			// It is new input like a user turn but never answers a tool call.
+			if calls.pending() > 0 {
+				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
+			}
+			content, ok := message["content"]
+			if !ok || isNull(content) {
+				return "", errf(CodeInvalidMessages, "message content is required")
+			}
+			hasInput, sawResult, err := messagesUserContent(message, calls)
+			if err != nil {
+				return "", err
+			}
+			if sawResult {
+				return "", errf(CodeInvalidMessages, "system message cannot carry a tool result")
+			}
+			lastNew = hasInput
 		case "user":
 			pendingBefore := calls.pending()
 			hasInput, sawResult, err := messagesUserContent(message, calls)

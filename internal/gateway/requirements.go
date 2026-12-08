@@ -74,6 +74,9 @@ type CandidateEvaluation struct {
 	// Lossy carries the selected body's fixed conversion loss labels for the
 	// request log. It is diagnostic only and never carries client content.
 	Lossy []string `json:"-"`
+	// ToolNames is this candidate's immutable namespace-tool map. It is nil on
+	// the ordinary path and never shared with another candidate.
+	ToolNames *protocol.ToolNameMap `json:"-"`
 }
 
 func FreezeRequestBudget(req ValidatedRequest, published int64) (RequestBudget, error) {
@@ -302,7 +305,7 @@ func evaluateSelectedCandidateCache(cache *protocol.RequestAuditCache, req Valid
 		return CandidateEvaluation{}, err
 	}
 	fit, err := CheckCandidateBodyWithinCache(cache, selected.Body, route, budget, req.bodyLimits().HardCapLimit())
-	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking, Lossy: selected.Lossy}, err
+	return CandidateEvaluation{Body: selected.Body, Fit: fit, NeedsTools: needs, NeedsImages: media.Images > 0, Thinking: selected.Thinking, Lossy: selected.Lossy, ToolNames: selected.ToolNames}, err
 }
 
 // assembleCandidateSource reserves before constructing the overlaid source for
@@ -848,7 +851,7 @@ func responsesAuditBody(body []byte, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"include", "prompt_cache_key", "service_tier", "metadata", "user", "safety_identifier"} {
+	for _, key := range []string{"include", "prompt_cache_key", "prompt_cache_options", "prompt_cache_retention", "service_tier", "metadata", "user", "safety_identifier"} {
 		delete(top, key)
 	}
 	for key, member := range map[string]string{"reasoning": "summary", "text": "verbosity"} {

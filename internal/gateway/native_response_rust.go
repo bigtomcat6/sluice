@@ -27,6 +27,9 @@ type rustNativeResponseCodec struct {
 	upstream protocol.ID
 	client   protocol.ID
 	observe  nativeRustObserver
+	// toolNames is the selected attempt's immutable namespace-tool map. Nil is
+	// the ordinary path: no map, no lookup, no allocation.
+	toolNames *protocol.ToolNameMap
 }
 
 // The F2b evidence wrapper must mark only an operation that actually entered
@@ -78,7 +81,7 @@ func (c rustNativeResponseCodec) Encode(decoded nativeResponseDecoded) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	out, err := decisions.EncodeResponseEvents(c.client, events)
+	out, err := decisions.EncodeResponseEventsWithToolNames(c.client, events, c.toolNames)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +328,7 @@ func rustNativeProtocolPart(part decisions.ResponsePart) (protocol.Part, error) 
 		}
 		out.Kind = protocol.PartToolCall
 		out.Name = part.Name
+		out.Namespace = part.Namespace
 		if part.Arguments.HasText {
 			out.ArgsText = part.Arguments.Text
 		}
@@ -443,6 +447,7 @@ func rustNativeDecisionPart(part protocol.Part, index uint64) (decisions.Respons
 		}
 		out.Kind = decisions.ResponsePartToolCall
 		out.Name = part.Name
+		out.Namespace = part.Namespace
 		if part.ArgsText != "" {
 			out.Arguments.Text = part.ArgsText
 			out.Arguments.HasText = true

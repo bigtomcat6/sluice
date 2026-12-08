@@ -937,3 +937,47 @@ func TestRustNativeResponseOversizeBodySkipsRust(t *testing.T) {
 		t.Fatalf("oversize body entered Rust: %v", *operations)
 	}
 }
+
+// TestRustNativeResponsePreservesNamespaceThroughEncode covers the privacy
+// reverse round-trip: a decoded Responses function call keeps its namespace in
+// the Go response part, an argument edit rewrites only the argument payload,
+// and the Rust encoder restores the same namespace on the client item.
+func TestRustNativeResponsePreservesNamespaceThroughEncode(t *testing.T) {
+	const body = `{"id":"resp_1","object":"response","status":"completed","model":"wire","output":[{"type":"function_call","id":"fc_1","call_id":"call_a","namespace":"synthetic_namespace","name":"lookup","arguments":"{\"q\":1}","status":"completed"}]}`
+	codec := rustNativeResponseCodec{upstream: protocol.OpenAIResponses, client: protocol.OpenAIResponses}
+	decoded, err := codec.Decode([]byte(body))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if decoded.Response == nil || len(decoded.Response.Parts) != 1 {
+		t.Fatalf("response = %+v", decoded.Response)
+	}
+	if decoded.Response.Parts[0].Namespace != "synthetic_namespace" {
+		t.Fatalf("part namespace = %q", decoded.Response.Parts[0].Namespace)
+	}
+	decoded.Response.Parts[0].ArgsText = `{"q":2}`
+	decoded.Response.Parts[0].Args = json.RawMessage(`{"q":2}`)
+	encoded, err := codec.Encode(decoded)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var response struct {
+		Output []struct {
+			Type      string `json:"type"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+			Arguments string `json:"arguments"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(encoded, &response); err != nil {
+		t.Fatalf("encoded response: %v", err)
+	}
+	if len(response.Output) != 1 {
+		t.Fatalf("output = %+v", response.Output)
+	}
+	item := response.Output[0]
+	if item.Type != "function_call" || item.Name != "lookup" ||
+		item.Namespace != "synthetic_namespace" || item.Arguments != `{"q":2}` {
+		t.Fatalf("encoded item = %+v", item)
+	}
+}

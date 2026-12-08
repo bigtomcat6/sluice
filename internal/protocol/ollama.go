@@ -372,9 +372,17 @@ func (ollamaCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 	}
 	for _, m := range req.Messages {
 		var err error
-		if m.Role == RoleUser {
+		switch m.Role {
+		case RoleUser:
 			messages, err = ollamaUserMessages(messages, m.Parts, l)
-		} else {
+		case RoleSystem:
+			for _, p := range m.Parts {
+				if p.Kind != PartText {
+					return nil, unsupportedf("system content cannot be represented")
+				}
+			}
+			messages = append(messages, obj().set("role", "system").set("content", textOf(m.Parts, "\n\n")))
+		default:
 			messages, err = ollamaAssistantMessage(messages, m.Parts, false, l)
 		}
 		if err != nil {

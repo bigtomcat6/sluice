@@ -69,6 +69,7 @@ use crate::cross_stream::{
 use crate::ndjson::{NdjsonDecoder, NdjsonItem};
 use crate::response_events::{InputTransformation, ResponsePhase};
 use crate::sse::{SseDecoder, SseItem};
+use crate::tool_names::ToolNameMap;
 use crate::usage::native::{
     model_observation, observe, usage_observation, usage_observation_raw, NativeModelObservation,
     NativeObservation, NativePayload, NativeUsageObservation,
@@ -344,6 +345,7 @@ impl EventRecord {
                 block: block.0,
                 data: data.clone(),
             },
+            Event::ToolNamespace { .. } => return None,
             Event::ToolStart {
                 block,
                 index,
@@ -995,6 +997,24 @@ pub struct EventStream {
 
 impl EventStream {
     pub fn new(source: Protocol, target: Protocol, public_model: &str, response_id: &str) -> Self {
+        Self::new_with_tool_names(
+            source,
+            target,
+            public_model,
+            response_id,
+            ToolNameMap::default(),
+        )
+    }
+
+    /// Build a byte-level stream translator with the selected attempt's
+    /// namespace-tool map for a Responses target.
+    pub fn new_with_tool_names(
+        source: Protocol,
+        target: Protocol,
+        public_model: &str,
+        response_id: &str,
+        tool_names: ToolNameMap,
+    ) -> Self {
         let framing = if source.uses_sse() {
             Framing::Sse(SseDecoder::new_relay())
         } else {
@@ -1014,6 +1034,7 @@ impl EventStream {
                 response_id,
                 DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
                 budget,
+                tool_names,
             ),
             framing,
             framing_finished: false,

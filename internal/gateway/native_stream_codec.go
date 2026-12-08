@@ -113,6 +113,7 @@ var nativeStreamCodecFactory = func(r *relayRun) nativeStreamCodec {
 		upstream:   r.upstreamID,
 		client:     r.clientID,
 		classifier: r.classifier,
+		toolNames:  r.toolNames,
 	}
 }
 
@@ -120,6 +121,9 @@ type goNativeStreamCodec struct {
 	upstream   protocol.ID
 	client     protocol.ID
 	classifier upstream.FailureClassifier
+	// toolNames is the selected attempt's immutable namespace-tool map. The
+	// encoder restores a flat alias only when the client wire is Responses.
+	toolNames *protocol.ToolNameMap
 }
 
 func (c goNativeStreamCodec) NewDecoder() (nativeStreamDecoder, error) {
@@ -135,8 +139,37 @@ func (c goNativeStreamCodec) NewDecoder() (nativeStreamDecoder, error) {
 }
 
 func (c goNativeStreamCodec) NewEncoder() (nativeStreamEncoder, error) {
-	return protocol.NewEncoder(c.client)
+	encoder, err := protocol.NewEncoder(c.client)
+	if err != nil {
+		return nil, err
+	}
+	if c.client == protocol.OpenAIResponses && c.toolNames.Len() != 0 {
+		return toolNameRestoreEncoder{inner: encoder, names: c.toolNames}, nil
+	}
+	return encoder, nil
 }
+
+// toolNameRestoreEncoder restores the selected attempt's namespace/name pair
+// before the Go Responses encoder writes one tool item. A map never crosses
+// into a non-Responses encoder: Chat and Messages have no namespace member.
+type toolNameRestoreEncoder struct {
+	inner nativeStreamEncoder
+	names *protocol.ToolNameMap
+}
+
+func (e toolNameRestoreEncoder) Encode(event protocol.Event) ([]byte, error) {
+	if event.Kind == protocol.EventToolStart && event.Namespace == "" {
+		if namespace, name, ok := e.names.Restore(event.Name); ok {
+			event.Name = name
+			event.Namespace = namespace
+		}
+	}
+	return e.inner.Encode(event)
+}
+
+func (e toolNameRestoreEncoder) End() ([]byte, error) { return e.inner.End() }
+
+func (e toolNameRestoreEncoder) Fail(info protocol.ErrorInfo) []byte { return e.inner.Fail(info) }
 
 func (goNativeStreamCodec) Release() {}
 

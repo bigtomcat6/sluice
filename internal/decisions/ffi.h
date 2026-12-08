@@ -128,6 +128,57 @@ uint32_t sluice_conversation_request_v1(
     size_t hard_cap,
     SluiceConversationOutput *out);
 
+/* Additive conversation request operation that also returns the exact
+ * namespace-tool alias table and exact request-loss counts the conversion
+ * built. The v1 struct and symbol above stay byte-compatible and unchanged.
+ * `names_count` is the exact entry count; `names`/`names_len` own the fixed
+ * little-endian table documented by SLUICE_TOOL_NAMES_MAX_BYTES. The trailing
+ * `*_losses` fields are exact occurrence counts; zero means absent. Every
+ * non-null pair is freed once with sluice_ffi_buffer_free. An empty table has
+ * count 0 and a null pair.
+ *
+ * Safety precondition, identical to v1: every non-null input pointer must
+ * describe a readable range for this call, and `out` must be null or point to
+ * a writable SluiceConversationOutputV2 that overlaps no input range. The
+ * implementation borrows inputs and writes the output through the same
+ * no-overlap contract; it does not add a new runtime overlap scan to v1. */
+#define SLUICE_CONVERSATION_MAX_NAMES_BYTES (1024u * 1024u)
+#define SLUICE_CONVERSATION_MAX_NAMES_ENTRIES 65536u
+
+typedef struct SluiceConversationOutputV2 {
+    uint8_t *data;
+    size_t len;
+    uint8_t *field;
+    size_t field_len;
+    uint16_t status;
+    uint32_t code;
+    uint32_t flags;
+    uint32_t losses;
+    uint8_t *names;
+    size_t names_len;
+    uint32_t names_count;
+    uint32_t reserved;
+    /* Exact occurrence counts for the fixed request-loss categories. The v1
+     * struct never carried these; zero means absent. */
+    uint32_t thinking_losses;
+    uint32_t thinking_signature_losses;
+    uint32_t hint_field_losses;
+    uint32_t cache_control_losses;
+    uint32_t tool_error_losses;
+    uint32_t compaction_losses;
+    uint32_t prompt_cache_options_losses;
+    uint32_t prompt_cache_retention_losses;
+} SluiceConversationOutputV2;
+
+uint32_t sluice_conversation_request_v2(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *options_json, size_t options_json_len,
+    const uint8_t *carry_json, size_t carry_json_len,
+    const uint8_t *body, size_t body_len,
+    size_t hard_cap,
+    SluiceConversationOutputV2 *out);
+
 
 /* --- Bounded typed failure evidence (ordinary non-stream rejection support), independent of
  * ABI_VERSION ---
@@ -415,6 +466,10 @@ uint32_t sluice_event_finish_frame_v1(
  * either direction allocates it.
  */
 #define SLUICE_RESPONSE_EVENTS_FORMAT_VERSION 1u
+/* Additive response envelope version carrying the optional tool-call
+ * namespace lane at part bytes 88..96. The v1 decode/encode exports above are
+ * unchanged and never accept or emit this lane. */
+#define SLUICE_RESPONSE_EVENTS_FORMAT_VERSION_V2 2u
 #define SLUICE_RESPONSE_EVENTS_MAX_BODY_BYTES (32u * 1024u * 1024u)
 #define SLUICE_RESPONSE_EVENTS_MAX_RETAINED_BYTES (64u * 1024u * 1024u)
 #define SLUICE_RESPONSE_EVENTS_MAX_ENCODED_BYTES (32u * 1024u * 1024u)
@@ -443,8 +498,18 @@ typedef struct SluiceResponseEventsOutput {
 /* Byte-format version, checked by startup Verify independently. */
 uint32_t sluice_response_events_format_v1(void);
 
+/* Additive namespace-carrying envelope version, checked independently. */
+uint32_t sluice_response_events_format_v2(void);
+
 /* source_id is a conversation protocol id. */
 uint32_t sluice_response_events_decode_v1(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *body, size_t body_len,
+    SluiceResponseEventsOutput *out);
+
+/* Additive decode that accepts and emits the v2 namespace envelope. Inputs and
+ * `out` follow the same no-overlap precondition as decode_v1. */
+uint32_t sluice_response_events_decode_v2(
     const uint8_t *source_id, size_t source_id_len,
     const uint8_t *body, size_t body_len,
     SluiceResponseEventsOutput *out);

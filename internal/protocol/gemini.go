@@ -629,8 +629,21 @@ func (geminiCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 		return nil, err
 	}
 	ctx.losses.dropHints(req)
+	systemParts := append([]Part(nil), req.System...)
 	var contents []any
 	for _, m := range mergeTurns(req.Messages) {
+		if m.Role == RoleSystem {
+			for _, p := range m.Parts {
+				if p.Kind != PartText {
+					return nil, unsupportedf("system content cannot be represented")
+				}
+				systemParts = append(systemParts, p)
+			}
+			// Gemini only has one leading instruction block, so a system entry
+			// after a turn keeps its text but not its position.
+			ctx.losses.note(LossSystemPosition)
+			continue
+		}
 		parts, err := geminiParts(m, ctx.losses, m.Role == RoleUser)
 		if err != nil {
 			return nil, err
@@ -645,13 +658,13 @@ func (geminiCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 		contents = append(contents, obj().set("role", role).set("parts", parts))
 	}
 	out := obj().set("contents", contents)
-	if len(req.System) > 0 {
-		for _, p := range req.System {
+	if len(systemParts) > 0 {
+		for _, p := range systemParts {
 			if p.Kind != PartText {
 				return nil, unsupportedf("system content cannot be represented")
 			}
 		}
-		out.set("systemInstruction", obj().set("parts", []any{obj().set("text", textOf(req.System, "\n\n"))}))
+		out.set("systemInstruction", obj().set("parts", []any{obj().set("text", textOf(systemParts, "\n\n"))}))
 	}
 	if len(req.Tools) > 0 {
 		var decls []any
