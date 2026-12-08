@@ -472,6 +472,12 @@ has nine byte failures and no operation failure. No text event in this fixture
 emits zero bytes, so the raw-cost branch is exercised only by lifecycle frames;
 it is implemented and reported as zero events here.
 
+These rows are the `ea1f47f` contiguous-String baseline. On the paged final
+tree the three scoped retained-text paths drop to zero byte failures, but the
+all-pair experiment reports 3,687 failures because Responses → Messages moves
+from nine spikes to all 160 steady events just over 2×; see `Retained-text
+pages, live memory and split invariance` below.
+
 ### Per-increment operation ledger (final candidate)
 
 This table is the candidate view the active directional guards protect: the
@@ -564,51 +570,139 @@ integrated baseline, with the Messages target also dropping its retained state.
 CPU on this final tree is reported in the reproduction section and is context,
 not asserted; the deterministic allocation and count columns are the evidence.
 
-### Retained-text live memory and split invariance
+### Retained-text pages, live memory and split invariance
+
+The tables earlier in this section describe the `ea1f47f` tree, whose retained
+text was one contiguous `String`. The paged tree below supersedes their
+retained-prefix and retained-peak columns; the emitted totals, lifecycle and
+terminal rows they pin still describe the same fixture and are unchanged.
+
+The Responses source decoder and target encoder both need the whole reply text
+for completion validation and terminal snapshots. The final tree stores it in
+`RetainedText`: fixed 96-byte pages (`RETAINED_TEXT_PAGE_BYTES`) linked in a
+`LinkedList`, so an append fills the tail page or opens a new page and never
+reallocates or copies an earlier page. Text and thinking use the same structure.
+The ledger still charges exact source bytes, so the accepted 16 MiB ceiling is
+unchanged and independent of how the source partitioned the same text.
+`eq_str` compares page by page for the done/final validation without joining;
+`into_string` joins once at the close, where the done record and terminal
+snapshot need a contiguous `String`. A page boundary may split a UTF-8 sequence,
+which is safe because only byte comparison and the final join interpret the
+bytes. `responses_text_retention_is_partition_independent`,
+`responses_source_text_done_matches_or_rejects_page_crossing_deltas` and
+`responses_target_close_keeps_exact_page_crossing_text_and_thinking` pin the
+exact text and thinking payloads across the 96-, 4,096- and 8,192-byte page and
+UTF-8 boundaries.
+
+The retained-state change is one part of the final diff over `ea1f47f` (the
+working tree also carries it into `cross_events.rs`), which touches only the
+protocol stream path:
+
+- `RetainedText` fixed 96-byte pages for Responses source text/thinking and
+  Responses target text, joined only at close.
+- `FrameBatch` keeps the common single frame inline instead of allocating a
+  `Vec` for it.
+- `json_event` counts the serialized payload first and reserves the exact frame
+  capacity once, instead of growing a fresh vector through geometric doublings.
+- `EventList` keeps one optional event inline, and `ResponsesMessage` is boxed so
+  a one-item map does not inline the page list into a `BTreeMap` node.
+- A steady Chat-target text delta and a steady Responses-target text or thinking
+  delta each return one pre-sized frame.
 
 The live gauge samples net bytes still allocated on the measuring thread after
 every downstream frame from a source event has been consumed. It is not peak
 transient output; it is retained state. The fixture-derived ceiling is
 `2 × 15,360 + 16,384 = 47,104` bytes: twice the reply text plus a fixed 16 KiB
 state allowance. The guard runs the default 160-delta split and chunked splits
-of 16, 48, 96, 384, 1,536 and 15,360 bytes. All 20 pairs now stay under the
-ceiling for every split. The source-to-Responses pairs, which previously
-retained a block per delta, fall from a 245,146-byte default peak to
-25,806–27,497 bytes:
+of 16, 48, 96, 384, 1,536 and 15,360 bytes. All 20 pairs stay under the ceiling
+for every split, and the split peak is now exactly the default peak at every
+split for every pair. The eight pairs that retain text (Responses source or
+Responses target) peak at 19,646–21,129 bytes; the other twelve peak at 10–54
+bytes. The page high-water for a 15,360-byte reply is 160 pages × 120 requested
+bytes = 19,200 bytes, independent of the split; the live gauge adds 446 bytes on
+the Responses-target side and 1,885–1,929 bytes on the Responses-source side for
+the item/state maps and other retained bookkeeping:
 
-| conversion | default peak B | split peak range B | ceiling | result |
-|---|---:|---:|---:|---|
-| Chat → Responses | 27,497 | 18,281–27,497 | 47,104 | pass |
-| Chat → Messages | 54 | 54 | 47,104 | pass |
-| Chat → Gemini | 22 | 22 | 47,104 | pass |
-| Chat → Ollama | 10 | 10 | 47,104 | pass |
-| Responses → Chat | 26,297 | 17,081–26,297 | 47,104 | pass |
-| Responses → Messages | 26,329 | 17,113–26,329 | 47,104 | pass |
-| Responses → Gemini | 26,297 | 17,081–26,297 | 47,104 | pass |
-| Responses → Ollama | 26,285 | 17,069–26,285 | 47,104 | pass |
-| Messages → Chat | 22 | 22 | 47,104 | pass |
-| Messages → Responses | 27,497 | 18,281–27,497 | 47,104 | pass |
-| Messages → Gemini | 22 | 22 | 47,104 | pass |
-| Messages → Ollama | 10 | 10 | 47,104 | pass |
-| Gemini → Chat | 22 | 22 | 47,104 | pass |
-| Gemini → Responses | 27,497 | 18,281–27,497 | 47,104 | pass |
-| Gemini → Messages | 54 | 54 | 47,104 | pass |
-| Gemini → Ollama | 10 | 10 | 47,104 | pass |
-| Ollama → Chat | 22 | 22 | 47,104 | pass |
-| Ollama → Responses | 25,806 | 16,590–25,806 | 47,104 | pass |
-| Ollama → Messages | 54 | 54 | 47,104 | pass |
-| Ollama → Gemini | 22 | 22 | 47,104 | pass |
+| conversion | live peak B | page high-water B | ceiling | after drop |
+|---|---:|---:|---:|---:|
+| Chat → Responses | 19,646 | 19,200 | 47,104 | 0 |
+| Messages → Responses | 19,646 | 19,200 | 47,104 | 0 |
+| Gemini → Responses | 19,646 | 19,200 | 47,104 | 0 |
+| Ollama → Responses | 19,646 | 19,200 | 47,104 | 0 |
+| Responses → Chat | 21,097 | 19,200 | 47,104 | 0 |
+| Responses → Messages | 21,129 | 19,200 | 47,104 | 0 |
+| Responses → Gemini | 21,097 | 19,200 | 47,104 | 0 |
+| Responses → Ollama | 21,085 | 19,200 | 47,104 | 0 |
 
-The split is now invariant in both directions: the 16-byte and one-full-text
-splits are lower (18,281 and 18,281 for Chat → Responses; 16,590 for Ollama →
-Responses) and the default 96–1,536-byte splits sit at the peak, because the
-Responses target validates the retained text once instead of opening a fresh
-item block per segment. Every split still releases all retained state when the
-translator drops (`retained_after_drop == 0`); this is a peak bound, not a leak.
-The fixed-ceiling and split-invariance test passes on the final tree, but it is
-kept as an ignored manual experiment rather than an active CI regression guard:
-it asserts an absolute fixture-derived ceiling, while the active guards bound
-the measured per-delta cost and the +5% budgets.
+The other twelve pairs are byte-identical to the contiguous-string tree:
+Chat → Messages 54, Chat → Gemini 22, Chat → Ollama 10, Messages → Chat 22,
+Messages → Gemini 22, Messages → Ollama 10, Gemini → Chat 22, Gemini → Messages
+54, Gemini → Ollama 10, Ollama → Chat 22, Ollama → Messages 54 and Ollama →
+Gemini 22 bytes. Every split releases all retained state when the translator
+drops (`retained_after_drop == 0`); this is a peak bound, not a leak. The
+fixed-ceiling and split-invariance test passes on the final tree, but it is kept
+as an ignored manual experiment rather than an active CI regression guard: it
+asserts an absolute fixture-derived ceiling, while the active guards bound the
+measured per-delta cost and the +5% budgets.
+
+#### Per-event text allocation on the scoped paths
+
+The active `retained_text_increments_stay_within_twice_the_emitted_wire_bytes`
+guard measures the whole `push + drain` of each of the 160 text events for the
+three retained-text paths, with the exact sum of emitted frame lengths as the
+denominator. It pins the `ea1f47f` emitted totals (Chat → Responses 164 frames /
+42,511 bytes; Messages → Responses 160 / 41,658; Responses → Chat 160 / 42,880)
+and the first and last mappings so a later change cannot shrink the workload.
+On the paged tree all three paths report zero of 160 events over 2×:
+
+| path | first ops | steady worst ops | worst full B / emitted B (×) | >2× events |
+|---|---:|---:|---:|---:|
+| Chat → Responses | 14 | 3 | 475 / 259 (1.83×) | 0/160 |
+| Messages → Responses | 3 | 3 | 475 / 259 (1.83×) | 0/160 |
+| Responses → Chat | 3 | 3 | 484 / 268 (1.81×) | 0/160 |
+
+The largest single increment is the Chat → Responses first event: 1,901 full
+bytes for 1,112 emitted bytes (1.71×) because it opens five frames. Every
+increment is at most 2× on all three paths. The paged representation removes
+the geometric retained-prefix spike that set the old worst events at `ea1f47f`
+(25,029 / 261 = 95.90× on Chat → Responses and Messages → Responses, 25,052 /
+268 = 93.48× on Responses → Chat, with 9 of 160 over 2× on each). It does not
+make the ratio arbitrarily small: a valid 256-byte ASCII delta appended after
+two 96-byte deltas allocates 1,035 bytes for 419 emitted bytes (2.47×) in both
+Responses-target directions and 1,044 / 428 (2.44×) in Responses → Chat. The 2×
+result is therefore a property of the frozen 160 × 96-byte fixture and the exact
+emitted bytes of each measured event, not a guarantee for arbitrary delta
+sizes.
+
+#### Wider paths and the ignored all-pair experiment
+
+The ignored `every_text_source_event_meets_the_output_relative_target`
+experiment is not improved by this change. It fails 3,687 text events on the
+paged tree, up from 3,565 at `ea1f47f`. The increase comes from other
+independently unmet paths: the Responses source keeps its text for validation,
+and a path without a direct writer still pays one fixed page allocation per
+delta. Responses → Messages moves from 9 spike events over 2× to all 160 steady
+events just over 2× (4 operations, about 2.14× bytes), which more than offsets
+the 27 spike events removed from Chat → Responses, Messages → Responses and
+Responses → Chat; the two first-event operation failures on Gemini/Ollama → Chat
+also disappear (both drop from 6 to 5 operations), giving 3,687 total. This
+report does not claim a universal ≤2× text target: only
+the three scoped directions are clean on the byte bound on this fixture, and
+Chat → Responses still exceeds five operations on its first event (14 operations
+for 1,112 emitted bytes, 1.71×). Gemini/Ollama → Responses and the value-encoded targets
+remain far outside the target for the source-decoder, value-encoder and
+per-frame item reasons recorded above.
+
+#### Representative CPU
+
+The same-toolchain (`1.94.0`, release, thread CPU, median of 7) reporter records
+75.2 µs, 78.8 µs and 48.2 µs for the cold Chat → Responses, Messages →
+Responses and Responses → Chat streams. The earlier round-two report measured
+111 µs, 112 µs and 90 µs for the same three cold streams on its post-writer
+tree. The counting `json_event` serializer targets the terminal frames, and
+these single-run numbers are representative context only: there is no same-tree
+A/B for the serializer in this worktree, so this report does not claim the CPU
+change is proven.
 
 ### Public request API measured here
 
@@ -869,14 +963,18 @@ Remaining gaps, none of which this report claims as solved:
 Two strict stream experiments remain committed as `#[ignore]` tests with explicit
 reasons: the per-text-event output-relative 2×/5-operation target and the fixed
 retained-text ceiling with split invariance. They are run manually with
-`--ignored`. On the final integrated tree the text target still fails 19 of 20
-pairs (3,565 event-level failures at this fixture); Messages → Chat is the only
-clean pair, and Chat → Messages fails only the 5-operation bound on its first
-event (6 operations at 1.83×; pre-port #68 measured 36). The retained ceiling now
+`--ignored`. On the paged final tree the text target still fails 17 of 20
+pairs (3,687 event-level failures at this fixture, up from 3,565 at
+`ea1f47f`); Messages → Chat, Messages → Responses and Responses → Chat are clean
+across both bounds, Chat → Responses fails only the 5-operation bound on its
+first event (14 operations at 1.71×), and Chat → Messages fails only the same
+bound (6 operations at 1.83×; pre-port #68 measured 36). The retained ceiling
 passes for all 20 pairs at the default and every 16–15,360-byte split (peak
-25,806–27,497 bytes for the source-to-Responses pairs against the 47,104-byte
-ceiling) and is kept as a manual absolute-ceiling experiment rather than an
-active CI guard. The request **encoder** target and the full public rich workflow
+19,646–21,129 bytes for the eight retaining pairs, page high-water 19,200 bytes,
+against the 47,104-byte ceiling) and is kept as a manual absolute-ceiling
+experiment rather than an active CI guard. The three retained-text directions
+also have an active per-event 2× guard on the frozen 160 × 96-byte fixture (0 of
+160 events over 2× on each). The request **encoder** target and the full public rich workflow
 target are active and pass: all three view lanes use a borrowed writer, stay at
 1.231–1.360× input growth and use 27–30 allocating operations including the
 caller parse. The full workflow also has a one-operation negative control. None
@@ -902,7 +1000,7 @@ Chat → Messages lifecycle 612 / 612 / 4, Responses → Chat lifecycle
 2,472 / 2,472 / 7, Messages → Chat lifecycle 1,058 / 965 / 6, Gemini → Responses
 terminal 205,000 / 138,348 / 100 and Ollama → Responses terminal
 205,027 / 138,375 / 102. The retained-peak budgets keep their earlier integrated
-values, which the final ledger reproduces. The general override request and
+values, which still bound the lower paged peaks; no threshold was changed. The general override request and
 source-decode tables were calibrated at `161a0e1`. The three public encoder
 budgets were calibrated on the integrated public one-shot entry and are
 unchanged: 571,633 / 293,083 / 28; 546,311 / 280,548 / 30; 360,080 / 295,871 /
@@ -941,7 +1039,8 @@ three view lanes use a borrowed writer, grow 1.231–1.360× their input and use
 control on the operation boundary. Two stream experiments remain `#[ignore]`
 tests, not active budgets: the per-text-event `2× output` / `5 operation` target
 (input is diagnostic only) and the fixed 47,104-byte retained-text ceiling with
-split invariance. The text target still fails 19 of 20 pairs on the final tree;
+split invariance. The text target still fails 17 of 20 pairs on the paged tree
+(3,687 event-level failures, up from 3,565 at `ea1f47f`);
 the retained ceiling now passes on the final tree but stays manual. Keeping the
 text target ignored prevents a failing strict target from freezing the current
 cost as if it were the goal, and prevents a passing CI run from claiming the
@@ -1011,11 +1110,11 @@ first / 3 steady operations, with `message_start` emitted exactly once on the
 role record and every steady increment exactly one 211-byte delta, and Responses
 → Chat at 4 warm-steady operations with no steady reallocation, so both active
 directional guards pass. Both were verified locally in release and debug:
-`stream_regression` is 14/14 in both profiles, and `allocation_budget` is 14
+`stream_regression` is 17/17 in both profiles, and `allocation_budget` is 14
 passed / 2 ignored in both profiles. The retained ceiling, previously the second
 blocker, now passes for every pair and every split. The all-pair per-text-event
-2×/5-operation target still fails 19 of 20 pairs and remains an ignored
-experiment. No hosted CI run was made in this session, so these are targeted
+2×/5-operation target still fails 17 of 20 pairs (3,687 failures) and remains an
+ignored experiment. No hosted CI run was made in this session, so these are targeted
 local results on the integrated branch, not a CI-green or merged claim. The
 earlier `clean-main` blocker (Chat → Messages at 36/17 on `main`) is resolved by
 the ported producer, not by a loosened bound: the active bounds are still exactly

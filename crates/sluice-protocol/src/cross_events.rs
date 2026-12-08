@@ -2101,7 +2101,7 @@ impl Drop for EventStream {
 
 fn view(encoded: crate::cross_stream::Encoded) -> EncodedView {
     EncodedView {
-        frames: encoded.frames,
+        frames: encoded.frames.into_vec(),
         semantic: encoded.semantic,
         terminal: encoded.terminal,
     }

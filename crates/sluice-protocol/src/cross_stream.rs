@@ -28,7 +28,7 @@
 //! EOF, upstream failures and truncation are runtime decisions; this module
 //! never invents a success terminal for them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -48,7 +48,13 @@ use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
 pub mod chat_response_events;
 
 fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Count the encoded payload before allocating. Terminal frames embed the
+    // whole retained reply, so growing a fresh vector through a geometric
+    // doubling sequence would re-request and copy the payload several times.
+    let mut counted = CountWriter(0);
+    serde_json::to_writer(&mut counted, fields).expect("JSON fields serialize to a byte vector");
+    let capacity = kind.map_or(0, |kind| 7 + kind.len() + 1) + 6 + counted.0 + 2;
+    let mut out = Vec::with_capacity(capacity);
     if let Some(kind) = kind {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(kind.as_bytes());
@@ -58,6 +64,21 @@ fn json_event(kind: Option<&str>, fields: &impl Serialize) -> Vec<u8> {
     serde_json::to_writer(&mut out, fields).expect("JSON fields serialize to a byte vector");
     out.extend_from_slice(b"\n\n");
     out
+}
+
+/// A serializer sink that only measures, so a frame can allocate its exact
+/// serialized size once.
+struct CountWriter(usize);
+
+impl std::io::Write for CountWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0 += buffer.len();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Exact serialized length of a JSON string, matching the escape table used by
@@ -273,6 +294,84 @@ impl Retained {
     }
 }
 
+/// Exact bytes accumulated across a stream, stored in fixed-size pages instead
+/// of one geometrically growing string. Appending never copies or reallocates
+/// an earlier page, so a retained prefix cannot double in a single delta. A
+/// page boundary may split a UTF-8 sequence; only byte-for-byte comparison and
+/// the final join interpret the payload, so that is safe.
+const RETAINED_TEXT_PAGE_BYTES: usize = 96;
+
+struct RetainedTextPage {
+    len: u8,
+    bytes: [u8; RETAINED_TEXT_PAGE_BYTES],
+}
+
+/// A page node also owns the two list links; with a 96-byte payload the whole
+/// node requests 120 bytes, so one full fixture delta allocates at most one
+/// node and no node grows later.
+#[derive(Default)]
+struct RetainedText {
+    pages: LinkedList<RetainedTextPage>,
+    len: usize,
+}
+
+impl RetainedText {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.len = self.len.saturating_add(text.len());
+        let mut remaining = text.as_bytes();
+        if let Some(page) = self.pages.back_mut() {
+            let used = usize::from(page.len);
+            let take = (RETAINED_TEXT_PAGE_BYTES - used).min(remaining.len());
+            page.bytes[used..used + take].copy_from_slice(&remaining[..take]);
+            page.len += take as u8;
+            remaining = &remaining[take..];
+        }
+        while !remaining.is_empty() {
+            let take = remaining.len().min(RETAINED_TEXT_PAGE_BYTES);
+            let mut page = RetainedTextPage {
+                len: take as u8,
+                bytes: [0; RETAINED_TEXT_PAGE_BYTES],
+            };
+            page.bytes[..take].copy_from_slice(&remaining[..take]);
+            self.pages.push_back(page);
+            remaining = &remaining[take..];
+        }
+    }
+
+    fn eq_str(&self, other: &str) -> bool {
+        if self.len != other.len() {
+            return false;
+        }
+        let other = other.as_bytes();
+        let mut offset = 0;
+        for page in &self.pages {
+            let len = usize::from(page.len);
+            if page.bytes[..len] != other[offset..offset + len] {
+                return false;
+            }
+            offset += len;
+        }
+        offset == other.len()
+    }
+
+    /// Join the pages once, only where a contiguous string is required. The
+    /// pages are released as soon as the joined string takes ownership.
+    fn into_string(self) -> String {
+        let mut bytes = Vec::with_capacity(self.len);
+        for page in self.pages {
+            bytes.extend_from_slice(&page.bytes[..usize::from(page.len)]);
+        }
+        String::from_utf8(bytes).expect("retained text pages hold valid UTF-8")
+    }
+}
+
 /// One runtime-decoded source frame or end of stream. The runtime has already
 /// removed SSE framing and parsed the JSON exactly once.
 pub enum ParsedFrame<'a> {
@@ -286,28 +385,143 @@ pub enum ParsedFrame<'a> {
     CleanEof,
 }
 
+/// One target-encoder output batch. The overwhelmingly common call is a single
+/// frame (one text delta, one done record), so one frame is stored inline and
+/// no `Vec` container is allocated for it. Multiple frames keep the general
+/// vector shape.
+#[derive(Debug, Default)]
+pub(crate) struct FrameBatch {
+    one: Option<Vec<u8>>,
+    many: Vec<Vec<u8>>,
+}
+
+impl FrameBatch {
+    fn is_empty(&self) -> bool {
+        self.one.is_none() && self.many.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.one.is_some()) + self.many.len()
+    }
+
+    fn push(&mut self, frame: Vec<u8>) {
+        if let Some(first) = self.one.take() {
+            // Four slots cover the Responses lifecycle plus one item's open
+            // frames without a second growth on the first text event.
+            let mut many = Vec::with_capacity(4);
+            many.push(first);
+            many.push(frame);
+            self.many = many;
+        } else if self.many.is_empty() {
+            self.one = Some(frame);
+        } else {
+            self.many.push(frame);
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Vec<u8>> {
+        match self.one {
+            Some(frame) => vec![frame],
+            None => self.many,
+        }
+    }
+
+    fn wire_bytes(&self) -> usize {
+        self.one.iter().chain(self.many.iter()).map(Vec::len).sum()
+    }
+}
+
+impl From<Vec<Vec<u8>>> for FrameBatch {
+    fn from(mut frames: Vec<Vec<u8>>) -> Self {
+        if frames.is_empty() {
+            Self::default()
+        } else if frames.len() == 1 {
+            Self {
+                one: frames.pop(),
+                many: Vec::new(),
+            }
+        } else {
+            Self {
+                one: None,
+                many: frames,
+            }
+        }
+    }
+}
+
+impl IntoIterator for FrameBatch {
+    type Item = Vec<u8>;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<Vec<u8>>, std::vec::IntoIter<Vec<u8>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.one.into_iter().chain(self.many)
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameBatch {
+    type Item = &'a Vec<u8>;
+    type IntoIter = std::iter::Chain<std::option::Iter<'a, Vec<u8>>, std::slice::Iter<'a, Vec<u8>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.one.iter().chain(self.many.iter())
+    }
+}
+
+impl Extend<Vec<u8>> for FrameBatch {
+    fn extend<T: IntoIterator<Item = Vec<u8>>>(&mut self, frames: T) {
+        for frame in frames {
+            self.push(frame);
+        }
+    }
+}
+
+impl std::ops::Index<usize> for FrameBatch {
+    type Output = Vec<u8>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match &self.one {
+            Some(frame) => {
+                assert_eq!(index, 0, "single-frame batch has one index");
+                frame
+            }
+            None => &self.many[index],
+        }
+    }
+}
+
 /// Output of one target-encoder operation. `semantic` is true only when the
 /// frames carry actual downstream content (or the genuine terminal); a FIFO
 /// placeholder or a usage-only observation is not safe to commit.
 #[derive(Debug, Default)]
 pub(crate) struct Encoded {
-    pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) frames: FrameBatch,
     pub(crate) semantic: bool,
     pub(crate) terminal: bool,
 }
 
 impl Encoded {
-    fn new(frames: Vec<Vec<u8>>, semantic: bool) -> Self {
+    fn new(frames: impl Into<FrameBatch>, semantic: bool) -> Self {
         Self {
-            frames,
+            frames: frames.into(),
             semantic,
             terminal: false,
         }
     }
 
-    fn terminal(frames: Vec<Vec<u8>>) -> Self {
+    fn one(frame: Vec<u8>, semantic: bool) -> Self {
         Self {
-            frames,
+            frames: FrameBatch {
+                one: Some(frame),
+                many: Vec::new(),
+            },
+            semantic,
+            terminal: false,
+        }
+    }
+
+    fn terminal(frames: impl Into<FrameBatch>) -> Self {
+        Self {
+            frames: frames.into(),
             semantic: true,
             terminal: true,
         }
@@ -325,7 +539,7 @@ impl Encoded {
 /// emitted.
 #[derive(Debug, Default)]
 pub struct StreamStep {
-    frames: Vec<Vec<u8>>,
+    frames: FrameBatch,
     pub semantic: bool,
     pub terminal: bool,
     /// Only the final frame in a Messages step carries deferred content.
@@ -334,7 +548,7 @@ pub struct StreamStep {
 
 impl StreamStep {
     pub fn wire_len(&self) -> usize {
-        self.frames.iter().map(Vec::len).sum()
+        self.frames.wire_bytes()
     }
 
     /// Transfer the reservation without copying; slicing/cloning the Bytes
@@ -685,6 +899,7 @@ pub(crate) enum Event {
 /// A decoder's ordered events for one source frame. Text deltas are by far the
 /// common case, so one or two events stay inline and avoid a per-frame `Vec`
 /// allocation. Larger fan-out keeps the general vector shape.
+#[derive(Debug)]
 pub(crate) enum EventList {
     None,
     One(Event),
@@ -703,6 +918,10 @@ impl EventList {
 
     fn two(first: Event, second: Event) -> Self {
         Self::Two(first, second)
+    }
+
+    fn optional(event: Option<Event>) -> Self {
+        event.map_or(Self::None, Self::One)
     }
 
     fn many(events: Vec<Event>) -> Self {
@@ -790,9 +1009,7 @@ impl Decoder {
     ) -> Result<(EventList, bool), AdapterError> {
         match self {
             Decoder::Chat(d) => d.decode(event, value),
-            Decoder::Responses(d) => d
-                .decode(event, value)
-                .map(|(events, terminal)| (EventList::many(events), terminal)),
+            Decoder::Responses(d) => d.decode(event, value),
             Decoder::Messages(d) => d.decode(event, value),
             Decoder::Gemini(d) => d
                 .decode(event, value)
@@ -1626,13 +1843,13 @@ struct ResponsesItem {
     block: Option<BlockId>,
     block_kind: Option<BlockKind>,
     block_ended: bool,
-    text: String,
+    text: RetainedText,
     text_seen: bool,
     text_refusal: Option<bool>,
     /// The assistant-message phase last observed for this item. An absent
     /// member keeps `present == false`; an explicit null is preserved.
     phase: ResponsePhase,
-    thinking: String,
+    thinking: RetainedText,
     thinking_seen: bool,
     thinking_channel: Option<bool>,
     /// Function arguments are validated without retaining a second copy: a
@@ -1718,7 +1935,7 @@ impl ResponsesDecoder {
         &mut self,
         event: Option<&str>,
         value: &Value,
-    ) -> Result<(Vec<Event>, bool), AdapterError> {
+    ) -> Result<(EventList, bool), AdapterError> {
         let object = as_object(value, "openai-responses stream event")?;
         let kind = req_str(object, "type")?;
         if let Some(name) = event {
@@ -1735,33 +1952,51 @@ impl ResponsesDecoder {
                 ));
             }
             self.started = true;
-            return Ok((vec![Event::Start], false));
+            return Ok((EventList::one(Event::Start), false));
         }
         match kind {
-            "response.created" | "response.in_progress" => Ok((Vec::new(), false)),
-            "response.output_item.added" => self.item_added(object).map(|e| (e, false)),
+            "response.created" | "response.in_progress" => Ok((EventList::none(), false)),
+            "response.output_item.added" => {
+                self.item_added(object).map(|e| (EventList::many(e), false))
+            }
             "response.content_part.added" | "response.content_part.done" => {
                 check_responses_part(object, kind)?;
-                Ok((Vec::new(), false))
+                Ok((EventList::none(), false))
             }
-            "response.output_text.delta" => self.text_delta(object, false).map(|e| (e, false)),
-            "response.refusal.delta" => self.text_delta(object, true).map(|e| (e, false)),
-            "response.output_text.done" => self.text_done(object, false).map(|e| (e, false)),
-            "response.refusal.done" => self.text_done(object, true).map(|e| (e, false)),
+            "response.output_text.delta" => self
+                .text_delta(object, false)
+                .map(|e| (EventList::optional(e), false)),
+            "response.refusal.delta" => self
+                .text_delta(object, true)
+                .map(|e| (EventList::optional(e), false)),
+            "response.output_text.done" => self
+                .text_done(object, false)
+                .map(|e| (EventList::optional(e), false)),
+            "response.refusal.done" => self
+                .text_done(object, true)
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => self
                 .thinking_delta(object, kind == "response.reasoning_text.delta")
-                .map(|e| (e, false)),
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_text.done" | "response.reasoning_text.done" => self
                 .thinking_done(object, kind == "response.reasoning_text.done")
-                .map(|e| (e, false)),
+                .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
                 check_responses_reasoning_part(object)?;
-                Ok((Vec::new(), false))
+                Ok((EventList::none(), false))
             }
-            "response.function_call_arguments.delta" => self.args_delta(object).map(|e| (e, false)),
-            "response.function_call_arguments.done" => self.args_done(object).map(|e| (e, false)),
-            "response.output_item.done" => self.item_done(object).map(|e| (e, false)),
-            "response.completed" | "response.incomplete" => self.terminal(object, kind),
+            "response.function_call_arguments.delta" => {
+                self.args_delta(object).map(|e| (EventList::many(e), false))
+            }
+            "response.function_call_arguments.done" => {
+                self.args_done(object).map(|e| (EventList::many(e), false))
+            }
+            "response.output_item.done" => {
+                self.item_done(object).map(|e| (EventList::many(e), false))
+            }
+            "response.completed" | "response.incomplete" => self
+                .terminal(object, kind)
+                .map(|(events, terminal)| (EventList::many(events), terminal)),
             "response.failed" => Err(AdapterError::upstream_failed(
                 "upstream reported a failed openai-responses stream",
             )),
@@ -1923,7 +2158,7 @@ impl ResponsesDecoder {
         &mut self,
         event: &Map<String, Value>,
         refusal: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Text)?;
@@ -1941,24 +2176,24 @@ impl ResponsesDecoder {
             self.refusal = true;
         }
         if delta.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.text.push_str(delta);
         item.text_seen = true;
-        Ok(vec![Event::Text {
+        Ok(Some(Event::Text {
             block,
             text: delta.to_string(),
             signature: None,
-        }])
+        }))
     }
 
     fn text_done(
         &mut self,
         event: &Map<String, Value>,
         refusal: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let key = if refusal { "refusal" } else { "text" };
         let text = opt_str(event, key)?.unwrap_or("");
@@ -1977,25 +2212,25 @@ impl ResponsesDecoder {
             _ => {}
         }
         if item.text_seen {
-            if item.text != text {
+            if !item.text.eq_str(text) {
                 return Err(AdapterError::new(
                     "openai-responses complete text does not match its deltas",
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(text.len())?;
         let item = self.item(item_id)?;
         item.text_seen = true;
         item.text.push_str(text);
         if text.is_empty() {
-            Ok(Vec::new())
+            Ok(None)
         } else {
-            Ok(vec![Event::Text {
+            Ok(Some(Event::Text {
                 block,
                 text: text.to_string(),
                 signature: None,
-            }])
+            }))
         }
     }
 
@@ -2003,7 +2238,7 @@ impl ResponsesDecoder {
         &mut self,
         event: &Map<String, Value>,
         content: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
@@ -2018,23 +2253,23 @@ impl ResponsesDecoder {
             _ => {}
         }
         if delta.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.thinking.push_str(delta);
         item.thinking_seen = true;
-        Ok(vec![Event::Thinking {
+        Ok(Some(Event::Thinking {
             block,
             text: delta.to_string(),
-        }])
+        }))
     }
 
     fn thinking_done(
         &mut self,
         event: &Map<String, Value>,
         content: bool,
-    ) -> Result<Vec<Event>, AdapterError> {
+    ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
         let text = opt_str(event, "text")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
@@ -2049,24 +2284,24 @@ impl ResponsesDecoder {
             _ => {}
         }
         if item.thinking_seen {
-            if item.thinking != text {
+            if !item.thinking.eq_str(text) {
                 return Err(AdapterError::new(
                     "openai-responses complete reasoning does not match its deltas",
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.reserve(text.len())?;
         let item = self.item(item_id)?;
         item.thinking_seen = true;
         item.thinking.push_str(text);
         if text.is_empty() {
-            Ok(Vec::new())
+            Ok(None)
         } else {
-            Ok(vec![Event::Thinking {
+            Ok(Some(Event::Thinking {
                 block,
                 text: text.to_string(),
-            }])
+            }))
         }
     }
 
@@ -2185,7 +2420,7 @@ impl ResponsesDecoder {
                     let text = opt_str(part, key)?.unwrap_or("");
                     if let Some(state) = self.items.get(id) {
                         if state.text_seen {
-                            if state.text != text {
+                            if !state.text.eq_str(text) {
                                 return Err(AdapterError::new(
                                     "openai-responses final content does not match its deltas",
                                 ));
@@ -2270,7 +2505,7 @@ impl ResponsesDecoder {
                 let thinking_seen = prior.is_some_and(|state| state.thinking_seen);
                 let opaque_seen = prior.is_some_and(|state| state.opaque_seen);
                 if thinking_seen {
-                    if prior.is_some_and(|state| state.thinking != text) {
+                    if prior.is_some_and(|state| !state.thinking.eq_str(&text)) {
                         return Err(AdapterError::new(
                             "openai-responses final reasoning does not match its deltas",
                         ));
@@ -3192,6 +3427,11 @@ impl ChatEncoder {
                     ));
                 }
                 let semantic = !text.is_empty();
+                if self.started {
+                    // Steady Chat delta: one frame, so no batch container is
+                    // allocated for it.
+                    return Ok(Encoded::one(self.content_frame(&text), semantic));
+                }
                 self.text_chunk(&text)
                     .map(|frames| Encoded::new(frames, semantic))
             }
@@ -4235,7 +4475,10 @@ pub(crate) struct ResponsesEncoder {
     seq: u64,
     started: bool,
     outputs: Vec<Option<Value>>,
-    messages: BTreeMap<BlockId, ResponsesMessage>,
+    /// A message value is boxed so a one-item map does not inline the retained
+    /// page list and phase payload into a BTreeMap node; that node allocation
+    /// lands on the first text event and would dominate its 2x output bound.
+    messages: BTreeMap<BlockId, Box<ResponsesMessage>>,
     /// Output slot of every message already closed into `outputs`. A later
     /// phase update still reaches the terminal snapshot through this map.
     message_indices: BTreeMap<BlockId, usize>,
@@ -4286,21 +4529,20 @@ enum ResponsesCloseKind {
 struct ResponsesMessage {
     output_index: usize,
     id: String,
-    /// Exact payload retained until the item closes. The ledger charges the
-    /// bytes, never a per-delta fragment, so the accepted ceiling is the same
-    /// for every source partition. Growth is geometric: a push that doubles
-    /// capacity reallocates and copies the retained text so far. That transient
-    /// copy is not charged to the ledger, so the measured worst-case allocation
-    /// can exceed the retained payload by roughly the current capacity; the
-    /// semantic ceiling still counts only exact bytes.
-    text: String,
+    /// Exact payload retained until the item closes. It is stored in fixed
+    /// pages so a later delta cannot reallocate and copy the retained prefix;
+    /// the pages are joined into one string only at the close, which needs a
+    /// contiguous value for the done record and terminal snapshot. The ledger
+    /// charges exact source bytes, so the retained bound is independent of
+    /// source partitioning.
+    text: RetainedText,
     phase: ResponsePhase,
 }
 
 struct ResponsesReasoning {
     output_index: usize,
     id: String,
-    text: String,
+    text: RetainedText,
     part_started: bool,
 }
 
@@ -4491,12 +4733,12 @@ impl ResponsesEncoder {
         let phase = self.pending_phases.remove(&block).unwrap_or_default();
         self.messages.insert(
             block,
-            ResponsesMessage {
+            Box::new(ResponsesMessage {
                 output_index,
                 id,
-                text: String::new(),
+                text: RetainedText::default(),
                 phase: phase.clone(),
-            },
+            }),
         );
         Ok(vec![
             self.item_added_frame(output_index, &item_id, &phase),
@@ -4596,7 +4838,7 @@ impl ResponsesEncoder {
             ResponsesReasoning {
                 output_index,
                 id,
-                text: String::new(),
+                text: RetainedText::default(),
                 part_started: false,
             },
         );
@@ -4611,23 +4853,23 @@ impl ResponsesEncoder {
 
     fn close_message(&mut self, block: BlockId, message: ResponsesMessage) -> Encoded {
         let semantic = !message.text.is_empty();
-        self.message_indices.insert(block, message.output_index);
+        let ResponsesMessage {
+            output_index,
+            id,
+            text,
+            phase,
+        } = message;
+        self.message_indices.insert(block, output_index);
         let mut item = json!({
             "type": "message",
-            "id": message.id,
+            "id": id,
             "status": "completed",
             "role": "assistant",
             "content": [{"type": "output_text", "annotations": []}],
         });
-        item["content"][0]["text"] = Value::String(message.text);
-        set_responses_phase(&mut item, &message.phase);
-        self.begin_close(
-            message.output_index,
-            item,
-            ResponsesCloseKind::Message,
-            0,
-            semantic,
-        )
+        item["content"][0]["text"] = Value::String(text.into_string());
+        set_responses_phase(&mut item, &phase);
+        self.begin_close(output_index, item, ResponsesCloseKind::Message, 0, semantic)
     }
 
     /// Apply a Responses assistant-message phase to the item it identifies.
@@ -4674,7 +4916,7 @@ impl ResponsesEncoder {
         });
         if reasoning.part_started {
             let mut part = json!({"type": "summary_text"});
-            part["text"] = Value::String(reasoning.text);
+            part["text"] = Value::String(reasoning.text.into_string());
             item["summary"] = Value::Array(vec![part]);
         }
         self.begin_close(
@@ -4772,7 +5014,7 @@ impl ResponsesEncoder {
             close.phase += 1;
             self.close = Some(close);
         }
-        Some(Encoded::new(vec![frame], semantic))
+        Some(Encoded::one(frame, semantic))
     }
 
     /// Go's Responses target accepts thinking only from its own protocol or a
@@ -4860,6 +5102,22 @@ impl ResponsesEncoder {
                         "Gemini text signatures cannot be represented in openai-responses",
                     ));
                 }
+                // Steady delta: the item is already open, so this step owns
+                // exactly one frame. Allocate that batch at its exact size
+                // instead of growing a generic frame vector from capacity four.
+                if self.started && !text.is_empty() {
+                    if let Some(message) = self.messages.get_mut(&block) {
+                        self.retained.reserve(text.len())?;
+                        let frame = Self::text_delta_frame(
+                            &mut self.seq,
+                            &message.id,
+                            message.output_index,
+                            &text,
+                        );
+                        message.text.push_str(&text);
+                        return Ok(Encoded::one(frame, true));
+                    }
+                }
                 let mut frames = self.ensure_started();
                 if !self.messages.contains_key(&block) {
                     frames.extend(self.open_message(block)?);
@@ -4885,6 +5143,26 @@ impl ResponsesEncoder {
                 Ok(Encoded::new(frames, semantic))
             }
             Event::Thinking { block, text } => {
+                if self.started && !text.is_empty() {
+                    if let Some(reasoning) = self.reasonings.get_mut(&block) {
+                        if reasoning.part_started {
+                            self.retained.reserve(text.len())?;
+                            let item_id = reasoning.id.clone();
+                            let output_index = reasoning.output_index;
+                            reasoning.text.push_str(&text);
+                            let frame = self.event(
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "summary_index": 0,
+                                    "delta": text,
+                                }),
+                            );
+                            return Ok(Encoded::one(frame, true));
+                        }
+                    }
+                }
                 let mut frames = self.ensure_started();
                 if !self.reasonings.contains_key(&block) {
                     frames.extend(self.open_reasoning(block)?);
@@ -5037,7 +5315,7 @@ impl ResponsesEncoder {
             }
             Event::BlockEnd { block } => {
                 if let Some(message) = self.messages.remove(&block) {
-                    Ok(self.close_message(block, message))
+                    Ok(self.close_message(block, *message))
                 } else if let Some(reasoning) = self.reasonings.remove(&block) {
                     Ok(self.close_reasoning(reasoning))
                 } else {
@@ -5129,7 +5407,7 @@ impl ResponsesEncoder {
                     }
                 }
             } else if let Some(message) = self.messages.remove(&block) {
-                return Ok(self.close_message(block, message));
+                return Ok(self.close_message(block, *message));
             }
         }
         while let Some(index) = self.tool_order.pop_front() {
@@ -5189,7 +5467,7 @@ impl ResponsesEncoder {
             &json!({"output_index": index}),
             ("item", item),
         );
-        Some(Encoded::new(vec![frame], done.semantic))
+        Some(Encoded::one(frame, done.semantic))
     }
 
     fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
@@ -9079,7 +9357,7 @@ mod tests {
             })
             .expect("a prompt block is a legal frame");
         assert!(!step.terminal);
-        let mut frames = step.frames;
+        let mut frames = step.frames.into_vec();
         drain_steps(&mut translator, &mut frames, &mut false, &mut false)
             .expect("drain the start prefix");
         let step = translator
@@ -9375,5 +9653,89 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_page_tests {
+    use super::*;
+
+    #[test]
+    fn retained_text_pages_hold_exact_bytes_without_a_page_aligned_prefix() {
+        let mut text = RetainedText::default();
+        let mut expected = String::new();
+        // 95 ASCII bytes, then a two-byte codepoint whose bytes straddle the
+        // 96-byte page boundary. A page half of the prefix is invalid UTF-8 on
+        // its own, so only byte concatenation is legal.
+        for chunk in ["a".repeat(95), "é".into(), "b".repeat(193)] {
+            text.push_str(&chunk);
+            expected.push_str(&chunk);
+        }
+        assert_eq!(
+            text.pages.len(),
+            4,
+            "96-byte pages, including one split codepoint"
+        );
+        assert!(text.eq_str(&expected));
+        assert_eq!(text.into_string(), expected);
+    }
+
+    #[test]
+    fn retained_text_does_not_grow_a_prefix_when_its_tail_is_full() {
+        let mut text = RetainedText::default();
+        let payload = "x".repeat(RETAINED_TEXT_PAGE_BYTES);
+        for _ in 0..160 {
+            text.push_str(&payload);
+        }
+        // Each full-size delta opens exactly one fixed page and leaves the
+        // earlier pages untouched; there is no doubling node or prefix copy.
+        assert_eq!(text.pages.len(), 160);
+        for page in &text.pages {
+            assert_eq!(usize::from(page.len), RETAINED_TEXT_PAGE_BYTES);
+        }
+        assert_eq!(text.len, 160 * RETAINED_TEXT_PAGE_BYTES);
+        assert!(text.eq_str(&payload.repeat(160)));
+    }
+
+    #[test]
+    fn retained_text_fills_a_partial_tail_before_opening_another_page() {
+        let mut text = RetainedText::default();
+        text.push_str(&"a".repeat(60));
+        text.push_str(&"b".repeat(20));
+        assert_eq!(text.pages.len(), 1);
+        assert_eq!(usize::from(text.pages.front().expect("one page").len), 80);
+        text.push_str(&"c".repeat(30));
+        assert_eq!(text.pages.len(), 2);
+        assert_eq!(
+            text.into_string(),
+            format!("{}{}{}", "a".repeat(60), "b".repeat(20), "c".repeat(30))
+        );
+    }
+
+    #[test]
+    fn frame_batch_keeps_a_single_frame_inline_and_preserves_order() {
+        let single = FrameBatch {
+            one: Some(b"one".to_vec()),
+            many: Vec::new(),
+        };
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.wire_bytes(), 3);
+        assert_eq!(
+            single.into_iter().collect::<Vec<_>>(),
+            vec![b"one".to_vec()]
+        );
+
+        let mut batch = FrameBatch::default();
+        batch.push(b"a".to_vec());
+        batch.push(b"bb".to_vec());
+        batch.push(b"ccc".to_vec());
+        assert_eq!(batch.len(), 3);
+        assert_eq!(&batch[0], b"a");
+        assert_eq!(&batch[2], b"ccc");
+        assert_eq!(batch.wire_bytes(), 6);
+        assert_eq!(
+            batch.into_iter().collect::<Vec<_>>(),
+            vec![b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]
+        );
     }
 }
