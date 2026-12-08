@@ -86,13 +86,14 @@ members in `prompt_cache_options`.
 
 `public_view_matches_the_canonical_oracle` builds one `RequestView` per accepted
 fixture and prepares both other conversation protocols from it. For every
-canonical-accepted target conversion, the view must prepare successfully,
-`PublicRequestOutcome::direct` must be true, the dropped-hint and loss metadata
-must equal the canonical result, and the encoded JSON value must equal the
-canonical value. For a canonical target refusal, `view.prepare` must return the
-same typed error; falling back must never turn a refused source into a success.
-The view is built from an already parsed `RequestSnapshot`; snapshot parsing is
-the caller's existing one-time cost and is outside this direct check.
+canonical-accepted target conversion, the view must prepare successfully, its
+`PublicRequestOutcome::direct` bit must match the lane pinned by the fixture,
+the dropped-hint and loss metadata must equal the canonical result, and the
+encoded JSON value must equal the canonical value. For a canonical target
+refusal, `view.prepare` must return the same typed error; falling back must
+never turn a refused source into a success. The view is built from an already
+parsed `RequestSnapshot`; snapshot parsing is the caller's existing one-time
+cost and is outside this direct check.
 
 The canonical side is the owned equivalent: it decodes into `RequestIr`, applies
 target policy and encodes through the value fallback. The public side is the
@@ -113,8 +114,22 @@ Result: six tests passed, zero failed, zero ignored
 `public_view_matches_the_canonical_oracle` and
 `every_required_client_group_is_represented`).
 
-The accepted fixtures listed above therefore take a borrowed direct writer on
-their accepted targets rather than the canonical `Value` fallback. Accepted Chat
+Each accepted fixture pins its lane in the test. Every accepted target
+conversion is direct except the five target conversions below; those stay on the
+canonical fallback because the borrowed compact path does not cover the shape,
+and the fallback must equal the owned bytes and counts.
+
+| Fixture (source) | Fallback targets | Practical reason |
+| --- | --- | --- |
+| `codex/text-json-schema` (Responses) | Chat, Messages | The compact Responses reader accepts only `text.format` `type:"text"` or `"json_object"`; the flat JSON-schema spelling (`name`/`schema`/`strict` beside `type`) has no borrowed reader or writer. |
+| `codex/namespace-tool` (Responses) | Chat, Messages | Namespace flattening is canonical-only: the compact reader rejects a `namespace` tool wrapper, because the reversible `namespace__name` alias map has one authority. |
+| `openai-node/json-schema` (Chat) | Messages | The compact Chat -> Messages writer rejects every non-text `response_format`; it has no JSON-schema spelling for `output_config.format`. |
+
+Messages-source C2 shapes, and the Responses-source `codex/compaction-input-item`
+and prompt-cache lanes, take the borrowed direct writer for this Rust
+conversion. The compaction row is cross-wire only: on a same-issuer Responses
+target the Go gateway still forwards a sealed compaction item as raw bytes and
+strips it only when the target cannot decrypt the history. Accepted Chat
 assistant text arrays and escaped Messages tool-argument keys are covered by
 `request_public_path` and stay direct when the rest of the message fits the
 compact spans. This is coverage of the demonstrated shapes, not all variants.
@@ -149,8 +164,8 @@ Verified here:
 - every counted drop category is pinned by an exact count on both the canonical
   and public paths;
 - the public view accepts every accepted source, refuses every refused source,
-  and every accepted target conversion in this fixture set is direct and equal
-  to the canonical value.
+  and every accepted target conversion in this fixture set equals the canonical
+  value with the pinned direct/fallback lane and exact counts.
 
 Not covered or not claimed here:
 

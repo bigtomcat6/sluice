@@ -539,8 +539,10 @@ pub struct PublicRequestPlan<'a> {
     outcome: PublicRequestOutcome,
 }
 
+// Keep the direct plan inline: boxing it would add one allocation per request.
+#[allow(clippy::large_enum_variant)]
 enum PlannedBody<'a> {
-    Direct(Box<DirectPlan<'a>>),
+    Direct(DirectPlan<'a>),
     Canonical {
         value: serde_json::Value,
         numbers: RequestNumbers,
@@ -675,11 +677,11 @@ fn plan_direct<'a>(
     }
     let outcome = body.outcome(&policy);
     Ok(Some(PublicRequestPlan {
-        body: PlannedBody::Direct(Box::new(DirectPlan {
+        body: PlannedBody::Direct(DirectPlan {
             body,
             snapshot,
             policy,
-        })),
+        }),
         bytes: count.0,
         outcome,
     }))

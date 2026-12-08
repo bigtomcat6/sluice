@@ -11216,9 +11216,6 @@ enum MessagesBlockKind<'a> {
 #[derive(Clone, Copy)]
 struct MessagesBlockView<'a> {
     kind: MessagesBlockKind<'a>,
-    /// Caching markers inside this block, including text blocks nested in a
-    /// tool result. Every marker is dropped and counted by the validator.
-    cache_control: usize,
 }
 
 fn parse_messages_text_block(raw: &str) -> Option<(&str, bool)> {
@@ -11293,7 +11290,7 @@ fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
     Some((role?, content))
 }
 
-fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> {
+fn parse_messages_block(raw: &str, rich: bool) -> Option<(MessagesBlockView<'_>, usize)> {
     let mut kind = None;
     let mut text = RawField::Missing;
     let mut id = RawField::Missing;
@@ -11351,10 +11348,12 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
         {
             return None;
         }
-        return Some(MessagesBlockView {
-            kind: parse_direct_messages_document(source?)?,
+        return Some((
+            MessagesBlockView {
+                kind: parse_direct_messages_document(source?)?,
+            },
             cache_control,
-        });
+        ));
     }
     if matches!(kind, "image" | "thinking" | "redacted_thinking") {
         if text.present()
@@ -11395,10 +11394,7 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             }
             _ => return None,
         };
-        return Some(MessagesBlockView {
-            kind,
-            cache_control,
-        });
+        return Some((MessagesBlockView { kind }, cache_control));
     }
     if history.is_some() || signature.is_some() || source.is_some() || data.is_some() {
         return None;
@@ -11417,10 +11413,12 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             let RawField::String(text) = text else {
                 return None;
             };
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::Text(text),
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::Text(text),
+                },
                 cache_control,
-            })
+            ))
         }
         "tool_use" => {
             if text.present() || tool_use_id.present() || content.present() || is_error.is_some() {
@@ -11438,14 +11436,16 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
             let RawField::Object(input) = input else {
                 return None;
             };
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::ToolCall {
-                    id: raw_id,
-                    name,
-                    input,
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::ToolCall {
+                        id: raw_id,
+                        name,
+                        input,
+                    },
                 },
                 cache_control,
-            })
+            ))
         }
         "tool_result" => {
             if text.present() || id.present() || name.present() || input.present() {
@@ -11464,14 +11464,16 @@ fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> 
                 }
                 _ => return None,
             }
-            Some(MessagesBlockView {
-                kind: MessagesBlockKind::ToolResult {
-                    id: raw_id,
-                    content,
-                    is_error: is_error.unwrap_or(false),
+            Some((
+                MessagesBlockView {
+                    kind: MessagesBlockKind::ToolResult {
+                        id: raw_id,
+                        content,
+                        is_error: is_error.unwrap_or(false),
+                    },
                 },
                 cache_control,
-            })
+            ))
         }
         _ => None,
     }
@@ -11549,23 +11551,26 @@ fn parse_direct_messages_document(raw: &str) -> Option<MessagesBlockKind<'_>> {
 fn for_each_messages_block<'a>(
     content: RawField<'a>,
     rich: bool,
-    mut block: impl FnMut(MessagesBlockView<'a>) -> Option<()>,
+    mut block: impl FnMut(MessagesBlockView<'a>, usize) -> Option<()>,
 ) -> Option<()> {
     match content {
         RawField::String(raw) => {
             if !json_string_literal_valid(raw) {
                 return None;
             }
-            block(MessagesBlockView {
-                kind: MessagesBlockKind::Text(raw),
-                cache_control: 0,
-            })
+            block(
+                MessagesBlockView {
+                    kind: MessagesBlockKind::Text(raw),
+                },
+                0,
+            )
         }
         RawField::Array(raw) => {
             let mut any = false;
             for_each_element(raw, |element| {
                 any = true;
-                block(parse_messages_block(element, rich)?)
+                let (view, cache_control) = parse_messages_block(element, rich)?;
+                block(view, cache_control)
             })?;
             any.then_some(())
         }
@@ -11824,9 +11829,9 @@ fn validate_messages_chat<'a>(
         match role {
             MessagesRole::System => {
                 let mut parts = 0usize;
-                for_each_messages_block(content, rich, |block| {
+                for_each_messages_block(content, rich, |block, cache_control| {
                     blocks.push(block);
-                    source_losses.add(RequestLoss::CacheControl, block.cache_control);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -11843,9 +11848,9 @@ fn validate_messages_chat<'a>(
                 }
             }
             MessagesRole::User => {
-                for_each_messages_block(content, rich, |block| {
+                for_each_messages_block(content, rich, |block, cache_control| {
                     blocks.push(block);
-                    source_losses.add(RequestLoss::CacheControl, block.cache_control);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
@@ -11882,9 +11887,9 @@ fn validate_messages_chat<'a>(
             }
             MessagesRole::Assistant => {
                 let mut parts = 0usize;
-                for_each_messages_block(content, rich, |block| {
+                for_each_messages_block(content, rich, |block, cache_control| {
                     blocks.push(block);
-                    source_losses.add(RequestLoss::CacheControl, block.cache_control);
+                    source_losses.add(RequestLoss::CacheControl, cache_control);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
                             if !json_string_literal_valid(raw) {
