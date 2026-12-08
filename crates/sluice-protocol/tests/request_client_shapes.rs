@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use sluice_protocol::adapter::AdapterConversion;
 use sluice_protocol::cross_request::{
     convert_request, decode_request, ConvertedRequest, PublicRequestOptions,
-    RequestConversionError, RequestFormatKind, RequestIr, RequestOptions, RequestPart,
-    RequestReasoning, RequestToolChoice, RequestView,
+    RequestConversionError, RequestFormatKind, RequestIr, RequestLossCounts, RequestOptions,
+    RequestPart, RequestReasoning, RequestToolChoice, RequestView,
 };
 use sluice_protocol::snapshot::{BodyOverrides, RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
 use sluice_protocol::Protocol;
@@ -63,6 +63,7 @@ struct SourceExpectation {
     prompt_cache_key: Option<&'static str>,
     client_metadata: bool,
     metadata: bool,
+    safety_identifier: Option<&'static str>,
     response_format: Option<RequestFormatKind>,
     verbosity: Option<&'static str>,
     store: Option<bool>,
@@ -90,6 +91,13 @@ struct RefusalExpectation {
 struct TargetExpectation {
     target: Protocol,
     outcome: TargetOutcome,
+    /// Exact counted observations for accepted targets. `None` keeps only the
+    /// canonical/view equality check on an older fixture.
+    losses: Option<RequestLossCounts>,
+    /// Whether the public plan must stay on the borrowed direct lane. A C2
+    /// shape outside the compact validators may take the canonical fallback;
+    /// its wire output and counts must still equal the owned result.
+    direct: bool,
 }
 
 enum TargetOutcome {
@@ -116,10 +124,82 @@ fn absent(path: &'static str) -> Probe {
     }
 }
 
+/// Counts for the C2 drop categories, leaving the older thinking/hint counts
+/// untouched unless a fixture explicitly names them.
+fn counts(
+    cache_control: u32,
+    tool_error: u32,
+    compaction: u32,
+    prompt_cache_options: u32,
+    prompt_cache_retention: u32,
+) -> RequestLossCounts {
+    RequestLossCounts {
+        cache_control,
+        tool_error,
+        compaction,
+        prompt_cache_options,
+        prompt_cache_retention,
+        ..RequestLossCounts::default()
+    }
+}
+
+/// A non-OpenAI target drops each whole prompt-cache field. The typed category
+/// is the observation; the legacy `hint_field` flag does not double-count it.
+fn dropped_prompt_cache(
+    prompt_cache_options: u32,
+    prompt_cache_retention: u32,
+) -> RequestLossCounts {
+    RequestLossCounts {
+        prompt_cache_options,
+        prompt_cache_retention,
+        ..RequestLossCounts::default()
+    }
+}
+
+/// A Chat target keeps the prompt-cache field but omits non-portable members;
+/// the field itself is not a hint loss.
+fn omitted_prompt_cache_members(prompt_cache_options: u32) -> RequestLossCounts {
+    RequestLossCounts {
+        prompt_cache_options,
+        ..RequestLossCounts::default()
+    }
+}
+
 fn accepted_target(target: Protocol, probes: Vec<Probe>) -> TargetExpectation {
     TargetExpectation {
         target,
         outcome: TargetOutcome::Accept(probes),
+        losses: None,
+        direct: true,
+    }
+}
+
+fn accepted_with_losses(
+    target: Protocol,
+    probes: Vec<Probe>,
+    losses: RequestLossCounts,
+) -> TargetExpectation {
+    TargetExpectation {
+        target,
+        outcome: TargetOutcome::Accept(probes),
+        losses: Some(losses),
+        direct: true,
+    }
+}
+
+/// A C2 shape accepted by the canonical decoder but outside the borrowed
+/// compact validator. The public plan must still equal the owned conversion,
+/// with the same counted losses; only the direct bit differs.
+fn accepted_fallback_with_losses(
+    target: Protocol,
+    probes: Vec<Probe>,
+    losses: RequestLossCounts,
+) -> TargetExpectation {
+    TargetExpectation {
+        target,
+        outcome: TargetOutcome::Accept(probes),
+        losses: Some(losses),
+        direct: false,
     }
 }
 
@@ -127,6 +207,8 @@ fn unsupported_target(target: Protocol) -> TargetExpectation {
     TargetExpectation {
         target,
         outcome: TargetOutcome::Unsupported,
+        losses: None,
+        direct: false,
     }
 }
 
@@ -181,7 +263,8 @@ fn fixtures() -> Vec<Fixture> {
     vec![
         // Claude Code sends the Anthropic Messages wire. The canonical codec
         // accepts adaptive effort, plain client tools, the tool-choice set and
-        // stop sequences, but not the caching/user metadata shape below.
+        // stop sequences; the C2 caching/metadata shapes below are accepted
+        // with counted drops or a mapped target member.
         accepted(
             "claude-code/adaptive-effort-tools",
             Group::ClaudeCode,
@@ -260,11 +343,19 @@ fn fixtures() -> Vec<Fixture> {
                 ..SourceExpectation::default()
             },
             vec![
-                // Chat has no exact spelling for a failed tool result.
-                unsupported_target(Protocol::OpenAiChat),
-                // Responses keeps the result text but has no is_error member;
-                // the canonical converter currently drops the flag.
-                accepted_target(
+                // Chat and Responses keep the failed result text but neither
+                // wire has an `is_error` member. The flag is counted once.
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("messages.2.role", json!("tool")),
+                        probe("messages.2.tool_call_id", json!("call_wire_1")),
+                        probe("messages.2.content", json!("not found")),
+                        absent("is_error"),
+                    ],
+                    counts(0, 1, 0, 0, 0),
+                ),
+                accepted_with_losses(
                     Protocol::OpenAiResponses,
                     vec![
                         probe("input.1.type", json!("function_call")),
@@ -274,6 +365,7 @@ fn fixtures() -> Vec<Fixture> {
                         probe("input.2.output", json!("not found")),
                         absent("input.2.is_error"),
                     ],
+                    counts(0, 1, 0, 0, 0),
                 ),
             ],
         ),
@@ -375,17 +467,42 @@ fn fixtures() -> Vec<Fixture> {
             ],
         ),
         // Codex rust-v0.134.0 text.format uses the flat Responses spelling
-        // (`type` beside `name`/`schema`/`strict`). The canonical decoder
-        // currently accepts only the Chat-style nested spelling for
-        // json_schema, so this official source shape is refused.
-        refused(
+        // (`type` beside `name`/`schema`/`strict`). Both other wires get the
+        // structured-output schema back in their own spelling.
+        accepted(
             "codex/text-json-schema",
             Group::Codex,
             Protocol::OpenAiResponses,
             r#"{"model":"wire","stream":false,"input":"Synthetic question.","text":{"format":{"type":"json_schema","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"name":"synthetic_result"}}}"#,
-            AdapterConversion::Unsupported,
-            None,
-            false,
+            SourceExpectation {
+                response_format: Some(RequestFormatKind::JsonSchema),
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_fallback_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("response_format.type", json!("json_schema")),
+                        probe(
+                            "response_format.json_schema.name",
+                            json!("synthetic_result"),
+                        ),
+                        probe("response_format.json_schema.strict", json!(true)),
+                        probe("response_format.json_schema.schema.type", json!("object")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_fallback_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("output_config.format.type", json!("json_schema")),
+                        probe("output_config.format.schema.type", json!("object")),
+                        absent("output_config.format.name"),
+                        absent("output_config.format.strict"),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+            ],
         ),
         // OpenAI Node v7.71.0 Chat request options accepted by the canonical
         // Chat source.
@@ -400,6 +517,7 @@ fn fixtures() -> Vec<Fixture> {
                 tools: vec!["lookup"],
                 tool_choice: Some(ExpectedChoice::Tool("lookup")),
                 prompt_cache_key: Some("synthetic-cache"),
+                safety_identifier: Some("synthetic-safety"),
                 metadata: true,
                 response_format: Some(RequestFormatKind::Text),
                 verbosity: Some("low"),
@@ -464,7 +582,20 @@ fn fixtures() -> Vec<Fixture> {
                         probe("text.format.schema.type", json!("object")),
                     ],
                 ),
-                unsupported_target(Protocol::AnthropicMessages),
+                // The preexisting Chat -> Messages writer rejects every
+                // non-text response format. C2 therefore accepts the Anthropic
+                // `output_config.format` mapping through the owned fallback;
+                // this is a known N-S3 lane limitation, not a new refusal.
+                accepted_fallback_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("output_config.format.type", json!("json_schema")),
+                        probe("output_config.format.schema.type", json!("object")),
+                        absent("output_config.format.name"),
+                        absent("output_config.format.strict"),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
             ],
         ),
         accepted(
@@ -502,6 +633,7 @@ fn fixtures() -> Vec<Fixture> {
                 tools: vec!["lookup"],
                 tool_choice: Some(ExpectedChoice::Auto),
                 prompt_cache_key: Some("synthetic-sdk-cache"),
+                safety_identifier: Some("synthetic-sdk-safety"),
                 metadata: true,
                 verbosity: Some("medium"),
                 store: Some(false),
@@ -547,51 +679,192 @@ fn fixtures() -> Vec<Fixture> {
                 ),
             ],
         ),
-        // Claude Code caching and user metadata are outside the canonical
-        // Messages subset; the gateway rejects rather than forwarding lossy.
-        refused(
+        // Claude Code caching markers have no exact member on any other
+        // conversation wire. The source is accepted and each marker is
+        // counted, never silently forwarded.
+        accepted(
             "claude-code/cache-control",
             Group::ClaudeCode,
             Protocol::AnthropicMessages,
             r#"{"model":"wire","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"Synthetic question.","cache_control":{"type":"ephemeral"}}]}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            false,
+            SourceExpectation {
+                max_tokens: Some(64),
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("messages.0.role", json!("user")),
+                        probe("messages.0.content", json!("Synthetic question.")),
+                    ],
+                    counts(1, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("input.0.role", json!("user")),
+                        probe("input.0.content.0.type", json!("input_text")),
+                        probe("input.0.content.0.text", json!("Synthetic question.")),
+                    ],
+                    counts(1, 0, 0, 0, 0),
+                ),
+            ],
         ),
-        refused(
+        // The official Messages metadata spelling carries a user identifier.
+        // Both OpenAI wires spell the same control as `safety_identifier`; a
+        // top-level overlay wins over the client metadata.
+        accepted(
             "claude-code/metadata-user-id",
             Group::ClaudeCode,
             Protocol::AnthropicMessages,
             r#"{"model":"wire","max_tokens":64,"metadata":{"user_id":"user-wire-1"},"messages":[{"role":"user","content":"Synthetic question."}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            false,
+            SourceExpectation {
+                max_tokens: Some(64),
+                safety_identifier: Some("user-wire-1"),
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("messages.0.content", json!("Synthetic question.")),
+                        probe("safety_identifier", json!("user-wire-1")),
+                        absent("metadata"),
+                        absent("user"),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("input.0.content.0.text", json!("Synthetic question.")),
+                        probe("safety_identifier", json!("user-wire-1")),
+                        absent("metadata"),
+                        absent("user"),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+            ],
         ),
-        refused(
+        // A mid-conversation Messages system entry stays a system entry at the
+        // same turn boundary on both OpenAI wires.
+        accepted(
             "claude-code/mid-conversation-system",
             Group::ClaudeCode,
             Protocol::AnthropicMessages,
             r#"{"model":"wire","max_tokens":64,"messages":[{"role":"user","content":"Synthetic question."},{"role":"system","content":"Synthetic reminder."}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            false,
+            SourceExpectation {
+                max_tokens: Some(64),
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("messages.0.role", json!("user")),
+                        probe("messages.1.role", json!("system")),
+                        probe("messages.1.content", json!("Synthetic reminder.")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("input.0.role", json!("user")),
+                        probe("input.1.role", json!("system")),
+                        probe("input.1.content.0.text", json!("Synthetic reminder.")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+            ],
         ),
-        refused(
+        // AI SDK Anthropic's output_config.format uses exactly
+        // `{type:"json_schema", schema}`. The structured-output schema maps to
+        // the Chat nested spelling and the Responses flat spelling.
+        accepted(
             "ai-sdk-anthropic/output-config-format",
             Group::AnthropicSdk,
             Protocol::AnthropicMessages,
             r#"{"model":"wire","max_tokens":64,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"messages":[{"role":"user","content":"Synthetic question."}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            false,
+            SourceExpectation {
+                max_tokens: Some(64),
+                response_format: Some(RequestFormatKind::JsonSchema),
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("response_format.type", json!("json_schema")),
+                        probe("response_format.json_schema.schema.type", json!("object")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("text.format.type", json!("json_schema")),
+                        probe("text.format.schema.type", json!("object")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+            ],
         ),
-        // Codex v0.134.0 can emit namespace tools and compaction/reference
-        // items; the canonical stateless subset refuses them.
-        refused(
+        // Codex v0.134.0 declares a tool as a namespace wrapper around
+        // function children, and replay history names both the namespace and
+        // the child. The codec flattens the pair to one reversible wire alias.
+        accepted(
             "codex/namespace-tool",
             Group::Codex,
             Protocol::OpenAiResponses,
-            r#"{"model":"wire","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_namespace","description":"Synthetic namespace.","tools":[]}]}"#,
+            r#"{"model":"wire","input":[{"type":"function_call","call_id":"call_wire_1","namespace":"synthetic_namespace","name":"lookup","arguments":"{\"id\":\"r1\"}"},{"type":"function_call_output","call_id":"call_wire_1","output":"found"}],"tools":[{"type":"namespace","name":"synthetic_namespace","description":"Synthetic namespace.","tools":[{"type":"function","name":"lookup","description":"Look up a synthetic record.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]}]}"#,
+            SourceExpectation {
+                max_tokens: None,
+                tools: vec!["synthetic_namespace__lookup"],
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_fallback_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("tools.0.type", json!("function")),
+                        probe(
+                            "tools.0.function.description",
+                            json!("Look up a synthetic record."),
+                        ),
+                        probe("messages.0.role", json!("assistant")),
+                        probe("messages.0.tool_calls.0.type", json!("function")),
+                        probe("messages.0.tool_calls.0.id", json!("call_wire_1")),
+                        probe("messages.1.role", json!("tool")),
+                        probe("messages.1.tool_call_id", json!("call_wire_1")),
+                        probe("messages.1.content", json!("found")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_fallback_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("tools.0.description", json!("Look up a synthetic record.")),
+                        probe("tools.0.input_schema.type", json!("object")),
+                        probe("messages.0.role", json!("assistant")),
+                        probe("messages.0.content.0.type", json!("tool_use")),
+                        probe("messages.0.content.0.id", json!("call_wire_1")),
+                        probe("messages.1.role", json!("user")),
+                        probe("messages.1.content.0.type", json!("tool_result")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+            ],
+        ),
+        // A namespace may only carry function children. Codex custom tools
+        // have no canonical conversation spelling, so the source is refused
+        // rather than flattened into a lossy function.
+        refused(
+            "codex/namespace-custom-child",
+            Group::Codex,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_namespace","tools":[{"type":"custom","name":"synthetic_custom","description":"Synthetic custom tool."}]}]}"#,
             AdapterConversion::UnsupportedField,
             Some("tools"),
             false,
@@ -601,8 +874,8 @@ fn fixtures() -> Vec<Fixture> {
             Group::Codex,
             Protocol::OpenAiResponses,
             r#"{"model":"wire","input":[{"type":"item_reference","id":"synthetic-item"},{"role":"user","content":"Synthetic question."}]}"#,
-            AdapterConversion::Invalid,
-            None,
+            AdapterConversion::UnsupportedField,
+            Some("item_reference"),
             true,
         ),
         refused(
@@ -610,38 +883,113 @@ fn fixtures() -> Vec<Fixture> {
             Group::Codex,
             Protocol::OpenAiResponses,
             r#"{"model":"wire","item_reference":"synthetic-item","input":"Synthetic question."}"#,
-            AdapterConversion::Invalid,
-            None,
+            AdapterConversion::UnsupportedField,
+            Some("item_reference"),
             true,
         ),
-        refused(
-            "codex/namespace-input-item",
-            Group::Codex,
-            Protocol::OpenAiResponses,
-            r#"{"model":"wire","input":[{"type":"namespace","name":"synthetic_namespace"},{"role":"user","content":"Synthetic question."}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            true,
-        ),
-        refused(
+        // Foreign compaction is opaque server state. Dropping it is safe for
+        // a stateless target but must be counted; the surrounding turn stays.
+        accepted(
             "codex/compaction-input-item",
             Group::Codex,
             Protocol::OpenAiResponses,
             r#"{"model":"wire","input":[{"type":"compaction","encrypted_content":"synthetic-ciphertext"},{"role":"user","content":"Synthetic question."}]}"#,
-            AdapterConversion::Unsupported,
-            None,
-            true,
+            SourceExpectation {
+                max_tokens: None,
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("messages.0.role", json!("user")),
+                        probe("messages.0.content", json!("Synthetic question.")),
+                    ],
+                    counts(0, 0, 1, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("max_tokens", json!(DEFAULT_MAX_TOKENS)),
+                        probe("messages.0.content.0.text", json!("Synthetic question.")),
+                    ],
+                    counts(0, 0, 1, 0, 0),
+                ),
+            ],
         ),
-        // Fields emitted by the versioned OpenAI-compatible SDKs but outside
-        // the canonical Chat subset. Unknown top-level keys stay anonymous.
-        refused(
+        // Both OpenAI targets carry prompt-cache members they can spell. A
+        // foreign destination drops them and counts each dropped member.
+        accepted(
             "openai-node/prompt-cache-options",
             Group::OpenAiNode,
             Protocol::OpenAiChat,
             r#"{"model":"wire","messages":[{"role":"user","content":"Synthetic question."}],"prompt_cache_options":{"mode":"explicit"}}"#,
-            AdapterConversion::UnsupportedField,
-            None,
-            false,
+            SourceExpectation::default(),
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("prompt_cache_options.mode", json!("explicit")),
+                        probe("input.0.content.0.text", json!("Synthetic question.")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("messages.0.content.0.text", json!("Synthetic question.")),
+                        absent("prompt_cache_options"),
+                    ],
+                    dropped_prompt_cache(1, 0),
+                ),
+            ],
+        ),
+        // Chat keeps the wire-common mode and 30-minute TTL; the whole object
+        // reaches Responses and a non-OpenAI target drops both members.
+        accepted(
+            "codex/prompt-cache-options",
+            Group::Codex,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","input":"Synthetic question.","prompt_cache_options":{"mode":"explicit","ttl":"30m"}}"#,
+            SourceExpectation::default(),
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("prompt_cache_options.mode", json!("explicit")),
+                        probe("prompt_cache_options.ttl", json!("30m")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![absent("prompt_cache_options")],
+                    dropped_prompt_cache(2, 0),
+                ),
+            ],
+        ),
+        // Chat omits a Responses-only TTL value and counts that one drop.
+        accepted(
+            "codex/prompt-cache-options-ttl",
+            Group::Codex,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","input":"Synthetic question.","prompt_cache_options":{"mode":"explicit","ttl":"1h"}}"#,
+            SourceExpectation::default(),
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("prompt_cache_options.mode", json!("explicit")),
+                        absent("prompt_cache_options.ttl"),
+                    ],
+                    omitted_prompt_cache_members(1),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![absent("prompt_cache_options")],
+                    dropped_prompt_cache(2, 0),
+                ),
+            ],
         ),
         refused(
             "openai-node/web-search-options",
@@ -649,17 +997,52 @@ fn fixtures() -> Vec<Fixture> {
             Protocol::OpenAiChat,
             r#"{"model":"wire","messages":[{"role":"user","content":"Synthetic question."}],"web_search_options":{}}"#,
             AdapterConversion::UnsupportedField,
-            None,
+            Some("web_search_options"),
             false,
         ),
-        refused(
+        accepted(
             "ai-sdk-openai/prompt-cache-retention",
             Group::OpenAiSdk,
             Protocol::OpenAiChat,
             r#"{"model":"wire","messages":[{"role":"user","content":"Synthetic question."}],"prompt_cache_retention":"24h"}"#,
-            AdapterConversion::UnsupportedField,
-            None,
-            false,
+            SourceExpectation::default(),
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiResponses,
+                    vec![
+                        probe("prompt_cache_retention", json!("24h")),
+                        probe("input.0.content.0.text", json!("Synthetic question.")),
+                    ],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![
+                        probe("messages.0.content.0.text", json!("Synthetic question.")),
+                        absent("prompt_cache_retention"),
+                    ],
+                    dropped_prompt_cache(0, 1),
+                ),
+            ],
+        ),
+        accepted(
+            "codex/prompt-cache-retention",
+            Group::Codex,
+            Protocol::OpenAiResponses,
+            r#"{"model":"wire","input":"Synthetic question.","prompt_cache_retention":"24h"}"#,
+            SourceExpectation::default(),
+            vec![
+                accepted_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![probe("prompt_cache_retention", json!("24h"))],
+                    counts(0, 0, 0, 0, 0),
+                ),
+                accepted_with_losses(
+                    Protocol::AnthropicMessages,
+                    vec![absent("prompt_cache_retention")],
+                    dropped_prompt_cache(0, 1),
+                ),
+            ],
         ),
     ]
 }
@@ -787,6 +1170,12 @@ fn check_source(fixture: &Fixture, ir: &RequestIr, stream: bool) {
         fixture.name
     );
     assert_eq!(
+        ir.safety_identifier.as_deref(),
+        expected.safety_identifier,
+        "{}: safety_identifier",
+        fixture.name
+    );
+    assert_eq!(
         ir.response_format.as_ref().map(|format| format.kind),
         expected.response_format,
         "{}: response_format",
@@ -905,11 +1294,15 @@ fn canonical_client_shapes_match_the_pinned_oracle() {
                         "{}: a source must target the other protocols",
                         fixture.name
                     );
-                    let actual =
-                        convert(fixture.source, target.target, fixture.body, intent.clone());
+                    let actual = convert_outcome(
+                        fixture.source,
+                        target.target,
+                        fixture.body,
+                        intent.clone(),
+                    );
                     match &target.outcome {
                         TargetOutcome::Accept(probes) => {
-                            let value = actual.unwrap_or_else(|error| {
+                            let converted = actual.unwrap_or_else(|error| {
                                 panic!(
                                     "{} -> {} ({:?}) was refused: {error:?}",
                                     fixture.name,
@@ -917,6 +1310,18 @@ fn canonical_client_shapes_match_the_pinned_oracle() {
                                     fixture.group
                                 )
                             });
+                            if let Some(expected) = target.losses {
+                                assert_eq!(
+                                    converted.losses.counts(),
+                                    expected,
+                                    "{} -> {} ({:?}): counted losses",
+                                    fixture.name,
+                                    target.target.as_str(),
+                                    fixture.group
+                                );
+                            }
+                            let value: Value =
+                                serde_json::from_slice(&converted.body).expect("converted JSON");
                             for probe in probes {
                                 check_probe(fixture.name, target.target, &value, probe);
                             }
@@ -971,7 +1376,7 @@ fn refused_sources_never_convert_successfully() {
 }
 
 #[test]
-fn chat_json_schema_output_reuses_the_refused_responses_text_shape() {
+fn chat_json_schema_round_trips_through_the_flat_responses_shape() {
     let chat = fixtures()
         .into_iter()
         .find(|fixture| fixture.name == "openai-node/json-schema")
@@ -980,13 +1385,74 @@ fn chat_json_schema_output_reuses_the_refused_responses_text_shape() {
         .expect("Chat JSON-schema -> Responses");
     assert_eq!(emitted["text"]["format"]["type"], "json_schema");
     assert_eq!(emitted["text"]["format"]["name"], "synthetic_result");
+    assert_eq!(emitted["text"]["format"]["strict"], true);
 
     let body = serde_json::to_string(&emitted).expect("emitted JSON");
-    let error = decode(Protocol::OpenAiResponses, &body)
-        .expect_err("the canonical Responses decoder refuses its own emitted text.format shape");
-    assert_eq!(error.conversion(), AdapterConversion::Unsupported);
-    assert_eq!(error.field(), None);
-    assert!(!error.is_invalid_admission());
+    let decoded = decode(Protocol::OpenAiResponses, &body)
+        .expect("the canonical Responses decoder accepts the flat text.format shape");
+    assert_eq!(
+        decoded.response_format.as_ref().map(|format| format.kind),
+        Some(RequestFormatKind::JsonSchema)
+    );
+
+    let round_trip = convert(Protocol::OpenAiResponses, Protocol::OpenAiChat, &body, None)
+        .expect("flat Responses text.format -> Chat");
+    assert_eq!(round_trip["response_format"]["type"], "json_schema");
+    assert_eq!(
+        round_trip["response_format"]["json_schema"]["name"],
+        "synthetic_result"
+    );
+    assert_eq!(round_trip["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(
+        round_trip["response_format"]["json_schema"]["schema"]["type"],
+        "object"
+    );
+}
+
+#[test]
+fn namespace_tools_flatten_to_one_reversible_alias() {
+    let fixture = fixtures()
+        .into_iter()
+        .find(|fixture| fixture.name == "codex/namespace-tool")
+        .expect("namespace fixture");
+    let ir = decode(fixture.source, fixture.body).expect("namespace source");
+    assert_eq!(ir.tools.len(), 1, "one flattened function tool");
+    let alias = ir.tools[0].name.clone();
+    assert!(!alias.is_empty());
+    assert_ne!(alias, "lookup", "the child name must be namespaced");
+    assert_eq!(ir.tool_names.len(), 1);
+    assert_eq!(
+        ir.tool_names.restore(&alias),
+        Some(("synthetic_namespace", "lookup"))
+    );
+    let call = ir
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .find_map(|part| match part {
+            RequestPart::ToolCall(call) if call.id == "call_wire_1" => Some(call),
+            _ => None,
+        })
+        .expect("history call");
+    assert_eq!(call.name, alias, "history reuses the declared alias");
+
+    let chat = convert(fixture.source, Protocol::OpenAiChat, fixture.body, None)
+        .expect("namespace -> Chat");
+    assert_eq!(chat["tools"][0]["function"]["name"], alias);
+    assert_eq!(
+        chat["messages"][0]["tool_calls"][0]["function"]["name"],
+        alias
+    );
+
+    let messages = convert(
+        fixture.source,
+        Protocol::AnthropicMessages,
+        fixture.body,
+        None,
+    )
+    .expect("namespace -> Messages");
+    assert_eq!(messages["tools"][0]["name"], alias);
+    assert_eq!(messages["messages"][0]["content"][0]["name"], alias);
 }
 
 #[test]
@@ -1026,27 +1492,48 @@ fn public_view_matches_the_canonical_oracle() {
             carry: &[],
             hard_cap: SELECTED_REQUEST_MAX_BYTES,
         };
-        for target in other_conversation_protocols(fixture.source) {
-            let expected = convert_outcome(fixture.source, target, fixture.body, intent.clone());
-            match view.prepare(target, &options) {
+        for target in &fixture.targets {
+            let expected =
+                convert_outcome(fixture.source, target.target, fixture.body, intent.clone());
+            match view.prepare(target.target, &options) {
                 Ok(plan) => {
+                    assert!(
+                        matches!(target.outcome, TargetOutcome::Accept(_)),
+                        "{} -> {}: canonical target refused but view accepted",
+                        fixture.name,
+                        target.target.as_str()
+                    );
                     let mut out = Vec::new();
                     let outcome = plan
                         .encode_into(&mut out, plan.output_bound())
                         .unwrap_or_else(|failure| {
-                            panic!("{} -> {}: {failure:?}", fixture.name, target.as_str())
+                            panic!(
+                                "{} -> {}: {failure:?}",
+                                fixture.name,
+                                target.target.as_str()
+                            )
                         });
-                    assert!(
+                    assert_eq!(
                         outcome.direct,
-                        "{} -> {}: accepted client shape used the canonical fallback",
+                        target.direct,
+                        "{} -> {}: direct expectation drifted",
                         fixture.name,
-                        target.as_str()
+                        target.target.as_str()
                     );
+                    if let Some(counts) = target.losses {
+                        assert_eq!(
+                            outcome.losses.counts(),
+                            counts,
+                            "{} -> {}: public counted losses drifted",
+                            fixture.name,
+                            target.target.as_str()
+                        );
+                    }
                     let expected = expected.unwrap_or_else(|error| {
                         panic!(
                             "{} -> {}: canonical target refused but view accepted: {error:?}",
                             fixture.name,
-                            target.as_str()
+                            target.target.as_str()
                         )
                     });
                     assert_eq!(
@@ -1054,28 +1541,28 @@ fn public_view_matches_the_canonical_oracle() {
                         expected.dropped_hints,
                         "{} -> {}: dropped_hints drifted",
                         fixture.name,
-                        target.as_str()
+                        target.target.as_str()
                     );
                     assert_eq!(
                         outcome.losses,
                         expected.losses,
                         "{} -> {}: loss metadata drifted",
                         fixture.name,
-                        target.as_str()
+                        target.target.as_str()
                     );
                     assert_eq!(
                         serde_json::from_slice::<Value>(&out).unwrap(),
                         serde_json::from_slice::<Value>(&expected.body).unwrap(),
                         "{} -> {}: public view output drifted",
                         fixture.name,
-                        target.as_str()
+                        target.target.as_str()
                     );
                 }
                 Err(failure) => {
                     let expected = expected.expect_err(&format!(
                         "{} -> {}: canonical target accepted but view refused: {:?}",
                         fixture.name,
-                        target.as_str(),
+                        target.target.as_str(),
                         failure.error
                     ));
                     assert_eq!(
@@ -1083,7 +1570,7 @@ fn public_view_matches_the_canonical_oracle() {
                         expected,
                         "{} -> {}: refusal category drifted",
                         fixture.name,
-                        target.as_str()
+                        target.target.as_str()
                     );
                 }
             }
@@ -1105,12 +1592,6 @@ fn every_required_client_group_is_represented() {
             fixtures.iter().any(|fixture| fixture.group == group),
             "{group:?} has no fixture"
         );
-        assert!(
-            fixtures
-                .iter()
-                .any(|fixture| fixture.group == group && fixture.refusal.is_some()),
-            "{group:?} has no refusal fixture"
-        );
     }
     for source in [
         Protocol::OpenAiChat,
@@ -1122,4 +1603,16 @@ fn every_required_client_group_is_represented() {
             "{source:?} has no fixture"
         );
     }
+    assert!(
+        fixtures.iter().any(|fixture| fixture.refusal.is_some()),
+        "the table has no still-refused source"
+    );
+    assert!(
+        fixtures
+            .iter()
+            .any(|fixture| fixture.targets.iter().any(|target| target
+                .losses
+                .is_some_and(|counts| counts != RequestLossCounts::default()))),
+        "the table has no counted-loss conversion"
+    );
 }

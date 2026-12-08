@@ -67,65 +67,91 @@ func (h *ResponsesHistory) Allows(route configured.Route) bool {
 	return h.EndpointID == route.EndpointID && h.StartProvider == route.ProviderID && h.StartModel == route.ModelID
 }
 
-// StripResponsesReasoningHistory removes every input reasoning item that still
-// carries sealed content. Other input items and their IDs stay byte-for-byte
-// intact. It never mutates body. dropped reports that at least one item was
-// removed; textDropped reports that a removed item also carried visible
-// reasoning text.
-func StripResponsesReasoningHistory(body json.RawMessage) (clean json.RawMessage, dropped, textDropped bool, err error) {
+// ResponsesOriginDrop classifies the origin-bound input items removed from one
+// Responses body. Reasoning and compaction are separate categories so the
+// request log never reports a dropped compaction as a thinking signature.
+type ResponsesOriginDrop struct {
+	Reasoning      bool
+	ReasoningText  bool
+	Compaction     bool
+	CompactionText bool
+}
+
+// Dropped reports whether any origin-bound item was removed.
+func (d ResponsesOriginDrop) Dropped() bool { return d.Reasoning || d.Compaction }
+
+// StripResponsesOriginHistory removes every input item that is bound to the
+// target that issued it: sealed reasoning and sealed compaction history. Other
+// input items and their IDs stay byte-for-byte intact. It never mutates body.
+func StripResponsesOriginHistory(body json.RawMessage) (clean json.RawMessage, drop ResponsesOriginDrop, err error) {
 	top, err := decodeTopLevel(body)
 	if err != nil {
-		return nil, false, false, err
+		return nil, ResponsesOriginDrop{}, err
 	}
 	rawInput, exists := top["input"]
 	if !exists {
-		return body, false, false, nil
+		return body, ResponsesOriginDrop{}, nil
 	}
 	var items []json.RawMessage
 	if json.Unmarshal(rawInput, &items) != nil {
 		// A string or another legal non-array input has no item to strip.
-		return body, false, false, nil
+		return body, ResponsesOriginDrop{}, nil
 	}
 	kept := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
-		sealed, text := responsesReasoningItem(item)
-		if !sealed {
+		kind, text := responsesSealedHistoryItem(item)
+		switch kind {
+		case "reasoning":
+			drop.Reasoning = true
+			drop.ReasoningText = drop.ReasoningText || text
+		case "compaction":
+			drop.Compaction = true
+			drop.CompactionText = drop.CompactionText || text
+		default:
 			kept = append(kept, item)
-			continue
 		}
-		dropped = true
-		textDropped = textDropped || text
 	}
-	if !dropped {
-		return body, false, false, nil
+	if !drop.Dropped() {
+		return body, ResponsesOriginDrop{}, nil
 	}
 	encoded, err := json.Marshal(kept)
 	if err != nil {
-		return nil, false, false, err
+		return nil, ResponsesOriginDrop{}, err
 	}
 	top["input"] = encoded
-	return encodeRawObject(top), true, textDropped, nil
+	return encodeRawObject(top), drop, nil
 }
 
-// responsesReasoningItem reports a sealed reasoning item by only its type and
-// encrypted_content. The optional visible members are read separately: a relay
-// may reshape summary or content, and that shape must neither keep the
-// ciphertext in place nor invent a text loss.
-func responsesReasoningItem(raw json.RawMessage) (sealed, text bool) {
+// StripResponsesReasoningHistory is the boolean projection used by callers
+// that only retry or strip any origin-bound item. dropped reports that at least
+// one item was removed; textDropped reports visible reasoning or compaction
+// text in a removed item.
+func StripResponsesReasoningHistory(body json.RawMessage) (clean json.RawMessage, dropped, textDropped bool, err error) {
+	clean, drop, err := StripResponsesOriginHistory(body)
+	textDropped = drop.ReasoningText || drop.CompactionText
+	return clean, drop.Dropped(), textDropped, err
+}
+
+// responsesSealedHistoryItem reports an origin-bound item kind by only its type
+// and encrypted_content. Sealed reasoning and sealed compaction ciphertext can
+// only be read by the target that issued them. The optional visible members are
+// read separately: a relay may reshape summary or content, and that shape must
+// neither keep the ciphertext in place nor invent a text loss.
+func responsesSealedHistoryItem(raw json.RawMessage) (kind string, text bool) {
 	var item struct {
 		Type             string          `json:"type"`
 		EncryptedContent json.RawMessage `json:"encrypted_content"`
 		Summary          json.RawMessage `json:"summary"`
 		Content          json.RawMessage `json:"content"`
 	}
-	if json.Unmarshal(raw, &item) != nil || item.Type != "reasoning" {
-		return false, false
+	if json.Unmarshal(raw, &item) != nil || (item.Type != "reasoning" && item.Type != "compaction") {
+		return "", false
 	}
 	var encrypted string
 	if json.Unmarshal(item.EncryptedContent, &encrypted) != nil || encrypted == "" {
-		return false, false
+		return "", false
 	}
-	return true, responsesReasoningText(item.Summary) || responsesReasoningText(item.Content)
+	return item.Type, responsesReasoningText(item.Summary) || responsesReasoningText(item.Content)
 }
 
 // responsesReasoningText inspects one optional visible member of a reasoning

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -132,4 +133,59 @@ func TestChatXHighToOfficialResponsesNamesTheRefusal(t *testing.T) {
 	if refusal.Field != "reasoning.effort" {
 		t.Fatalf("refusal field = %q, want reasoning.effort", refusal.Field)
 	}
+}
+
+// TestMessagesMetadataFallbackDoesNotOverrideConfiguredSafetyIdentifier pins
+// the source-predecode overlay order: a configured top-level safety_identifier
+// already present on the Messages source wins over the client's
+// metadata.user_id fallback.
+func TestMessagesMetadataFallbackDoesNotOverrideConfiguredSafetyIdentifier(t *testing.T) {
+	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
+		`{"model":"build","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"client-user"}}`)
+	selected, err := ValidateSelectedRequestResult(request, configured.Route{
+		API:           "openai-responses",
+		UpstreamModel: "wire",
+		Limit:         configured.Limit{Output: 32768},
+		ProviderBody:  map[string]json.RawMessage{"safety_identifier": json.RawMessage(`"configured-safety"`)},
+	})
+	if err != nil {
+		t.Fatalf("conversion refused: %v", err)
+	}
+	if !strings.Contains(string(selected.Body), `"safety_identifier":"configured-safety"`) {
+		t.Fatalf("configured safety identifier missing: %s", selected.Body)
+	}
+	if strings.Contains(string(selected.Body), "client-user") {
+		t.Fatalf("client metadata overrode the configured value: %s", selected.Body)
+	}
+}
+
+// TestSelectedRequestPublishesTypedPromptCacheLoss pins that the additive v2
+// exact counts reach the selected route's fixed label list, not only the
+// legacy thinking/hint booleans.
+func TestSelectedRequestPublishesTypedPromptCacheLoss(t *testing.T) {
+	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},
+		`{"model":"build","input":"Synthetic question.","prompt_cache_options":{"mode":"explicit","ttl":"30m"}}`)
+	selected, err := ValidateSelectedRequestResult(request, configured.Route{
+		API:           "anthropic-messages",
+		UpstreamModel: "wire",
+		Limit:         configured.Limit{Output: 32768},
+	})
+	if err != nil {
+		t.Fatalf("conversion refused: %v", err)
+	}
+	if !containsString(selected.Lossy, protocol.LossPromptCacheOptions) {
+		t.Fatalf("loss labels = %v, want %s", selected.Lossy, protocol.LossPromptCacheOptions)
+	}
+	if strings.Contains(strings.Join(selected.Lossy, " "), "explicit") {
+		t.Fatalf("loss labels carried a client value: %v", selected.Lossy)
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }

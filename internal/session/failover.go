@@ -368,8 +368,11 @@ type AttemptLease struct {
 	Body                json.RawMessage
 	// ConversionLossy holds fixed loss labels for this attempt body, for logging at send.
 	ConversionLossy []string
-	Number          int64
-	Reason          string
+	// ToolNames is this attempt's immutable namespace-tool map. The winning
+	// attempt's map alone restores a Responses client's tool calls.
+	ToolNames *protocol.ToolNameMap
+	Number    int64
+	Reason    string
 	// Stream is the admission-frozen mode for this logical request. It comes
 	// from the private original, never from the candidate body or target
 	// defaults.
@@ -520,13 +523,13 @@ func (r *Router) beginTargetAttempt(ctx context.Context, sel *RequestSelection, 
 	var selected gateway.SelectedRequest
 	if p.next == 0 && provider == p.initialProvider && target.Model == sel.Route.ModelID {
 		// The admission body is the confirmed final body for this same target.
-		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement, Lossy: sel.ConversionLossy}
+		selected = gateway.SelectedRequest{Body: append(json.RawMessage(nil), sel.Body...), Thinking: sel.ThinkingRequirement, Lossy: sel.ConversionLossy, ToolNames: sel.ToolNames}
 	} else {
 		var e error
 		if p.instance {
 			var evaluation gateway.CandidateEvaluation
 			evaluation, e = gateway.EvaluateCandidate(p.original, route, p.budget)
-			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy}
+			selected = gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy, ToolNames: evaluation.ToolNames}
 			if e == nil && evaluation.NeedsTools && !spec.Tools {
 				return nil, "", &gateway.Error{Code: gateway.CodeUnsupportedFeature, Detail: "the frozen target does not support tools"}
 			}
@@ -765,7 +768,7 @@ func (r *Router) acceptAttemptLeaseLocked(sel *RequestSelection, p *failoverRequ
 		next.inflightByAccount[provider]++
 		sel.state.observation.Store(&next)
 	}
-	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
+	return &AttemptLease{Route: route, Body: selected.Body, ThinkingRequirement: selected.Thinking, ConversionLossy: selected.Lossy, ToolNames: selected.ToolNames, Number: number, Reason: reason, Stream: p.original.Stream, CredentialOrder: order, router: r, state: sel.state, counter: counter, done: new(atomic.Bool), plan: p, requestID: sel.RequestID, refunded: new(atomic.Bool)}
 }
 func (r *Router) RecordCoolingSkip(ctx context.Context, sel *RequestSelection, provider string, retryAt *time.Time) error {
 	return r.recordSkip(ctx, sel, provider, store.SkipReasonCooling, retryAt)

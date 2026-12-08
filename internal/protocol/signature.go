@@ -56,7 +56,11 @@ func dropForeignRequestThinking(req *Request, target ID, l *losses) {
 		for pi := range req.Messages[mi].Parts {
 			p := &req.Messages[mi].Parts[pi]
 			if p.Kind == PartThinking && p.Origin != target && (p.Signature != "" || p.Opaque != "") {
-				l.note(LossThinkingSignature)
+				if p.Compaction {
+					l.note(LossCompaction)
+				} else {
+					l.note(LossThinkingSignature)
+				}
 				p.Signature, p.Opaque = "", ""
 			}
 		}

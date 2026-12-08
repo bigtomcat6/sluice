@@ -50,9 +50,15 @@ All scalars are fixed-width little-endian integers. Strings are referenced by
 `(offset, length)` pairs relative to the single string section. A zero length
 with a present bit is a deliberately empty value, not an absent one.
 
+The additive v2 envelope uses the same fixed header and part size. Its only
+difference is part bytes `88..96`, which carry the optional Responses
+function-call `namespace` string (presence bit `512`). The v1 decode and encode
+exports reject a v2 document and never emit the namespace lane; the v2 exports
+accept and emit it. The original v1 layout below is unchanged.
+
 ```text
 header (112 bytes)
-  0   u32 format_version = 1
+  0   u32 format_version = 1 (v2 envelope: 2)
   4   u32 part_count
   8   u32 string_bytes
   12  u32 transformation_count
@@ -90,7 +96,8 @@ parts[part_count] (128 bytes each)
   64  u32 opaque_offset,        68 u32 opaque_len
   72  u32 phase_value_offset,   76 u32 phase_value_len
   80  u32 gemini_raw_offset,    84 u32 gemini_raw_len
-  88  40 bytes reserved = 0
+  88  u32 namespace_offset,     92 u32 namespace_len (v2 only; v1 zero)
+  96  32 bytes reserved = 0
 
 transformations[transformation_count] (one byte each)
 string section: string_bytes UTF-8 bytes
@@ -180,7 +187,9 @@ The parser rejects unknown versions, reserved non-zero bytes, unknown tags,
 unknown flags or presence bits, kind-inappropriate fields, inconsistent usage
 flags, inconsistent bypass flags, non-UTF-8 strings, usage counters above
 `2^63-1`, out-of-range offsets, and a length that does not exactly match the
-section arithmetic. Every addition is checked.
+section arithmetic. Every addition is checked. The v1 exports reject version 2
+and the namespace presence bit; the additive v2 exports accept the namespace
+lane and still apply every other check.
 
 Copied string bytes are charged against the string section, so two fields that
 point at the same bytes cannot multiply materialized Go or Rust strings beyond
@@ -193,6 +202,13 @@ field and the cleaned body is bounded separately.
 `Verify()` checks it independently from `ABI_VERSION` and from the stream event
 format. A distinct response format does not rev the decision ABI; adding this
 surface left the existing decision, conversation and stream layouts unchanged.
+
+`sluice_response_events_format_v2` reports the additive namespace-carrying
+version. The v1 decode/encode exports remain byte-identical and reject a v2
+document; the gateway's ordinary response path uses the v2 instances
+(`decode_v2`, `encode_seeded_clock_names_v1`) so source namespaces survive the
+privacy edit round-trip. The v2 functions keep the same no-overlap precondition
+as their v1 counterparts: output memory must not overlap any input range.
 
 ## Generated and preserved identities
 

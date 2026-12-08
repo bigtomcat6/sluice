@@ -338,7 +338,7 @@ func inspectResponsesDocumentPart(item object) error {
 // PDF base64/url forms and its explicit text/plain form are admitted here;
 // file IDs, container uploads, enabled citations and unknown members are not.
 func inspectAnthropicDocumentBlock(block object) error {
-	if len(restOf(block, "type", "source", "title", "context", "citations")) > 0 {
+	if len(restOf(block, "type", "source", "title", "context", "citations", "cache_control")) > 0 {
 		return unsupportedf("document block contains an unsupported field")
 	}
 	title, err := documentWireString(block, "title", "document title", false)

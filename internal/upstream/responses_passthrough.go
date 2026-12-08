@@ -20,6 +20,8 @@ func (e *ResponsesStatefulError) Error() string {
 		return "store must be a boolean"
 	case "include":
 		return "include only supports reasoning.encrypted_content"
+	case "item_reference":
+		return "item_reference requires server state and cannot be converted"
 	}
 	return "stateful Responses field is not supported: " + e.Field
 }

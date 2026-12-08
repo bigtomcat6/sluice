@@ -282,7 +282,11 @@ func TestNativeAdmissionConsumesOnePreflightAssembly(t *testing.T) {
 	}
 }
 
-func TestCandidateSourceNeedsToolsReuseMistralMetadataIsolation(t *testing.T) {
+// TestCandidateSourceNeedsToolsReuseAcceptsMessagesMetadataHint pins that a
+// Messages metadata object is an accepted source hint now, even when a
+// non-Mistral proxy carries it through the generic overlay. The Mistral
+// target's own metadata application remains a later target policy step.
+func TestCandidateSourceNeedsToolsReuseAcceptsMessagesMetadataHint(t *testing.T) {
 	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
 		`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
 	mistral := reuseEvaluationRoute("same-wire-model")
@@ -296,12 +300,8 @@ func TestCandidateSourceNeedsToolsReuseMistralMetadataIsolation(t *testing.T) {
 		cache := NewRequestEvaluationCache()
 		for _, route := range order {
 			needs, err := CandidateSourceNeedsToolsReuse(cache, req, route)
-			if route.BaseURL == mistral.BaseURL {
-				if err != nil || needs {
-					t.Fatalf("direct Mistral source preflight: tools=%v err=%v", needs, err)
-				}
-			} else if err == nil {
-				t.Fatal("proxy source preflight accepted metadata the Anthropic codec does not support")
+			if err != nil || needs {
+				t.Fatalf("%s source preflight: tools=%v err=%v", route.BaseURL, needs, err)
 			}
 		}
 	}

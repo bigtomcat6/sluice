@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reversible flattening of namespaced function tools.
+//!
+//! A Responses request may declare a namespace tool whose nested functions are
+//! addressed by a separate `namespace` member on a function call or choice.
+//! Chat and Messages have one flat function name, so those functions are
+//! exposed under a deterministic alias. The map below is the only authority for
+//! the reverse direction: a response path must restore the exact source pair
+//! before it returns a call to the client.
+
+use std::collections::BTreeMap;
+
+/// A namespace-qualified function name, as declared by a Responses namespace
+/// tool or carried on a replayed function call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolName {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ToolName {
+    pub fn new(namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+}
+
+/// One immutable attempt-local alias table.
+///
+/// The map is built while decoding one request and is returned with the
+/// converted request. It is never shared across attempts or mutated after the
+/// request is encoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolNameMap {
+    /// Alias to the original `(namespace, name)` pair.
+    by_alias: BTreeMap<String, (String, String)>,
+    /// Original `(namespace, name)` pair to its alias.
+    by_name: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl ToolNameMap {
+    /// Add one namespaced function. Returns `false` and leaves the map
+    /// unchanged when the alias or the original pair already exists.
+    pub fn insert(&mut self, alias: String, namespace: String, name: String) -> bool {
+        if alias.is_empty() || namespace.is_empty() || name.is_empty() {
+            return false;
+        }
+        if self.by_alias.contains_key(&alias) {
+            return false;
+        }
+        let Some(names) = self.by_name.get(&namespace) else {
+            self.by_alias
+                .insert(alias.clone(), (namespace.clone(), name.clone()));
+            self.by_name
+                .entry(namespace)
+                .or_default()
+                .insert(name, alias);
+            return true;
+        };
+        if names.contains_key(&name) {
+            return false;
+        }
+        self.by_alias
+            .insert(alias.clone(), (namespace.clone(), name.clone()));
+        self.by_name
+            .entry(namespace)
+            .or_default()
+            .insert(name, alias);
+        true
+    }
+
+    /// Restore one alias to its original namespace and function name.
+    pub fn restore(&self, alias: &str) -> Option<(&str, &str)> {
+        self.by_alias
+            .get(alias)
+            .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+    }
+
+    /// The alias for one original namespace and function name.
+    pub fn alias(&self, namespace: &str, name: &str) -> Option<&str> {
+        self.by_name
+            .get(namespace)
+            .and_then(|names| names.get(name))
+            .map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_alias.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_alias.len()
+    }
+
+    /// Iterate aliases in sorted order as `(alias, namespace, name)`.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.by_alias
+            .iter()
+            .map(|(alias, (namespace, name))| (alias.as_str(), namespace.as_str(), name.as_str()))
+    }
+}
+
+/// The deterministic flat spelling for a namespaced function. Both components
+/// must already be valid target function names and the joined alias must stay
+/// within the 64-byte common OpenAI/Messages bound.
+pub fn flatten_tool_name(namespace: &str, name: &str) -> Option<String> {
+    if !valid_component(namespace) || !valid_component(name) {
+        return None;
+    }
+    let mut alias = String::with_capacity(namespace.len() + name.len() + 2);
+    alias.push_str(namespace);
+    alias.push_str("__");
+    alias.push_str(name);
+    valid_alias(&alias).then_some(alias)
+}
+
+/// Whether `name` is a plausible flat function name for every conversation
+/// target this crate writes. Components are checked with the same bound.
+pub fn valid_tool_name(name: &str) -> bool {
+    valid_alias(name)
+}
+
+fn valid_component(component: &str) -> bool {
+    !component.is_empty() && valid_alias(component)
+}
+
+fn valid_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 64
+        && alias
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}

@@ -5,11 +5,11 @@ Toolchain: Rust 1.94.0.
 
 This document records two things: the canonical admission and conversion oracle
 for representative public client bodies, and the public `RequestView` direct
-check against that oracle. Every body is synthetic: model `wire`, made-up text
-and cache IDs, no captured request, account, endpoint or real provider data.
-The direct check covers the demonstrated canonical-accepted fixtures; it does
-not prove every Claude Code, Codex or SDK release, wrapper option or
-model-specific feature variant.
+check against that oracle. Every body is synthetic: model `wire`, made-up text,
+cache and namespace names, no captured request, account, endpoint or real
+provider data. The direct check covers the demonstrated canonical-accepted
+fixtures; it does not prove every Claude Code, Codex or SDK release, wrapper
+option or model-specific feature variant.
 
 ## Version references
 
@@ -34,18 +34,53 @@ release, wrapper option or model-specific capability.
 | --- | --- | --- |
 | `claude-code/adaptive-effort-tools` | Messages | Chat and Responses accept; adaptive + `output_config.effort:"high"`, tools, tool choice and system survive in the target spelling. |
 | `claude-code/stop-sequences` | Messages | Chat accepts `stop`; Responses refuses the target combination because it has no stop member. |
-| `claude-code/tool-result-is-error` | Messages | Source accepts `is_error:true`; Chat refuses the failed result (no exact spelling); Responses accepts the output but drops `is_error`. |
+| `claude-code/tool-result-is-error` | Messages | Chat and Responses accept the failed result text and count one dropped `is_error` flag. |
+| `claude-code/cache-control` | Messages | Chat and Responses accept the text and count one dropped `cache_control` marker. |
+| `claude-code/metadata-user-id` | Messages | `metadata.user_id` maps to the OpenAI `safety_identifier` member on Chat and Responses; a preapplied top-level overlay wins over the client value. |
+| `claude-code/mid-conversation-system` | Messages | A mid-conversation `role:"system"` entry keeps its turn position as a system entry on both OpenAI wires. |
 | `ai-sdk-anthropic/adaptive-effort` | Messages | Chat and Responses accept string system, effort `medium`, `tool_choice:"auto"` and `disable_parallel_tool_use:false`. |
+| `ai-sdk-anthropic/output-config-format` | Messages | `output_config.format` with exactly `type:"json_schema"` and `schema` maps to Chat `response_format` and Responses `text.format`. |
 | `codex/function-tools-metadata` | Responses | Chat and Messages accept function tools, `tool_choice:"auto"`, reasoning effort, prompt cache key, client metadata, `include`, text verbosity, store and output tokens. `client_metadata`, `include` and `reasoning.summary` are dropped where the target has no member. |
+| `codex/text-json-schema` | Responses | Flat `text.format` with `type`, `name`, `schema` and `strict` maps to Chat nested `response_format` and Messages `output_config.format`; the emitted flat shape is accepted again as a source. |
+| `codex/namespace-tool` | Responses | A namespace wrapper with function children and a namespaced history call flattens to one reversible `namespace__name` alias on Chat and Messages. |
+| `codex/compaction-input-item` | Responses | A foreign `compaction` input item is dropped from both other conversation histories and counted once. |
 | `openai-node/chat-tools-metadata` | Chat | Responses and Messages accept metadata, named `tool_choice`, parallel calls, `response_format:"text"`, reasoning effort, verbosity, prompt cache key, safety identifier, user, service tier and store. |
-| `openai-node/json-schema` | Chat | Responses accepts the flattened `text.format` JSON schema; Messages refuses the target combination. |
+| `openai-node/json-schema` | Chat | Responses accepts the flattened `text.format` JSON schema; Messages accepts the Anthropic `output_config.format` schema spelling. |
+| `openai-node/prompt-cache-options` | Chat | Responses keeps `prompt_cache_options`; Messages drops the object and counts its member. |
 | `openai-node/stop` | Chat | Messages accepts `stop_sequences`; Responses refuses the target combination. |
 | `ai-sdk-openai/chat-options` | Chat | Responses and Messages accept wrapper-style developer/system text, metadata, tools, reasoning effort, verbosity, cache and safety identifiers, service tier and store. |
+| `ai-sdk-openai/prompt-cache-retention` | Chat | Responses keeps `prompt_cache_retention`; Messages drops it and counts one. |
+| `codex/prompt-cache-options` | Responses | Chat keeps the wire-common `mode` and `ttl:"30m"` members; Messages drops both and counts two. |
+| `codex/prompt-cache-options-ttl` | Responses | Chat omits a Responses-only TTL (`"1h"`) and counts that member drop; Messages drops both members. |
+| `codex/prompt-cache-retention` | Responses | Chat keeps `prompt_cache_retention`; Messages drops it and counts one. |
 
 The test mirrors the source's resolved thinking control into
 `RequestOptions.intent`. That option is the frozen conversion policy: `None`
 clears source reasoning, so a caller that resolves intent correctly must pass it
 to exercise the target spelling.
+
+### Counted losses
+
+`RequestLosses` keeps the three v1 boolean flags (`thinking`,
+`thinking_signature`, `hint_field`) for the conversion ABI and adds exact
+occurrence counts through `RequestLosses::counts()` and `RequestLosses::iter()`.
+The C2 categories are:
+
+| Count | Meaning |
+| --- | --- |
+| `cache_control` | Dropped Messages `cache_control` markers on system, content, nested tool-result content or tool definitions. |
+| `tool_error` | Dropped `tool_result.is_error:true` flags. |
+| `compaction` | Dropped foreign compaction input items. |
+| `prompt_cache_options` | Dropped individual `prompt_cache_options` members. |
+| `prompt_cache_retention` | One per dropped `prompt_cache_retention` field. |
+
+Every accepted fixture that exercises a counted drop pins the exact category
+count as well as the wire body, so a missing observation cannot hide behind
+canonical/view equality. Counts are occurrences, never bytes or tokens. The
+typed prompt-cache categories are separate from the legacy `hint_field` count,
+so a whole dropped prompt-cache field is not double-counted as a hint. A Chat
+target that keeps the field but omits individual members records the omitted
+members in `prompt_cache_options`.
 
 ## Public view direct coverage
 
@@ -59,16 +94,22 @@ same typed error; falling back must never turn a refused source into a success.
 The view is built from an already parsed `RequestSnapshot`; snapshot parsing is
 the caller's existing one-time cost and is outside this direct check.
 
+The canonical side is the owned equivalent: it decodes into `RequestIr`, applies
+target policy and encodes through the value fallback. The public side is the
+borrowed direct plan. Both must produce the same bytes and the same counted
+losses, including the new drop categories.
+
 Verified on 2026-12-08 with:
 
 ```sh
 cargo +1.94.0 test -p sluice-protocol --test request_client_shapes --locked --offline
 ```
 
-Result: five tests passed, zero failed, zero ignored
+Result: six tests passed, zero failed, zero ignored
 (`canonical_client_shapes_match_the_pinned_oracle`,
 `refused_sources_never_convert_successfully`,
-`chat_json_schema_output_reuses_the_refused_responses_text_shape`,
+`chat_json_schema_round_trips_through_the_flat_responses_shape`,
+`namespace_tools_flatten_to_one_reversible_alias`,
 `public_view_matches_the_canonical_oracle` and
 `every_required_client_group_is_represented`).
 
@@ -87,28 +128,15 @@ which may differ for an already-admitted body.
 
 | Fixture | Field shape | Pinned admission outcome |
 | --- | --- | --- |
-| `claude-code/cache_control` | text block `cache_control` | unsupported feature, non-field |
-| `claude-code/metadata-user-id` | top-level `metadata.user_id` | unsupported feature, non-field |
-| `claude-code/mid-conversation-system` | `role:"system"` in `messages` | unsupported feature, non-field |
-| `ai-sdk-anthropic/output-config-format` | `output_config.format` | unsupported feature, non-field |
-| `codex/namespace-tool` | `tools:[{type:"namespace"}]` | field-shaped `tools` |
-| `codex/input-item-reference` | input item `item_reference` | invalid admission |
-| `codex/top-level-item-reference` | top-level `item_reference` | invalid admission |
-| `codex/namespace-input-item` | input item type `namespace` | unsupported feature plus invalid admission |
-| `codex/compaction-input-item` | input item type `compaction` | unsupported feature plus invalid admission |
-| `codex/text-json-schema` | flat Responses `text.format` JSON schema | unsupported feature, non-field |
-| `openai-node/prompt-cache-options` | top-level `prompt_cache_options` | field-shaped, anonymous |
-| `openai-node/web-search-options` | top-level `web_search_options` | field-shaped, anonymous |
-| `ai-sdk-openai/prompt-cache-retention` | top-level `prompt_cache_retention` | field-shaped, anonymous |
+| `codex/namespace-custom-child` | namespace wrapper with a `custom` child | field-shaped `tools`; custom tools have no canonical conversation spelling |
+| `codex/input-item-reference` | input item `item_reference` | field-shaped `item_reference` on invalid admission; server-state reference |
+| `codex/top-level-item-reference` | top-level `item_reference` | field-shaped `item_reference` on invalid admission; server-state reference |
+| `openai-node/web-search-options` | top-level `web_search_options` | field-shaped `web_search_options`; semantic tool has no conversion |
 
-The Codex `text.format` case is a current baseline gap: the official
-`rust-v0.134.0` builder sends the flat Responses spelling
-(`{"type":"json_schema","name":...,"schema":...,"strict":...}`), while the
-canonical decoder reuses the Chat nested-schema parser and refuses `type` in
-that position. `text.verbosity` alone is accepted. The same test also proves the
-round-trip mismatch: Chat JSON schema -> Responses emits exactly this flat
-`text.format` shape, and the canonical Responses source decoder then refuses the
-encoder's own output. The test records both sides rather than widening either.
+There is no official namespace input item. Earlier synthetic rows for
+`codex/namespace-input-item` are removed rather than pinned as a client shape;
+the decoder still refuses such an item with a field-shaped `input` refusal, but
+the conformance table does not claim it as official.
 
 ## Result and remaining coverage
 
@@ -118,6 +146,8 @@ Verified here:
 - source acceptance and admission categories are exact;
 - accepted sources are converted to both other conversation protocols, with
   target-only unsupported combinations separated from invalid sources;
+- every counted drop category is pinned by an exact count on both the canonical
+  and public paths;
 - the public view accepts every accepted source, refuses every refused source,
   and every accepted target conversion in this fixture set is direct and equal
   to the canonical value.
@@ -126,12 +156,16 @@ Not covered or not claimed here:
 
 - the fixture set does not cover Gemini or Ollama targets, or every
   Claude Code, Codex or SDK release, wrapper option or model variant;
-- Claude Code caching markers, `metadata.user_id`, mid-conversation system
-  entries, and AI SDK Anthropic `output_config.format` remain refused;
-- Codex flat `text.format` JSON schema, namespace tools, item references and
-  compaction items remain refused;
-- Responses currently drops `tool_result.is_error` and Chat refuses it; this is
-  recorded, not accepted as a lossless conversion;
+- the `cache_control`, `tool_error`, `compaction`, `prompt_cache_options` and
+  `prompt_cache_retention` drops are counted observations, not lossless
+  conversions;
+- only the documented `output_config.format` JSON-schema shape is covered:
+  `type:"json_schema"` plus `schema`; Chat/Responses names and strict flags are
+  omitted rather than reinterpreted on the Anthropic wire;
+- namespace flattening covers function children and history `function_call`
+  items; custom namespace children are refused, and no official namespace input
+  item exists;
+- `item_reference` and `web_search_options` remain refusals;
 - shapes outside the borrowed validators still use the canonical fallback and
   may materialize a target `Value`: escaped image references, Responses
   reasoning with dual or multiple text entries, objects wider than the
@@ -150,8 +184,9 @@ otherwise converted, not silently classified as a fallback success.
 cargo +1.94.0 test -p sluice-protocol --test request_client_shapes --locked --offline
 ```
 
-Expected: five tests pass (`canonical_client_shapes_match_the_pinned_oracle`,
+Expected: six tests pass (`canonical_client_shapes_match_the_pinned_oracle`,
 `refused_sources_never_convert_successfully`,
-`chat_json_schema_output_reuses_the_refused_responses_text_shape`,
+`chat_json_schema_round_trips_through_the_flat_responses_shape`,
+`namespace_tools_flatten_to_one_reversible_alias`,
 `public_view_matches_the_canonical_oracle` and
 `every_required_client_group_is_represented`).

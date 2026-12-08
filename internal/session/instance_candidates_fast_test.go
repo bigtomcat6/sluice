@@ -12,6 +12,7 @@ import (
 	"sluice/internal/configured"
 	"sluice/internal/credentials"
 	"sluice/internal/gateway"
+	"sluice/internal/protocol"
 	"sluice/internal/requestbudget"
 	"sluice/internal/routepolicy"
 	"sluice/internal/store"
@@ -291,5 +292,54 @@ func TestFreezeInstanceAttemptsAdmissionBooleanNullStaysComplete(t *testing.T) {
 	assertSameFrozenAttempts(t, "parallel-null", legacy, legacyRoute, legacyErr, cached, cachedRoute, cachedErr)
 	if cachedErr != nil || len(cached.targets) != 2 || cached.targets[0].Provider != "a" || cached.targets[1].Provider != "b" {
 		t.Fatalf("order/error changed: targets=%v err=%v", cached.targets, cachedErr)
+	}
+}
+
+// TestFreezeInstanceAttemptsKeepsTheFirstCandidateToolNames pins the ordinary
+// instance fast path: the first candidate's immutable namespace map travels
+// with its selected body, so a winning first attempt can restore the client's
+// original tool pair.
+func TestFreezeInstanceAttemptsKeepsTheFirstCandidateToolNames(t *testing.T) {
+	providers := []configured.ProviderSpec{{
+		ID: "account-00", Name: "account-00", API: "openai-compatible", BaseURL: "https://shared.example.invalid/v1",
+		Credential: credentials.Ref{Kind: credentials.KindEnv, Env: "SHAPE_KEY"},
+		Models: map[string]configured.ModelSpec{
+			"m1": {WireModel: "wire-00", Limit: configured.Limit{Context: 1 << 20, Output: 8192}, Spec: &configured.InstanceSpec{Limit: configured.Limit{Context: 1 << 20, Output: 8192}, Tools: true}},
+		},
+	}}
+	in := configured.GraphInput{
+		DataAddr: "127.0.0.1:8787", ControlAddr: "127.0.0.1:8788", Providers: providers,
+		Policy:    routepolicy.Policy{Groups: []routepolicy.Group{{ID: "g", Name: "g", Kind: routepolicy.KindFailover, SpecMode: routepolicy.SpecModeMin, Members: []routepolicy.Card{{Provider: "account-00", Model: "m1"}}}}},
+		Endpoints: []configured.EndpointSpec{{ID: "route", SpecMode: routepolicy.SpecModeMin, Route: []routepolicy.Card{{Group: "g"}}, Attempts: 2}},
+	}
+	graph, err := configured.CompileGraph(in)
+	if err != nil {
+		t.Fatalf("CompileGraph: %v", err)
+	}
+	plan, err := graph.Plan("route", hotTime)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	body := `{"model":"router","input":[{"type":"function_call","call_id":"call_a","namespace":"synthetic_namespace","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":"ok"}],"tools":[{"type":"namespac\u0065","name":"synthetic_namespace","description":"Synthetic namespace.","tools":[{"type":"function","name":"lookup","description":"Look up a synthetic record.","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]}]}`
+	request, err := gateway.ValidateNativeRequest(configured.RequestContext{Protocol: protocol.OpenAIResponses}, []byte(body))
+	if err != nil {
+		t.Fatalf("ValidateNativeRequest: %v", err)
+	}
+	frozen, route, err := freezeInstanceAttempts(request, "route", plan, graph, gateway.RequestBudget{Output: 1024}, 2, nil)
+	if err != nil {
+		t.Fatalf("freezeInstanceAttempts: %v", err)
+	}
+	if route.API != "openai-compatible" {
+		t.Fatalf("route wire = %q", route.API)
+	}
+	if frozen.initialSelected.ToolNames == nil || frozen.initialSelected.ToolNames.Len() != 1 {
+		t.Fatalf("first candidate tool names = %#v", frozen.initialSelected.ToolNames)
+	}
+	namespace, name, ok := frozen.initialSelected.ToolNames.Restore("synthetic_namespace__lookup")
+	if !ok || namespace != "synthetic_namespace" || name != "lookup" {
+		t.Fatalf("restore = %q/%q/%v", namespace, name, ok)
+	}
+	if !strings.Contains(string(frozen.initialSelected.Body), `"synthetic_namespace__lookup"`) {
+		t.Fatalf("selected body = %s", frozen.initialSelected.Body)
 	}
 }

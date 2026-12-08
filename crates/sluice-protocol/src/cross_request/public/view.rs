@@ -18,7 +18,7 @@ use std::cell::OnceCell;
 use crate::cross_request::{
     decode_request_with, validate_chat_responses, validate_messages_chat, validate_responses_chat,
     MessagesBlockKind, OpenAiUserPart, RequestConversionError, RequestConversionFailure,
-    RequestFields, RequestIr, RequestNumbers, RequestPart, ResponsesChatItem,
+    RequestFields, RequestIr, RequestLosses, RequestNumbers, RequestPart, ResponsesChatItem,
 };
 use crate::snapshot::RequestSnapshot;
 use crate::Protocol;
@@ -68,6 +68,7 @@ pub(super) enum ViewBody<'a> {
 pub(super) struct CanonicalState {
     pub(super) ir: RequestIr,
     pub(super) numbers: RequestNumbers,
+    pub(super) losses: RequestLosses,
 }
 
 /// A once-validated inbound request. Plans borrow this view; inspection reads
@@ -194,12 +195,17 @@ pub(super) fn decode_canonical(
         snapshot,
         numbers: &numbers,
     };
-    let ir = decode_request_with(source, &fields, stream, true)
+    let mut losses = RequestLosses::default();
+    let ir = decode_request_with(source, &fields, stream, true, &mut losses)
         .map_err(RequestConversionError::from_adapter)?;
     // Embedded argument strings are opaque at admission; keep the exact
     // target encoder's historical behavior if it later needs to decode one.
     numbers.admit_source = false;
-    Ok(Box::new(CanonicalState { ir, numbers }))
+    Ok(Box::new(CanonicalState {
+        ir,
+        numbers,
+        losses,
+    }))
 }
 
 fn thinking<'a>(

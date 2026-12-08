@@ -19,6 +19,7 @@ pub mod response_events;
 pub mod responses_relay;
 pub mod snapshot;
 pub mod sse;
+pub mod tool_names;
 pub mod usage;
 
 pub use adapter::{
@@ -33,4 +34,5 @@ pub use observer::{observe_bytes, BodyKind, UsageObserver};
 pub use protocol::Protocol;
 pub use snapshot::{BodyOverrides, RequestSnapshot};
 pub use sse::{SseDecoder, SseEvent};
+pub use tool_names::{ToolName, ToolNameMap};
 pub use usage::{usage_from_event, usage_from_value, Usage};

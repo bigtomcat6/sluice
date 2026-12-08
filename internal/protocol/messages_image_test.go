@@ -239,7 +239,6 @@ func TestMediaMessagesImage(t *testing.T) {
 			"null_source":         `{"type":"image","source":null}`,
 			"string_source":       `{"type":"image","source":"` + messagesURL + `"}`,
 			"array_source":        `{"type":"image","source":[]}`,
-			"cache_control":       `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"cache_control":{"type":"ephemeral"}}`,
 			"detail_field":        `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"detail":"high"}`,
 			"unknown_block_field": `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"private-extension":true}`,
 			"document":            `{"type":"document","source":{"type":"text","data":"x"}}`,

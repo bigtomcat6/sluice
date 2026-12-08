@@ -90,6 +90,38 @@ func TestStripResponsesReasoningHistorySealsUnexpectedSummaryShapes(t *testing.T
 	}
 }
 
+// TestStripResponsesOriginHistoryDropsSealedCompaction pins the second
+// origin-bound item kind: a sealed compaction item is removed and classified
+// separately from sealed reasoning, while an unsealed compaction summary stays.
+func TestStripResponsesOriginHistoryDropsSealedCompaction(t *testing.T) {
+	body := []byte(`{"model":"build","input":[` +
+		`{"type":"message","role":"user","content":"one"},` +
+		`{"type":"compaction","id":"cmp_1","encrypted_content":"SYNTHETIC_SEALED_COMPACTION","summary":"visible summary"},` +
+		`{"type":"compaction","summary":"plain summary"},` +
+		`{"type":"function_call","call_id":"call_1","name":"look","arguments":"{}"}],` +
+		`"include":["reasoning.encrypted_content"]}`)
+	original := append([]byte(nil), body...)
+	clean, drop, err := StripResponsesOriginHistory(body)
+	if err != nil || !drop.Compaction || drop.Reasoning || !drop.CompactionText {
+		t.Fatalf("strip = %+v err=%v", drop, err)
+	}
+	if !bytes.Equal(body, original) {
+		t.Fatal("source body was mutated")
+	}
+	var top struct {
+		Input []json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(clean, &top); err != nil {
+		t.Fatal(err)
+	}
+	if len(top.Input) != 3 || strings.Contains(string(clean), "SYNTHETIC_SEALED_COMPACTION") {
+		t.Fatalf("stripped body = %s", clean)
+	}
+	if string(top.Input[1]) != `{"type":"compaction","summary":"plain summary"}` {
+		t.Fatalf("unsealed compaction changed: %s", clean)
+	}
+}
+
 func TestResponsesHistoryAllowsOnlyIssuerOrStart(t *testing.T) {
 	start := configured.Route{EndpointID: "endpoint", ProviderID: "start", ModelID: "large", UpstreamModel: "wire", API: "openai-responses", BaseURL: "https://relay-a.example/v1"}
 	other := start

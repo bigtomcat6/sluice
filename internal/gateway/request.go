@@ -74,6 +74,12 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 			return ValidatedRequest{}, &Error{Code: CodeUnsupportedParam, Detail: "routing override is not allowed", reason: reasonRoutingOverride}
 		}
 	}
+	// A Chat web-search control is a server tool loop, not a conversation
+	// option. The gateway refuses it by its fixed field name instead of
+	// forwarding an unsupported response shape.
+	if _, exists := top["web_search_options"]; exists {
+		return ValidatedRequest{}, unsupportedFieldErr("web_search_options", "web_search_options is a semantic tool and cannot be converted")
+	}
 	model, err := requiredString(top, "model")
 	if err != nil {
 		return ValidatedRequest{}, configuredError(err)
@@ -145,6 +151,9 @@ type SelectedRequest struct {
 	// body, such as hint_field. It is diagnostic data only and never carries a
 	// client key or value.
 	Lossy []string
+	// ToolNames is this attempt's immutable namespace-tool map. It is nil for
+	// every ordinary request and is never shared with another candidate.
+	ToolNames *protocol.ToolNameMap
 }
 
 // ValidateSelectedRequest returns the effective, owned frozen body. It consumes
@@ -287,11 +296,11 @@ func validateSelectedRequest(req ValidatedRequest, route configured.Route, check
 		return validateSelectedResponses(req, route, checkOutputBound, output)
 	}
 	var lossy []string
-	body, requirement, err := validateSelectedNative(req, route, checkOutputBound, output, source, &lossy)
+	body, requirement, toolNames, err := validateSelectedNative(req, route, checkOutputBound, output, source, &lossy)
 	if err == nil {
 		err = CheckRouteBodyCapabilitiesWithinCache(req.audit, route, body, req.bodyLimits().HardCapLimit())
 	}
-	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, err
+	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy, ToolNames: toolNames}, err
 }
 
 func rawChatCandidate(req ValidatedRequest, route configured.Route) bool {
@@ -328,17 +337,23 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 	var lossy []string
 	if req.History != nil && !req.History.Allows(route) {
 		// A different account or target cannot decrypt the previous turn's
-		// sealed reasoning. Drop the whole reasoning input item (not just its
-		// ciphertext) and record the loss; every other item stays unchanged.
-		stripped, dropped, textDropped, stripErr := StripResponsesReasoningHistory(body)
+		// sealed reasoning or sealed compaction history. Drop the whole input
+		// item (not just its ciphertext) and record the matching loss category;
+		// every other item stays unchanged.
+		stripped, drop, stripErr := StripResponsesOriginHistory(body)
 		if stripErr != nil {
 			return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
-		if dropped {
+		if drop.Dropped() {
 			body = stripped
-			lossy = mergeLosses(lossy, []string{protocol.LossThinkingSignature})
-			if textDropped {
-				lossy = mergeLosses(lossy, []string{protocol.LossThinking})
+			if drop.Reasoning {
+				lossy = mergeLosses(lossy, []string{protocol.LossThinkingSignature})
+				if drop.ReasoningText {
+					lossy = mergeLosses(lossy, []string{protocol.LossThinking})
+				}
+			}
+			if drop.Compaction {
+				lossy = mergeLosses(lossy, []string{protocol.LossCompaction})
 			}
 		}
 	}

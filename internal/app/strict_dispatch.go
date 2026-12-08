@@ -401,6 +401,7 @@ func (d *Dispatcher) DispatchStrict(ctx context.Context, w http.ResponseWriter, 
 		ClientProtocol: rc.Protocol, UpstreamProtocol: upstreamProtocol,
 		ThinkingRequirement: selected.Thinking,
 		ThinkingConfirmed:   confirmed,
+		ToolNames:           selected.ToolNames,
 		// The same frozen-protocol classifier as the ordinary path, so a 200
 		// error envelope carries its finite class here too. A strict turn never
 		// moves; only the account quota gate reads this evidence.

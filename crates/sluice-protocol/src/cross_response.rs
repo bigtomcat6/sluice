@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
-use crate::response_events::{decode_response_events, encode_response_events};
+use crate::response_events::{decode_response_events, encode_response_events_with_tool_names};
+use crate::tool_names::ToolNameMap;
 
 /// Translate one complete successful response body between conversation wire
 /// protocols. The body always passes through strict decoding and the shared
@@ -21,11 +22,24 @@ pub fn translate_response(
     to: Protocol,
     body: &Value,
 ) -> Result<Value, AdapterError> {
+    translate_response_with_tool_names(from, to, body, &ToolNameMap::default())
+}
+
+/// Translate one complete successful response body with the selected attempt's
+/// namespace-tool map. An alias mapped for this attempt is emitted to
+/// `openai-responses` as its original `name` plus `namespace`; ordinary names
+/// and names outside the map stay unchanged.
+pub fn translate_response_with_tool_names(
+    from: Protocol,
+    to: Protocol,
+    body: &Value,
+    tool_names: &ToolNameMap,
+) -> Result<Value, AdapterError> {
     let raw =
         serde_json::to_vec(body).map_err(|_| AdapterError::new("response must be valid JSON"))?;
     let events = decode_response_events(from, &raw).map_err(|error| error.into_adapter_error())?;
-    let encoded =
-        encode_response_events(to, &events).map_err(|error| error.into_adapter_error())?;
+    let encoded = encode_response_events_with_tool_names(to, &events, tool_names)
+        .map_err(|error| error.into_adapter_error())?;
     serde_json::from_slice(&encoded)
         .map_err(|_| AdapterError::new("response encoding is not valid JSON"))
 }
@@ -45,6 +59,11 @@ pub(crate) fn validate_native_responses(body: &Value) -> Result<(), AdapterError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::response_events::{
+        decode_response_events, encode_response_events_with_context_and_tool_names,
+        encode_response_events_with_tool_names, ResponseEncodeContext,
+    };
+    use crate::tool_names::ToolNameMap;
     use serde_json::json;
 
     const CHAT_TO_MESSAGES_TEXT: &str = include_str!(
@@ -1143,5 +1162,197 @@ mod tests {
                 "{target:?}: {tool_error}"
             );
         }
+    }
+
+    #[test]
+    fn responses_target_restores_the_selected_attempt_tool_namespace() {
+        let chat = json!({
+            "id": "chat-ns",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "tool_calls": [
+                        {
+                            "id": "call_a",
+                            "type": "function",
+                            "function": {"name": "alias_lookup", "arguments": "{\"q\":1}"}
+                        },
+                        {
+                            "id": "call_b",
+                            "type": "function",
+                            "function": {"name": "alias_unknown", "arguments": "{}"}
+                        },
+                        {
+                            "id": "call_c",
+                            "type": "function",
+                            "function": {"name": "plain_call", "arguments": "{}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let selected = {
+            let mut map = ToolNameMap::default();
+            map.insert(
+                "alias_lookup".to_string(),
+                "synthetic_namespace".to_string(),
+                "lookup".to_string(),
+            );
+            map
+        };
+        assert_eq!(
+            selected.alias("synthetic_namespace", "lookup"),
+            Some("alias_lookup")
+        );
+        assert_eq!(
+            selected.iter().collect::<Vec<_>>(),
+            vec![("alias_lookup", "synthetic_namespace", "lookup")]
+        );
+
+        let responses = translate_response_with_tool_names(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            &chat,
+            &selected,
+        )
+        .expect("mapped conversion");
+        let output = responses["output"].as_array().unwrap();
+        assert_eq!(output[1]["name"], "lookup");
+        assert_eq!(output[1]["namespace"], "synthetic_namespace");
+        assert_eq!(output[2]["name"], "alias_unknown");
+        assert!(output[2].get("namespace").is_none());
+        assert_eq!(output[3]["name"], "plain_call");
+        assert!(output[3].get("namespace").is_none());
+
+        // An unselected attempt's map must not rewrite this attempt's names.
+        let other = {
+            let mut map = ToolNameMap::default();
+            map.insert(
+                "alias_other".to_string(),
+                "other_namespace".to_string(),
+                "other".to_string(),
+            );
+            map
+        };
+        let other = translate_response_with_tool_names(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            &chat,
+            &other,
+        )
+        .expect("other attempt conversion");
+        let output = other["output"].as_array().unwrap();
+        assert_eq!(output[1]["name"], "alias_lookup");
+        assert!(output[1].get("namespace").is_none());
+
+        // The existing entry point and a non-Responses target never restore.
+        let plain = translate_response(Protocol::OpenAiChat, Protocol::OpenAiResponses, &chat)
+            .expect("plain conversion");
+        assert_eq!(plain["output"][1]["name"], "alias_lookup");
+        assert!(plain["output"][1].get("namespace").is_none());
+        let chat_target = translate_response_with_tool_names(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiChat,
+            &chat,
+            &selected,
+        )
+        .expect("same-protocol conversion");
+        assert_eq!(
+            chat_target["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "alias_lookup"
+        );
+
+        // The event-level complete response entry points carry the same map.
+        let raw = serde_json::to_vec(&chat).unwrap();
+        let events = decode_response_events(Protocol::OpenAiChat, &raw).unwrap();
+        let encoded =
+            encode_response_events_with_tool_names(Protocol::OpenAiResponses, &events, &selected)
+                .unwrap();
+        let encoded: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(encoded["output"][1]["name"], "lookup");
+        assert_eq!(encoded["output"][1]["namespace"], "synthetic_namespace");
+        let encoded = encode_response_events_with_context_and_tool_names(
+            Protocol::OpenAiResponses,
+            &events,
+            &ResponseEncodeContext::default(),
+            &selected,
+        )
+        .unwrap();
+        let encoded: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(encoded["output"][1]["name"], "lookup");
+        assert_eq!(encoded["output"][1]["namespace"], "synthetic_namespace");
+    }
+
+    #[test]
+    fn native_responses_namespace_wins_over_the_attempt_map() {
+        let responses = json!({
+            "id": "resp_ns",
+            "object": "response",
+            "status": "completed",
+            "model": "m",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_a",
+                "name": "lookup",
+                "namespace": "synthetic_namespace",
+                "arguments": "{\"q\":1}",
+                "status": "completed"
+            }]
+        });
+        let selected = {
+            let mut map = ToolNameMap::default();
+            map.insert(
+                "lookup".to_string(),
+                "other_namespace".to_string(),
+                "other_name".to_string(),
+            );
+            map
+        };
+        for map in [&selected, &ToolNameMap::default()] {
+            let translated = translate_response_with_tool_names(
+                Protocol::OpenAiResponses,
+                Protocol::OpenAiResponses,
+                &responses,
+                map,
+            )
+            .expect("native namespace conversion");
+            assert_eq!(translated["output"][0]["name"], "lookup");
+            assert_eq!(translated["output"][0]["namespace"], "synthetic_namespace");
+        }
+
+        let chat = translate_response_with_tool_names(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &responses,
+            &selected,
+        )
+        .expect("namespace drops on Chat");
+        assert_eq!(
+            chat["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert!(
+            chat["choices"][0]["message"]["tool_calls"][0]
+                .get("namespace")
+                .is_none(),
+            "Chat has no namespace member"
+        );
+
+        let mut invalid = responses.clone();
+        invalid["output"][0]["namespace"] = json!(1);
+        assert!(
+            translate_response(
+                Protocol::OpenAiResponses,
+                Protocol::OpenAiResponses,
+                &invalid
+            )
+            .is_err(),
+            "a non-string namespace is still rejected"
+        );
     }
 }

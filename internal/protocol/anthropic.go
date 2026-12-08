@@ -46,9 +46,24 @@ func (anthropicCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 	}
 	req.MaxTokens = &maxTokens
 	if raw, ok := f.take("system"); ok {
-		if req.System, err = decodeAnthropicSystem(raw); err != nil {
+		if req.System, err = decodeAnthropicSystem(raw, l); err != nil {
 			return nil, err
 		}
+	}
+	// Claude-style metadata and safety identifiers are informational hints.
+	// They have no shared conversation meaning, so they are dropped with the
+	// fixed hint loss. An explicit null is absent, matching the source profile.
+	if raw, ok := f.take("metadata"); ok {
+		if _, err := decodeObject(raw, "metadata"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
+	}
+	if raw, ok := f.take("safety_identifier"); ok {
+		if _, err := decodeString(raw, "safety_identifier"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
 	}
 	rawMessages, ok := f.take("messages")
 	if !ok {
@@ -71,7 +86,7 @@ func (anthropicCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 		}
 	}
 	if raw, ok := f.take("tools"); ok {
-		if req.Tools, err = decodeAnthropicTools(raw); err != nil {
+		if req.Tools, err = decodeAnthropicTools(raw, l); err != nil {
 			return nil, err
 		}
 	}
@@ -107,7 +122,7 @@ func (anthropicCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 	return req, nil
 }
 
-func decodeAnthropicSystem(raw json.RawMessage) ([]Part, error) {
+func decodeAnthropicSystem(raw json.RawMessage, l *losses) ([]Part, error) {
 	if firstByte(raw) == '"' {
 		text, err := decodeString(raw, "system")
 		if err != nil {
@@ -123,6 +138,9 @@ func decodeAnthropicSystem(raw json.RawMessage) ([]Part, error) {
 	for _, rawBlock := range blocks {
 		block, err := decodeObject(rawBlock, "system block")
 		if err != nil {
+			return nil, err
+		}
+		if err := acceptAnthropicCacheControl(block, l); err != nil {
 			return nil, err
 		}
 		if len(restOf(block, "type", "text")) > 0 {
@@ -141,6 +159,25 @@ func decodeAnthropicSystem(raw json.RawMessage) ([]Part, error) {
 	return parts, nil
 }
 
+// acceptAnthropicCacheControl validates one prompt-cache marker and drops it.
+// The marker is provider guidance rather than conversation content, so a
+// target without the marker keeps the request and records the fixed loss.
+func acceptAnthropicCacheControl(block object, l *losses) error {
+	raw, ok := block["cache_control"]
+	if !ok {
+		return nil
+	}
+	if isNull(raw) {
+		return invalidf("cache_control must be an object")
+	}
+	if _, err := decodeObject(raw, "cache_control"); err != nil {
+		return err
+	}
+	delete(block, "cache_control")
+	l.note(LossCacheControl)
+	return nil
+}
+
 func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
 	m, err := decodeObject(raw, "message")
 	if err != nil {
@@ -153,12 +190,24 @@ func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	if role != "user" && role != "assistant" {
+	if role != "user" && role != "assistant" && role != "system" {
 		return Message{}, invalidf("message role is not recognized")
 	}
 	rawContent, ok := m.get("content")
 	if !ok {
 		return Message{}, invalidf("message content is required")
+	}
+	if role == "system" {
+		parts, err := decodeAnthropicContent(rawContent, l, false, false)
+		if err != nil {
+			return Message{}, err
+		}
+		for _, p := range parts {
+			if p.Kind != PartText {
+				return Message{}, invalidf("system content must be text")
+			}
+		}
+		return Message{Role: RoleSystem, Parts: parts}, nil
 	}
 	parts, err := decodeAnthropicContent(rawContent, l, true, role == "user")
 	if err != nil {
@@ -198,6 +247,9 @@ func decodeAnthropicContent(raw json.RawMessage, l *losses, allowResults, allowM
 func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMedia bool) (Part, bool, error) {
 	block, err := decodeObject(raw, "content block")
 	if err != nil {
+		return Part{}, false, err
+	}
+	if err := acceptAnthropicCacheControl(block, l); err != nil {
 		return Part{}, false, err
 	}
 	kind, err := block.requiredStr("type", "content block type")
@@ -241,7 +293,7 @@ func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMed
 		}
 		part := Part{Kind: PartToolResult, CallID: id}
 		if rawContent, ok := block.get("content"); ok {
-			if part.Content, err = decodeAnthropicToolContent(rawContent); err != nil {
+			if part.Content, err = decodeAnthropicToolContent(rawContent, l); err != nil {
 				return Part{}, false, err
 			}
 		}
@@ -433,7 +485,7 @@ func decodeAnthropicDocumentBlock(block object) (Part, error) {
 	return part, nil
 }
 
-func decodeAnthropicToolContent(raw json.RawMessage) ([]Part, error) {
+func decodeAnthropicToolContent(raw json.RawMessage, l *losses) ([]Part, error) {
 	if firstByte(raw) == '"' {
 		text, err := decodeString(raw, "tool result content")
 		if err != nil {
@@ -449,6 +501,9 @@ func decodeAnthropicToolContent(raw json.RawMessage) ([]Part, error) {
 	for _, rawBlock := range blocks {
 		block, err := decodeObject(rawBlock, "tool result block")
 		if err != nil {
+			return nil, err
+		}
+		if err := acceptAnthropicCacheControl(block, l); err != nil {
 			return nil, err
 		}
 		if len(restOf(block, "type", "text")) > 0 {
@@ -470,7 +525,7 @@ func decodeAnthropicToolContent(raw json.RawMessage) ([]Part, error) {
 	return parts, nil
 }
 
-func decodeAnthropicTools(raw json.RawMessage) ([]Tool, error) {
+func decodeAnthropicTools(raw json.RawMessage, l *losses) ([]Tool, error) {
 	items, err := decodeArray(raw, "tools")
 	if err != nil {
 		return nil, err
@@ -479,6 +534,9 @@ func decodeAnthropicTools(raw json.RawMessage) ([]Tool, error) {
 	for _, rawTool := range items {
 		item, err := decodeObject(rawTool, "tool")
 		if err != nil {
+			return nil, err
+		}
+		if err := acceptAnthropicCacheControl(item, l); err != nil {
 			return nil, err
 		}
 		kind, err := item.str("type", "tool type")
@@ -579,23 +637,42 @@ func decodeAnthropicThinking(raw json.RawMessage) (*Reasoning, error) {
 	return nil, invalidf("thinking type is not recognized")
 }
 
-// decodeAnthropicOutputConfig reads the verified effort member. Other members
-// stay unsupported instead of being dropped, and an effort on top of a budget
-// or an explicit off is contradictory rather than a repairable control.
+// decodeAnthropicOutputConfig reads the verified effort member and the
+// structured-output format. Other members stay unsupported instead of being
+// dropped, and an effort on top of a budget or an explicit off is
+// contradictory rather than a repairable control.
 func decodeAnthropicOutputConfig(req *Request, raw json.RawMessage) error {
 	output, err := decodeObject(raw, "output_config")
 	if err != nil {
 		return err
 	}
+	if len(restOf(output, "effort", "format")) > 0 {
+		return unsupportedf("output_config contains an unsupported field")
+	}
+	if rawFormat, ok := output.get("format"); ok {
+		format, err := decodeObject(rawFormat, "output_config format")
+		if err != nil {
+			return err
+		}
+		kind, err := format.requiredStr("type", "output_config format type")
+		if err != nil {
+			return err
+		}
+		if kind != FormatJSONSchema {
+			return unsupportedf("output_config format type cannot be converted")
+		}
+		if len(restOf(format, "type", "schema")) > 0 {
+			return unsupportedf("output_config format contains an unsupported field")
+		}
+		rawSchema, ok := format.get("schema")
+		if !ok || firstByte(rawSchema) != '{' {
+			return invalidf("output_config format schema must be an object")
+		}
+		req.ResponseFormat = &ResponseFormat{Type: FormatJSONSchema, Schema: rawSchema}
+	}
 	rawEffort, exists := output.get("effort")
 	if !exists {
-		if len(restOf(output, "effort")) > 0 {
-			return unsupportedf("output_config contains an unsupported field")
-		}
 		return nil
-	}
-	if len(restOf(output, "effort")) > 0 {
-		return unsupportedf("output_config contains an unsupported field")
 	}
 	effort, err := decodeString(rawEffort, "output_config effort")
 	if err != nil {
@@ -678,6 +755,8 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 		out.set("tool_choice", choice)
 	}
 	thinkingOn := false
+	outputConfig := obj()
+	hasOutputConfig := false
 	if req.Reasoning != nil {
 		switch {
 		case req.Reasoning.Disabled || req.Reasoning.Effort == "none":
@@ -695,12 +774,29 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 			// Effort alone does not enable thinking on this target; the
 			// adaptive switch is part of the verified spelling.
 			out.set("thinking", obj().set("type", "adaptive"))
-			out.set("output_config", obj().set("effort", req.Reasoning.Effort))
+			outputConfig.set("effort", req.Reasoning.Effort)
+			hasOutputConfig = true
 			thinkingOn = true
 		default:
 			out.set("thinking", obj().set("type", "adaptive"))
 			thinkingOn = true
 		}
+	}
+	switch {
+	case req.ResponseFormat == nil || req.ResponseFormat.Type == FormatText:
+	case req.ResponseFormat.Type == FormatJSONSchema:
+		if len(req.ResponseFormat.Schema) == 0 || firstByte(req.ResponseFormat.Schema) != '{' {
+			return nil, invalidf("json_schema response format requires an object schema")
+		}
+		outputConfig.set("format", obj().set("type", FormatJSONSchema).set("schema", req.ResponseFormat.Schema))
+		hasOutputConfig = true
+	default:
+		if err := l.add(LossResponseFormat); err != nil {
+			return nil, err
+		}
+	}
+	if hasOutputConfig {
+		out.set("output_config", outputConfig)
 	}
 	if thinkingOn && (req.Temperature != "" || req.TopP != "" || req.TopK != nil) {
 		if err := l.add(LossSampling); err != nil {
@@ -718,11 +814,6 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 	}
 	if req.Seed != nil || req.PresencePenalty != "" || req.FrequencyPenalty != "" {
 		if err := l.add(LossSampling); err != nil {
-			return nil, err
-		}
-	}
-	if req.ResponseFormat != nil && req.ResponseFormat.Type != FormatText {
-		if err := l.add(LossResponseFormat); err != nil {
 			return nil, err
 		}
 	}

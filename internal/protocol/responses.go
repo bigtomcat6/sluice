@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -143,6 +144,21 @@ func (responsesCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 	}
 	if err := responsesMessageFields(top, f, req, l); err != nil {
 		return nil, err
+	}
+	if raw, ok := f.takePresent("prompt_cache_options"); ok {
+		if isNull(raw) {
+			return nil, invalidf("prompt_cache_options must be an object")
+		}
+		if _, err := decodeObject(raw, "prompt_cache_options"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
+	}
+	if raw, ok := f.take("prompt_cache_retention"); ok {
+		if _, err := decodeString(raw, "prompt_cache_retention"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
 	}
 	if keys := f.rest(); len(keys) > 0 {
 		return nil, unsupportedRestf(f, "request")
@@ -363,6 +379,9 @@ func decodeResponsesTextRequest(raw json.RawMessage) (*ResponseFormat, *string, 
 		}
 		out = &ResponseFormat{Type: kind}
 	case FormatJSONSchema:
+		// The official Responses builder writes the schema members flat beside
+		// `type`; the shared Chat parser takes the nested object without it.
+		delete(format, "type")
 		out, err = decodeSchemaFormat(format)
 	default:
 		return nil, nil, invalidf("text format type is not recognized")
@@ -403,14 +422,50 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 			return err
 		}
 		req.Messages = appendAssistantParts(req.Messages, part)
+	case "compaction":
+		part, err := decodeResponsesCompactionItem(item)
+		if err != nil {
+			return err
+		}
+		req.Messages = appendAssistantParts(req.Messages, part)
 	case "item_reference":
 		return unsupportedFieldf("item_reference", "stateful Responses field item_reference cannot be converted")
 	default:
+		if isWebSearchItem(kind) {
+			return unsupportedFieldf("input", "web search items cannot be converted")
+		}
 		// The item type is client-chosen, so only the owning known field is
 		// named; the key itself is never echoed.
 		return unsupportedFieldf("input", "input contains an unsupported item type")
 	}
 	return nil
+}
+
+// isWebSearchItem names only the fixed server-side web-search item types. Any
+// other client-chosen type keeps the anonymous owning-field refusal.
+func isWebSearchItem(kind string) bool {
+	return kind == "web_search_call" || kind == "web_search_call_output"
+}
+
+// decodeResponsesCompactionItem reads a sealed compaction history item. The
+// ciphertext is opaque to this package; a same-origin Responses target keeps
+// the raw passthrough body, while any other target treats this as history.
+func decodeResponsesCompactionItem(item object) (Part, error) {
+	if len(restOf(item, "type", "id", "encrypted_content")) > 0 {
+		return Part{}, unsupportedFieldf("input", "compaction item contains an unsupported field")
+	}
+	id, err := item.str("id", "compaction id")
+	if err != nil {
+		return Part{}, err
+	}
+	ciphertext, err := item.requiredStr("encrypted_content", "compaction encrypted_content")
+	if err != nil {
+		return Part{}, err
+	}
+	if ciphertext == "" {
+		return Part{}, invalidf("compaction item requires an encrypted_content string")
+	}
+	return Part{Kind: PartThinking, ID: id, Opaque: ciphertext, Compaction: true, Origin: OpenAIResponses}, nil
 }
 
 func decodeResponsesMessage(item object, req *Request, l *losses) error {
@@ -463,17 +518,17 @@ func decodeResponsesMessage(item object, req *Request, l *losses) error {
 	}
 	switch role {
 	case "system", "developer":
-		if len(req.Messages) > 0 {
-			if err := l.add(LossSystemPosition); err != nil {
-				return err
-			}
-		}
 		for _, p := range parts {
 			if p.Kind != PartText {
 				return invalidf("system content must be text")
 			}
 		}
-		req.System = append(req.System, parts...)
+		if len(req.Messages) == 0 {
+			req.System = append(req.System, parts...)
+		} else {
+			// A system entry after a conversation turn keeps its position.
+			req.Messages = append(req.Messages, Message{Role: RoleSystem, Parts: parts})
+		}
 	case "user":
 		req.Messages = append(req.Messages, Message{Role: RoleUser, Parts: parts})
 	case "assistant":
@@ -719,6 +774,14 @@ func decodeResponsesCallItem(item object, req *Request) error {
 	if err != nil {
 		return err
 	}
+	if namespace, err := item.str("namespace", "function_call namespace"); err != nil {
+		return err
+	} else if namespace != "" {
+		name, err = flattenNamespaceToolName(namespace, name)
+		if err != nil {
+			return err
+		}
+	}
 	argText, err := item.str("arguments", "function_call arguments")
 	if err != nil {
 		return err
@@ -789,17 +852,23 @@ func responsesCheckCallMetadata(item object) error {
 // async and caller are response bookkeeping; the request side does not relax
 // for them even when a client replays a delivered output item.
 func responsesCheckCallRequestFields(item object) error {
-	if len(restOf(item, "type", "id", "call_id", "name", "arguments", "status")) > 0 {
+	if len(restOf(item, "type", "id", "call_id", "name", "namespace", "arguments", "status")) > 0 {
 		return unsupportedf("function call contains an unsupported field")
 	}
 	return nil
 }
 
 // responsesCheckCallItemFields accepts exactly the known response function_call
-// members and the only supported async/caller bookkeeping values.
+// members and the only supported async/caller bookkeeping values. A namespace
+// names the original namespaced function behind a flattened alias.
 func responsesCheckCallItemFields(item object) error {
-	if len(restOf(item, "type", "id", "call_id", "name", "arguments", "status", "async", "caller")) > 0 {
+	if len(restOf(item, "type", "id", "call_id", "name", "namespace", "arguments", "status", "async", "caller")) > 0 {
 		return unsupportedf("function call contains an unsupported field")
+	}
+	if raw, ok := item["namespace"]; ok && !isNull(raw) {
+		if _, err := decodeString(raw, "function call namespace"); err != nil {
+			return err
+		}
 	}
 	return responsesCheckCallMetadata(item)
 }
@@ -928,16 +997,115 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		if kind != "function" {
+		switch kind {
+		case "function":
+			tool, err := decodeToolDefinitionSchema(item, "parameters", "tool function", "type")
+			if err != nil {
+				return nil, err
+			}
+			tools = append(tools, tool)
+		case "namespace":
+			namespaceTools, err := decodeResponsesNamespaceTools(item)
+			if err != nil {
+				return nil, err
+			}
+			tools = append(tools, namespaceTools...)
+		default:
+			if strings.HasPrefix(kind, "web_search") {
+				return nil, unsupportedFieldf("tools", "web search tools cannot be converted")
+			}
 			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
 		}
-		tool, err := decodeToolDefinitionSchema(item, "parameters", "tool function", "type")
+	}
+	return tools, nil
+}
+
+// decodeResponsesNamespaceTools flattens one namespace tool into the flat
+// function vocabulary the shared representation carries. The deterministic
+// `namespace__name` alias matches the converter's reversible namespace map, so
+// a tools-presence audit cannot reject a real namespaced tool before the Rust
+// request operation decides the target spelling.
+func decodeResponsesNamespaceTools(item object) ([]Tool, error) {
+	if len(restOf(item, "type", "name", "description", "tools")) > 0 {
+		return nil, unsupportedf("namespace tool contains an unsupported field")
+	}
+	namespace, err := item.requiredStr("name", "namespace name")
+	if err != nil {
+		return nil, err
+	}
+	if namespace == "" {
+		return nil, invalidf("namespace name must be nonempty")
+	}
+	if _, err := item.str("description", "namespace description"); err != nil {
+		return nil, err
+	}
+	raw, ok := item.get("tools")
+	if !ok {
+		return nil, nil
+	}
+	items, err := decodeArray(raw, "namespace tools")
+	if err != nil {
+		return nil, err
+	}
+	var tools []Tool
+	for _, rawTool := range items {
+		entry, err := decodeObject(rawTool, "namespace tool")
+		if err != nil {
+			return nil, err
+		}
+		kind, err := entry.requiredStr("type", "namespace tool type")
+		if err != nil {
+			return nil, err
+		}
+		if kind != "function" {
+			if strings.HasPrefix(kind, "web_search") {
+				return nil, unsupportedFieldf("tools", "web search tools cannot be converted")
+			}
+			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
+		}
+		name, err := entry.requiredStr("name", "tool name")
+		if err != nil {
+			return nil, err
+		}
+		alias, err := flattenNamespaceToolName(namespace, name)
+		if err != nil {
+			return nil, err
+		}
+		delete(entry, "name")
+		entry["name"] = json.RawMessage(strconv.Quote(alias))
+		tool, err := decodeToolDefinitionSchema(entry, "parameters", "tool function", "type")
 		if err != nil {
 			return nil, err
 		}
 		tools = append(tools, tool)
 	}
 	return tools, nil
+}
+
+// flattenNamespaceToolName mirrors the Rust namespace map's deterministic flat
+// alias. Both components and the joined alias stay within the common
+// function-name vocabulary.
+func flattenNamespaceToolName(namespace, name string) (string, error) {
+	valid := func(component string) bool {
+		if component == "" || len(component) > 64 {
+			return false
+		}
+		for i := 0; i < len(component); i++ {
+			b := component[i]
+			if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	if !valid(namespace) || !valid(name) {
+		return "", invalidf("namespaced function name cannot be represented")
+	}
+	alias := namespace + "__" + name
+	if len(alias) > 64 {
+		return "", invalidf("namespaced function name cannot be represented")
+	}
+	return alias, nil
 }
 
 func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {
@@ -956,7 +1124,7 @@ func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(restOf(choice, "type", "name")) > 0 {
+	if len(restOf(choice, "type", "name", "namespace")) > 0 {
 		return nil, unsupportedf("tool_choice contains an unsupported field")
 	}
 	kind, err := choice.requiredStr("type", "tool_choice type")
@@ -970,6 +1138,14 @@ func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {
 	if err != nil {
 		return nil, err
 	}
+	if namespace, err := choice.str("namespace", "tool_choice namespace"); err != nil {
+		return nil, err
+	} else if namespace != "" {
+		name, err = flattenNamespaceToolName(namespace, name)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &ToolChoice{Mode: ToolChoiceTool, Name: name}, nil
 }
 
@@ -982,9 +1158,12 @@ func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 	var input []any
 	for _, m := range req.Messages {
 		var err error
-		if m.Role == RoleUser {
+		switch m.Role {
+		case RoleUser:
 			input, err = responsesUserItems(input, m.Parts)
-		} else {
+		case RoleSystem:
+			input, err = responsesSystemItems(input, m.Parts)
+		default:
 			input, err = responsesAssistantItems(input, m.Parts, l)
 		}
 		if err != nil {
@@ -1085,6 +1264,20 @@ func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 		out.set("store", false)
 	}
 	return marshal(out)
+}
+
+func responsesSystemItems(input []any, parts []Part) ([]any, error) {
+	var content []any
+	for _, p := range parts {
+		if p.Kind != PartText {
+			return nil, unsupportedf("system content cannot be represented")
+		}
+		content = append(content, obj().set("type", "input_text").set("text", p.Text))
+	}
+	if len(content) == 0 {
+		return input, nil
+	}
+	return append(input, obj().set("type", "message").set("role", "system").set("content", content)), nil
 }
 
 func responsesUserItems(input []any, parts []Part) ([]any, error) {
@@ -1557,7 +1750,7 @@ func (responsesCodec) encodeResponse(resp *Response, l *losses) ([]byte, error) 
 			}
 		case PartToolCall:
 			flush()
-			output = append(output, responsesCallItem(newID("fc_"), toolCallID(p.ID), p.Name, responsesArgumentText(p), "completed"))
+			output = append(output, responsesCallItem(newID("fc_"), toolCallID(p.ID), p.Name, p.Namespace, responsesArgumentText(p), "completed"))
 		default:
 			return nil, unsupportedf("response content cannot be represented")
 		}
@@ -1607,9 +1800,13 @@ func responsesReasoningOutput(p Part, l *losses) (*ordered, error) {
 	return item, nil
 }
 
-func responsesCallItem(itemID, callID, name, args, status string) *ordered {
-	return obj().set("type", "function_call").set("id", itemID).set("call_id", callID).
-		set("name", name).set("arguments", args).set("status", status)
+func responsesCallItem(itemID, callID, name, namespace, args, status string) *ordered {
+	item := obj().set("type", "function_call").set("id", itemID).set("call_id", callID).
+		set("name", name)
+	if namespace != "" {
+		item.set("namespace", namespace)
+	}
+	return item.set("arguments", args).set("status", status)
 }
 
 func responsesStatus(f Finish) (string, string) {

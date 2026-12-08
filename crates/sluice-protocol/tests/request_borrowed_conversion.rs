@@ -295,14 +295,6 @@ fn chat_refusals_do_not_change_category_or_priority() {
             RequestConversionError::InvalidToolCallId,
         ),
         (
-            r#"{"model":"wire","messages":[{"role":"user","content":"q"},{"role":"system","content":"late"}]}"#,
-            RequestConversionError::UnsupportedFeature {
-                field_shaped: false,
-                field: None,
-                detail: String::new(),
-            },
-        ),
-        (
             r#"{"model":"wire","messages":[{"role":"user","content":"q"}],"max_tokens":1.5}"#,
             RequestConversionError::InvalidBody,
         ),
@@ -438,24 +430,8 @@ fn messages_refusals_do_not_change_category_or_priority() {
             RequestConversionError::InvalidBody,
         ),
         (
-            r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"system","content":"q"}]}"#,
-            RequestConversionError::UnsupportedFeature {
-                field_shaped: false,
-                field: None,
-                detail: String::new(),
-            },
-        ),
-        (
             r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"x"}]}]}"#,
             RequestConversionError::InvalidToolCallId,
-        ),
-        (
-            r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"x","is_error":true}]}]}"#,
-            RequestConversionError::UnsupportedFeature {
-                field_shaped: false,
-                field: None,
-                detail: String::new(),
-            },
         ),
         (
             r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"q"}],"unknown":1}"#,
@@ -479,6 +455,68 @@ fn messages_refusals_do_not_change_category_or_priority() {
         .expect_err(body);
         assert_eq!(error, expected, "{body}");
     }
+}
+
+#[test]
+fn chat_mid_history_system_keeps_its_turn_in_responses() {
+    let body = br#"{"model":"wire","messages":[{"role":"user","content":"q"},{"role":"system","content":"late"}]}"#;
+    let value = convert(Protocol::OpenAiChat, Protocol::OpenAiResponses, body)
+        .expect("mid-history system converts");
+    let input = value["input"].as_array().expect("input array");
+    assert_eq!(input.len(), 2, "the system entry keeps its own turn");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[0]["content"][0]["type"], "input_text");
+    assert_eq!(input[0]["content"][0]["text"], "q");
+    assert_eq!(input[1]["type"], "message");
+    assert_eq!(input[1]["role"], "system");
+    assert_eq!(input[1]["content"][0]["type"], "input_text");
+    assert_eq!(input[1]["content"][0]["text"], "late");
+}
+
+#[test]
+fn messages_mid_history_system_keeps_its_turn_in_chat() {
+    let body = br#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"q"},{"role":"system","content":"late"}]}"#;
+    let value = convert(Protocol::AnthropicMessages, Protocol::OpenAiChat, body)
+        .expect("mid-history system converts");
+    let messages = value["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2, "the system entry keeps its own turn");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "q");
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(messages[1]["content"], "late");
+}
+
+#[test]
+fn messages_failed_tool_result_keeps_tool_order_and_counts() {
+    let body = br#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"x","is_error":true}]}]}"#;
+    let value = convert(Protocol::AnthropicMessages, Protocol::OpenAiChat, body)
+        .expect("failed tool result converts");
+    let messages = value["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "assistant");
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "c");
+    assert_eq!(messages[1]["role"], "tool");
+    assert_eq!(messages[1]["tool_call_id"], "c");
+    assert_eq!(messages[1]["content"], "x");
+    assert!(
+        messages[1].get("is_error").is_none(),
+        "Chat has no is_error member"
+    );
+
+    let (snapshot, _, stream) = RequestSnapshot::parse_selected(
+        body,
+        Protocol::AnthropicMessages,
+        SELECTED_REQUEST_MAX_BYTES,
+    )
+    .expect("snapshot");
+    let converted = convert_request(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        &snapshot,
+        &options(stream, SELECTED_REQUEST_MAX_BYTES),
+    )
+    .expect("conversion");
+    assert_eq!(converted.losses.counts().tool_error, 1);
 }
 
 #[test]

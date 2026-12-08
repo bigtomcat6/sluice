@@ -167,6 +167,27 @@ func (chatCodec) decodeRequestTop(top object, messages []json.RawMessage, ctx *r
 	if req.Store, err = takeStrictBool(f, "store"); err != nil {
 		return nil, err
 	}
+	if raw, ok := f.takePresent("web_search_options"); ok {
+		if isNull(raw) {
+			return nil, invalidf("web_search_options must be an object")
+		}
+		return nil, unsupportedFieldf("web_search_options", "web_search_options is a semantic tool and cannot be converted")
+	}
+	if raw, ok := f.takePresent("prompt_cache_options"); ok {
+		if isNull(raw) {
+			return nil, invalidf("prompt_cache_options must be an object")
+		}
+		if _, err := decodeObject(raw, "prompt_cache_options"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
+	}
+	if raw, ok := f.take("prompt_cache_retention"); ok {
+		if _, err := decodeString(raw, "prompt_cache_retention"); err != nil {
+			return nil, err
+		}
+		l.note(LossHintField)
+	}
 	if keys := f.rest(); len(keys) > 0 {
 		return nil, unsupportedRestf(f, "request")
 	}
@@ -858,6 +879,17 @@ func (chatCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, error
 				return nil, err
 			}
 			messages = append(messages, msg)
+		case RoleSystem:
+			// A mid-history system entry keeps its Chat position. Only text
+			// content has an exact system-message spelling.
+			var text []Part
+			for _, p := range m.Parts {
+				if p.Kind != PartText {
+					return nil, unsupportedf("system content cannot be represented")
+				}
+				text = append(text, p)
+			}
+			messages = append(messages, obj().set("role", "system").set("content", textOf(text, "\n\n")))
 		default:
 			return nil, invalidf("message role is not recognized")
 		}
@@ -1063,9 +1095,9 @@ func chatToolMessage(p Part, l *losses) (*ordered, error) {
 		}
 	}
 	if p.IsError {
-		if err := l.add(LossToolError); err != nil {
-			return nil, err
-		}
+		// Chat has no failed-result flag; the result text stays and the fixed
+		// loss records the dropped flag instead of refusing the history.
+		l.note(LossToolError)
 	}
 	return obj().set("role", "tool").set("tool_call_id", p.CallID).set("content", textOf(p.Content, "\n")), nil
 }

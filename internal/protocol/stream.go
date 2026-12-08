@@ -39,6 +39,9 @@ type Event struct {
 	ItemIndex int
 	ID        string
 	Name      string
+	// Namespace is the Responses namespace paired with Name on a function call.
+	// It is empty for ordinary flat function tools.
+	Namespace string
 	Model     string
 	Signature string
 	Origin    ID

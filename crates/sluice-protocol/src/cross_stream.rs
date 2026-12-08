@@ -43,6 +43,7 @@ use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
 use crate::response_events::{InputTransformation, ResponsePhase};
 use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
+use crate::tool_names::ToolNameMap;
 
 #[path = "chat_response_events.rs"]
 pub mod chat_response_events;
@@ -383,6 +384,26 @@ impl StreamTranslator {
         )
     }
 
+    /// Build a translator that owns the selected attempt's namespace-tool map.
+    /// It uses the same default interleaving limits as [`Self::new`].
+    pub fn new_with_tool_names(
+        from: Protocol,
+        to: Protocol,
+        public_model: &str,
+        response_id: &str,
+        tool_names: ToolNameMap,
+    ) -> Self {
+        Self::with_limits_and_tool_names(
+            from,
+            to,
+            public_model,
+            response_id,
+            DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+            tool_names,
+        )
+    }
+
     /// Build a translator with explicit interleaving limits. `budget` is
     /// normally one `Arc` shared by the runtime so concurrent streams cannot
     /// retain more than [`MAX_IN_FLIGHT_WAITING_BYTES`] of waiting payload in
@@ -396,6 +417,29 @@ impl StreamTranslator {
         max_waiting_tool_bytes: usize,
         budget: Arc<InFlightByteBudget>,
     ) -> Self {
+        Self::with_limits_and_tool_names(
+            from,
+            to,
+            public_model,
+            response_id,
+            max_waiting_tool_bytes,
+            budget,
+            ToolNameMap::default(),
+        )
+    }
+
+    /// Build a translator with explicit interleaving limits and the selected
+    /// attempt's namespace-tool map.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits_and_tool_names(
+        from: Protocol,
+        to: Protocol,
+        public_model: &str,
+        response_id: &str,
+        max_waiting_tool_bytes: usize,
+        budget: Arc<InFlightByteBudget>,
+        tool_names: ToolNameMap,
+    ) -> Self {
         Self {
             decoder: Decoder::new(from),
             encoder: Encoder::new(
@@ -405,6 +449,7 @@ impl StreamTranslator {
                 response_id,
                 max_waiting_tool_bytes,
                 budget,
+                tool_names,
             ),
             events: EventList::none(),
             done: false,
@@ -654,6 +699,15 @@ pub(crate) enum Event {
         name: String,
         /// A Gemini `thoughtSignature` attached to this function-call part.
         signature: Option<String>,
+    },
+    /// A native Responses function-call namespace. It arrives before the
+    /// matching [`Event::ToolStart`] (or updates an already-started tool when
+    /// a later source item carries it) and is internal to the translation: a
+    /// non-Responses target drops it, while the Responses target restores it
+    /// together with the original name.
+    ToolNamespace {
+        index: usize,
+        namespace: String,
     },
     ToolArgs {
         block: BlockId,
@@ -1861,6 +1915,7 @@ impl ResponsesDecoder {
                 let item_id = req_str(item, "id")?;
                 let call_id = req_str(item, "call_id")?;
                 let name = req_str(item, "name")?;
+                let namespace = opt_str(item, "namespace")?;
                 if opt_str(item, "arguments")?.is_some_and(|s| !s.is_empty()) {
                     return Err(AdapterError::new(
                         "openai-responses function call started with arguments",
@@ -1875,7 +1930,14 @@ impl ResponsesDecoder {
                 let ordinal = self.next_tool;
                 self.next_tool += 1;
                 self.tools.insert(item_id.to_string(), ordinal);
-                Ok(vec![Event::ToolStart {
+                let mut events = Vec::new();
+                if let Some(namespace) = namespace {
+                    events.push(Event::ToolNamespace {
+                        index: ordinal,
+                        namespace: namespace.to_string(),
+                    });
+                }
+                events.push(Event::ToolStart {
                     block,
                     index: ordinal,
                     id: if call_id.is_empty() {
@@ -1885,7 +1947,8 @@ impl ResponsesDecoder {
                     },
                     name: name.to_string(),
                     signature: None,
-                }])
+                });
+                Ok(events)
             }
             "reasoning" => {
                 let id = req_str(item, "id")?;
@@ -2216,12 +2279,27 @@ impl ResponsesDecoder {
                 let item_id = req_str(item, "id")?;
                 let call_id = req_str(item, "call_id")?;
                 let name = req_str(item, "name")?;
+                let namespace = opt_str(item, "namespace")?;
                 let args = opt_str(item, "arguments")?.unwrap_or("");
                 let block = self.ensure_block(item_id, BlockKind::Tool)?;
-                if !self.tools.contains_key(item_id) {
+                let ordinal = if let Some(ordinal) = self.tools.get(item_id).copied() {
+                    if let Some(namespace) = namespace {
+                        events.push(Event::ToolNamespace {
+                            index: ordinal,
+                            namespace: namespace.to_string(),
+                        });
+                    }
+                    ordinal
+                } else {
                     let ordinal = self.next_tool;
                     self.next_tool += 1;
                     self.tools.insert(item_id.to_string(), ordinal);
+                    if let Some(namespace) = namespace {
+                        events.push(Event::ToolNamespace {
+                            index: ordinal,
+                            namespace: namespace.to_string(),
+                        });
+                    }
                     events.push(Event::ToolStart {
                         block,
                         index: ordinal,
@@ -2233,11 +2311,8 @@ impl ResponsesDecoder {
                         name: name.to_string(),
                         signature: None,
                     });
-                }
-                let ordinal = *self
-                    .tools
-                    .get(item_id)
-                    .ok_or_else(|| AdapterError::new("tool call state disappeared"))?;
+                    ordinal
+                };
                 let already_seen = self.items.get(item_id).is_some_and(|state| state.args_seen);
                 if already_seen {
                     let matches = self
@@ -2954,12 +3029,16 @@ impl Encoder {
         response_id: &str,
         max_waiting_tool_bytes: usize,
         budget: Arc<InFlightByteBudget>,
+        tool_names: ToolNameMap,
     ) -> Self {
         match to {
             Protocol::OpenAiChat => Self::Chat(ChatEncoder::new(public_model, response_id)),
-            Protocol::OpenAiResponses => {
-                Self::Responses(ResponsesEncoder::new(from, public_model, response_id))
-            }
+            Protocol::OpenAiResponses => Self::Responses(ResponsesEncoder::new(
+                from,
+                public_model,
+                response_id,
+                tool_names,
+            )),
             Protocol::AnthropicMessages => Self::Messages(MessagesEncoder::new(
                 from,
                 public_model,
@@ -3183,6 +3262,7 @@ impl ChatEncoder {
                 Ok(Encoded::new(frames, false))
             }
             Event::BlockStart { .. } => Ok(Encoded::default()),
+            Event::ToolNamespace { .. } => Ok(Encoded::default()),
             Event::Text {
                 text, signature, ..
             } => {
@@ -4077,6 +4157,7 @@ impl MessagesEncoder {
                 self.ensure_block(block, kind)?;
                 Ok(Encoded::default())
             }
+            Event::ToolNamespace { .. } => Ok(Encoded::default()),
             Event::Text {
                 block,
                 text,
@@ -4251,6 +4332,10 @@ pub(crate) struct ResponsesEncoder {
     reasonings: BTreeMap<BlockId, ResponsesReasoning>,
     tools: BTreeMap<usize, ResponsesTool>,
     tool_order: VecDeque<usize>,
+    /// Native Responses namespaces observed before their tool starts. The
+    /// Responses target restores them with the original name; other targets
+    /// never install one. Keyed by the internal tool ordinal.
+    pending_tool_namespaces: BTreeMap<usize, String>,
     close: Option<ResponsesClose>,
     sealed_after_close: Option<String>,
     finishing: bool,
@@ -4259,6 +4344,7 @@ pub(crate) struct ResponsesEncoder {
     finish: Option<Finish>,
     generated: usize,
     retained: Retained,
+    tool_names: ToolNameMap,
 }
 
 struct ResponsesClose {
@@ -4309,11 +4395,13 @@ struct ResponsesTool {
     item_id: String,
     call_id: String,
     name: String,
+    /// Restored namespace metadata for a flattened namespace tool.
+    namespace: Option<String>,
     args: String,
 }
 
 impl ResponsesEncoder {
-    fn new(from: Protocol, public_model: &str, response_id: &str) -> Self {
+    fn new(from: Protocol, public_model: &str, response_id: &str, tool_names: ToolNameMap) -> Self {
         Self {
             from,
             model: public_model.to_string(),
@@ -4334,6 +4422,7 @@ impl ResponsesEncoder {
             reasonings: BTreeMap::new(),
             tools: BTreeMap::new(),
             tool_order: VecDeque::new(),
+            pending_tool_namespaces: BTreeMap::new(),
             close: None,
             sealed_after_close: None,
             finishing: false,
@@ -4342,6 +4431,7 @@ impl ResponsesEncoder {
             finish: None,
             generated: 0,
             retained: Retained::default(),
+            tool_names,
         }
     }
 
@@ -4961,7 +5051,12 @@ impl ResponsesEncoder {
                 }
                 Ok(Encoded::new(frames, true))
             }
+            Event::ToolNamespace { index, namespace } => {
+                self.apply_tool_namespace(index, namespace)?;
+                Ok(Encoded::default())
+            }
             Event::ToolStart {
+                block: _,
                 index,
                 id,
                 name,
@@ -4983,31 +5078,57 @@ impl ResponsesEncoder {
                 } else {
                     id
                 };
-                self.retained.reserve(call_id.len() + name.len())?;
+                // A native Responses namespace arrived ahead of this start and
+                // wins over the attempt map. Otherwise a selected-attempt map
+                // restores the namespace and original name together; an
+                // ordinary or unknown name moves through unchanged.
+                let pending_namespace = self.pending_tool_namespaces.remove(&index);
+                let native_namespace = pending_namespace.is_some();
+                let restored = if pending_namespace.is_none() {
+                    self.tool_names
+                        .restore(&name)
+                        .map(|(namespace, name)| (namespace.to_string(), name.to_string()))
+                } else {
+                    None
+                };
+                let (namespace, restored_name) = match (pending_namespace, restored) {
+                    (Some(namespace), _) => (Some(namespace), name),
+                    (None, Some((namespace, restored))) => (Some(namespace), restored),
+                    (None, None) => (None, name),
+                };
+                let namespace_charge = if native_namespace {
+                    0
+                } else {
+                    namespace.as_ref().map_or(0, String::len)
+                };
+                self.retained
+                    .reserve(call_id.len() + restored_name.len() + namespace_charge)?;
                 let output_index = self.allocate_output(&item_id)?;
+                let mut item = json!({
+                    "output_index": output_index,
+                    "item": {
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": call_id,
+                        "name": &restored_name,
+                        "arguments": "",
+                        "status": "in_progress",
+                    },
+                });
+                if let Some(namespace) = &namespace {
+                    item["item"]["namespace"] = Value::String(namespace.clone());
+                }
                 let tool = ResponsesTool {
                     output_index,
                     item_id: item_id.clone(),
                     call_id: call_id.clone(),
-                    name: name.clone(),
+                    name: restored_name,
+                    namespace,
                     args: String::new(),
                 };
                 self.tools.insert(index, tool);
                 self.tool_order.push_back(index);
-                frames.push(self.event(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": output_index,
-                        "item": {
-                            "type": "function_call",
-                            "id": item_id,
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                            "status": "in_progress",
-                        },
-                    }),
-                ));
+                frames.push(self.event("response.output_item.added", item));
                 Ok(Encoded::new(frames, true))
             }
             Event::ToolArgs { index, text, .. } => {
@@ -5064,6 +5185,41 @@ impl ResponsesEncoder {
         }
     }
 
+    /// Install one native Responses namespace on the tool ordinal it belongs
+    /// to. A tool that already started keeps its added frame; its done record
+    /// and final snapshot receive the update. The first namespace for a tool
+    /// that has not started is held until its start record.
+    fn apply_tool_namespace(
+        &mut self,
+        index: usize,
+        namespace: String,
+    ) -> Result<(), AdapterError> {
+        if !self.tools.contains_key(&index) {
+            self.retained.reserve(namespace.len())?;
+            self.pending_tool_namespaces.insert(index, namespace);
+            return Ok(());
+        }
+        let tool = self
+            .tools
+            .get(&index)
+            .ok_or_else(|| AdapterError::new("tool namespace target disappeared"))?;
+        let same = tool.namespace.as_deref() == Some(namespace.as_str());
+        let prior = tool.namespace.as_ref().map_or(0, String::len);
+        let output_index = tool.output_index;
+        if same {
+            return Ok(());
+        }
+        self.retained
+            .reserve(namespace.len().saturating_sub(prior))?;
+        if let Some(item) = self.outputs.get_mut(output_index).and_then(Option::as_mut) {
+            item["namespace"] = Value::String(namespace.clone());
+        }
+        if let Some(tool) = self.tools.get_mut(&index) {
+            tool.namespace = Some(namespace);
+        }
+        Ok(())
+    }
+
     fn close_tool(&mut self, tool: ResponsesTool) -> Encoded {
         let mut item = json!({
             "type": "function_call",
@@ -5072,6 +5228,9 @@ impl ResponsesEncoder {
         item["id"] = Value::String(tool.item_id);
         item["call_id"] = Value::String(tool.call_id);
         item["name"] = Value::String(tool.name);
+        if let Some(namespace) = tool.namespace {
+            item["namespace"] = Value::String(namespace);
+        }
         item["arguments"] = Value::String(tool.args);
         self.begin_close(tool.output_index, item, ResponsesCloseKind::Tool, 1, true)
     }
@@ -5241,6 +5400,7 @@ impl ResponsesEncoder {
         self.reasonings.clear();
         self.tools.clear();
         self.tool_order = VecDeque::new();
+        self.pending_tool_namespaces.clear();
         self.close = None;
         self.sealed_after_close = None;
         self.finishing = false;
@@ -5360,6 +5520,7 @@ impl GeminiEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } => Ok(Encoded::default()),
+            Event::ToolNamespace { .. } => Ok(Encoded::default()),
             Event::BlockEnd { .. } => {
                 // Go flushes buffered Gemini calls only at a native source part
                 // boundary or at end(). Every other source has no block-end
@@ -5571,6 +5732,7 @@ impl OllamaEncoder {
                 Ok(Encoded::default())
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
+            Event::ToolNamespace { .. } => Ok(Encoded::default()),
             // The assistant-message phase does not exist on the Ollama wire.
             Event::Phase { .. } => Ok(Encoded::default()),
             Event::Text {
@@ -6211,6 +6373,7 @@ fn now_seconds() -> i64 {
 mod tests {
     use super::*;
     use crate::sse::SseDecoder;
+    use crate::tool_names::ToolNameMap;
 
     fn run(
         from: Protocol,
@@ -7992,7 +8155,12 @@ mod tests {
 
     #[test]
     fn responses_encoder_retention_is_aggregate_across_output_channels() {
-        let mut encoder = ResponsesEncoder::new(Protocol::OpenAiChat, "build", "resp_test");
+        let mut encoder = ResponsesEncoder::new(
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+            ToolNameMap::default(),
+        );
         encoder.retained = Retained::with_limit(600);
         encoder.encode(Event::Start).unwrap();
         encoder
@@ -8016,7 +8184,12 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("retained too much state"));
 
-        let mut encoder = ResponsesEncoder::new(Protocol::OpenAiChat, "build", "resp_test");
+        let mut encoder = ResponsesEncoder::new(
+            Protocol::OpenAiChat,
+            "build",
+            "resp_test",
+            ToolNameMap::default(),
+        );
         encoder.retained = Retained::with_limit(1024);
         encoder.encode(Event::Start).unwrap();
         encoder
@@ -9375,5 +9548,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn function_call_items(events: &[(Option<String>, Value)], kind: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|(name, _)| name.as_deref() == Some(kind))
+            .flat_map(|(_, value)| {
+                if kind == "response.completed" {
+                    value["response"]["output"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    vec![value["item"].clone()]
+                }
+            })
+            .filter(|item| item["type"] == "function_call")
+            .collect()
+    }
+
+    #[test]
+    fn responses_target_restores_namespace_on_added_done_and_completed_items() {
+        let mut selected = ToolNameMap::default();
+        selected.insert(
+            "alias_lookup".to_string(),
+            "synthetic_namespace".to_string(),
+            "lookup".to_string(),
+        );
+        let wire = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alias_lookup", "{\"q\":1}"),
+            chat_tool_call(1, "call_b", "plain_call", "{}"),
+            chat_finish("tool_calls"),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let mut translator = StreamTranslator::new_with_tool_names(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+            selected,
+        );
+        let (frames, semantic, terminal) = push_wire(&mut translator, &wire).unwrap();
+        assert!(semantic && terminal);
+        let events = translated_events(&frames);
+
+        let added = function_call_items(&events, "response.output_item.added");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0]["name"], "lookup");
+        assert_eq!(added[0]["namespace"], "synthetic_namespace");
+        assert_eq!(added[1]["name"], "plain_call");
+        assert!(added[1].get("namespace").is_none());
+
+        let done = function_call_items(&events, "response.output_item.done");
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0]["name"], "lookup");
+        assert_eq!(done[0]["namespace"], "synthetic_namespace");
+        assert_eq!(done[1]["name"], "plain_call");
+        assert!(done[1].get("namespace").is_none());
+
+        let completed = function_call_items(&events, "response.completed");
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0]["name"], "lookup");
+        assert_eq!(completed[0]["namespace"], "synthetic_namespace");
+        assert_eq!(completed[1]["name"], "plain_call");
+        assert!(completed[1].get("namespace").is_none());
+    }
+
+    #[test]
+    fn streaming_limits_entry_point_accepts_the_selected_attempt_map() {
+        let mut selected = ToolNameMap::default();
+        selected.insert(
+            "alias_read".to_string(),
+            "synthetic_namespace".to_string(),
+            "read".to_string(),
+        );
+        let wire = [
+            chat_role(),
+            chat_tool_call(0, "call_a", "alias_read", "{}"),
+            chat_finish("tool_calls"),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let mut translator = StreamTranslator::with_limits_and_tool_names(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+            DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
+            Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+            selected,
+        );
+        let (frames, _, terminal) = push_wire(&mut translator, &wire).unwrap();
+        assert!(terminal);
+        let events = translated_events(&frames);
+        let done = function_call_items(&events, "response.output_item.done");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["name"], "read");
+        assert_eq!(done[0]["namespace"], "synthetic_namespace");
+    }
+
+    #[test]
+    fn native_responses_namespace_survives_added_done_and_completed() {
+        let mut conflicting = ToolNameMap::default();
+        conflicting.insert(
+            "lookup".to_string(),
+            "other_namespace".to_string(),
+            "other_name".to_string(),
+        );
+        let wire = [
+            response_created(),
+            response_frame(
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call", "id": "fc_1", "call_id": "call_a",
+                        "name": "lookup", "namespace": "synthetic_namespace",
+                        "arguments": "", "status": "in_progress",
+                    },
+                }),
+            ),
+            response_args_delta("fc_1", 0, "{\"q\":1}"),
+            response_args_done("fc_1", 0, "{\"q\":1}"),
+            response_output_item_done(json!({
+                "type": "function_call", "id": "fc_1", "call_id": "call_a",
+                "name": "lookup", "namespace": "synthetic_namespace",
+                "arguments": "{\"q\":1}", "status": "completed",
+            })),
+            response_completed(json!([json!({
+                "type": "function_call", "id": "fc_1", "call_id": "call_a",
+                "name": "lookup", "namespace": "synthetic_namespace",
+                "arguments": "{\"q\":1}", "status": "completed",
+            })])),
+        ]
+        .concat();
+        let mut translator = StreamTranslator::new_with_tool_names(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+            conflicting,
+        );
+        let (frames, semantic, terminal) = push_wire(&mut translator, &wire).unwrap();
+        assert!(semantic && terminal);
+        let events = translated_events(&frames);
+        for kind in [
+            "response.output_item.added",
+            "response.output_item.done",
+            "response.completed",
+        ] {
+            let items = function_call_items(&events, kind);
+            assert_eq!(items.len(), 1, "{kind}");
+            assert_eq!(items[0]["name"], "lookup", "{kind}");
+            assert_eq!(
+                items[0]["namespace"], "synthetic_namespace",
+                "the native namespace wins over the attempt map: {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_responses_namespace_from_the_final_item_reaches_done_and_completed() {
+        let wire = [
+            response_created(),
+            response_function_added("fc_1", "call_a", "lookup", 0),
+            response_args_delta("fc_1", 0, "{}"),
+            response_args_done("fc_1", 0, "{}"),
+            response_output_item_done(json!({
+                "type": "function_call", "id": "fc_1", "call_id": "call_a",
+                "name": "lookup", "namespace": "synthetic_namespace",
+                "arguments": "{}", "status": "completed",
+            })),
+            response_completed(json!([json!({
+                "type": "function_call", "id": "fc_1", "call_id": "call_a",
+                "name": "lookup", "namespace": "synthetic_namespace",
+                "arguments": "{}", "status": "completed",
+            })])),
+        ]
+        .concat();
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiResponses,
+            "build",
+            "resp_test",
+        );
+        let (frames, semantic, terminal) = push_wire(&mut translator, &wire).unwrap();
+        assert!(semantic && terminal);
+        let events = translated_events(&frames);
+        let added = function_call_items(&events, "response.output_item.added");
+        assert_eq!(added.len(), 1);
+        assert!(
+            added[0].get("namespace").is_none(),
+            "the source had no namespace on the added item"
+        );
+        let done = function_call_items(&events, "response.output_item.done");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["namespace"], "synthetic_namespace");
+        let completed = function_call_items(&events, "response.completed");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["namespace"], "synthetic_namespace");
     }
 }

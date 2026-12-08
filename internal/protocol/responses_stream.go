@@ -617,6 +617,10 @@ func (d *responsesStreamDecoder) toolStart(item object) (Event, error) {
 	if err != nil {
 		return Event{}, err
 	}
+	namespace, err := optionalNamespace(item, "function_call namespace")
+	if err != nil {
+		return Event{}, err
+	}
 	if _, dup := d.tools[itemID]; dup {
 		return Event{}, errorf(CodeStreamProtocol, "tool call started twice")
 	}
@@ -624,13 +628,23 @@ func (d *responsesStreamDecoder) toolStart(item object) (Event, error) {
 		return Event{}, err
 	}
 	// The client Responses encoder retains these until the final snapshot.
-	if err := d.retainMeta(len(callID) + len(name)); err != nil {
+	if err := d.retainMeta(len(callID) + len(name) + len(namespace)); err != nil {
 		return Event{}, err
 	}
 	index := d.nextTool
 	d.nextTool++
 	d.tools[itemID] = index
-	return Event{Kind: EventToolStart, Index: index, ItemIndex: d.retained[itemID], ID: callID, Name: name, Origin: OpenAIResponses}, nil
+	return Event{Kind: EventToolStart, Index: index, ItemIndex: d.retained[itemID], ID: callID, Name: name, Namespace: namespace, Origin: OpenAIResponses}, nil
+}
+
+// optionalNamespace reads an optional function_call namespace. An absent or
+// explicit null member is empty; an empty string is the same absence.
+func optionalNamespace(item object, what string) (string, error) {
+	raw, ok := item["namespace"]
+	if !ok || isNull(raw) {
+		return "", nil
+	}
+	return decodeString(raw, what)
 }
 
 func (d *responsesStreamDecoder) argsDelta(ev object, _ string) ([]Event, bool, error) {
@@ -979,6 +993,7 @@ func (responsesCodec) newStreamEncoder(l *losses) streamEncoder {
 
 type responsesTool struct {
 	itemID, callID, name string
+	namespace            string
 	outputIndex          int
 	args                 strings.Builder
 	open                 bool
@@ -1134,15 +1149,15 @@ func (e *responsesStreamEncoder) encode(ev Event) error {
 		if err := e.checkSourceOrder(ev); err != nil {
 			return err
 		}
-		if err := e.hold(responsesRetainedItemCost + len(ev.ID) + len(ev.Name)); err != nil {
+		if err := e.hold(responsesRetainedItemCost + len(ev.ID) + len(ev.Name) + len(ev.Namespace)); err != nil {
 			return err
 		}
-		t := &responsesTool{itemID: newID("fc_"), callID: toolCallID(ev.ID), name: ev.Name, outputIndex: len(e.output), open: true}
+		t := &responsesTool{itemID: newID("fc_"), callID: toolCallID(ev.ID), name: ev.Name, namespace: ev.Namespace, outputIndex: len(e.output), open: true}
 		e.tools[ev.Index] = t
 		e.toolOrd = append(e.toolOrd, ev.Index)
 		e.output = append(e.output, nil)
 		return e.emit("response.output_item.added", func(o *ordered) {
-			o.set("output_index", t.outputIndex).set("item", responsesCallItem(t.itemID, t.callID, t.name, "", "in_progress"))
+			o.set("output_index", t.outputIndex).set("item", responsesCallItem(t.itemID, t.callID, t.name, t.namespace, "", "in_progress"))
 		})
 	case EventToolArgs:
 		t, ok := e.tools[ev.Index]
@@ -1332,7 +1347,7 @@ func (e *responsesStreamEncoder) closeTools() error {
 		}); err != nil {
 			return err
 		}
-		item := responsesCallItem(t.itemID, t.callID, t.name, args, "completed")
+		item := responsesCallItem(t.itemID, t.callID, t.name, t.namespace, args, "completed")
 		e.output[t.outputIndex] = item
 	}
 	return e.emitDone(false)

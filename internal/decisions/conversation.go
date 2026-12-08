@@ -149,6 +149,26 @@ type ConversationOptions struct {
 	HardCap            int64
 }
 
+// ConversationLossCounts are the exact occurrence counts of the fixed request
+// loss categories. Zero means the category did not occur. Counts are
+// occurrences, never bytes or tokens.
+type ConversationLossCounts struct {
+	Thinking             int
+	ThinkingSignature    int
+	HintField            int
+	CacheControl         int
+	ToolError            int
+	Compaction           int
+	PromptCacheOptions   int
+	PromptCacheRetention int
+}
+
+// Total reports the exact sum of all fixed loss observations.
+func (c ConversationLossCounts) Total() int {
+	return c.Thinking + c.ThinkingSignature + c.HintField + c.CacheControl +
+		c.ToolError + c.Compaction + c.PromptCacheOptions + c.PromptCacheRetention
+}
+
 // ConversationResult is one successful conversion. Body is a read-only view of
 // the Rust-owned wire body and stays valid only until Release. The caller must
 // defer Release and make its own single Go-owned copy before returning the
@@ -160,7 +180,13 @@ type ConversationResult struct {
 	// completed restore losses plus the target encoder losses. They exist only
 	// after the output was bounded and encoded.
 	Losses []string
-	owned  conversationOwned
+	// LossCounts carries the exact occurrence count behind each label. It is
+	// the zero value when the conversion had no fixed loss.
+	LossCounts ConversationLossCounts
+	// ToolNames is the immutable alias map this exact conversion produced. Nil
+	// for every request without namespaced Responses tools.
+	ToolNames *protocol.ToolNameMap
+	owned     conversationOwned
 }
 
 type conversationOwned struct {
@@ -168,19 +194,23 @@ type conversationOwned struct {
 	length   C.size_t
 	field    *C.uint8_t
 	fieldLen C.size_t
+	names    *C.uint8_t
+	namesLen C.size_t
 	released bool
 }
 
-// Release frees the Rust-owned body and field. It is safe to call more than
-// once and must be called even when the body was ignored.
+// Release frees the Rust-owned body, field and alias table. It is safe to call
+// more than once and must be called even when the body was ignored.
 func (r *ConversationResult) Release() {
 	if r == nil || r.owned.released {
 		return
 	}
 	r.owned.released = true
 	r.Body = nil
+	r.ToolNames = nil
 	releaseConversationPair(&r.owned.data, &r.owned.length)
 	releaseConversationPair(&r.owned.field, &r.owned.fieldLen)
+	releaseConversationPair(&r.owned.names, &r.owned.namesLen)
 }
 
 func releaseConversationPair(data **C.uint8_t, length *C.size_t) {
@@ -270,8 +300,8 @@ func ConvertRequest(source, target protocol.ID, body []byte, options Conversatio
 		return nil, ErrConversationTooLarge
 	}
 	sourceText, targetText := string(source), string(target)
-	var out C.SluiceConversationOutput
-	transport := C.sluice_conversation_request_v1(
+	var out C.SluiceConversationOutputV2
+	transport := C.sluice_conversation_request_v2(
 		stringPointer(sourceText), C.size_t(len(sourceText)),
 		stringPointer(targetText), C.size_t(len(targetText)),
 		bytePointer(optionsBytes), C.size_t(len(optionsBytes)),
@@ -291,7 +321,7 @@ func ConvertRequest(source, target protocol.ID, body []byte, options Conversatio
 
 // classifyConversation projects the C result. A successful body is a
 // read-only view; every error copies only its fixed, safe diagnostics.
-func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput, hardCap int64) (*ConversationResult, error) {
+func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutputV2, hardCap int64) (*ConversationResult, error) {
 	if uint32(transport) != uint32(C.SLUICE_FFI_STATUS_OK) {
 		releaseConversation(out)
 		switch uint32(transport) {
@@ -304,10 +334,11 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 		}
 	}
 	result := &ConversationResult{
-		owned: conversationOwned{data: out.data, length: out.len, field: out.field, fieldLen: out.field_len},
+		owned: conversationOwned{data: out.data, length: out.len, field: out.field, fieldLen: out.field_len, names: out.names, namesLen: out.names_len},
 	}
 	if out.len > C.SLUICE_CONVERSATION_MAX_IO_BYTES ||
 		out.field_len > C.SLUICE_CONVERSATION_MAX_OPTIONS_BYTES ||
+		out.names_len > C.SLUICE_CONVERSATION_MAX_NAMES_BYTES ||
 		int64(out.len) > hardCap {
 		result.Release()
 		return nil, ErrConversationTooLarge
@@ -320,8 +351,9 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 		if uint32(out.flags)&conversationFlagHintDropped != 0 {
 			result.DroppedHints = true
 		}
-		result.Losses = conversationLossLabels(uint32(out.losses))
-		if result.DroppedHints {
+		result.LossCounts = conversationLossCounts(*out)
+		result.Losses = conversationLossLabels(uint32(out.losses), result.LossCounts)
+		if result.DroppedHints && !hasConversationLoss(result.Losses, protocol.LossHintField) {
 			result.Losses = append(result.Losses, protocol.LossHintField)
 			sort.Strings(result.Losses)
 		}
@@ -332,9 +364,29 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 			}
 			result.Body = unsafe.Slice((*byte)(unsafe.Pointer(out.data)), int(out.len))
 		}
+		if out.names_count == 0 {
+			if out.names != nil || out.names_len != 0 {
+				result.Release()
+				return nil, ErrInvalidArgument
+			}
+		} else {
+			if out.names_count > C.SLUICE_CONVERSATION_MAX_NAMES_ENTRIES ||
+				out.names == nil || out.names_len == 0 ||
+				uint32(out.names_count) == ^uint32(0) {
+				result.Release()
+				return nil, ErrInvalidArgument
+			}
+			names, err := decodeToolNameBlob(unsafe.Slice((*byte)(unsafe.Pointer(out.names)), int(out.names_len)))
+			if err != nil || names.Len() != int(out.names_count) {
+				result.Release()
+				return nil, ErrInvalidArgument
+			}
+			result.ToolNames = names
+		}
 		return result, nil
 	}
-	failure := &ConversationError{Code: int(out.code), Losses: conversationLossLabels(uint32(out.losses))}
+	failureCounts := conversationLossCounts(*out)
+	failure := &ConversationError{Code: int(out.code), Losses: conversationLossLabels(uint32(out.losses), failureCounts)}
 	switch failure.Code {
 	case ConversationCodeUnsupportedFeature, ConversationCodeInvalidToolCallID,
 		ConversationCodeMissingMaxTokens, ConversationCodeInvalidBody,
@@ -375,10 +427,11 @@ func classifyConversation(transport C.uint32_t, out *C.SluiceConversationOutput,
 	return nil, failure
 }
 
-// releaseConversation frees both pairs of a still-unprojected result.
-func releaseConversation(out *C.SluiceConversationOutput) {
+// releaseConversation frees all three pairs of a still-unprojected result.
+func releaseConversation(out *C.SluiceConversationOutputV2) {
 	releaseConversationPair(&out.data, &out.len)
 	releaseConversationPair(&out.field, &out.field_len)
+	releaseConversationPair(&out.names, &out.names_len)
 }
 
 func encodeOptions(options ConversationOptions) ([]byte, error) {
@@ -434,20 +487,74 @@ func encodeCarry(carry []CarryRecord) ([]byte, error) {
 	return json.Marshal(document)
 }
 
-// conversationLossLabels materializes the crate's fixed loss bits into the
-// protocol package's sorted label vocabulary. Empty stays nil.
-func conversationLossLabels(bits uint32) []string {
+// conversationLossCounts reads the exact fixed-category counts from the
+// additive v2 struct. The v1 decoder leaves them zero.
+func conversationLossCounts(out C.SluiceConversationOutputV2) ConversationLossCounts {
+	return ConversationLossCounts{
+		Thinking:             int(out.thinking_losses),
+		ThinkingSignature:    int(out.thinking_signature_losses),
+		HintField:            int(out.hint_field_losses),
+		CacheControl:         int(out.cache_control_losses),
+		ToolError:            int(out.tool_error_losses),
+		Compaction:           int(out.compaction_losses),
+		PromptCacheOptions:   int(out.prompt_cache_options_losses),
+		PromptCacheRetention: int(out.prompt_cache_retention_losses),
+	}
+}
+
+// conversationLossLabels materializes the exact counts (and the legacy bits as
+// a fallback) into the protocol package's sorted label vocabulary. Empty stays
+// nil.
+func conversationLossLabels(bits uint32, counts ConversationLossCounts) []string {
 	var labels []string
-	if bits&conversationLossThinking != 0 {
+	if counts.Thinking != 0 {
 		labels = append(labels, protocol.LossThinking)
 	}
-	if bits&conversationLossThinkingSignature != 0 {
+	if counts.ThinkingSignature != 0 {
 		labels = append(labels, protocol.LossThinkingSignature)
+	}
+	if counts.HintField != 0 {
+		labels = append(labels, protocol.LossHintField)
+	}
+	if counts.CacheControl != 0 {
+		labels = append(labels, protocol.LossCacheControl)
+	}
+	if counts.ToolError != 0 {
+		labels = append(labels, protocol.LossToolError)
+	}
+	if counts.Compaction != 0 {
+		labels = append(labels, protocol.LossCompaction)
+	}
+	if counts.PromptCacheOptions != 0 {
+		labels = append(labels, protocol.LossPromptCacheOptions)
+	}
+	if counts.PromptCacheRetention != 0 {
+		labels = append(labels, protocol.LossPromptCacheRetention)
+	}
+	if len(labels) == 0 {
+		// A linked v1 conversation archive has no counts; the two thinking
+		// bits stay the compatibility fallback. Hint is carried by its own
+		// flag and appended by the caller.
+		if bits&conversationLossThinking != 0 {
+			labels = append(labels, protocol.LossThinking)
+		}
+		if bits&conversationLossThinkingSignature != 0 {
+			labels = append(labels, protocol.LossThinkingSignature)
+		}
 	}
 	if len(labels) > 1 {
 		sort.Strings(labels)
 	}
 	return labels
+}
+
+func hasConversationLoss(labels []string, want string) bool {
+	for _, label := range labels {
+		if label == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ConversationLosses returns the fixed labels a conversion completed before a

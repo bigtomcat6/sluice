@@ -109,7 +109,7 @@ func freezeInstanceTarget(request gateway.ValidatedRequest, id string, target co
 	}
 	p := &failoverRequest{
 		original: request, instance: true, targets: []configured.Upstream{target}, budget: budget,
-		initialSelected: gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy}, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts,
+		initialSelected: gateway.SelectedRequest{Body: evaluation.Body, Thinking: evaluation.Thinking, Lossy: evaluation.Lossy, ToolNames: evaluation.ToolNames}, limit: attemptBudget(attempts), unlimited: attempts == routepolicy.UnlimitedAttempts,
 		initialProvider: target.Provider, started: map[string]bool{},
 		startedTargets: map[configured.Upstream]bool{}, outcome: new(atomic.Pointer[effectiveOutcome]), eligibility: eligibility,
 		imageCapabilities: map[configured.Upstream]bool{target: route.Capabilities != nil && route.Capabilities.Images},
@@ -268,7 +268,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 							return nil, configured.Route{}, err
 						}
 					}
-					initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
+					initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy, ToolNames: e.ToolNames}
 					fastAdmission = fast
 				}
 				estimatedSmall = append(estimatedSmall, item.Upstream)
@@ -280,7 +280,7 @@ func freezeInstanceAttempts(request gateway.ValidatedRequest, id string, plan ro
 						return nil, configured.Route{}, err
 					}
 				}
-				initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy}
+				initial, selected = wireRoute, gateway.SelectedRequest{Body: e.Body, Thinking: e.Thinking, Lossy: e.Lossy, ToolNames: e.ToolNames}
 				fastAdmission = fast
 			}
 			targets = append(targets, item.Upstream)

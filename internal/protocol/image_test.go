@@ -403,10 +403,10 @@ func TestMediaImageSources(t *testing.T) {
 				code: CodeInvalidBody,
 			},
 			{
-				name: "anthropic cache control",
-				id:   AnthropicMessages,
-				body: `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + testPNGBase64 + `"},"cache_control":{"type":"ephemeral"}}]}]}`,
-				code: CodeUnsupported,
+				name:   "anthropic cache control",
+				id:     AnthropicMessages,
+				body:   `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + testPNGBase64 + `"},"cache_control":{"type":"ephemeral"}}]}]}`,
+				images: 1,
 			},
 			{
 				name: "anthropic missing source",

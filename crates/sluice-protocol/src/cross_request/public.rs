@@ -38,7 +38,7 @@ use super::{
     validate_responses_chat, validate_target_max, write_chat_messages, write_chat_responses,
     write_messages_chat, write_messages_responses, write_request_value, write_responses_chat,
     write_responses_messages, CarryRecord, ChatResponsesShape, EncodeOptions, MessagesChatShape,
-    RequestConversionError, RequestConversionFailure, RequestLosses, RequestNumbers,
+    RequestConversionError, RequestConversionFailure, RequestLoss, RequestLosses, RequestNumbers,
     RequestReasoning, ResponsesChatShape, TargetPolicy,
 };
 
@@ -105,6 +105,9 @@ pub struct PublicRequestOutcome {
     pub dropped_hints: bool,
     /// Every completed request-loss observation.
     pub losses: RequestLosses,
+    /// Reversible namespace aliases used by this conversion. Empty for every
+    /// request that did not declare namespace tools.
+    pub tool_names: crate::tool_names::ToolNameMap,
 }
 
 struct PublicOutput<'a> {
@@ -224,54 +227,120 @@ enum DirectBody<'a> {
 impl DirectBody<'_> {
     fn outcome(&self, policy: &TargetPolicy<'_>) -> PublicRequestOutcome {
         let mut losses = RequestLosses::default();
-        if let Self::ChatResponses(shape) = self {
-            losses.thinking = shape.has_thinking;
-        }
-        if let Self::ChatMessages(shape) = self {
-            losses.thinking = shape.has_thinking;
-            losses.hint_field = shape.verbosity.is_some()
-                || shape.prompt_cache_key.is_some()
-                || shape.safety_identifier.is_some()
-                || shape.user.is_some()
-                || shape.metadata.is_some()
-                || shape.service_tier.is_some()
-                || shape.store.is_some();
-        }
-        if let Self::MessagesResponses(shape) = self {
-            losses.thinking = shape.has_thinking_text;
-            losses.thinking_signature = shape.has_sealed_thinking;
-        }
-        if let Self::MessagesChat(shape) = self {
-            losses.thinking = shape.has_thinking_text && policy.chat_reasoning_field.is_empty();
-            losses.thinking_signature = shape.has_sealed_thinking;
-        }
-        if let Self::ResponsesChat(shape) = self {
-            losses.thinking = shape.has_thinking_text && policy.chat_reasoning_field.is_empty();
-            losses.thinking_signature = shape.has_sealed_thinking;
-            // Canonical `hint_dropped` for a Chat target counts exactly the
-            // Responses-only members that Chat cannot spell.
-            losses.hint_field = shape.reasoning_summary.is_some()
-                || shape.include_encrypted
-                || shape.client_metadata.is_some();
-        }
-        if let Self::ResponsesMessages(shape) = self {
-            losses.thinking = shape.has_thinking_text;
-            losses.thinking_signature = shape.has_sealed_thinking;
-            losses.hint_field = shape.reasoning_summary.is_some()
-                || shape.verbosity.is_some()
-                || shape.prompt_cache_key.is_some()
-                || shape.safety_identifier.is_some()
-                || shape.user.is_some()
-                || shape.metadata.is_some()
-                || shape.service_tier.is_some()
-                || shape.store.is_some()
-                || shape.include_encrypted
-                || shape.client_metadata.is_some();
+        let mut tool_names = crate::tool_names::ToolNameMap::default();
+        match self {
+            Self::ChatResponses(shape) => {
+                if shape.has_thinking {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+            }
+            Self::ChatMessages(shape) => {
+                if shape.has_thinking {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+                let hints = usize::from(shape.verbosity.is_some())
+                    + usize::from(shape.prompt_cache_key.is_some())
+                    + usize::from(shape.safety_identifier.is_some())
+                    + usize::from(shape.user.is_some())
+                    + usize::from(shape.metadata.is_some())
+                    + usize::from(shape.service_tier.is_some())
+                    + usize::from(shape.store.is_some());
+                losses.set_exact(RequestLoss::HintField, hints);
+                let options_loss = shape
+                    .prompt_cache_options
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .map(serde_json::Map::len)
+                    .unwrap_or(0);
+                let retention_loss = usize::from(shape.prompt_cache_retention.is_some());
+                losses.add(RequestLoss::PromptCacheOptions, options_loss);
+                losses.add(RequestLoss::PromptCacheRetention, retention_loss);
+                if options_loss != 0 || retention_loss != 0 {
+                    losses.hint_field = true;
+                }
+            }
+            Self::MessagesResponses(shape) => {
+                if shape.has_thinking_text {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+                if shape.has_sealed_thinking {
+                    losses.add(RequestLoss::ThinkingSignature, 1);
+                }
+                losses.add(RequestLoss::ToolError, shape.tool_error_count);
+                losses = losses.union(shape.source_losses);
+            }
+            Self::MessagesChat(shape) => {
+                if shape.has_thinking_text && policy.chat_reasoning_field.is_empty() {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+                if shape.has_sealed_thinking {
+                    losses.add(RequestLoss::ThinkingSignature, 1);
+                }
+                losses.add(RequestLoss::ToolError, shape.tool_error_count);
+                losses = losses.union(shape.source_losses);
+            }
+            Self::ResponsesChat(shape) => {
+                if shape.has_thinking_text && policy.chat_reasoning_field.is_empty() {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+                if shape.has_sealed_thinking {
+                    losses.add(RequestLoss::ThinkingSignature, 1);
+                }
+                let hints = usize::from(shape.reasoning_summary.is_some())
+                    + usize::from(shape.include_encrypted)
+                    + usize::from(shape.client_metadata.is_some());
+                losses.set_exact(RequestLoss::HintField, hints);
+                let options_loss = shape
+                    .prompt_cache_options
+                    .as_ref()
+                    .map(super::prompt_cache_options_loss_count)
+                    .unwrap_or(0);
+                losses.add(RequestLoss::PromptCacheOptions, options_loss);
+                if options_loss != 0 {
+                    losses.hint_field = true;
+                }
+                losses = losses.union(shape.source_losses);
+                tool_names = shape.tool_names.clone();
+            }
+            Self::ResponsesMessages(shape) => {
+                if shape.has_thinking_text {
+                    losses.add(RequestLoss::Thinking, 1);
+                }
+                if shape.has_sealed_thinking {
+                    losses.add(RequestLoss::ThinkingSignature, 1);
+                }
+                let hints = usize::from(shape.reasoning_summary.is_some())
+                    + usize::from(shape.verbosity.is_some())
+                    + usize::from(shape.prompt_cache_key.is_some())
+                    + usize::from(shape.safety_identifier.is_some())
+                    + usize::from(shape.user.is_some())
+                    + usize::from(shape.metadata.is_some())
+                    + usize::from(shape.service_tier.is_some())
+                    + usize::from(shape.store.is_some())
+                    + usize::from(shape.include_encrypted)
+                    + usize::from(shape.client_metadata.is_some());
+                losses.set_exact(RequestLoss::HintField, hints);
+                let options_loss = shape
+                    .prompt_cache_options
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .map(serde_json::Map::len)
+                    .unwrap_or(0);
+                let retention_loss = usize::from(shape.prompt_cache_retention.is_some());
+                losses.add(RequestLoss::PromptCacheOptions, options_loss);
+                losses.add(RequestLoss::PromptCacheRetention, retention_loss);
+                if options_loss != 0 || retention_loss != 0 {
+                    losses.hint_field = true;
+                }
+                losses = losses.union(shape.source_losses);
+                tool_names = shape.tool_names.clone();
+            }
         }
         PublicRequestOutcome {
             direct: true,
             dropped_hints: losses.hint_field,
             losses,
+            tool_names,
         }
     }
 
@@ -320,12 +389,18 @@ fn try_direct<'a>(
             (DirectBody::ChatMessages(ShapeRef::Owned(shape)), limit)
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiResponses) => {
-            let shape = validate_messages_chat(snapshot, true)?;
+            let mut shape = validate_messages_chat(snapshot, true)?;
+            if options.removed.contains(&"safety_identifier") {
+                shape.safety_identifier = None;
+            }
             let limit = Some(shape.max_tokens);
             (DirectBody::MessagesResponses(ShapeRef::Owned(shape)), limit)
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiChat) => {
-            let shape = validate_messages_chat(snapshot, true)?;
+            let mut shape = validate_messages_chat(snapshot, true)?;
+            if options.removed.contains(&"safety_identifier") {
+                shape.safety_identifier = None;
+            }
             if shape.has_thinking_text
                 && matches!(
                     policy.chat_reasoning_field,
@@ -379,7 +454,10 @@ fn prepare_canonical(
         ir.stream = options.stream;
         ir.reasoning = options.intent.clone();
     }
-    let mut restore_losses = RequestLosses::default();
+    if options.removed.contains(&"safety_identifier") {
+        ir.to_mut().safety_identifier = None;
+    }
+    let mut restore_losses = state.losses;
     if !options.carry.is_empty() {
         restore_carry(ir.to_mut(), options.carry, &mut restore_losses)?;
     }
@@ -436,6 +514,7 @@ fn prepare_canonical(
             direct: false,
             dropped_hints: losses.hint_field,
             losses,
+            tool_names: ir.tool_names.clone(),
         },
     ))
 }

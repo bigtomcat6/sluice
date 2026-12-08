@@ -17,7 +17,7 @@
 //! Startup checks its version separately.
 
 use sluice_protocol::response_events::{
-    encode_response_events_with_context, InputTransformation, RawResponsesBypass,
+    encode_response_events_with_context_and_tool_names, InputTransformation, RawResponsesBypass,
     ResponseArguments, ResponseEncodeContext, ResponseEventError, ResponseEventIssue,
     ResponseEvents, ResponseFacts, ResponseFinish, ResponsePart, ResponsePartKind, ResponsePhase,
     ResponseUsage, RESPONSE_EVENT_MAX_BODY_BYTES, RESPONSE_EVENT_MAX_PARTS,
@@ -27,6 +27,10 @@ use sluice_protocol::Protocol;
 
 /// Envelope version checked by startup independently of the decision ABI.
 pub const RESPONSE_CODEC_FORMAT_VERSION: u32 = 1;
+/// Additive envelope version that carries the optional tool-call namespace at
+/// part bytes 88..96. Existing v1 decode/encode exports keep the v1 layout and
+/// never emit or accept this lane.
+pub const RESPONSE_CODEC_FORMAT_VERSION_V2: u32 = 2;
 
 /// Fixed response facts/header.
 pub const RESPONSE_CODEC_HEADER_BYTES: usize = 112;
@@ -81,6 +85,7 @@ const PART_SIGNATURE: u16 = 32;
 const PART_OPAQUE: u16 = 64;
 const PART_PHASE_VALUE: u16 = 128;
 const PART_GEMINI_RAW: u16 = 256;
+const PART_NAMESPACE: u16 = 512;
 const PART_PRESENCE_MASK: u16 = PART_TEXT
     | PART_ID
     | PART_NAME
@@ -89,7 +94,8 @@ const PART_PRESENCE_MASK: u16 = PART_TEXT
     | PART_SIGNATURE
     | PART_OPAQUE
     | PART_PHASE_VALUE
-    | PART_GEMINI_RAW;
+    | PART_GEMINI_RAW
+    | PART_NAMESPACE;
 
 const PHASE_ABSENT: u8 = 0;
 const PHASE_NULL: u8 = 1;
@@ -382,6 +388,7 @@ fn put_part_string(
 fn encode_part(
     part: &ResponsePart,
     strings: &mut Strings,
+    names: bool,
 ) -> Result<[u8; RESPONSE_CODEC_PART_BYTES], ResponseCodecError> {
     let mut record = [0u8; RESPONSE_CODEC_PART_BYTES];
     record[0] = part_tag(part.kind);
@@ -447,6 +454,7 @@ fn encode_part(
                 || part.arguments.json.is_some()
                 || part.gemini_raw.is_some()
                 || !part.name.is_empty()
+                || part.namespace.is_some()
             {
                 return Err(malformed("text part carried kind-inappropriate fields"));
             }
@@ -499,6 +507,7 @@ fn encode_part(
                 || part.arguments.json.is_some()
                 || part.gemini_raw.is_some()
                 || !part.name.is_empty()
+                || part.namespace.is_some()
             {
                 return Err(malformed("thinking part carried kind-inappropriate fields"));
             }
@@ -524,6 +533,21 @@ fn encode_part(
                 32,
                 36,
             )?;
+            if let Some(namespace) = part.namespace.as_deref() {
+                if !names {
+                    return Err(malformed("tool part carried a namespace in a v1 envelope"));
+                }
+                put_part_string(
+                    &mut record,
+                    &mut presence,
+                    strings,
+                    PART_NAMESPACE,
+                    namespace,
+                    true,
+                    88,
+                    92,
+                )?;
+            }
             if let Some(text) = part.arguments.text.as_deref() {
                 put_part_string(
                     &mut record,
@@ -589,6 +613,7 @@ fn encode_part(
                 || !part.text.is_empty()
                 || !part.id.is_empty()
                 || !part.name.is_empty()
+                || part.namespace.is_some()
                 || part.arguments.text.is_some()
                 || part.arguments.json.is_some()
                 || !part.signature.is_empty()
@@ -606,6 +631,24 @@ fn encode_part(
 
 /// Serialize one decoded response into the fixed envelope.
 pub fn encode_envelope(events: &ResponseEvents) -> Result<Vec<u8>, ResponseCodecError> {
+    encode_envelope_with(events, false)
+}
+
+/// Encode the additive v2 envelope. Only this path may carry a tool-call
+/// namespace; the v1 export above stays byte-identical and rejects it.
+pub fn encode_envelope_v2(events: &ResponseEvents) -> Result<Vec<u8>, ResponseCodecError> {
+    encode_envelope_with(events, true)
+}
+
+fn encode_envelope_with(
+    events: &ResponseEvents,
+    names: bool,
+) -> Result<Vec<u8>, ResponseCodecError> {
+    let version = if names {
+        RESPONSE_CODEC_FORMAT_VERSION_V2
+    } else {
+        RESPONSE_CODEC_FORMAT_VERSION
+    };
     if events.parts.len() > RESPONSE_EVENT_MAX_PARTS {
         return Err(too_large("response has too many parts"));
     }
@@ -617,7 +660,7 @@ pub fn encode_envelope(events: &ResponseEvents) -> Result<Vec<u8>, ResponseCodec
     let mut strings = Strings { bytes: Vec::new() };
     let mut part_records = Vec::with_capacity(parts_bytes);
     for part in &events.parts {
-        let record = encode_part(part, &mut strings)?;
+        let record = encode_part(part, &mut strings, names)?;
         part_records.extend_from_slice(&record);
     }
 
@@ -714,7 +757,7 @@ pub fn encode_envelope(events: &ResponseEvents) -> Result<Vec<u8>, ResponseCodec
         .map_err(|_| too_large("raw Responses cleaned body exceeds the size limit"))?;
 
     let mut out = Vec::with_capacity(total);
-    put_u32(&mut out, RESPONSE_CODEC_FORMAT_VERSION);
+    put_u32(&mut out, version);
     put_u32(&mut out, events.parts.len() as u32);
     put_u32(&mut out, string_bytes);
     put_u32(&mut out, transformation_count);
@@ -813,6 +856,7 @@ fn decode_part(
     record: &[u8],
     strings: &[u8],
     copied: &mut usize,
+    names: bool,
 ) -> Result<ResponsePart, ResponseCodecError> {
     if record.len() != RESPONSE_CODEC_PART_BYTES {
         return Err(malformed("response part record is truncated"));
@@ -820,7 +864,7 @@ fn decode_part(
     if record[3] != 0
         || record[6] != 0
         || record[7] != 0
-        || record[88..].iter().any(|value| *value != 0)
+        || record[96..].iter().any(|value| *value != 0)
     {
         return Err(malformed("response part reserved bytes are not zero"));
     }
@@ -839,7 +883,12 @@ fn decode_part(
         return Err(malformed("response phase state is not recognized"));
     }
     let presence = read_u16(record, 4);
-    if presence & !PART_PRESENCE_MASK != 0 {
+    let presence_mask = if names {
+        PART_PRESENCE_MASK
+    } else {
+        PART_PRESENCE_MASK & !PART_NAMESPACE
+    };
+    if presence & !presence_mask != 0 {
         return Err(malformed("response part presence bits are not recognized"));
     }
     let text = optional_string(
@@ -866,6 +915,21 @@ fn decode_part(
         PART_NAME,
         copied,
     )?;
+    let namespace = if names {
+        optional_string(
+            strings,
+            read_u32(record, 88),
+            read_u32(record, 92),
+            presence,
+            PART_NAMESPACE,
+            copied,
+        )?
+    } else {
+        None
+    };
+    if presence & PART_NAMESPACE == 0 && (read_u32(record, 88) != 0 || read_u32(record, 92) != 0) {
+        return Err(malformed("response part namespace bytes are not zero"));
+    }
     let arguments_text = optional_string(
         strings,
         read_u32(record, 40),
@@ -931,6 +995,7 @@ fn decode_part(
             part.id = id.unwrap_or_default();
             part.signature = signature.unwrap_or_default();
             if name.is_some()
+                || namespace.is_some()
                 || arguments_text.is_some()
                 || arguments_json.is_some()
                 || opaque.is_some()
@@ -972,6 +1037,7 @@ fn decode_part(
             part.signature = signature.unwrap_or_default();
             part.opaque = opaque.unwrap_or_default();
             if name.is_some()
+                || namespace.is_some()
                 || arguments_text.is_some()
                 || arguments_json.is_some()
                 || phase_value.is_some()
@@ -985,6 +1051,7 @@ fn decode_part(
                 || presence
                     & !(PART_ID
                         | PART_NAME
+                        | PART_NAMESPACE
                         | PART_ARGUMENTS_TEXT
                         | PART_ARGUMENTS_JSON
                         | PART_SIGNATURE)
@@ -994,6 +1061,7 @@ fn decode_part(
             }
             part.id = id.ok_or_else(|| malformed("tool part has no id field"))?;
             part.name = name.ok_or_else(|| malformed("tool part has no name field"))?;
+            part.namespace = namespace;
             part.arguments = ResponseArguments {
                 text: arguments_text,
                 json: arguments_json,
@@ -1031,13 +1099,27 @@ fn decode_part(
 
 /// Parse one fixed envelope back into the exact owned response events.
 pub fn decode_envelope(blob: &[u8]) -> Result<ResponseEvents, ResponseCodecError> {
+    decode_envelope_with(blob, RESPONSE_CODEC_FORMAT_VERSION, false)
+}
+
+/// Decode the additive v2 envelope that may carry a tool-call namespace. The
+/// v1 export above stays byte-identical and rejects a v2 document.
+pub fn decode_envelope_v2(blob: &[u8]) -> Result<ResponseEvents, ResponseCodecError> {
+    decode_envelope_with(blob, RESPONSE_CODEC_FORMAT_VERSION_V2, true)
+}
+
+fn decode_envelope_with(
+    blob: &[u8],
+    version: u32,
+    names: bool,
+) -> Result<ResponseEvents, ResponseCodecError> {
     if blob.len() > RESPONSE_CODEC_MAX_EVENTS_BYTES {
         return Err(too_large("response event envelope exceeds the size limit"));
     }
     if blob.len() < RESPONSE_CODEC_HEADER_BYTES {
         return Err(malformed("response event envelope is truncated"));
     }
-    if read_u32(blob, 0) != RESPONSE_CODEC_FORMAT_VERSION {
+    if read_u32(blob, 0) != version {
         return Err(ResponseCodecError::new(
             ResponseCodecIssue::Version,
             "response event envelope version is not supported",
@@ -1184,6 +1266,7 @@ pub fn decode_envelope(blob: &[u8]) -> Result<ResponseEvents, ResponseCodecError
             &blob[start..start + RESPONSE_CODEC_PART_BYTES],
             strings,
             &mut copied,
+            names,
         )?);
     }
 
@@ -1242,6 +1325,7 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_v1(
             seed_hi,
             seed_lo,
             None,
+            None,
             out,
         )
     }
@@ -1279,13 +1363,58 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_clock_v1(
             seed_hi,
             seed_lo,
             Some((created_at, created_at_len)),
+            None,
+            out,
+        )
+    }
+}
+
+/// Encode one fixed envelope with caller-supplied identity randomness, the
+/// exact Go-formatted UTC encode instant and the selected attempt's namespace
+/// tool alias table.
+///
+/// `tool_names` is the fixed little-endian table produced by the Rust request
+/// conversion and carried unchanged by the caller. A target other than
+/// Responses ignores it. An empty table keeps the ordinary unnamespaced path.
+/// This is the additive v2-envelope encode; the existing seeded exports stay
+/// v1 and reject a namespace part.
+///
+/// # Safety
+/// `target_id`, `events`, `created_at` and `tool_names` must describe readable
+/// ranges for this call, `out` must be null or writable, and `out` must overlap
+/// no input range.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_encode_seeded_clock_names_v1(
+    target_id: *const u8,
+    target_id_len: usize,
+    events: *const u8,
+    events_len: usize,
+    seed_hi: u64,
+    seed_lo: u64,
+    created_at: *const u8,
+    created_at_len: usize,
+    tool_names: *const u8,
+    tool_names_len: usize,
+    out: *mut crate::SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe {
+        encode_seeded(
+            target_id,
+            target_id_len,
+            events,
+            events_len,
+            seed_hi,
+            seed_lo,
+            Some((created_at, created_at_len)),
+            Some((tool_names, tool_names_len)),
             out,
         )
     }
 }
 
 /// Shared seeded encode path. `created_at` carries the validated caller clock
-/// range; `None` keeps the deterministic fixture fallback.
+/// range; `None` keeps the deterministic fixture fallback. `tool_names` is the
+/// optional additive alias table.
 #[allow(clippy::too_many_arguments)]
 unsafe fn encode_seeded(
     target_id: *const u8,
@@ -1295,6 +1424,7 @@ unsafe fn encode_seeded(
     seed_hi: u64,
     seed_lo: u64,
     created_at: Option<(*const u8, usize)>,
+    tool_names: Option<(*const u8, usize)>,
     out: *mut crate::SluiceResponseEventsOutput,
 ) -> u32 {
     crate::guard_response_events(out, |out| {
@@ -1332,8 +1462,24 @@ unsafe fn encode_seeded(
                 }
             }
         };
+        let names_present = tool_names.is_some();
+        let tool_names = match tool_names {
+            None => sluice_protocol::tool_names::ToolNameMap::default(),
+            Some((address, len)) => {
+                match unsafe { crate::tool_names_codec::copy_from_borrowed(address as usize, len) }
+                {
+                    Ok(map) => map,
+                    Err(status) => return status,
+                }
+            }
+        };
         let events = unsafe { crate::bytes(events as usize, events_len) };
-        let events = match decode_envelope(events) {
+        let decoded = if names_present {
+            decode_envelope_v2(events)
+        } else {
+            decode_envelope(events)
+        };
+        let events = match decoded {
             Ok(events) => events,
             Err(error) => {
                 crate::set_response_error(out, error);
@@ -1345,7 +1491,12 @@ unsafe fn encode_seeded(
             created_at,
             ..ResponseEncodeContext::default()
         };
-        match encode_response_events_with_context(target, &events, &context) {
+        match encode_response_events_with_context_and_tool_names(
+            target,
+            &events,
+            &context,
+            &tool_names,
+        ) {
             Ok(body) => {
                 out.code = 0;
                 crate::set_response_body(out, body);

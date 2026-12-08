@@ -771,7 +771,7 @@ func inspectAnthropicToolResult(block object) error {
 }
 
 func inspectAnthropicImageBlock(block object) error {
-	if len(restOf(block, "type", "source")) > 0 {
+	if len(restOf(block, "type", "source", "cache_control")) > 0 {
 		return unsupportedf("image block contains an unsupported field")
 	}
 	rawSource, ok := block.get("source")

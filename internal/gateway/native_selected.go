@@ -18,33 +18,33 @@ import (
 // protocols never enter that conversion: a cross-family pair is unsupported
 // before any target assembly, and a same-family decision target keeps its raw
 // request profile.
-func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, preflight *candidateSourceScratch, lossy *[]string) (json.RawMessage, upstream.ThinkingSendRequirement, error) {
+func validateSelectedNative(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, preflight *candidateSourceScratch, lossy *[]string) (json.RawMessage, upstream.ThinkingSendRequirement, *protocol.ToolNameMap, error) {
 	source := req.Protocol
 	if source == "" {
 		source = protocol.OpenAIChat
 	}
 	target, ok := configured.ProtocolForAPI(route.API)
 	if !ok || route.UpstreamModel == "" {
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected target is not supported")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected target is not supported")
 	}
 	sourceDescriptor, sourceOK := protocol.Lookup(source)
 	targetDescriptor, targetOK := protocol.Lookup(target)
 	if !sourceOK || !targetOK {
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected target is not supported")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected target is not supported")
 	}
 	if sourceDescriptor.Family != targetDescriptor.Family {
-		return nil, upstream.ThinkingSendUnset, errf(CodeUnsupportedFeature, "conversation and decision protocols cannot be converted")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeUnsupportedFeature, "conversation and decision protocols cannot be converted")
 	}
 	if sourceDescriptor.Family == protocol.FamilyDecision {
 		if output != nil {
-			return nil, upstream.ThinkingSendUnset, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
+			return nil, upstream.ThinkingSendUnset, nil, errf(CodeUnsupportedFeature, "strict instance routing supports text conversations only")
 		}
 		if source == protocol.SystemOne && target == protocol.SystemOne {
 			body, err := validateSelectedSystemOne(req, route)
-			return body, upstream.ThinkingSendUnset, err
+			return body, upstream.ThinkingSendUnset, nil, err
 		}
 		body, err := validateSelectedDecision(req, route, source, target)
-		return body, upstream.ThinkingSendUnset, err
+		return body, upstream.ThinkingSendUnset, nil, err
 	}
 	var body json.RawMessage
 	var err error
@@ -55,20 +55,20 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 	}
 	if err != nil {
 		if sizeError(err) != nil {
-			return nil, upstream.ThinkingSendUnset, sizeError(err)
+			return nil, upstream.ThinkingSendUnset, nil, sizeError(err)
 		}
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be assembled")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be assembled")
 	}
 	body, intent, preserve, err := upstream.ResolveThinking(route, source, body, req.Carry != nil)
 	if err != nil {
 		if sizeError(err) != nil {
-			return nil, upstream.ThinkingSendUnset, sizeError(err)
+			return nil, upstream.ThinkingSendUnset, nil, sizeError(err)
 		}
 		var refusal *upstream.ThinkingUnsupportedError
 		if errors.As(err, &refusal) {
-			return nil, upstream.ThinkingSendUnset, refusal
+			return nil, upstream.ThinkingSendUnset, nil, refusal
 		}
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be assembled")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be assembled")
 	}
 	requirement := upstream.ThinkingRequirementForIntent(intent)
 	if officialRequirement, ok := upstream.OfficialSendRequirement(route, target, intent); ok {
@@ -83,7 +83,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		// categories, so inspect them here with the same mapping.
 		top, err := decodeTopLevel(body)
 		if err != nil {
-			return nil, upstream.ThinkingSendUnset, configuredError(err)
+			return nil, upstream.ThinkingSendUnset, nil, configuredError(err)
 		}
 		if targetDescriptor.ModelInPath {
 			delete(top, "model")
@@ -99,27 +99,28 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		}
 		body = encodeRawObject(top)
 		if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
-			return nil, upstream.ThinkingSendUnset, selectedProtocolError(err)
+			return nil, upstream.ThinkingSendUnset, nil, selectedProtocolError(err)
 		}
 		if err := upstream.ValidateNativeBodyWithin(target, body, req.Stream, req.bodyLimits().HardCapLimit()); err != nil {
 			if sizeError(err) != nil {
-				return nil, upstream.ThinkingSendUnset, sizeError(err)
+				return nil, upstream.ThinkingSendUnset, nil, sizeError(err)
 			}
-			return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
+			return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
 		if _, err := selectedMediaCached(req.audit, target, body, req.bodyLimits().HardCapLimit()); err != nil {
-			return nil, upstream.ThinkingSendUnset, err
+			return nil, upstream.ThinkingSendUnset, nil, err
 		}
-		return append(json.RawMessage(nil), body...), requirement, nil
+		return append(json.RawMessage(nil), body...), requirement, nil, nil
 	}
 	if err := checkSelectedSource(req, route, source, body, output != nil, preflight); err != nil {
-		return nil, upstream.ThinkingSendUnset, err
+		return nil, upstream.ThinkingSendUnset, nil, err
 	}
 	// Frozen facts of this conversion. The same-wire Go codec path projects
 	// them onto protocol.RequestOptions; the cross-wire path passes them to the
 	// one Rust request operation.
 	options := selectedConversationOptions(req, route, target, intent, checkOutputBound, output)
 	var out json.RawMessage
+	var toolNames *protocol.ToolNameMap
 	if source == target {
 		// A recognized same-wire pair keeps the audited Go codec path that
 		// predates the Rust request operation: decode, apply the frozen
@@ -129,7 +130,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		// request is neither a raw bypass nor a Rust fallback.
 		out, err = selectedSameWireBody(req, route, source, intent, options, checkOutputBound, output, body, lossy)
 		if err != nil {
-			return nil, upstream.ThinkingSendUnset, err
+			return nil, upstream.ThinkingSendUnset, nil, err
 		}
 	} else {
 		// The one Rust request operation owns decode, the effective max-token
@@ -152,13 +153,14 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 				// restore failure itself publishes none.
 				*lossy = mergeLosses(*lossy, decisions.ConversationLosses(err))
 			}
-			return nil, upstream.ThinkingSendUnset, selectedConversationError(err)
+			return nil, upstream.ThinkingSendUnset, nil, selectedConversationError(err)
 		}
 		// The borrowed Rust wire body is used only by the synchronous
 		// validation below. The final append is the single Go ownership copy;
 		// Release runs after that copy is made.
 		defer converted.Release()
 		out = json.RawMessage(converted.Body)
+		toolNames = converted.ToolNames
 		if lossy != nil {
 			// Only the protocol package's fixed Loss labels are retained; the
 			// target encoder never records client keys or values here. Restored
@@ -175,7 +177,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		var chatRequirement upstream.ThinkingSendRequirement
 		out, chatRequirement, err = upstream.AssembleChatTargetBodyWithThinkingRequirementWithin(route, out, req.bodyLimits().HardCapLimit())
 		if err != nil {
-			return nil, upstream.ThinkingSendUnset, selectedChatAssemblyError(err)
+			return nil, upstream.ThinkingSendUnset, nil, selectedChatAssemblyError(err)
 		}
 		if requirement == upstream.ThinkingSendUnset {
 			requirement = chatRequirement
@@ -185,7 +187,7 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			// an omitted store takes the official target's stateless default.
 			out, err = upstream.ApplyOfficialChatStoreDefault(out)
 			if err != nil {
-				return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
+				return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be converted")
 			}
 		}
 	}
@@ -194,15 +196,15 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		// different default, so an omitted value is made explicit.
 		out, err = upstream.ApplyOfficialResponsesToolStrict(out)
 		if err != nil {
-			return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
+			return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
 		if req.Carry != nil && requirement != upstream.ThinkingSendNotRequired {
 			if (checkOutputBound || output != nil) && req.Carry.ownerErr != nil {
-				return nil, upstream.ThinkingSendUnset, req.Carry.ownerErr
+				return nil, upstream.ThinkingSendUnset, nil, req.Carry.ownerErr
 			}
 			top, err := decodeTopLevel(out)
 			if err != nil {
-				return nil, upstream.ThinkingSendUnset, err
+				return nil, upstream.ThinkingSendUnset, nil, err
 			}
 			top["include"] = json.RawMessage(carryInclude)
 			out = encodeRawObject(top)
@@ -215,21 +217,21 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		out, err = upstream.ApplyConfiguredMistralMetadataWithin(route, out, req.bodyLimits().HardCapLimit())
 		if err != nil {
 			if sizeError(err) != nil {
-				return nil, upstream.ThinkingSendUnset, sizeError(err)
+				return nil, upstream.ThinkingSendUnset, nil, sizeError(err)
 			}
-			return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
+			return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
 	}
 	if err := upstream.ValidateNativeBodyWithin(target, out, req.Stream, req.bodyLimits().HardCapLimit()); err != nil {
 		if sizeError(err) != nil {
-			return nil, upstream.ThinkingSendUnset, sizeError(err)
+			return nil, upstream.ThinkingSendUnset, nil, sizeError(err)
 		}
-		return nil, upstream.ThinkingSendUnset, errf(CodeInvalidRequest, "the selected request could not be converted")
+		return nil, upstream.ThinkingSendUnset, nil, errf(CodeInvalidRequest, "the selected request could not be converted")
 	}
 	if _, err := selectedMediaCached(req.audit, target, out, req.bodyLimits().HardCapLimit()); err != nil {
-		return nil, upstream.ThinkingSendUnset, err
+		return nil, upstream.ThinkingSendUnset, nil, err
 	}
-	return append(json.RawMessage(nil), out...), requirement, nil
+	return append(json.RawMessage(nil), out...), requirement, toolNames, nil
 }
 
 // selectedSameWireBody keeps the audited Go codec path for a target that is the

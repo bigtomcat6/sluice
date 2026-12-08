@@ -365,6 +365,10 @@ uint32_t sluice_event_finish_frame_v1(
  * either direction allocates it.
  */
 #define SLUICE_RESPONSE_EVENTS_FORMAT_VERSION 1u
+/* Additive response envelope version carrying the optional tool-call
+ * namespace lane at part bytes 88..96. The v1 exports keep their original
+ * layout and never accept or emit this lane. */
+#define SLUICE_RESPONSE_EVENTS_FORMAT_VERSION_V2 2u
 #define SLUICE_RESPONSE_EVENTS_MAX_BODY_BYTES (32u * 1024u * 1024u)
 #define SLUICE_RESPONSE_EVENTS_MAX_RETAINED_BYTES (64u * 1024u * 1024u)
 #define SLUICE_RESPONSE_EVENTS_MAX_ENCODED_BYTES (32u * 1024u * 1024u)
@@ -393,8 +397,18 @@ typedef struct SluiceResponseEventsOutput {
 /* Byte-format version, checked by startup Verify independently. */
 uint32_t sluice_response_events_format_v1(void);
 
+/* Additive namespace-carrying envelope version, checked independently. */
+uint32_t sluice_response_events_format_v2(void);
+
 /* source_id is a conversation protocol id. */
 uint32_t sluice_response_events_decode_v1(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *body, size_t body_len,
+    SluiceResponseEventsOutput *out);
+
+/* Additive decode that accepts and emits the v2 namespace envelope. Inputs and
+ * `out` follow the same no-overlap precondition as decode_v1. */
+uint32_t sluice_response_events_decode_v2(
     const uint8_t *source_id, size_t source_id_len,
     const uint8_t *body, size_t body_len,
     SluiceResponseEventsOutput *out);
@@ -438,6 +452,34 @@ uint32_t sluice_response_events_encode_seeded_clock_v1(
     const uint8_t *events, size_t events_len,
     uint64_t seed_hi, uint64_t seed_lo,
     const uint8_t *created_at, size_t created_at_len,
+    SluiceResponseEventsOutput *out);
+
+/*
+ * Namespace-tool alias table carried by additive request v2 and seeded response
+ * encode exports. The table is one fixed little-endian record: a uint32 entry
+ * count followed by three uint32 length + UTF-8 byte pairs per entry (alias,
+ * namespace, original name). The exact count is explicit; a truncated or
+ * duplicate table is rejected rather than inferred.
+ */
+#define SLUICE_TOOL_NAMES_MAX_BYTES (1024u * 1024u)
+#define SLUICE_TOOL_NAMES_MAX_ENTRIES 65536u
+
+/*
+ * Encode one fixed response event envelope with the caller's identity seed,
+ * UTC encode instant and the selected attempt's namespace-tool alias table.
+ * Names are restored only for a Responses target; an empty table keeps the
+ * ordinary path. `tool_names` may be NULL only when `tool_names_len` is zero.
+ * Output ownership and overlap rules match
+ * sluice_response_events_encode_seeded_clock_v1; a malformed table is rejected
+ * with SLUICE_FFI_STATUS_INVALID_ARGUMENT and one over either bound with
+ * SLUICE_FFI_STATUS_TOO_LARGE.
+ */
+uint32_t sluice_response_events_encode_seeded_clock_names_v1(
+    const uint8_t *target_id, size_t target_id_len,
+    const uint8_t *events, size_t events_len,
+    uint64_t seed_hi, uint64_t seed_lo,
+    const uint8_t *created_at, size_t created_at_len,
+    const uint8_t *tool_names, size_t tool_names_len,
     SluiceResponseEventsOutput *out);
 
 /*
