@@ -35,6 +35,14 @@
 //! the non-stream decoder, matching the strict Go output boundary; a caller may
 //! still construct a [`ResponsePartKind::GeminiOpaque`] raw part explicitly,
 //! and it can then only be emitted back to Gemini.
+//!
+//! A plain Chat `reasoning_content` value has no exact Messages or Responses
+//! member. Those targets may omit it with one counted
+//! [`ResponseLoss::ChatReasoningContent`] only when the same message still
+//! carries emitted nonempty text, refusal text, or a valid tool call; a
+//! reasoning-only message stays a typed [`ResponseEventIssue::Unrepresentable`]
+//! failure. Same-wire Chat, Ollama and structured or legacy reasoning keep
+//! their existing behavior.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -446,7 +454,11 @@ pub struct ResponsePart {
     pub signature: String,
     /// Anthropic redacted-thinking data or Responses `encrypted_content`.
     pub opaque: String,
-    /// The protocol family that produced `signature` or `opaque`.
+    /// The protocol family that produced `signature` or `opaque`. A plain Chat
+    /// `reasoning_content` part instead carries `Some(OpenAiChat)` so a
+    /// Messages or Responses target can omit that exact field with a counted
+    /// loss when the same message still carries assistant output. The FFI part
+    /// record preserves this tag unchanged.
     pub origin: Option<Protocol>,
     pub phase: ResponsePhase,
     /// Exact native Gemini part JSON for [`ResponsePartKind::GeminiOpaque`].
@@ -557,6 +569,99 @@ pub struct ResponseEncodeContext {
     pub id_seed: String,
 }
 
+/// One exact complete-response loss category. Counts are occurrences of the
+/// named source member, never bytes or tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResponseLoss {
+    /// A plain Chat `reasoning_content` value the target wire cannot carry.
+    ChatReasoningContent,
+}
+
+impl ResponseLoss {
+    /// Stable public label for this loss. It never carries a source value.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ChatReasoningContent => "reasoning_content",
+        }
+    }
+}
+
+/// Exact per-category counts carried by [`ResponseLosses`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResponseLossCounts {
+    pub chat_reasoning_content: u32,
+}
+
+impl ResponseLossCounts {
+    fn get(self, loss: ResponseLoss) -> u32 {
+        match loss {
+            ResponseLoss::ChatReasoningContent => self.chat_reasoning_content,
+        }
+    }
+
+    fn get_mut(&mut self, loss: ResponseLoss) -> &mut u32 {
+        match loss {
+            ResponseLoss::ChatReasoningContent => &mut self.chat_reasoning_content,
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = (ResponseLoss, u32)> {
+        [(
+            ResponseLoss::ChatReasoningContent,
+            self.chat_reasoning_content,
+        )]
+        .into_iter()
+        .filter(|(_, count)| *count != 0)
+    }
+}
+
+/// Exact response-loss observations. They are never failures: a target may
+/// omit plain Chat reasoning text that it has no exact member for when the same
+/// message still carries assistant output. Counts are only produced by the
+/// counted encode entries; the historical entries return the same body without
+/// the observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResponseLosses {
+    counts: ResponseLossCounts,
+}
+
+impl ResponseLosses {
+    /// Add `count` new observations of one category.
+    pub fn add(&mut self, loss: ResponseLoss, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let slot = self.counts.get_mut(loss);
+        *slot = slot.saturating_add(count);
+    }
+
+    /// The exact number of observations of one category.
+    pub fn count(&self, loss: ResponseLoss) -> u32 {
+        self.counts.get(loss)
+    }
+
+    /// Iterate non-zero categories with their exact counts.
+    pub fn iter(&self) -> impl Iterator<Item = (ResponseLoss, u32)> {
+        self.counts.iter()
+    }
+
+    pub fn counts(&self) -> ResponseLossCounts {
+        self.counts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+}
+
+/// One successful event encode plus the exact loss observations it made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedResponse {
+    pub body: Vec<u8>,
+    pub losses: ResponseLosses,
+}
+
 /// Strictly decode one bounded successful response body.
 pub fn decode_response_events(
     source: Protocol,
@@ -602,7 +707,16 @@ pub fn encode_response_events(
     target: Protocol,
     events: &ResponseEvents,
 ) -> Result<Vec<u8>, ResponseEventError> {
-    encode_response_events_with_context(target, events, &ResponseEncodeContext::default())
+    encode_response_events_counted(target, events).map(|encoded| encoded.body)
+}
+
+/// Encode one event response and report the exact source content the target
+/// wire omitted.
+pub fn encode_response_events_counted(
+    target: Protocol,
+    events: &ResponseEvents,
+) -> Result<EncodedResponse, ResponseEventError> {
+    encode_response_events_with_context_counted(target, events, &ResponseEncodeContext::default())
 }
 
 /// Encode one event response using caller-supplied wire identities and clock
@@ -612,7 +726,17 @@ pub fn encode_response_events_with_context(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
 ) -> Result<Vec<u8>, ResponseEventError> {
-    encode_response_events_with_context_and_tool_names(
+    encode_response_events_with_context_counted(target, events, context).map(|encoded| encoded.body)
+}
+
+/// Encode one event response with caller-supplied identities and clock values
+/// and report the exact source content the target wire omitted.
+pub fn encode_response_events_with_context_counted(
+    target: Protocol,
+    events: &ResponseEvents,
+    context: &ResponseEncodeContext,
+) -> Result<EncodedResponse, ResponseEventError> {
+    encode_response_events_with_context_and_tool_names_counted(
         target,
         events,
         context,
@@ -627,7 +751,19 @@ pub fn encode_response_events_with_tool_names(
     events: &ResponseEvents,
     tool_names: &ToolNameMap,
 ) -> Result<Vec<u8>, ResponseEventError> {
-    encode_response_events_with_context_and_tool_names(
+    encode_response_events_with_tool_names_counted(target, events, tool_names)
+        .map(|encoded| encoded.body)
+}
+
+/// Encode one event response with deterministic identity and clock defaults,
+/// restoring namespace-tool metadata from the selected attempt's map, and
+/// report the exact source content the target wire omitted.
+pub fn encode_response_events_with_tool_names_counted(
+    target: Protocol,
+    events: &ResponseEvents,
+    tool_names: &ToolNameMap,
+) -> Result<EncodedResponse, ResponseEventError> {
+    encode_response_events_with_context_and_tool_names_counted(
         target,
         events,
         &ResponseEncodeContext::default(),
@@ -644,20 +780,38 @@ pub fn encode_response_events_with_context_and_tool_names(
     context: &ResponseEncodeContext,
     tool_names: &ToolNameMap,
 ) -> Result<Vec<u8>, ResponseEventError> {
+    encode_response_events_with_context_and_tool_names_counted(target, events, context, tool_names)
+        .map(|encoded| encoded.body)
+}
+
+/// Encode one event response using caller-supplied wire identities and clock
+/// values plus the selected attempt's namespace-tool map, and report the exact
+/// source content the target wire omitted. The events themselves are never
+/// mutated.
+pub fn encode_response_events_with_context_and_tool_names_counted(
+    target: Protocol,
+    events: &ResponseEvents,
+    context: &ResponseEncodeContext,
+    tool_names: &ToolNameMap,
+) -> Result<EncodedResponse, ResponseEventError> {
     ensure_part_limits(&events.parts)?;
     ensure_arguments(&events.parts)?;
     ensure_signatures(target, &events.parts)?;
+    let mut losses = ResponseLosses::default();
     let encoded = match target {
         Protocol::OpenAiChat => encode_chat(events, context),
-        Protocol::OpenAiResponses => encode_responses(events, context, tool_names),
-        Protocol::AnthropicMessages => encode_messages(events, context),
+        Protocol::OpenAiResponses => encode_responses(events, context, tool_names, &mut losses),
+        Protocol::AnthropicMessages => encode_messages(events, context, &mut losses),
         Protocol::Gemini => encode_gemini(events, context),
         Protocol::Ollama => encode_ollama(events, context),
     }?;
     if encoded.len() > RESPONSE_EVENT_MAX_ENCODED_BYTES {
         return Err(too_large("encoded response exceeds the size limit"));
     }
-    Ok(encoded)
+    Ok(EncodedResponse {
+        body: encoded,
+        losses,
+    })
 }
 
 fn ensure_part_limits(parts: &[ResponsePart]) -> Result<(), ResponseEventError> {
@@ -747,6 +901,23 @@ fn signature_error(part: &ResponsePart) -> ResponseEventError {
         }
         _ => unsupported("thinking signatures cannot be converted"),
     }
+}
+
+/// A plain Chat `reasoning_content` value has no exact member on the Messages
+/// or Responses wire. It may be omitted only when the same single decoded
+/// message still carries emitted assistant output: nonempty text, refusal text,
+/// or a valid tool call. The FFI part record carries `origin` unchanged, so a
+/// decode, Go restore and re-encode keep this marker.
+fn omittable_plain_chat_reasoning(events: &ResponseEvents, part: &ResponsePart) -> bool {
+    events.facts.source == Protocol::OpenAiChat
+        && part.kind == ResponsePartKind::Thinking
+        && part.origin == Some(Protocol::OpenAiChat)
+        && !part.text.is_empty()
+        && events.parts.iter().any(|companion| match companion.kind {
+            ResponsePartKind::Text => !companion.text.is_empty(),
+            ResponsePartKind::ToolCall => true,
+            ResponsePartKind::Thinking | ResponsePartKind::GeminiOpaque => false,
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,15 +1609,26 @@ fn decode_chat(
 
     if let Some(normalized) = normalized {
         if !normalized.reasoning.is_empty() {
-            parts.push(ResponsePart::thinking_event(normalized.reasoning))?;
+            let mut part = ResponsePart::thinking_event(normalized.reasoning);
+            if normalized.reasoning_from_content {
+                // The marker survives the FFI part record unchanged. Encoding
+                // consults it only when a target has no exact member for this
+                // plain Chat field.
+                part.origin = Some(Protocol::OpenAiChat);
+            }
+            parts.push(part)?;
         }
         if !normalized.text.is_empty() {
             parts.push(ResponsePart::text_event(normalized.text))?;
         }
     } else {
-        if let Some(text) = chat_message_reasoning(&message)? {
-            if !text.is_empty() {
-                parts.push(ResponsePart::thinking_event(text))?;
+        if let Some(reasoning) = chat_message_reasoning(&message)? {
+            if !reasoning.text.is_empty() {
+                let mut part = ResponsePart::thinking_event(reasoning.text);
+                if reasoning.field == ChatReasoningField::ReasoningContent {
+                    part.origin = Some(Protocol::OpenAiChat);
+                }
+                parts.push(part)?;
             }
         }
         if let Some(content) = nonnull(&message, "content") {
@@ -1481,6 +1663,26 @@ fn decode_chat(
 struct ChatJoinedContent {
     text: String,
     reasoning: String,
+    /// The content array carried a structured thinking block, even when the
+    /// block joined to empty text. Presence alone keeps the joined reasoning
+    /// structured rather than the plain `reasoning_content` field.
+    structured_thinking: bool,
+    /// The joined reasoning value came from a nonempty plain
+    /// `reasoning_content` member rather than structured thinking or the
+    /// legacy `reasoning` alias.
+    reasoning_from_content: bool,
+}
+
+/// One non-null message reasoning member and the field that supplied it.
+struct ChatReasoning {
+    text: String,
+    field: ChatReasoningField,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatReasoningField {
+    ReasoningContent,
+    Reasoning,
 }
 
 /// Apply the strict non-stream Chat content-array normalization before the
@@ -1526,14 +1728,23 @@ fn normalize_chat_content(
         return Ok(None);
     };
     if let Some(existing) = chat_message_reasoning(&message)? {
-        joined.reasoning = reconcile_chat_reasoning(existing, joined.reasoning)?;
+        // A structured thinking block in the same content array is not the
+        // plain field, even when its text equals it or is empty. Only a field
+        // that did not accompany any structured thinking is safe to omit.
+        let from_content = existing.field == ChatReasoningField::ReasoningContent
+            && !existing.text.is_empty()
+            && !joined.structured_thinking;
+        joined.reasoning = reconcile_chat_reasoning(existing.text, joined.reasoning)?;
+        joined.reasoning_from_content = from_content;
     }
     Ok(Some(joined))
 }
 
 /// Read the single non-null message reasoning alias. Both non-null aliases stay
 /// a rejection, as in the native decoder.
-fn chat_message_reasoning(message: &RawObject) -> Result<Option<String>, ResponseEventError> {
+fn chat_message_reasoning(
+    message: &RawObject,
+) -> Result<Option<ChatReasoning>, ResponseEventError> {
     let reasoning_content = has_nonnull(message, "reasoning_content");
     let reasoning = has_nonnull(message, "reasoning");
     if reasoning_content && reasoning {
@@ -1542,12 +1753,13 @@ fn chat_message_reasoning(message: &RawObject) -> Result<Option<String>, Respons
     if !(reasoning_content || reasoning) {
         return Ok(None);
     }
-    let key = if reasoning_content {
-        "reasoning_content"
+    let (key, field) = if reasoning_content {
+        ("reasoning_content", ChatReasoningField::ReasoningContent)
     } else {
-        "reasoning"
+        ("reasoning", ChatReasoningField::Reasoning)
     };
-    required_string(message, key, "message reasoning must be a string").map(Some)
+    let text = required_string(message, key, "message reasoning must be a string")?;
+    Ok(Some(ChatReasoning { text, field }))
 }
 
 /// Reconcile joined thinking with an existing message reasoning value. A
@@ -1576,6 +1788,7 @@ fn decode_chat_joinable_content(
 ) -> Result<Option<ChatJoinedContent>, ResponseEventError> {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut structured_thinking = false;
     let mut legacy_refusal = false;
     visit_array_entries(raw, "message content must be an array", |raw_entry| {
         let part = raw_object(raw_entry, "content part must be an object")?;
@@ -1597,6 +1810,8 @@ fn decode_chat_joinable_content(
                 text.push_str(&required_string(&part, "text", "text part is required")?);
             }
             "thinking" => {
+                // A block is structured even when its joined text is empty.
+                structured_thinking = true;
                 check_fields(
                     &part,
                     &["type", "thinking", "closed", "signature"],
@@ -1653,7 +1868,12 @@ fn decode_chat_joinable_content(
     if legacy_refusal {
         return Ok(None);
     }
-    Ok(Some(ChatJoinedContent { text, reasoning }))
+    Ok(Some(ChatJoinedContent {
+        text,
+        reasoning,
+        structured_thinking,
+        reasoning_from_content: false,
+    }))
 }
 
 /// Strict original decoder for a Chat content string or a legacy refusal array.
@@ -3132,6 +3352,7 @@ fn encode_responses(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
     tool_names: &ToolNameMap,
+    losses: &mut ResponseLosses,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
     let mut generated = GeneratedIds::new(context);
@@ -3176,7 +3397,14 @@ fn encode_responses(
                     &mut first_output,
                     events.facts.finish,
                 )?;
-                write_responses_reasoning_item(&mut out, part, &mut generated, &mut first_output)?;
+                write_responses_reasoning_item(
+                    &mut out,
+                    part,
+                    &mut generated,
+                    &mut first_output,
+                    events,
+                    losses,
+                )?;
             }
             ResponsePartKind::ToolCall => {
                 write_responses_message(
@@ -3312,6 +3540,8 @@ fn write_responses_reasoning_item(
     part: &ResponsePart,
     generated: &mut GeneratedIds,
     first_output: &mut bool,
+    events: &ResponseEvents,
+    losses: &mut ResponseLosses,
 ) -> Result<(), ResponseEventError> {
     if !part.signature.is_empty() {
         return Err(unsupported(
@@ -3324,6 +3554,10 @@ fn write_responses_reasoning_item(
         }
     } else if part.origin != Some(Protocol::OpenAiResponses) {
         if !part.text.is_empty() {
+            if omittable_plain_chat_reasoning(events, part) {
+                losses.add(ResponseLoss::ChatReasoningContent, 1);
+                return Ok(());
+            }
             return Err(unrepresentable(
                 "thinking cannot be represented in Responses",
             ));
@@ -3404,6 +3638,7 @@ fn write_responses_usage(
 fn encode_messages(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
+    losses: &mut ResponseLosses,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
     let mut generated = GeneratedIds::new(context);
@@ -3415,7 +3650,7 @@ fn encode_messages(
     out.extend(br#","content":["#)?;
     let mut first = true;
     for part in &events.parts {
-        if !messages_part_emits(part)? {
+        if !messages_part_emits(events, part, losses)? {
             continue;
         }
         if !first {
@@ -3480,13 +3715,20 @@ fn encode_messages(
     Ok(out.into_bytes())
 }
 
-fn messages_part_emits(part: &ResponsePart) -> Result<bool, ResponseEventError> {
+fn messages_part_emits(
+    events: &ResponseEvents,
+    part: &ResponsePart,
+    losses: &mut ResponseLosses,
+) -> Result<bool, ResponseEventError> {
     match part.kind {
         ResponsePartKind::Text => Ok(!part.text.is_empty()),
         ResponsePartKind::Thinking => {
             if part.origin == Some(Protocol::AnthropicMessages) {
                 Ok(true)
             } else if part.text.is_empty() {
+                Ok(false)
+            } else if omittable_plain_chat_reasoning(events, part) {
+                losses.add(ResponseLoss::ChatReasoningContent, 1);
                 Ok(false)
             } else {
                 Err(unrepresentable(

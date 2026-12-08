@@ -326,6 +326,13 @@ pub struct RequestIr {
     /// A Responses reasoning summary. It has no exact Chat or Messages
     /// spelling, so a cross target drops it as a hint.
     pub reasoning_summary: Option<String>,
+    /// Responses `reasoning.context`. Responses replays it exactly; the other
+    /// conversation protocols cannot express which turns contribute reasoning,
+    /// so those targets drop it with a counted observation.
+    pub reasoning_context: Option<String>,
+    /// Messages `context_management`. A Messages target receives the exact
+    /// object; every other target has no equivalent and counts each edit.
+    pub context_management: Option<Value>,
     pub response_format: Option<RequestFormat>,
     /// Chat/Responses verbosity hint.
     pub verbosity: Option<String>,
@@ -442,6 +449,7 @@ const MESSAGES_REQUEST_FIELDS: &[&str] = &[
     "tool_choice",
     "thinking",
     "output_config",
+    "context_management",
     "temperature",
     "top_p",
     "top_k",
@@ -914,7 +922,7 @@ fn encode_responses_plain<'a>(
             write_direct_number(out, number)
         })?;
     }
-    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
+    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() || ir.reasoning_context.is_some() {
         write_direct_field(&mut out, &mut first, "reasoning", |out| {
             out.push(b'{');
             let mut first_reasoning = true;
@@ -960,6 +968,12 @@ fn encode_responses_plain<'a>(
             if let Some(summary) = &ir.reasoning_summary {
                 write_direct_field(out, &mut first_reasoning, "summary", |out| {
                     write_direct_str(out, summary);
+                    Ok(())
+                })?;
+            }
+            if let Some(context) = &ir.reasoning_context {
+                write_direct_field(out, &mut first_reasoning, "context", |out| {
+                    write_direct_str(out, context);
                     Ok(())
                 })?;
             }
@@ -1699,6 +1713,28 @@ fn validate_responses_turn(input: &Value) -> Result<(), AdapterError> {
                     "item_reference",
                     "item_reference requires server state and cannot be converted",
                 ))
+            }
+            "additional_tools" => {
+                // A mid-conversation tool declaration is not a turn. Its
+                // functions become request tools; admission only checks the
+                // envelope so the canonical decoder owns the detailed shape.
+                if item.get("role").and_then(Value::as_str) != Some("developer") {
+                    return Err(AdapterError::unsupported(
+                        "additional_tools requires the developer role",
+                    ));
+                }
+                if !item.get("tools").is_some_and(Value::is_array) {
+                    return Err(AdapterError::invalid(
+                        "additional_tools requires a tools array",
+                    ));
+                }
+                if let Some(id) = item.get("id") {
+                    if !id.is_null() && !id.is_string() {
+                        return Err(AdapterError::invalid(
+                            "additional_tools id must be a string or null",
+                        ));
+                    }
+                }
             }
             "compaction" => {
                 let encrypted = item
@@ -2837,14 +2873,45 @@ fn decode_responses(
         }
     }
 
-    let tool_names = ir.tool_names.clone();
     match raw_input {
         Value::String(text) => ir.messages.push(RequestMessage {
             role: RequestRole::User,
             parts: vec![RequestPart::text(text)],
         }),
         Value::Array(items) => {
-            for raw in items {
+            // Tool declarations inside the turn are request-scoped tools, so
+            // merge them before conversation history resolves namespace
+            // aliases. This is the one pass that keeps a late declaration from
+            // changing how an earlier item is decoded.
+            let mut names: std::collections::BTreeSet<String> =
+                ir.tools.iter().map(|tool| tool.name.clone()).collect();
+            let mut conversation = Vec::with_capacity(items.len());
+            for item in items {
+                let additional = item
+                    .as_object()
+                    .and_then(|object| object.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("additional_tools");
+                if additional {
+                    let declared = decode_responses_additional_tools(
+                        &item,
+                        &mut ir.tools,
+                        &mut names,
+                        &mut ir.tool_names,
+                    )?;
+                    // A declaration before the first conversation item is
+                    // equivalent to a request-level tool and loses no
+                    // placement. Only a later declaration moves a position
+                    // the shared IR cannot carry.
+                    if declared && !conversation.is_empty() {
+                        losses.add(RequestLoss::AdditionalTools, 1);
+                    }
+                } else {
+                    conversation.push(item);
+                }
+            }
+            let tool_names = ir.tool_names.clone();
+            for raw in conversation {
                 decode_responses_item(raw, ir, losses, &tool_names)?;
             }
         }
@@ -2875,9 +2942,10 @@ fn decode_responses(
     ir.temperature = optional_number(snapshot, "temperature")?;
     ir.top_p = optional_number(snapshot, "top_p")?;
     if let Some(raw) = json_field(snapshot, "reasoning")? {
-        let (reasoning, summary) = decode_responses_reasoning(&raw)?;
-        ir.reasoning = reasoning;
-        ir.reasoning_summary = summary;
+        let reasoning = decode_responses_reasoning(&raw)?;
+        ir.reasoning = reasoning.intent;
+        ir.reasoning_summary = reasoning.summary;
+        ir.reasoning_context = reasoning.context;
     }
     if let Some(raw) = json_field(snapshot, "text")? {
         let (format, verbosity) = decode_responses_text(&raw)?;
@@ -3050,7 +3118,13 @@ fn decode_responses_message(
             )),
         };
     } else {
-        ensure_only(item, &["type", "role", "content"], "message")?;
+        ensure_only(item, &["type", "role", "content", "id"], "message")?;
+        // A message id is replay bookkeeping on every role. It is validated
+        // and dropped without a loss observation because no target consumes
+        // it and the conversation content is unchanged.
+        if let Some(raw_id) = member(item, "id") {
+            as_str(raw_id, "message id")?;
+        }
     }
     let raw_content = item
         .remove("content")
@@ -3472,11 +3546,15 @@ fn decode_responses_call_output(
     Ok(())
 }
 
-fn decode_responses_reasoning(
-    raw: &Value,
-) -> Result<(Option<RequestReasoning>, Option<String>), AdapterError> {
+struct ResponsesReasoning {
+    intent: Option<RequestReasoning>,
+    summary: Option<String>,
+    context: Option<String>,
+}
+
+fn decode_responses_reasoning(raw: &Value) -> Result<ResponsesReasoning, AdapterError> {
     let reasoning = as_object(raw, "reasoning")?;
-    if !only_keys(reasoning, &["effort", "summary"]) {
+    if !only_keys(reasoning, &["effort", "summary", "context"]) {
         return Err(AdapterError::unsupported_field(
             "reasoning",
             "reasoning options cannot be converted",
@@ -3502,7 +3580,21 @@ fn decode_responses_reasoning(
             (!summary.is_empty()).then(|| summary.to_owned())
         }
     };
-    Ok((effort, summary))
+    let context = match member(reasoning, "context") {
+        None | Some(Value::Null) => None,
+        Some(raw_context) => {
+            let context = as_str(raw_context, "reasoning context")?;
+            if !matches!(context, "auto" | "current_turn" | "all_turns") {
+                return Err(AdapterError::invalid("reasoning context is not recognized"));
+            }
+            Some(context.to_owned())
+        }
+    };
+    Ok(ResponsesReasoning {
+        intent: effort,
+        summary,
+        context,
+    })
 }
 
 fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Result<RequestPart, AdapterError> {
@@ -3570,90 +3662,136 @@ fn decode_responses_tools(
     let mut names = std::collections::BTreeSet::new();
     let mut tool_names = crate::tool_names::ToolNameMap::default();
     for raw_tool in tools {
-        let tool = as_object(raw_tool, "tool")?;
-        // The Go Responses decoder requires the type before it checks the
-        // remaining member set, so a missing type stays invalid_body even when
-        // another unknown key is present.
-        let kind = required_str(tool, "type", "tool type")?;
-        match kind.as_str() {
-            "function" => {
-                ensure_only(
-                    tool,
-                    &["type", "name", "description", "parameters", "strict"],
-                    "tool function",
-                )?;
-                let decoded = decode_tool_definition(tool, "parameters")?;
-                if !names.insert(decoded.name.clone()) {
-                    return Err(AdapterError::unsupported_field(
-                        "tools",
-                        "duplicate tool names cannot be represented",
-                    ));
-                }
-                out.push(decoded);
-            }
-            "namespace" => {
-                ensure_only(
-                    tool,
-                    &["type", "name", "description", "tools"],
-                    "namespace tool",
-                )?;
-                let namespace = required_str(tool, "name", "namespace name")?;
-                if namespace.is_empty() {
-                    return Err(AdapterError::invalid("namespace name is required"));
-                }
-                if let Some(description) = member(tool, "description") {
-                    as_str(description, "namespace description")?;
-                }
-                let nested = tool
-                    .get("tools")
-                    .ok_or_else(|| AdapterError::invalid("namespace tools are required"))?;
-                for raw_nested in as_array(nested, "namespace tools")? {
-                    let nested = as_object(raw_nested, "namespace function")?;
-                    let nested_kind = required_str(nested, "type", "namespace function type")?;
-                    if nested_kind != "function" {
-                        return Err(AdapterError::unsupported_field(
-                            "tools",
-                            "only namespace function tools can be flattened",
-                        ));
-                    }
-                    ensure_only(
-                        nested,
-                        &["type", "name", "description", "parameters", "strict"],
-                        "namespace function",
-                    )?;
-                    let mut decoded = decode_tool_definition(nested, "parameters")?;
-                    let alias = crate::tool_names::flatten_tool_name(&namespace, &decoded.name)
-                        .ok_or_else(|| {
-                            AdapterError::unsupported_field(
-                                "tools",
-                                "namespace function name cannot be represented in a flat tool name",
-                            )
-                        })?;
-                    if !tool_names.insert(alias.clone(), namespace.clone(), decoded.name.clone()) {
-                        return Err(AdapterError::unsupported_field(
-                            "tools",
-                            "namespace functions collapse to duplicate or ambiguous tool names",
-                        ));
-                    }
-                    if !names.insert(alias.clone()) {
-                        return Err(AdapterError::unsupported_field(
-                            "tools",
-                            "namespace functions collide with an existing tool name",
-                        ));
-                    }
-                    decoded.name = alias;
-                    out.push(decoded);
-                }
-            }
-            _ => {
-                return Err(AdapterError::unsupported_field(
-                    "tools",
-                    "only client function tools and namespace function tools can be converted",
-                ))
-            }
-        }
+        decode_responses_tool(raw_tool, &mut out, &mut names, &mut tool_names)?;
     }
     Ok((out, tool_names))
+}
+
+fn decode_responses_tool(
+    raw_tool: &Value,
+    out: &mut Vec<RequestTool>,
+    names: &mut std::collections::BTreeSet<String>,
+    tool_names: &mut crate::tool_names::ToolNameMap,
+) -> Result<(), AdapterError> {
+    let tool = as_object(raw_tool, "tool")?;
+    // The Go Responses decoder requires the type before it checks the
+    // remaining member set, so a missing type stays invalid_body even when
+    // another unknown key is present.
+    let kind = required_str(tool, "type", "tool type")?;
+    match kind.as_str() {
+        "function" => {
+            ensure_only(
+                tool,
+                &["type", "name", "description", "parameters", "strict"],
+                "tool function",
+            )?;
+            let decoded = decode_tool_definition(tool, "parameters")?;
+            if !names.insert(decoded.name.clone()) {
+                return Err(AdapterError::unsupported_field(
+                    "tools",
+                    "duplicate tool names cannot be represented",
+                ));
+            }
+            out.push(decoded);
+        }
+        "namespace" => {
+            ensure_only(
+                tool,
+                &["type", "name", "description", "tools"],
+                "namespace tool",
+            )?;
+            let namespace = required_str(tool, "name", "namespace name")?;
+            if namespace.is_empty() {
+                return Err(AdapterError::invalid("namespace name is required"));
+            }
+            if let Some(description) = member(tool, "description") {
+                as_str(description, "namespace description")?;
+            }
+            let nested = tool
+                .get("tools")
+                .ok_or_else(|| AdapterError::invalid("namespace tools are required"))?;
+            for raw_nested in as_array(nested, "namespace tools")? {
+                let nested = as_object(raw_nested, "namespace function")?;
+                let nested_kind = required_str(nested, "type", "namespace function type")?;
+                if nested_kind != "function" {
+                    return Err(AdapterError::unsupported_field(
+                        "tools",
+                        "only namespace function tools can be flattened",
+                    ));
+                }
+                ensure_only(
+                    nested,
+                    &["type", "name", "description", "parameters", "strict"],
+                    "namespace function",
+                )?;
+                let mut decoded = decode_tool_definition(nested, "parameters")?;
+                let alias = crate::tool_names::flatten_tool_name(&namespace, &decoded.name)
+                    .ok_or_else(|| {
+                        AdapterError::unsupported_field(
+                            "tools",
+                            "namespace function name cannot be represented in a flat tool name",
+                        )
+                    })?;
+                if !tool_names.insert(alias.clone(), namespace.clone(), decoded.name.clone()) {
+                    return Err(AdapterError::unsupported_field(
+                        "tools",
+                        "namespace functions collapse to duplicate or ambiguous tool names",
+                    ));
+                }
+                if !names.insert(alias.clone()) {
+                    return Err(AdapterError::unsupported_field(
+                        "tools",
+                        "namespace functions collide with an existing tool name",
+                    ));
+                }
+                decoded.name = alias;
+                out.push(decoded);
+            }
+        }
+        _ => {
+            return Err(AdapterError::unsupported_field(
+                "tools",
+                "only client function tools and namespace function tools can be converted",
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// Merge one mid-conversation `additional_tools` declaration into the request
+/// tool set. Returns whether it declared at least one tool. The declaration's
+/// position cannot be carried by the shared request representation, so the
+/// caller records one placement loss for a nonempty declaration that follows a
+/// conversation item; a leading declaration merges with no placement loss.
+fn decode_responses_additional_tools(
+    item: &Value,
+    tools: &mut Vec<RequestTool>,
+    names: &mut std::collections::BTreeSet<String>,
+    tool_names: &mut crate::tool_names::ToolNameMap,
+) -> Result<bool, AdapterError> {
+    let object = as_object(item, "additional_tools item")?;
+    ensure_only(
+        object,
+        &["type", "role", "tools", "id"],
+        "additional_tools item",
+    )?;
+    if required_str(object, "role", "additional_tools role")? != "developer" {
+        return Err(AdapterError::unsupported(
+            "additional_tools requires the developer role",
+        ));
+    }
+    if let Some(id) = member(object, "id") {
+        if !id.is_null() {
+            as_str(id, "additional_tools id")?;
+        }
+    }
+    let entries = member(object, "tools")
+        .ok_or_else(|| AdapterError::invalid("additional_tools tools is required"))?;
+    let before = tools.len();
+    for raw_tool in as_array(entries, "additional_tools tools")? {
+        decode_responses_tool(raw_tool, tools, names, tool_names)?;
+    }
+    Ok(tools.len() != before)
 }
 
 fn decode_responses_text(
@@ -3828,10 +3966,13 @@ fn decode_messages(
         decode_messages_tool_choice(&raw, ir)?;
     }
     if let Some(raw) = json_field(snapshot, "thinking")? {
-        ir.reasoning = Some(decode_messages_thinking(&raw, snapshot.numbers)?);
+        ir.reasoning = Some(decode_messages_thinking(&raw, snapshot.numbers, losses)?);
     }
     if let Some(raw) = json_field(snapshot, "output_config")? {
         decode_messages_output_config(&raw, ir)?;
+    }
+    if let Some(raw) = json_field(snapshot, "context_management")? {
+        ir.context_management = Some(decode_messages_context_management(raw)?);
     }
     ir.temperature = optional_number(snapshot, "temperature")?;
     ir.top_p = optional_number(snapshot, "top_p")?;
@@ -4207,10 +4348,17 @@ fn decode_messages_tools(
                 "input_schema",
                 "strict",
                 "cache_control",
+                "defer_loading",
             ],
             "tool function",
         )?;
         take_cache_control(&mut tool, "tool function", losses)?;
+        if optional_bool(&tool, "defer_loading", "tool defer_loading")? == Some(true) {
+            // Deferred loading is a tool-search hint. Sending the declaration
+            // eagerly keeps the callable tool without silently retaining the
+            // hint on a target that cannot schedule the load.
+            losses.add(RequestLoss::ToolDeferLoading, 1);
+        }
         out.push(decode_tool_definition(&tool, "input_schema")?);
     }
     Ok(out)
@@ -4250,12 +4398,14 @@ fn decode_messages_tool_choice(raw: &Value, ir: &mut RequestIr) -> Result<(), Ad
 fn decode_messages_thinking(
     raw: &Value,
     numbers: &RequestNumbers,
+    losses: &mut RequestLosses,
 ) -> Result<RequestReasoning, AdapterError> {
     let thinking = as_object(raw, "thinking")?;
     let kind = required_str(thinking, "type", "thinking type")?;
     match kind.as_str() {
         "enabled" => {
-            ensure_only(thinking, &["type", "budget_tokens"], "thinking")?;
+            ensure_only(thinking, &["type", "budget_tokens", "display"], "thinking")?;
+            take_thinking_display(thinking, losses)?;
             let budget =
                 optional_member_i64(thinking, "budget_tokens", "thinking budget_tokens", numbers)?
                     .ok_or_else(|| {
@@ -4273,11 +4423,56 @@ fn decode_messages_thinking(
             Ok(RequestReasoning::Disabled)
         }
         "adaptive" => {
-            ensure_only(thinking, &["type"], "thinking")?;
+            ensure_only(thinking, &["type", "display"], "thinking")?;
+            take_thinking_display(thinking, losses)?;
             Ok(RequestReasoning::Adaptive)
         }
         _ => Err(AdapterError::invalid("thinking type is not recognized")),
     }
+}
+
+/// Drop one Messages `thinking.display` value. The field only selects how a
+/// response renders reasoning; no conversation target this codec writes carries
+/// that presentation choice, so it is an observation, never content.
+fn take_thinking_display(
+    thinking: &Map<String, Value>,
+    losses: &mut RequestLosses,
+) -> Result<(), AdapterError> {
+    let Some(raw) = member(thinking, "display") else {
+        return Ok(());
+    };
+    let display = as_str(raw, "thinking display")?;
+    if !matches!(display, "summarized" | "omitted") {
+        return Err(AdapterError::invalid("thinking display is not recognized"));
+    }
+    losses.add(RequestLoss::ThinkingDisplay, 1);
+    Ok(())
+}
+
+/// Validate the Messages context-management envelope while retaining its exact
+/// edit objects. The edits describe server-side history pruning: a Messages
+/// target can replay them, and every foreign target counts one dropped edit.
+fn decode_messages_context_management(raw: Value) -> Result<Value, AdapterError> {
+    let context = as_object(&raw, "context_management")?;
+    ensure_only(context, &["edits"], "context_management")?;
+    let edits = member(context, "edits")
+        .ok_or_else(|| AdapterError::invalid("context_management edits is required"))?;
+    let edits = as_array(edits, "context_management edits")?;
+    if edits.is_empty() {
+        return Err(AdapterError::invalid(
+            "context_management edits must not be empty",
+        ));
+    }
+    for edit in edits {
+        let edit = as_object(edit, "context management edit")?;
+        let kind = required_str(edit, "type", "context management edit type")?;
+        if kind.is_empty() {
+            return Err(AdapterError::invalid(
+                "context management edit type is required",
+            ));
+        }
+    }
+    Ok(raw)
 }
 
 fn decode_messages_output_config(raw: &Value, ir: &mut RequestIr) -> Result<(), AdapterError> {
@@ -6342,7 +6537,7 @@ fn encode_responses(
     {
         return Err(AdapterError::unsupported("sampling cannot be represented"));
     }
-    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
+    if ir.reasoning.is_some() || ir.reasoning_summary.is_some() || ir.reasoning_context.is_some() {
         let mut reasoning = Map::new();
         match &ir.reasoning {
             Some(RequestReasoning::Disabled) => {
@@ -6373,6 +6568,9 @@ fn encode_responses(
         }
         if let Some(summary) = &ir.reasoning_summary {
             reasoning.insert("summary".into(), Value::String(summary.clone()));
+        }
+        if let Some(context) = &ir.reasoning_context {
+            reasoning.insert("context".into(), Value::String(context.clone()));
         }
         out.insert("reasoning".into(), Value::Object(reasoning));
     }
@@ -6892,6 +7090,9 @@ fn encode_messages(
     }
     if ir.seed.is_some() || ir.presence_penalty.is_some() || ir.frequency_penalty.is_some() {
         return Err(AdapterError::unsupported("sampling cannot be represented"));
+    }
+    if let Some(context_management) = &ir.context_management {
+        out.insert("context_management".into(), context_management.clone());
     }
     out.insert("stream".into(), Value::Bool(ir.stream));
     Ok(Value::Object(out))
@@ -7916,6 +8117,20 @@ pub enum RequestLoss {
     PromptCacheOptions,
     /// A dropped `prompt_cache_retention` field, counted once.
     PromptCacheRetention,
+    /// A Messages tool `defer_loading:true` hint dropped while the tool itself
+    /// is sent eagerly.
+    ToolDeferLoading,
+    /// A dropped Messages `thinking.display` presentation choice.
+    ThinkingDisplay,
+    /// A Messages `context_management` edit dropped on a target without that
+    /// server-side history control.
+    ContextManagement,
+    /// One nonempty Responses `additional_tools` input declaration that
+    /// followed a conversation item and was merged into the request tool set,
+    /// losing its in-conversation position.
+    AdditionalTools,
+    /// A dropped Responses `reasoning.context` selection.
+    ReasoningContext,
 }
 
 /// Exact per-category counts carried by [`RequestLosses`].
@@ -7929,6 +8144,11 @@ pub struct RequestLossCounts {
     pub compaction: u32,
     pub prompt_cache_options: u32,
     pub prompt_cache_retention: u32,
+    pub tool_defer_loading: u32,
+    pub thinking_display: u32,
+    pub context_management: u32,
+    pub additional_tools: u32,
+    pub reasoning_context: u32,
 }
 
 impl RequestLossCounts {
@@ -7942,6 +8162,11 @@ impl RequestLossCounts {
             RequestLoss::Compaction => self.compaction,
             RequestLoss::PromptCacheOptions => self.prompt_cache_options,
             RequestLoss::PromptCacheRetention => self.prompt_cache_retention,
+            RequestLoss::ToolDeferLoading => self.tool_defer_loading,
+            RequestLoss::ThinkingDisplay => self.thinking_display,
+            RequestLoss::ContextManagement => self.context_management,
+            RequestLoss::AdditionalTools => self.additional_tools,
+            RequestLoss::ReasoningContext => self.reasoning_context,
         }
     }
 
@@ -7955,6 +8180,11 @@ impl RequestLossCounts {
             RequestLoss::Compaction => &mut self.compaction,
             RequestLoss::PromptCacheOptions => &mut self.prompt_cache_options,
             RequestLoss::PromptCacheRetention => &mut self.prompt_cache_retention,
+            RequestLoss::ToolDeferLoading => &mut self.tool_defer_loading,
+            RequestLoss::ThinkingDisplay => &mut self.thinking_display,
+            RequestLoss::ContextManagement => &mut self.context_management,
+            RequestLoss::AdditionalTools => &mut self.additional_tools,
+            RequestLoss::ReasoningContext => &mut self.reasoning_context,
         }
     }
 
@@ -7968,6 +8198,11 @@ impl RequestLossCounts {
             RequestLoss::Compaction,
             RequestLoss::PromptCacheOptions,
             RequestLoss::PromptCacheRetention,
+            RequestLoss::ToolDeferLoading,
+            RequestLoss::ThinkingDisplay,
+            RequestLoss::ContextManagement,
+            RequestLoss::AdditionalTools,
+            RequestLoss::ReasoningContext,
         ]
         .into_iter()
         .map(move |loss| (loss, self.get(loss)))
@@ -8053,11 +8288,23 @@ impl RequestLosses {
             RequestLoss::Thinking => self.thinking = count != 0,
             RequestLoss::ThinkingSignature => self.thinking_signature = count != 0,
             RequestLoss::HintField => self.hint_field = count != 0,
+            RequestLoss::ToolDeferLoading
+            | RequestLoss::ThinkingDisplay
+            | RequestLoss::ContextManagement
+            | RequestLoss::ReasoningContext => {
+                // The v1 boolean reports any dropped request hint. The exact
+                // category remains separate, so the legacy bit does not
+                // double-count it. A lost tool-declaration position is a
+                // semantic relocation, not a dropped hint, so AdditionalTools
+                // stays exact-only.
+                self.hint_field = true;
+            }
             RequestLoss::CacheControl
             | RequestLoss::ToolError
             | RequestLoss::Compaction
             | RequestLoss::PromptCacheOptions
-            | RequestLoss::PromptCacheRetention => {}
+            | RequestLoss::PromptCacheRetention
+            | RequestLoss::AdditionalTools => {}
         }
     }
 }
@@ -8228,6 +8475,10 @@ fn completed_request_losses(
     losses.set_exact(RequestLoss::HintField, hint_loss_count(target, ir));
     if losses.count(RequestLoss::PromptCacheOptions) != 0
         || losses.count(RequestLoss::PromptCacheRetention) != 0
+        || losses.count(RequestLoss::ToolDeferLoading) != 0
+        || losses.count(RequestLoss::ThinkingDisplay) != 0
+        || losses.count(RequestLoss::ContextManagement) != 0
+        || losses.count(RequestLoss::ReasoningContext) != 0
     {
         // The v1 flag historically reported any dropped hint, including the
         // prompt-cache fields that now have their own exact counters.
@@ -8267,6 +8518,23 @@ fn encoder_losses(target: Protocol, ir: &RequestIr, options: &EncodeOptions<'_>)
     let (options, retention) = prompt_cache_loss_counts(target, ir);
     losses.add(RequestLoss::PromptCacheOptions, options);
     losses.add(RequestLoss::PromptCacheRetention, retention);
+    if target != Protocol::OpenAiResponses {
+        losses.add(
+            RequestLoss::ReasoningContext,
+            usize::from(ir.reasoning_context.is_some()),
+        );
+    }
+    if target != Protocol::AnthropicMessages {
+        losses.add(
+            RequestLoss::ContextManagement,
+            ir.context_management
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|context| context.get("edits"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+        );
+    }
     losses
 }
 
@@ -11764,7 +12032,10 @@ fn validate_messages_chat<'a>(
     if let Some(raw) = snapshot.raw_field("thinking") {
         if raw != "null" {
             let value = parse_json_value(raw, "thinking").ok()?;
-            thinking = Some(decode_messages_thinking(&value, &RequestNumbers::exact()).ok()?);
+            thinking = Some(
+                decode_messages_thinking(&value, &RequestNumbers::exact(), &mut source_losses)
+                    .ok()?,
+            );
         }
     }
     let mut response_format = None;

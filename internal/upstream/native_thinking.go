@@ -724,8 +724,25 @@ func stripThinkingControls(source protocol.ID, top map[string]json.RawMessage) e
 		stripObjectMembers(top, "reasoning", "effort")
 		delete(top, "reasoning_effort")
 	case protocol.AnthropicMessages:
+		// A display-only thinking hint must stay visible to the source codec so
+		// it can validate the spelling and report the hint loss. The governed
+		// switch and budget are still removed so the resolved intent alone
+		// decides the target outcome; re-adding the verified adaptive envelope
+		// keeps the remaining display a valid source shape.
+		preserveDisplay := false
+		if thinking, ok := controlObject(top["thinking"]); ok {
+			_, preserveDisplay = thinking["display"]
+		}
 		stripObjectMembers(top, "thinking", "type", "budget_tokens")
 		stripObjectMembers(top, "output_config", "effort")
+		if preserveDisplay {
+			thinking, ok := controlObject(top["thinking"])
+			if !ok {
+				thinking = map[string]json.RawMessage{}
+			}
+			thinking["type"] = json.RawMessage(`"adaptive"`)
+			top["thinking"] = marshalRawObject(thinking)
+		}
 	case protocol.Gemini:
 		generation, ok := controlObject(top["generationConfig"])
 		if !ok {

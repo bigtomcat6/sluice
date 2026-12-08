@@ -606,3 +606,51 @@ fn clocked_seeded_encode_carries_go_utc_clock_and_keeps_generated_ids() {
     release(&mut empty);
     release(&mut oversized);
 }
+
+#[test]
+fn linked_bridge_omits_plain_chat_reasoning_only_with_remaining_output() {
+    // The existing v1 decode/encode ABI carries the plain-field marker through
+    // its part record. A cross-family encode may omit the field only because
+    // this same message keeps its text.
+    let body = br#"{
+        "id":"chat_up","model":"wire",
+        "choices":[{"index":0,"message":{
+            "role":"assistant","reasoning_content":"plan","content":"hello"
+        },"finish_reason":"stop"}]
+    }"#;
+    let (status, mut decoded, blob) = decode("openai-chat", body);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(decoded.code, 0);
+    release(&mut decoded);
+
+    let (status, mut encoded, messages) = encode("anthropic-messages", &blob);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(encoded.code, 0);
+    release(&mut encoded);
+    let messages: Value = serde_json::from_slice(&messages).expect("Messages JSON");
+    assert_eq!(messages["content"][0]["type"], "text");
+    assert_eq!(messages["content"][0]["text"], "hello");
+    assert!(
+        !messages.to_string().contains("plan"),
+        "the plain field must be omitted"
+    );
+
+    // The same ABI still refuses a reasoning-only message, so an omission can
+    // never fabricate assistant output.
+    let reasoning_only = br#"{
+        "id":"chat_up","model":"wire",
+        "choices":[{"index":0,"message":{
+            "role":"assistant","reasoning_content":"plan","content":null
+        },"finish_reason":"stop"}]
+    }"#;
+    let (status, mut decoded, blob) = decode("openai-chat", reasoning_only);
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(decoded.code, 0);
+    release(&mut decoded);
+
+    let (status, mut encoded, diagnostic) = encode("anthropic-messages", &blob);
+    assert_eq!(status, STATUS_OK);
+    assert_ne!(encoded.code, 0, "reasoning-only must stay refused");
+    assert!(!diagnostic.is_empty());
+    release(&mut encoded);
+}

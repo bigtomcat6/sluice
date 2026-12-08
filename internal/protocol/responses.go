@@ -215,9 +215,14 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 		return invalidf("input must contain a conversation turn")
 	}
 	if raw, ok := f.take("tools"); ok {
-		if req.Tools, err = decodeResponsesTools(raw); err != nil {
+		tools, err := decodeResponsesTools(raw)
+		if err != nil {
 			return err
 		}
+		// Mid-conversation additional_tools declarations were already merged
+		// while input was decoded; the top-level list keeps its own order ahead
+		// of those request-scoped declarations.
+		req.Tools = append(tools, req.Tools...)
 	}
 	if raw, ok := f.take("tool_choice"); ok {
 		if req.ToolChoice, err = decodeResponsesToolChoice(raw); err != nil {
@@ -242,7 +247,7 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 		return err
 	}
 	if raw, ok := f.take("reasoning"); ok {
-		if req.Reasoning, req.ReasoningSummary, err = decodeResponsesReasoningRequest(raw); err != nil {
+		if req.Reasoning, req.ReasoningSummary, err = decodeResponsesReasoningRequest(raw, l); err != nil {
 			return err
 		}
 	}
@@ -314,12 +319,12 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 	return nil
 }
 
-func decodeResponsesReasoningRequest(raw json.RawMessage) (*Reasoning, *string, error) {
+func decodeResponsesReasoningRequest(raw json.RawMessage, l *losses) (*Reasoning, *string, error) {
 	reasoning, err := decodeObject(raw, "reasoning")
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(restOf(reasoning, "effort", "summary")) > 0 {
+	if len(restOf(reasoning, "effort", "summary", "context")) > 0 {
 		return nil, nil, unsupportedFieldf("reasoning", "reasoning options cannot be converted")
 	}
 	effort, err := reasoning.str("effort", "reasoning effort")
@@ -329,6 +334,18 @@ func decodeResponsesReasoningRequest(raw json.RawMessage) (*Reasoning, *string, 
 	summary, err := reasoning.str("summary", "reasoning summary")
 	if err != nil {
 		return nil, nil, err
+	}
+	if raw, ok := reasoning.get("context"); ok && !isNull(raw) {
+		context, err := decodeString(raw, "reasoning context")
+		if err != nil {
+			return nil, nil, err
+		}
+		switch context {
+		case "auto", "current_turn", "all_turns":
+		default:
+			return nil, nil, invalidf("reasoning context is not recognized")
+		}
+		l.note(LossHintField)
 	}
 	var intent *Reasoning
 	if effort != "" {
@@ -412,6 +429,8 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 	switch kind {
 	case "message":
 		return decodeResponsesMessage(item, req, l)
+	case "additional_tools":
+		return decodeResponsesAdditionalTools(item, req)
 	case "function_call":
 		return decodeResponsesCallItem(item, req)
 	case "function_call_output":
@@ -438,6 +457,39 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 		// named; the key itself is never echoed.
 		return unsupportedFieldf("input", "input contains an unsupported item type")
 	}
+	return nil
+}
+
+// decodeResponsesAdditionalTools merges one mid-conversation developer tool
+// declaration into the request tool set. The declaration's in-conversation
+// position has no target spelling; a caller that converts records that loss.
+// Same-protocol Responses keeps the raw body, so this decode only supplies the
+// tools-presence preflight and a foreign-target conversion.
+func decodeResponsesAdditionalTools(item object, req *Request) error {
+	if len(restOf(item, "type", "role", "tools", "id")) > 0 {
+		return unsupportedf("additional_tools item contains an unsupported field")
+	}
+	role, err := item.requiredStr("role", "additional_tools role")
+	if err != nil {
+		return err
+	}
+	if role != "developer" {
+		return unsupportedf("additional_tools requires the developer role")
+	}
+	if raw, ok := item.get("id"); ok && !isNull(raw) {
+		if _, err := decodeString(raw, "additional_tools id"); err != nil {
+			return err
+		}
+	}
+	raw, ok := item.get("tools")
+	if !ok {
+		return invalidf("additional_tools tools is required")
+	}
+	tools, err := decodeResponsesTools(raw)
+	if err != nil {
+		return err
+	}
+	req.Tools = append(req.Tools, tools...)
 	return nil
 }
 
@@ -497,8 +549,13 @@ func decodeResponsesMessage(item object, req *Request, l *losses) error {
 		if phase, hasPhase, phaseNull, err = decodeResponsesMessagePhase(item); err != nil {
 			return err
 		}
-	} else if len(restOf(item, "type", "role", "content")) > 0 {
-		return unsupportedf("message contains an unsupported field")
+	} else {
+		if len(restOf(item, "type", "role", "content", "id")) > 0 {
+			return unsupportedf("message contains an unsupported field")
+		}
+		if _, err := item.str("id", "message id"); err != nil {
+			return err
+		}
 	}
 	rawContent, ok := item.get("content")
 	if !ok {

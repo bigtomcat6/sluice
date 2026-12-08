@@ -348,3 +348,115 @@ func TestResponsesCompactionOnlyIsHistory(t *testing.T) {
 		t.Fatalf("compaction identity lost: %+v", req.Messages[0].Parts[0])
 	}
 }
+
+// TestResponsesC4AdditionalToolsAndHints pins the mid-conversation developer
+// tool declaration, reasoning.context and replay message ids as valid source
+// shapes. The declaration's tools join the request tool set, while a foreign
+// target's conversion owns any placement or hint loss.
+func TestResponsesC4AdditionalToolsAndHints(t *testing.T) {
+	body := []byte(`{"model":"m1","reasoning":{"effort":"high","context":"all_turns"},"input":[` +
+		`{"type":"message","role":"developer","id":"msg_dev","content":"Synthetic instructions."},` +
+		`{"type":"additional_tools","role":"developer","id":"at_01","tools":[` +
+		`{"type":"function","name":"extra","parameters":{"type":"object"}},` +
+		`{"type":"namespace","name":"repo","tools":[{"type":"function","name":"status","parameters":{"type":"object"}}]}]},` +
+		`{"type":"message","role":"user","id":"msg_user","content":"Synthetic question."},` +
+		`{"type":"message","role":"assistant","id":"msg_asst","content":"Synthetic answer."}]}`)
+	req, losses, err := DecodeRequest(OpenAIResponses, body, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("C4 Responses shape refused: %v", err)
+	}
+	if len(req.Tools) != 2 || req.Tools[0].Name != "extra" || req.Tools[1].Name != "repo__status" {
+		t.Fatalf("declared tools = %+v", req.Tools)
+	}
+	if len(req.Messages) != 2 || req.Messages[1].Role != RoleAssistant ||
+		textOf(req.Messages[1].Parts, "") != "Synthetic answer." {
+		t.Fatalf("conversation changed: %+v", req.Messages)
+	}
+	for _, m := range req.Messages {
+		if m.Role == RoleAssistant {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.ID != "" {
+				t.Fatalf("message id retained: %+v", p)
+			}
+		}
+	}
+	if !containsLoss(losses, LossHintField) {
+		t.Fatalf("reasoning.context hint loss = %v", losses)
+	}
+
+	invalid := map[string]string{
+		"additional role":     `{"model":"m1","input":[{"type":"additional_tools","role":"user","tools":[]},{"role":"user","content":"q"}]}`,
+		"additional no tools": `{"model":"m1","input":[{"type":"additional_tools","role":"developer"},{"role":"user","content":"q"}]}`,
+		"additional tool bag": `{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":{}},{"role":"user","content":"q"}]}`,
+		"additional extra":    `{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":[],"private":true},{"role":"user","content":"q"}]}`,
+		"reasoning context":   `{"model":"m1","reasoning":{"context":"sometimes"},"input":"q"}`,
+		"reasoning number":    `{"model":"m1","reasoning":{"context":7},"input":"q"}`,
+		"user id":             `{"model":"m1","input":[{"type":"message","role":"user","id":7,"content":"q"}]}`,
+		"additional id":       `{"model":"m1","input":[{"type":"additional_tools","role":"developer","id":7,"tools":[]},{"role":"user","content":"q"}]}`,
+	}
+	for name, raw := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := DecodeRequest(OpenAIResponses, []byte(raw), RequestOptions{}); err == nil {
+				t.Fatal("invalid C4 Responses shape accepted")
+			}
+		})
+	}
+}
+
+// TestMessagesC4HintsDecodeAndPreserveContext pins the accepted Messages tool
+// defer_loading and thinking.display hints plus the raw context_management
+// payload. Same-wire conversion keeps the history control and drops only the
+// presentation hints.
+func TestMessagesC4HintsDecodeAndPreserveContext(t *testing.T) {
+	body := []byte(`{"model":"m1","max_tokens":64,"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"},` +
+		`"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":true},{"name":"plain","input_schema":{"type":"object"},"defer_loading":false}],` +
+		`"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},` +
+		`"messages":[{"role":"user","content":"Synthetic question."}]}`)
+	req, losses, err := DecodeRequest(AnthropicMessages, body, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("C4 Messages shape refused: %v", err)
+	}
+	if len(req.Tools) != 2 || req.Tools[0].Name != "lookup" {
+		t.Fatalf("tools = %+v", req.Tools)
+	}
+	if !bytes.Contains(req.ContextManagement, []byte("clear_thinking_20251015")) {
+		t.Fatalf("context_management lost: %s", req.ContextManagement)
+	}
+	if !containsLoss(losses, LossHintField) {
+		t.Fatalf("hint losses = %v", losses)
+	}
+
+	same, err := ConvertRequest(AnthropicMessages, AnthropicMessages, body, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+	if err != nil {
+		t.Fatalf("same-wire Messages refused: %v", err)
+	}
+	if bytes.Contains(same.Body, []byte("defer_loading")) || bytes.Contains(same.Body, []byte(`"display"`)) {
+		t.Fatalf("hint reached the target: %s", same.Body)
+	}
+	if !bytes.Contains(same.Body, []byte(`"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}`)) {
+		t.Fatalf("context_management changed: %s", same.Body)
+	}
+	if !bytes.Contains(same.Body, []byte(`"thinking":{"type":"adaptive"}`)) || !bytes.Contains(same.Body, []byte(`"output_config":{"effort":"high"}`)) {
+		t.Fatalf("resolved thinking changed: %s", same.Body)
+	}
+
+	invalid := map[string]string{
+		"defer type":       `{"model":"m1","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":"yes"}],"messages":[{"role":"user","content":"q"}]}`,
+		"display value":    `{"model":"m1","max_tokens":64,"thinking":{"type":"adaptive","display":"loud"},"messages":[{"role":"user","content":"q"}]}`,
+		"display type":     `{"model":"m1","max_tokens":64,"thinking":{"type":"adaptive","display":true},"messages":[{"role":"user","content":"q"}]}`,
+		"context object":   `{"model":"m1","max_tokens":64,"context_management":[],"messages":[{"role":"user","content":"q"}]}`,
+		"context empty":    `{"model":"m1","max_tokens":64,"context_management":{"edits":[]},"messages":[{"role":"user","content":"q"}]}`,
+		"context edit":     `{"model":"m1","max_tokens":64,"context_management":{"edits":[{"keep":"all"}]},"messages":[{"role":"user","content":"q"}]}`,
+		"context extra":    `{"model":"m1","max_tokens":64,"context_management":{"edits":[],"private":true},"messages":[{"role":"user","content":"q"}]}`,
+		"context no edits": `{"model":"m1","max_tokens":64,"context_management":{},"messages":[{"role":"user","content":"q"}]}`,
+	}
+	for name, raw := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := DecodeRequest(AnthropicMessages, []byte(raw), RequestOptions{}); err == nil {
+				t.Fatal("invalid C4 Messages shape accepted")
+			}
+		})
+	}
+}

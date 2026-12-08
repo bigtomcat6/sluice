@@ -82,6 +82,40 @@ so a whole dropped prompt-cache field is not double-counted as a hint. A Chat
 target that keeps the field but omits individual members records the omitted
 members in `prompt_cache_options`.
 
+### C4 request shapes
+
+`tests/c4_requests.rs` adds minimal cases for six request shapes observed in
+Claude Code 2.1.339 and Codex 0.163.0, plus one authored full synthetic request
+per client. Every body is invented (`wire`, `lookup`, `repo`, fake call IDs and
+plain text); no captured request or client fixture is used.
+
+| Shape | Accepted behavior | Count |
+| --- | --- | --- |
+| Messages tool `defer_loading:true` | Send the tool eagerly; drop the deferred-loading hint. `false` is accepted without a loss. | `tool_defer_loading` |
+| Messages `thinking.display:"summarized"`/`"omitted"` | Keep the adaptive/enabled intent and `output_config.effort` conversion; drop the display choice. | `thinking_display` |
+| Messages `context_management.edits` | A Messages target replays the exact object. Chat and Responses have no equivalent and drop each edit. | `context_management` |
+| Responses input `additional_tools` (`role:"developer"`) | Merge function and namespace functions into request tools before history is decoded, so namespaced calls resolve through the C2 alias map. A declaration before the first conversation item merges at the request start with no placement loss; a later declaration drops its in-conversation position. | `additional_tools`, once per nonempty late declaration |
+| Responses message `id` on any valid role | Validate and drop replay metadata. | none |
+| Responses `reasoning.context` | Responses replays `auto`, `current_turn` or `all_turns`; the other conversation targets drop the selection. | `reasoning_context` |
+
+A late `additional_tools` declaration is a semantic placement change, not a
+prompt hint, so its exact count does not set the legacy `dropped_hints` flag.
+The shared request representation has no in-conversation tool declaration, so
+the decode/encode conversion cannot re-emit a late declaration even when the
+target is Responses; the same-protocol raw passthrough keeps the original item
+and its position. The other C4 drops set both the exact count and the legacy
+flag. `RequestView` may use the canonical fallback for these new shapes; the
+test pins the view and one-shot public bytes, loss counts and tool-alias map
+against the canonical conversion for every C4 target.
+
+Verified on 2026-12-08 with:
+
+```sh
+cargo +1.94.0 test -p sluice-protocol --test c4_requests --locked --offline
+```
+
+Result: eleven tests passed, zero failed, zero ignored.
+
 ## Public view direct coverage
 
 `public_view_matches_the_canonical_oracle` builds one `RequestView` per accepted

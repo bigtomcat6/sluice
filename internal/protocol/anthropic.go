@@ -105,6 +105,13 @@ func (anthropicCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 			return nil, err
 		}
 	}
+	if raw, ok := f.take("context_management"); ok {
+		context, err := decodeAnthropicContextManagement(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.ContextManagement = context
+	}
 	if err := decodeSampling(f, req, samplingKeys{temperature: "temperature", topP: "top_p", topK: "top_k"}); err != nil {
 		return nil, err
 	}
@@ -546,9 +553,20 @@ func decodeAnthropicTools(raw json.RawMessage, l *losses) ([]Tool, error) {
 		if kind != "" && kind != "custom" {
 			return nil, unsupportedf("only client function tools can be converted")
 		}
-		tool, err := decodeToolDefinitionSchema(item, "input_schema", "tool function", "type")
+		tool, err := decodeToolDefinitionSchema(item, "input_schema", "tool function", "type", "defer_loading")
 		if err != nil {
 			return nil, err
+		}
+		if raw, ok := item.get("defer_loading"); ok && !isNull(raw) {
+			deferred, err := decodeBool(raw, "tool defer_loading")
+			if err != nil {
+				return nil, err
+			}
+			if deferred {
+				// Deferred loading is a scheduling hint; the tool itself is sent
+				// eagerly, so only the hint is lost.
+				l.note(LossHintField)
+			}
 		}
 		tools = append(tools, tool)
 	}
@@ -612,8 +630,11 @@ func decodeAnthropicThinking(raw json.RawMessage) (*Reasoning, error) {
 	}
 	switch kind {
 	case "enabled":
-		if len(restOf(thinking, "type", "budget_tokens")) > 0 {
+		if len(restOf(thinking, "type", "budget_tokens", "display")) > 0 {
 			return nil, unsupportedf("thinking contains an unsupported field")
+		}
+		if err := validateAnthropicThinkingDisplay(thinking); err != nil {
+			return nil, err
 		}
 		budget, err := thinking.optInt("budget_tokens", "thinking budget_tokens")
 		if err != nil {
@@ -624,17 +645,80 @@ func decodeAnthropicThinking(raw json.RawMessage) (*Reasoning, error) {
 		}
 		return &Reasoning{BudgetTokens: budget}, nil
 	case "disabled":
-		if len(restOf(thinking, "type")) > 0 {
+		if len(restOf(thinking, "type", "display")) > 0 {
 			return nil, unsupportedf("thinking contains an unsupported field")
+		}
+		if err := validateAnthropicThinkingDisplay(thinking); err != nil {
+			return nil, err
 		}
 		return &Reasoning{Disabled: true}, nil
 	case "adaptive":
-		if len(restOf(thinking, "type")) > 0 {
+		if len(restOf(thinking, "type", "display")) > 0 {
 			return nil, unsupportedf("thinking contains an unsupported field")
+		}
+		if err := validateAnthropicThinkingDisplay(thinking); err != nil {
+			return nil, err
 		}
 		return &Reasoning{}, nil
 	}
 	return nil, invalidf("thinking type is not recognized")
+}
+
+// validateAnthropicThinkingDisplay accepts the presentation hint without
+// forcing a target to approximate it. A same-protocol target keeps its own raw
+// request; a conversion only validates the source spelling.
+func validateAnthropicThinkingDisplay(thinking object) error {
+	raw, ok := thinking.get("display")
+	if !ok || isNull(raw) {
+		return nil
+	}
+	display, err := decodeString(raw, "thinking display")
+	if err != nil {
+		return err
+	}
+	switch display {
+	case "summarized", "omitted":
+		return nil
+	}
+	return invalidf("thinking display is not recognized")
+}
+
+// decodeAnthropicContextManagement validates the server-side history-control
+// envelope and keeps its exact edit objects. A Messages target can replay them;
+// a foreign target records its own loss accounting in the conversion layer.
+func decodeAnthropicContextManagement(raw json.RawMessage) (json.RawMessage, error) {
+	context, err := decodeObject(raw, "context_management")
+	if err != nil {
+		return nil, err
+	}
+	if len(restOf(context, "edits")) > 0 {
+		return nil, unsupportedf("context_management contains an unsupported field")
+	}
+	rawEdits, ok := context.get("edits")
+	if !ok || isNull(rawEdits) {
+		return nil, invalidf("context_management edits is required")
+	}
+	edits, err := decodeArray(rawEdits, "context_management edits")
+	if err != nil {
+		return nil, err
+	}
+	if len(edits) == 0 {
+		return nil, invalidf("context_management edits must not be empty")
+	}
+	for _, rawEdit := range edits {
+		edit, err := decodeObject(rawEdit, "context management edit")
+		if err != nil {
+			return nil, err
+		}
+		kind, err := edit.requiredStr("type", "context management edit type")
+		if err != nil {
+			return nil, err
+		}
+		if kind == "" {
+			return nil, invalidf("context management edit type is required")
+		}
+	}
+	return append(json.RawMessage(nil), raw...), nil
 }
 
 // decodeAnthropicOutputConfig reads the verified effort member and the
@@ -816,6 +900,9 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 		if err := l.add(LossSampling); err != nil {
 			return nil, err
 		}
+	}
+	if len(req.ContextManagement) > 0 {
+		out.set("context_management", req.ContextManagement)
 	}
 	out.set("stream", req.Stream)
 	return marshal(out)
