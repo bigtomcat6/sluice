@@ -268,16 +268,28 @@ func evaluateCandidateReuseReserved(cache *RequestEvaluationCache, req Validated
 	var selected SelectedRequest
 	var err error
 	if rawChatCandidate(req, route) {
-		var body json.RawMessage
-		var thinking upstream.ThinkingSendRequirement
-		if source := cache.analysis(req); source != nil {
-			body, thinking, err = source.AssembleChatWithin(route, req.bodyLimits().HardCapLimit())
+		body, lossy, stripErr := stripSameWireUnknown(protocol.OpenAIChat, req)
+		if stripErr != nil {
+			selected, err = SelectedRequest{}, stripErr
 		} else {
-			err = cache.sourceErr
+			var thinking upstream.ThinkingSendRequirement
+			source := cache.analysis(req)
+			if len(lossy) > 0 {
+				// Unknown siblings force a sanitized source. The cached strict
+				// source still describes the original bytes, so parse the
+				// stripped body for this exact assembly; no overlay is filtered.
+				source, err = upstream.ParseCandidateSourceBody(body)
+			}
+			if err == nil && source != nil {
+				body, thinking, err = source.AssembleChatWithin(route, req.bodyLimits().HardCapLimit())
+			} else if err == nil {
+				err = cache.sourceErr
+			}
+			// Use the original validation and output patch on the assembled
+			// body, then measure fit from the final effective body, not the
+			// input.
+			selected, err = finishSelectedChat(req, route, false, &budget.Output, body, thinking, lossy, err)
 		}
-		// Use the original validation and output patch on the assembled body,
-		// then measure fit from the final effective body, not the input.
-		selected, err = finishSelectedChat(req, route, false, &budget.Output, body, thinking, err)
 	} else {
 		selected, err = validateSelectedRequest(req, route, false, &budget.Output, nativeSource)
 	}

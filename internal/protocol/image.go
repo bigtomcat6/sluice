@@ -480,9 +480,8 @@ func inspectChatContent(raw json.RawMessage, user bool) (MediaSummary, error) {
 }
 
 func inspectChatImagePart(item object) error {
-	if len(restOf(item, "type", "image_url")) > 0 {
-		return unsupportedf("image content part contains an unsupported field")
-	}
+	// Unknown siblings were already removed by the request boundary. The
+	// media inspector only needs the known source members.
 	rawSource, ok := item.get("image_url")
 	if !ok {
 		return invalidf("image content part source is required")
@@ -490,9 +489,6 @@ func inspectChatImagePart(item object) error {
 	source, err := decodeObject(rawSource, "image_url")
 	if err != nil {
 		return err
-	}
-	if len(restOf(source, "url", "detail")) > 0 {
-		return unsupportedf("image source contains an unsupported field")
 	}
 	ref, err := source.requiredStr("url", "image URL")
 	if err != nil {
@@ -629,8 +625,8 @@ func inspectResponsesContent(raw json.RawMessage, user bool) (MediaSummary, erro
 }
 
 func inspectResponsesImagePart(item object) error {
-	if len(restOf(item, "type", "image_url", "detail")) > 0 {
-		return unsupportedf("image content part contains an unsupported field")
+	if _, exists := item["file_id"]; exists {
+		return unsupportedf("image file sources cannot be converted")
 	}
 	rawRef, ok := item.get("image_url")
 	if !ok {
@@ -771,9 +767,6 @@ func inspectAnthropicToolResult(block object) error {
 }
 
 func inspectAnthropicImageBlock(block object) error {
-	if len(restOf(block, "type", "source", "cache_control")) > 0 {
-		return unsupportedf("image block contains an unsupported field")
-	}
 	rawSource, ok := block.get("source")
 	if !ok {
 		return invalidf("image block source is required")
@@ -788,9 +781,6 @@ func inspectAnthropicImageBlock(block object) error {
 	}
 	switch kind {
 	case "base64":
-		if len(restOf(source, "type", "media_type", "data")) > 0 {
-			return unsupportedf("image source contains an unsupported field")
-		}
 		mediaType, err := source.requiredStr("media_type", "image media type")
 		if err != nil {
 			return err
@@ -801,9 +791,6 @@ func inspectAnthropicImageBlock(block object) error {
 		}
 		return ValidateImagePart(Part{Kind: PartImage, MediaType: mediaType, Data: data})
 	case "url":
-		if len(restOf(source, "type", "url")) > 0 {
-			return unsupportedf("image source contains an unsupported field")
-		}
 		ref, err := source.requiredStr("url", "image URL")
 		if err != nil {
 			return err

@@ -39,7 +39,7 @@ use super::{
     write_messages_chat, write_messages_responses, write_request_value, write_responses_chat,
     write_responses_messages, CarryRecord, ChatResponsesShape, EncodeOptions, MessagesChatShape,
     RequestConversionError, RequestConversionFailure, RequestLoss, RequestLosses, RequestNumbers,
-    RequestReasoning, ResponsesChatShape, TargetPolicy,
+    RequestReasoning, ResponsesChatShape, TargetPolicy, UnknownField,
 };
 
 pub(super) mod raw;
@@ -108,6 +108,9 @@ pub struct PublicRequestOutcome {
     /// Reversible namespace aliases used by this conversion. Empty for every
     /// request that did not declare namespace tools.
     pub tool_names: crate::tool_names::ToolNameMap,
+    /// Value-free source unknown-member paths stripped by the conversion.
+    /// Sorted and deduplicated RFC 6901 pointers.
+    pub unknown_fields: Vec<UnknownField>,
 }
 
 struct PublicOutput<'a> {
@@ -341,6 +344,7 @@ impl DirectBody<'_> {
             dropped_hints: losses.hint_field,
             losses,
             tool_names,
+            unknown_fields: Vec::new(),
         }
     }
 
@@ -515,6 +519,7 @@ fn prepare_canonical(
             dropped_hints: losses.hint_field,
             losses,
             tool_names: ir.tool_names.clone(),
+            unknown_fields: ir.unknown_fields.clone(),
         },
     ))
 }

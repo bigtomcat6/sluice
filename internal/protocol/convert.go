@@ -80,6 +80,11 @@ type RequestResult struct {
 	Stream bool
 	// Lossy lists the Loss labels of everything dropped or approximated.
 	Lossy []string
+	// UnknownFields lists the RFC 6901 paths of unknown members stripped from
+	// known source protocol objects. Paths are sorted, deduplicated and
+	// value-free. The C FFI request ABI is unchanged and does not carry them;
+	// only Go request decode/convert APIs expose this diagnostic.
+	UnknownFields []string
 }
 
 type requestContext struct {
@@ -115,6 +120,15 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 	if err := checkDocument(body, ctx.documentLimit()); err != nil {
 		return RequestResult{}, err
 	}
+	body, unknown, err := stripUnknownRequestFields(from, body)
+	if err != nil {
+		return RequestResult{}, err
+	}
+	if len(unknown) > 0 {
+		// Unknown siblings are accepted, so this observation never trips
+		// strict mode. The paths stay on the result for diagnostics.
+		ctx.losses.note(LossUnknownField)
+	}
 	req, err := src.decodeRequest(body, ctx)
 	if err != nil {
 		return RequestResult{}, err
@@ -135,30 +149,47 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 		return RequestResult{}, err
 	}
 	return RequestResult{
-		Body: out, Model: req.Model, Stream: req.Stream, Lossy: ctx.losses.list(),
+		Body: out, Model: req.Model, Stream: req.Stream,
+		Lossy: ctx.losses.list(), UnknownFields: unknown,
 	}, nil
 }
 
 // DecodeRequest parses one request into the shared representation.
 func DecodeRequest(from ID, body []byte, opts RequestOptions) (*Request, []string, error) {
-	return DecodeRequestWithin(from, body, opts, 0)
+	req, losses, _, err := DecodeRequestDetailed(from, body, opts)
+	return req, losses, err
+}
+
+// DecodeRequestDetailed is DecodeRequest with the exact RFC 6901 paths of
+// unknown members stripped from known protocol objects. Paths are sorted,
+// deduplicated and value-free; the losses list carries the single fixed
+// unknown_field label when any path was removed.
+func DecodeRequestDetailed(from ID, body []byte, opts RequestOptions) (*Request, []string, []string, error) {
+	return DecodeRequestDetailedWithin(from, body, opts, 0)
 }
 
 // DecodeRequestWithin is DecodeRequest for a body admitted up to limit decoded
 // bytes.
 func DecodeRequestWithin(from ID, body []byte, opts RequestOptions, limit int64) (*Request, []string, error) {
+	req, losses, _, err := DecodeRequestDetailedWithin(from, body, opts, limit)
+	return req, losses, err
+}
+
+// DecodeRequestDetailedWithin is DecodeRequestDetailed for a body admitted up
+// to limit decoded bytes.
+func DecodeRequestDetailedWithin(from ID, body []byte, opts RequestOptions, limit int64) (*Request, []string, []string, error) {
 	src, ok := codecFor(from)
 	if !ok {
 		if _, known := Lookup(from); !known {
-			return nil, nil, errorf(CodeUnknownProtocol, "source protocol is not registered")
+			return nil, nil, nil, errorf(CodeUnknownProtocol, "source protocol is not registered")
 		}
-		return nil, nil, errorf(CodeIncompatible, "protocol has no conversation codec")
+		return nil, nil, nil, errorf(CodeIncompatible, "protocol has no conversation codec")
 	}
 	ctx := &requestContext{opts: opts, losses: newLosses(opts.Strict), limit: limit}
 	if err := checkDocument(body, ctx.documentLimit()); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return decodeRequest(src, body, ctx, opts)
+	return decodeRequest(from, src, body, ctx, opts)
 }
 
 // DecodeRequestValidatedWithin decodes a body whose exact bytes have already
@@ -174,18 +205,26 @@ func DecodeRequestValidatedWithin(from ID, body []byte, opts RequestOptions, lim
 		return nil, nil, errorf(CodeIncompatible, "protocol has no conversation codec")
 	}
 	ctx := &requestContext{opts: opts, losses: newLosses(opts.Strict), limit: limit}
-	return decodeRequest(src, body, ctx, opts)
+	req, losses, _, err := decodeRequest(from, src, body, ctx, opts)
+	return req, losses, err
 }
 
-func decodeRequest(src codec, body []byte, ctx *requestContext, opts RequestOptions) (*Request, []string, error) {
+func decodeRequest(from ID, src codec, body []byte, ctx *requestContext, opts RequestOptions) (*Request, []string, []string, error) {
+	body, unknown, err := stripUnknownRequestFields(from, body)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(unknown) > 0 {
+		ctx.losses.note(LossUnknownField)
+	}
 	req, err := src.decodeRequest(body, ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if opts.Model != "" {
 		req.Model = opts.Model
 	}
-	return req, ctx.losses.list(), nil
+	return req, ctx.losses.list(), unknown, nil
 }
 
 // EncodeRequest writes the shared representation in protocol to.

@@ -124,9 +124,6 @@ func audioHeaderMatches(mediaType string, raw []byte) bool {
 // type, so only Format is populated; the shared validator checks the format,
 // bare base64 and byte signature together.
 func chatAudioInput(item object) (AudioInput, error) {
-	if len(restOf(item, "type", "input_audio")) > 0 {
-		return AudioInput{}, unsupportedf("audio content part contains an unsupported field")
-	}
 	rawAudio, ok := item["input_audio"]
 	if !ok || isNull(rawAudio) {
 		return AudioInput{}, invalidf("input_audio part requires input_audio")
@@ -134,9 +131,6 @@ func chatAudioInput(item object) (AudioInput, error) {
 	audio, err := decodeObject(rawAudio, "input_audio")
 	if err != nil {
 		return AudioInput{}, err
-	}
-	if len(restOf(audio, "data", "format")) > 0 {
-		return AudioInput{}, unsupportedf("input_audio contains an unsupported field")
 	}
 	data, err := documentWireString(audio, "data", "audio data", true)
 	if err != nil {

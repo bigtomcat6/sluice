@@ -205,7 +205,29 @@ func (s *RequestSnapshot) DecodeChatEstimate(top map[string]json.RawMessage) (*R
 		return nil, invalidf("the estimate requires the original Chat messages")
 	}
 	ctx := &requestContext{losses: newLosses(false), limit: s.limit}
-	return chatCodec{}.decodeRequestTop(top, s.messages, ctx)
+	request, err := chatCodec{}.decodeRequestTop(top, s.messages, ctx)
+	if err == nil {
+		return request, nil
+	}
+	// Admission's estimate uses the snapshot's original top. If that body
+	// carried unknown siblings, the strict codec reports them before any
+	// estimate exists; sanitize a copy and retry so admission observes the
+	// same C4b vocabulary as every other request entry. A clean body never
+	// pays this path.
+	body, marshalErr := marshal(top)
+	if marshalErr != nil {
+		return nil, err
+	}
+	stripped, paths, stripErr := stripUnknownRequestFields(OpenAIChat, body)
+	if stripErr != nil || len(paths) == 0 {
+		return nil, err
+	}
+	strippedTop, decodeErr := decodeObject(stripped, "request")
+	if decodeErr != nil {
+		return nil, err
+	}
+	ctx = &requestContext{losses: newLosses(false), limit: s.limit}
+	return chatCodec{}.decodeRequestTop(strippedTop, nil, ctx)
 }
 
 // Top returns an owned copy of the top-level members. Mutating it never changes

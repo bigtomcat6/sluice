@@ -550,11 +550,8 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			if _, err := nativeOptionalString(item, "id"); err != nil {
 				return "", err
 			}
-			for key := range item {
-				if key != "type" && key != "role" && key != "tools" && key != "id" {
-					return "", unsupportedFieldErr("input", "additional_tools item contains an unsupported field")
-				}
-			}
+			// Unknown siblings are stripped by the request boundary; admission
+			// only retains the declaration facts it needs.
 			lastNew = false
 		case "function_call":
 			id, err := nativeRequiredString(item, "call_id", "function call id")
@@ -601,11 +598,8 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			if _, err := nativeOptionalString(item, "id"); err != nil {
 				return "", err
 			}
-			for key := range item {
-				if key != "type" && key != "id" && key != "encrypted_content" {
-					return "", unsupportedFieldErr("input", "compaction item contains an unsupported field")
-				}
-			}
+			// Unknown siblings are stripped by the request boundary; the sealed
+			// ciphertext and its origin decision stay unchanged.
 			lastNew = false
 		case "item_reference":
 			return "", unsupportedFieldErr("item_reference", "stateful Responses field item_reference cannot be converted")

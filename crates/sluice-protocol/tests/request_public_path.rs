@@ -1976,11 +1976,10 @@ fn responses_absent_tool_arguments_normalize_to_an_empty_object_and_chat_keeps_i
 }
 
 #[test]
-fn direct_responses_chat_falls_back_for_annotations_and_ignored_surrogates() {
+fn direct_responses_chat_falls_back_for_ignored_surrogates() {
     let overrides = BodyOverrides::new();
     let public = options(MODEL, false, &overrides);
     let cases: &[&[u8]] = &[
-        br#"{"model":"wire","stream":false,"input":[{"role":"user","content":[{"type":"text","text":"x","annotations":[]}]}]}"#,
         br#"{"model":"wire","stream":false,"input":[{"type":"function_call","id":"fc\ud800","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ok"}]}"#,
         br#"{"model":"wire","stream":false,"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","id":"fco\ud800","call_id":"c","output":"ok"}]}"#,
     ];

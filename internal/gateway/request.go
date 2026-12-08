@@ -319,7 +319,11 @@ func rawResponsesCandidate(req ValidatedRequest, route configured.Route) bool {
 // are checked again here because a configured overlay could add one.
 func validateSelectedResponses(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
 	limits := req.bodyLimits()
-	body, requirement, err := upstream.AssembleResponsesPassthroughWithin(route, req.Body, limits.HardCapLimit())
+	source, lossy, stripErr := stripSameWireUnknown(protocol.OpenAIResponses, req)
+	if stripErr != nil {
+		return SelectedRequest{}, stripErr
+	}
+	body, requirement, err := upstream.AssembleResponsesPassthroughWithin(route, source, limits.HardCapLimit())
 	if err != nil {
 		if refusal := sizeError(err); refusal != nil {
 			return SelectedRequest{}, refusal
@@ -334,14 +338,13 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 		}
 		return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be assembled")
 	}
-	var lossy []string
 	if req.History != nil && !req.History.Allows(route) {
 		// A different account or target cannot decrypt the previous turn's
 		// sealed reasoning or sealed compaction history. Drop the whole input
 		// item (not just its ciphertext) and record the matching loss category;
 		// every other item stays unchanged.
-		stripped, drop, stripErr := StripResponsesOriginHistory(body)
-		if stripErr != nil {
+		stripped, drop, historyErr := StripResponsesOriginHistory(body)
+		if historyErr != nil {
 			return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be converted")
 		}
 		if drop.Dropped() {
@@ -398,11 +401,39 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 }
 
 func validateSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64) (SelectedRequest, error) {
-	body, requirement, err := upstream.AssembleBodyWithThinkingRequirementWithin(route, req.Body, req.bodyLimits().HardCapLimit())
-	return finishSelectedChat(req, route, checkOutputBound, output, body, requirement, err)
+	body, lossy, err := stripSameWireUnknown(protocol.OpenAIChat, req)
+	if err != nil {
+		return SelectedRequest{}, err
+	}
+	body, requirement, err := upstream.AssembleBodyWithThinkingRequirementWithin(route, body, req.bodyLimits().HardCapLimit())
+	return finishSelectedChat(req, route, checkOutputBound, output, body, requirement, lossy, err)
 }
 
-func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, body json.RawMessage, requirement upstream.ThinkingSendRequirement, err error) (SelectedRequest, error) {
+// stripSameWireUnknown removes only unknown sibling members from the frozen
+// client body before configured overlays are assembled. Raw member order,
+// numeric lexemes and every opaque value stay untouched, and no target overlay
+// is filtered.
+func sameWireUnknownProtocol(id protocol.ID) bool {
+	switch id {
+	case protocol.OpenAIChat, protocol.OpenAIResponses, protocol.AnthropicMessages:
+		return true
+	}
+	return false
+}
+
+func stripSameWireUnknown(id protocol.ID, req ValidatedRequest) (json.RawMessage, []string, error) {
+	// Admission already proved the exact document boundary for req.Body.
+	body, paths, err := protocol.StripUnknownRequestFieldsValidated(id, req.Body)
+	if err != nil {
+		return nil, nil, selectedProtocolError(err)
+	}
+	if len(paths) == 0 {
+		return body, nil, nil
+	}
+	return body, []string{protocol.LossUnknownField}, nil
+}
+
+func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutputBound bool, output *int64, body json.RawMessage, requirement upstream.ThinkingSendRequirement, lossy []string, err error) (SelectedRequest, error) {
 	if err != nil {
 		if refusal := sizeError(err); refusal != nil {
 			return SelectedRequest{}, refusal
@@ -454,7 +485,7 @@ func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutpu
 	if _, err := selectedMediaCached(req.audit, protocol.OpenAIChat, body, req.bodyLimits().HardCapLimit()); err != nil {
 		return SelectedRequest{}, err
 	}
-	return SelectedRequest{Body: body, Thinking: requirement}, nil
+	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, nil
 }
 
 // auditSelectedBody re-applies the exact media whitelist and the ingress size

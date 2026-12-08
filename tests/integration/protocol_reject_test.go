@@ -60,17 +60,24 @@ func TestProtocolCoreRejections(t *testing.T) {
 					} {
 						t.Run(name, func(t *testing.T) {
 							before := len(f.Upstream.Sends())
-							if in == protocol.OpenAIChat && out == protocol.OpenAIChat && name == "vendor_extension" {
-								// The legacy Chat-to-Chat raw path intentionally preserves
-								// unknown top-level extension fields instead of decoding them.
-								setJSONReply(t, f, legacyChatTextResponse())
+							if name == "vendor_extension" && (in == protocol.OpenAIChat || in == protocol.OpenAIResponses || in == protocol.AnthropicMessages) {
+								// Chat, Responses and Messages have a fixed request
+								// vocabulary: an unknown top-level sibling is stripped
+								// before conversion and never reaches an upstream.
+								setJSONReply(t, f, protocolUpstreamResponse(out, false, false))
 								status, _, raw := f.SendClient(t, in, false, protocolSessionID, body)
 								if status != http.StatusOK {
-									t.Fatalf("legacy vendor extension status=%d body=%s", status, raw)
+									t.Fatalf("unknown top-level field status=%d body=%s", status, raw)
 								}
 								sends := f.Upstream.Sends()
-								if len(sends) != before+1 || !bytes.Contains(sends[before].Body, []byte(`"vendor_extension":{"trace":"`+protocolRejectSentinel+`"}`)) {
-									t.Fatalf("legacy extension was not forwarded: %s", sends[len(sends)-1].Body)
+								if len(sends) != before+1 {
+									t.Fatalf("unknown top-level field sends=%d want=1", len(sends)-before)
+								}
+								if bytes.Contains(sends[before].Body, []byte("vendor_extension")) || bytes.Contains(sends[before].Body, []byte(protocolRejectSentinel)) {
+									t.Fatalf("unknown top-level field was forwarded: %s", sends[before].Body)
+								}
+								if bytes.Contains(raw, []byte(protocolRejectSentinel)) {
+									t.Fatalf("unknown top-level field leaked to the client: %s", raw)
 								}
 								return
 							}
@@ -579,7 +586,8 @@ func messagesSignedHistoryBody(t *testing.T) []byte {
 // TestProtocolCoreFieldLabelsReachClientAndLog pins Task A's field-shaped
 // refusal contract through the real data listener: the client message names a
 // fixed field, an unknown client key is never echoed, and the request log
-// records the same fixed label.
+// records the same fixed label. A genuinely unknown top-level sibling is no
+// longer a refusal: it is stripped before conversion and never logged.
 func TestProtocolCoreFieldLabelsReachClientAndLog(t *testing.T) {
 	const sentinel = "FIELD_PRIVATE_SENTINEL"
 	tests := []struct {
@@ -601,11 +609,6 @@ func TestProtocolCoreFieldLabelsReachClientAndLog(t *testing.T) {
 			name:      "hosted tool declaration",
 			body:      `{"model":"build","stream":false,"input":"hi","tools":[{"type":"web_search_` + sentinel + `"}]}`,
 			wantField: "tools",
-		},
-		{
-			name:      "unknown top-level field",
-			body:      `{"model":"build","stream":false,"input":"hi","private_extension_` + sentinel + `":true}`,
-			wantField: "unknown field",
 		},
 	}
 	for _, tc := range tests {
@@ -634,6 +637,31 @@ func TestProtocolCoreFieldLabelsReachClientAndLog(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unknown top-level field", func(t *testing.T) {
+		key := "private_extension_" + sentinel
+		f := newProtocolCore(t, protocol.OpenAIResponses, protocol.OpenAIChat)
+		setJSONReply(t, f, protocolUpstreamResponse(protocol.OpenAIChat, false, false))
+		before := len(f.Upstream.Sends())
+		status, _, raw := f.SendClient(t, protocol.OpenAIResponses, false, protocolSessionID,
+			[]byte(`{"model":"build","stream":false,"input":"hi","`+key+`":true}`))
+		if status != http.StatusOK {
+			t.Fatalf("unknown top-level field status=%d body=%s", status, raw)
+		}
+		sends := f.Upstream.Sends()
+		if len(sends) != before+1 {
+			t.Fatalf("unknown top-level field sends=%d want=1", len(sends)-before)
+		}
+		if bytes.Contains(sends[before].Body, []byte(key)) || bytes.Contains(sends[before].Body, []byte(sentinel)) {
+			t.Fatalf("unknown top-level field was forwarded: %s", sends[before].Body)
+		}
+		if bytes.Contains(raw, []byte(sentinel)) {
+			t.Fatalf("client response echoed the client key or value: %s", raw)
+		}
+		waitForRequestLog(t, f, `"status":"completed"`)
+		if strings.Contains(f.stderr.String(), sentinel) {
+			t.Fatalf("request log echoed the client key or value: %s", f.stderr.String())
+		}
+	})
 }
 
 func waitProtocolRequestLog(t *testing.T, f *protocolCoreFixture, code string) (string, string) {

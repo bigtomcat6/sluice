@@ -285,12 +285,15 @@ const (
 	LossSafetySettings    = "safety_settings"
 	LossIgnoredField      = "ignored_field"
 	LossHintField         = "hint_field"
-	LossUnknownField      = "unknown_field"
-	LossUnknownContent    = "unknown_content"
-	LossInvalidUsage      = "usage_invalid"
-	LossToolError         = "tool_error_flag"
-	LossToolStrict        = "tool_strict"
-	LossCitations         = "citations"
+	// LossUnknownField is one observation for any number of unknown members
+	// stripped from known request objects. Exact RFC 6901 paths travel only on
+	// the Go request decode/convert results, never through the C FFI.
+	LossUnknownField   = "unknown_field"
+	LossUnknownContent = "unknown_content"
+	LossInvalidUsage   = "usage_invalid"
+	LossToolError      = "tool_error_flag"
+	LossToolStrict     = "tool_strict"
+	LossCitations      = "citations"
 	// Rust request conversion's typed prompt-cache observations. They are
 	// separate from hint_field so a whole dropped field is not double-counted.
 	LossPromptCacheOptions   = "prompt_cache_options"

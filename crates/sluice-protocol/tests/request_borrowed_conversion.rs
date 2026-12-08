@@ -318,14 +318,6 @@ fn chat_refusals_do_not_change_category_or_priority() {
             r#"{"model":"wire","messages":[{"role":"user","content":"\ud800"}]}"#,
             RequestConversionError::InvalidBody,
         ),
-        (
-            r#"{"model":"wire","messages":[{"role":"user","content":"q"}],"unknown":1}"#,
-            RequestConversionError::UnsupportedFeature {
-                field_shaped: true,
-                field: None,
-                detail: "request contains an unknown field".into(),
-            },
-        ),
     ];
     for (body, expected) in cases {
         let error = convert(
@@ -432,14 +424,6 @@ fn messages_refusals_do_not_change_category_or_priority() {
         (
             r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"x"}]}]}"#,
             RequestConversionError::InvalidToolCallId,
-        ),
-        (
-            r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"q"}],"unknown":1}"#,
-            RequestConversionError::UnsupportedFeature {
-                field_shaped: false,
-                field: None,
-                detail: String::new(),
-            },
         ),
         (
             r#"{"model":"wire","stream":false,"max_tokens":7,"messages":[{"role":"user","content":"\ud800"}]}"#,
