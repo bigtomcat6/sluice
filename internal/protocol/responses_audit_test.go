@@ -177,7 +177,8 @@ func TestResponsesCodecStateless(t *testing.T) {
 	// The 2.2.5 Responses builder replays assistant text as a completed input
 	// message with an optional server item id. These shapes mirror the real
 	// builder output checked in at tests/fixtures/wire/opencode-v2, which the
-	// integration test decodes directly.
+	// integration test decodes directly. Non-assistant message ids are replay
+	// bookkeeping too: they are validated and dropped without a loss.
 	for name, body := range map[string]string{
 		"assistant_id_status": `{"model":"m1","input":[
 			{"type":"message","role":"user","content":[{"type":"input_text","text":"q1"}]},
@@ -211,7 +212,6 @@ func TestResponsesCodecStateless(t *testing.T) {
 		"assistant_bad_id":        `{"model":"m1","input":[{"type":"message","role":"assistant","id":7,"status":"completed","content":[{"type":"output_text","text":"x"}]}]}`,
 		"assistant_bad_status":    `{"model":"m1","input":[{"type":"message","role":"assistant","status":true,"content":[{"type":"output_text","text":"x"}]}]}`,
 		"assistant_empty_status":  `{"model":"m1","input":[{"type":"message","role":"assistant","status":"","content":[{"type":"output_text","text":"x"}]}]}`,
-		"user_id":                 `{"model":"m1","input":[{"type":"message","role":"user","id":"m","content":[{"type":"input_text","text":"x"}]}]}`,
 	} {
 		t.Run("reject_"+name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(OpenAIResponses, []byte(body), RequestOptions{}); err == nil {
@@ -225,6 +225,31 @@ func TestResponsesCodecStateless(t *testing.T) {
 	converted, err := ConvertRequest(OpenAIChat, OpenAIResponses, chat, RequestOptions{Strict: true})
 	if err != nil || !bytes.Contains(converted.Body, []byte(`"store":false`)) {
 		t.Fatalf("chat->responses: %v %s", err, converted.Body)
+	}
+}
+
+// TestResponsesNonAssistantMessageIDIsDropped pins the C4 replay-id shape on a
+// non-assistant message: the text stays, the server item id never enters the
+// shared conversation, and a non-string id is still rejected.
+func TestResponsesNonAssistantMessageIDIsDropped(t *testing.T) {
+	body := []byte(`{"model":"m1","input":[{"type":"message","role":"user","id":"msg_user_1","content":[{"type":"input_text","text":"Synthetic question."}]}]}`)
+	req, losses, err := DecodeRequest(OpenAIResponses, body, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("user message id refused: %v", err)
+	}
+	if len(req.Messages) != 1 || req.Messages[0].Role != RoleUser || req.Messages[0].Parts[0].Text != "Synthetic question." {
+		t.Fatalf("user message changed: %+v", req.Messages)
+	}
+	if req.Messages[0].Parts[0].ID != "" {
+		t.Fatalf("user message id retained: %+v", req.Messages[0].Parts[0])
+	}
+	if len(losses) != 0 {
+		t.Fatalf("user message id losses = %v", losses)
+	}
+
+	invalid := []byte(`{"model":"m1","input":[{"type":"message","role":"user","id":7,"content":"Synthetic question."}]}`)
+	if _, _, err := DecodeRequest(OpenAIResponses, invalid, RequestOptions{}); err == nil {
+		t.Fatal("non-string user message id accepted")
 	}
 }
 

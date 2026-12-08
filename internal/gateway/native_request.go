@@ -122,9 +122,15 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 			}
 			return ValidatedRequest{}, errf(CodeInvalidRequest, "the request does not match the Responses profile")
 		}
+		if err := nativeResponsesHints(top); err != nil {
+			return ValidatedRequest{}, err
+		}
 		turn, err = responsesTurn(top)
 	case protocol.AnthropicMessages:
 		if err := nativeMessagesMaxTokens(top); err != nil {
+			return ValidatedRequest{}, err
+		}
+		if err := nativeMessagesHints(top); err != nil {
 			return ValidatedRequest{}, err
 		}
 		turn, err = messagesTurn(top)
@@ -269,6 +275,78 @@ func nativeMessagesMaxTokens(top map[string]json.RawMessage) error {
 		return errf(CodeInvalidRequest, "max_tokens must be a positive integer")
 	}
 	return nil
+}
+
+// nativeMessagesHints validates the C4 native hint shapes that the governed
+// thinking strip or the raw same-protocol path can otherwise hide from the
+// selected codec. The values stay raw: a target that can carry them keeps the
+// exact bytes, and the conversion stage owns any loss observation.
+func nativeMessagesHints(top map[string]json.RawMessage) error {
+	if raw, ok := top["thinking"]; ok && !isNull(raw) {
+		thinking, err := nativeObject(raw, "thinking")
+		if err != nil {
+			return err
+		}
+		if raw, ok := thinking["display"]; ok && !isNull(raw) {
+			var display string
+			if json.Unmarshal(raw, &display) != nil {
+				return errf(CodeInvalidMessages, "thinking display must be a string")
+			}
+			if display != "summarized" && display != "omitted" {
+				return errf(CodeInvalidMessages, "thinking display is not recognized")
+			}
+		}
+	}
+	raw, ok := top["tools"]
+	if !ok || isNull(raw) {
+		return nil
+	}
+	tools, err := nativeArray(raw, "tools")
+	if err != nil {
+		return err
+	}
+	for _, rawTool := range tools {
+		tool, err := nativeObject(rawTool, "tool")
+		if err != nil {
+			return err
+		}
+		raw, ok := tool["defer_loading"]
+		if !ok || isNull(raw) {
+			continue
+		}
+		var deferLoading bool
+		if json.Unmarshal(raw, &deferLoading) != nil {
+			return errf(CodeInvalidMessages, "tool defer_loading must be a boolean")
+		}
+	}
+	return nil
+}
+
+// nativeResponsesHints validates the C4 Responses hint envelopes that a raw
+// same-protocol target would otherwise forward without the selected codec's
+// source-compatible shape check.
+func nativeResponsesHints(top map[string]json.RawMessage) error {
+	raw, ok := top["reasoning"]
+	if !ok || isNull(raw) {
+		return nil
+	}
+	reasoning, err := nativeObject(raw, "reasoning")
+	if err != nil {
+		return err
+	}
+	raw, ok = reasoning["context"]
+	if !ok || isNull(raw) {
+		return nil
+	}
+	var context string
+	if json.Unmarshal(raw, &context) != nil {
+		return errf(CodeInvalidMessages, "reasoning context must be a string")
+	}
+	switch context {
+	case "auto", "current_turn", "all_turns":
+		return nil
+	}
+	return errf(CodeInvalidMessages, "reasoning context is not recognized")
 }
 
 func nativeObject(raw json.RawMessage, what string) (map[string]json.RawMessage, error) {
@@ -431,6 +509,9 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			if _, err := nativeOptionalString(item, "id"); err != nil {
+				return "", err
+			}
 			switch role {
 			case "user", "system", "developer":
 				if calls.pending() > 0 {
@@ -445,6 +526,36 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			default:
 				return "", errf(CodeInvalidMessages, "message role is not supported")
 			}
+		case "additional_tools":
+			// A mid-conversation tool declaration adds callable functions but is
+			// not conversation text. Its tools are request-scoped, so it never
+			// answers or resolves an outstanding call.
+			if calls.pending() > 0 {
+				return "", errf(CodeInvalidToolHistory, "tool results are unresolved")
+			}
+			role, err := nativeRequiredString(item, "role", "additional_tools role")
+			if err != nil {
+				return "", err
+			}
+			if role != "developer" {
+				return "", errf(CodeInvalidMessages, "additional_tools requires the developer role")
+			}
+			rawTools, ok := item["tools"]
+			if !ok || isNull(rawTools) {
+				return "", errf(CodeInvalidMessages, "additional_tools tools is required")
+			}
+			if _, err := nativeArray(rawTools, "additional_tools tools"); err != nil {
+				return "", err
+			}
+			if _, err := nativeOptionalString(item, "id"); err != nil {
+				return "", err
+			}
+			for key := range item {
+				if key != "type" && key != "role" && key != "tools" && key != "id" {
+					return "", unsupportedFieldErr("input", "additional_tools item contains an unsupported field")
+				}
+			}
+			lastNew = false
 		case "function_call":
 			id, err := nativeRequiredString(item, "call_id", "function call id")
 			if err != nil {

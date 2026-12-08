@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
-use crate::response_events::{decode_response_events, encode_response_events_with_tool_names};
+use crate::response_events::{
+    decode_response_events, encode_response_events_with_tool_names_counted, ResponseLosses,
+};
 use crate::tool_names::ToolNameMap;
 
 /// Translate one complete successful response body between conversation wire
@@ -35,13 +37,48 @@ pub fn translate_response_with_tool_names(
     body: &Value,
     tool_names: &ToolNameMap,
 ) -> Result<Value, AdapterError> {
+    translate_response_with_tool_names_counted(from, to, body, tool_names)
+        .map(|translated| translated.body)
+}
+
+/// One translated complete response plus the exact source content the target
+/// wire omitted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslatedResponse {
+    pub body: Value,
+    pub losses: ResponseLosses,
+}
+
+/// Translate one complete successful response body and report the exact source
+/// content the target wire omitted.
+pub fn translate_response_counted(
+    from: Protocol,
+    to: Protocol,
+    body: &Value,
+) -> Result<TranslatedResponse, AdapterError> {
+    translate_response_with_tool_names_counted(from, to, body, &ToolNameMap::default())
+}
+
+/// Translate one complete successful response body with the selected attempt's
+/// namespace-tool map and report the exact source content the target wire
+/// omitted.
+pub fn translate_response_with_tool_names_counted(
+    from: Protocol,
+    to: Protocol,
+    body: &Value,
+    tool_names: &ToolNameMap,
+) -> Result<TranslatedResponse, AdapterError> {
     let raw =
         serde_json::to_vec(body).map_err(|_| AdapterError::new("response must be valid JSON"))?;
     let events = decode_response_events(from, &raw).map_err(|error| error.into_adapter_error())?;
-    let encoded = encode_response_events_with_tool_names(to, &events, tool_names)
+    let encoded = encode_response_events_with_tool_names_counted(to, &events, tool_names)
         .map_err(|error| error.into_adapter_error())?;
-    serde_json::from_slice(&encoded)
-        .map_err(|_| AdapterError::new("response encoding is not valid JSON"))
+    let body = serde_json::from_slice(&encoded.body)
+        .map_err(|_| AdapterError::new("response encoding is not valid JSON"))?;
+    Ok(TranslatedResponse {
+        body,
+        losses: encoded.losses,
+    })
 }
 
 /// Validate a decoded native Responses body without converting it. The caller
@@ -61,7 +98,7 @@ mod tests {
     use super::*;
     use crate::response_events::{
         decode_response_events, encode_response_events_with_context_and_tool_names,
-        encode_response_events_with_tool_names, ResponseEncodeContext,
+        encode_response_events_with_tool_names, ResponseEncodeContext, ResponseLoss,
     };
     use crate::tool_names::ToolNameMap;
     use serde_json::json;
@@ -346,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_conversion_rejects_foreign_plain_reasoning() {
+    fn plain_chat_reasoning_is_omitted_with_an_exact_loss_when_output_remains() {
         let chat = json!({
             "id": "chat-reasoning",
             "model": "m",
@@ -356,21 +393,89 @@ mod tests {
                 "finish_reason": "stop"
             }]
         });
-        assert!(
-            translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat).is_err(),
-            "Chat reasoning text has no exact Anthropic thinking spelling"
-        );
-        assert!(
-            translate_response(Protocol::OpenAiChat, Protocol::OpenAiResponses, &chat).is_err(),
-            "Chat reasoning text has no exact Responses reasoning spelling"
-        );
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let translated = translate_response_counted(Protocol::OpenAiChat, target, &chat)
+                .expect("text companion allows omission");
+            assert_eq!(
+                translated.losses.count(ResponseLoss::ChatReasoningContent),
+                1
+            );
+            assert_eq!(
+                translated.losses.iter().collect::<Vec<_>>(),
+                vec![(ResponseLoss::ChatReasoningContent, 1)]
+            );
+            assert!(
+                !translated.body.to_string().contains("plan"),
+                "{target:?} kept the plain reasoning text"
+            );
+            assert_eq!(
+                translate_response(Protocol::OpenAiChat, target, &chat).unwrap(),
+                translated.body,
+                "the historical entry point returns the same body"
+            );
+        }
         let chat_same =
-            translate_response(Protocol::OpenAiChat, Protocol::OpenAiChat, &chat).unwrap();
+            translate_response_counted(Protocol::OpenAiChat, Protocol::OpenAiChat, &chat).unwrap();
+        assert!(chat_same.losses.is_empty());
         assert_eq!(
-            chat_same["choices"][0]["message"]["reasoning_content"],
+            chat_same.body["choices"][0]["message"]["reasoning_content"],
             "plan"
         );
 
+        let reasoning_only = json!({
+            "id": "chat-reasoning-only",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "reasoning_content": "plan", "content": null},
+                "finish_reason": "stop"
+            }]
+        });
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            assert!(
+                translate_response_counted(Protocol::OpenAiChat, target, &reasoning_only).is_err(),
+                "reasoning-only has no safe omission for {target:?}"
+            );
+        }
+
+        let alias = json!({
+            "id": "chat-alias",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "reasoning": "plan", "content": "done"},
+                "finish_reason": "stop"
+            }]
+        });
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            assert!(
+                translate_response_counted(Protocol::OpenAiChat, target, &alias).is_err(),
+                "the legacy reasoning alias must not be silently dropped for {target:?}"
+            );
+        }
+
+        let structured = json!({
+            "id": "chat-structured",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan"},
+                    {"type": "text", "text": "done"}
+                ]},
+                "finish_reason": "stop"
+            }]
+        });
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            assert!(
+                translate_response_counted(Protocol::OpenAiChat, target, &structured).is_err(),
+                "structured Chat thinking must remain unrepresentable for {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsigned_and_empty_anthropic_thinking_stay_strict_across_families() {
         let messages = json!({
             "id": "msg-unsigned",
             "type": "message",

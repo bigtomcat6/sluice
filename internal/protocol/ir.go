@@ -174,6 +174,10 @@ type Request struct {
 
 	Reasoning      *Reasoning
 	ResponseFormat *ResponseFormat
+	// ContextManagement is the exact Messages context_management object. It is
+	// a server-side history control: a Messages target replays it byte for
+	// byte, while a foreign target's conversion reports the dropped edits.
+	ContextManagement json.RawMessage
 
 	// Hint fields are provider guidance, not conversation semantics. OpenAI
 	// Chat and Responses copy the members they share; a target without an

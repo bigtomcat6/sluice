@@ -12,10 +12,10 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use sluice_protocol::response_events::{
-    decode_response_events, encode_response_events, encode_response_events_with_context,
-    InputTransformation, RawResponsesBypass, ResponseArguments, ResponseEncodeContext,
-    ResponseEventIssue, ResponseEvents, ResponseFinish, ResponsePart, ResponsePartKind,
-    ResponsePhase,
+    decode_response_events, encode_response_events, encode_response_events_counted,
+    encode_response_events_with_context, InputTransformation, RawResponsesBypass,
+    ResponseArguments, ResponseEncodeContext, ResponseEventIssue, ResponseEvents, ResponseFinish,
+    ResponseLoss, ResponsePart, ResponsePartKind, ResponsePhase,
 };
 use sluice_protocol::Protocol;
 
@@ -1422,18 +1422,24 @@ fn foreign_plain_reasoning_is_strictly_refused_or_kept_by_its_own_target() {
             "message":{"role":"assistant","reasoning_content":"plan","content":"done"},
             "finish_reason":"stop"}]}"#,
     );
-    for target in [
-        Protocol::AnthropicMessages,
-        Protocol::OpenAiResponses,
-        Protocol::Gemini,
-    ] {
-        let error = encode_response_events(target, &chat).expect_err("foreign reasoning crossed");
-        assert_eq!(
-            error.issue,
-            ResponseEventIssue::Unrepresentable,
-            "{target:?}"
+    assert_eq!(chat.parts[0].kind, ResponsePartKind::Thinking);
+    assert_eq!(chat.parts[0].origin, Some(Protocol::OpenAiChat));
+    for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        let encoded = encode_response_events_counted(target, &chat).expect("plain field omitted");
+        assert_eq!(encoded.losses.count(ResponseLoss::ChatReasoningContent), 1);
+        let wire: Value = serde_json::from_slice(&encoded.body).expect("encoded JSON");
+        assert!(
+            !wire.to_string().contains("plan"),
+            "{target:?} kept the plain reasoning text"
         );
     }
+    let gemini_error = encode_response_events(Protocol::Gemini, &chat)
+        .expect_err("plain reasoning has no Gemini spelling");
+    assert_eq!(
+        gemini_error.issue,
+        ResponseEventIssue::Unrepresentable,
+        "Gemini"
+    );
     assert_eq!(
         encoded("openai-chat", &chat)["choices"][0]["message"]["reasoning_content"],
         "plan"
@@ -1486,6 +1492,316 @@ fn foreign_plain_reasoning_is_strictly_refused_or_kept_by_its_own_target() {
         "plan"
     );
     assert_eq!(encoded("ollama", &responses)["message"]["thinking"], "plan");
+}
+
+#[test]
+fn plain_chat_reasoning_keeps_the_exact_loss_only_with_same_message_output() {
+    assert_eq!(
+        ResponseLoss::ChatReasoningContent.label(),
+        "reasoning_content"
+    );
+    for (name, message) in [
+        ("text", r#""reasoning_content":"plan","content":"answer""#),
+        (
+            "refusal",
+            r#""reasoning_content":"plan","content":null,"refusal":"blocked""#,
+        ),
+        (
+            "tool call",
+            r#""reasoning_content":"plan","content":null,"tool_calls":[
+                {"id":"call_a","type":"function",
+                 "function":{"name":"lookup","arguments":"{}"}}]"#,
+        ),
+    ] {
+        let body = format!(
+            r#"{{"id":"chat_1","model":"m","choices":[{{"index":0,
+                "message":{{"role":"assistant",{message}}},"finish_reason":"stop"}}]}}"#
+        );
+        let events = decoded("openai-chat", &body);
+        let thinking = events
+            .parts
+            .iter()
+            .find(|part| part.kind == ResponsePartKind::Thinking)
+            .expect("decoded plain reasoning");
+        assert_eq!(thinking.text, "plan", "{name}");
+        assert_eq!(thinking.origin, Some(Protocol::OpenAiChat), "{name}");
+
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let encoded = encode_response_events_counted(target, &events)
+                .expect("companion output allows omission");
+            assert_eq!(
+                encoded.losses.count(ResponseLoss::ChatReasoningContent),
+                1,
+                "{name} -> {target:?}"
+            );
+            assert_eq!(encoded.losses.counts().chat_reasoning_content, 1);
+            assert_eq!(
+                encoded.losses.iter().collect::<Vec<_>>(),
+                vec![(ResponseLoss::ChatReasoningContent, 1)]
+            );
+            let wire: Value = serde_json::from_slice(&encoded.body).expect("encoded JSON");
+            assert!(
+                !wire.to_string().contains("plan"),
+                "{name} -> {target:?} kept plain reasoning"
+            );
+            // The historical entry point stays byte-identical and only the
+            // counted entry adds the observation.
+            assert_eq!(
+                encode_response_events(target, &events).expect("uncounted encode"),
+                encoded.body,
+                "{name} -> {target:?}"
+            );
+        }
+
+        let chat = encode_response_events_counted(Protocol::OpenAiChat, &events)
+            .expect("same-wire Chat encode");
+        assert!(chat.losses.is_empty(), "{name}");
+        let chat: Value = serde_json::from_slice(&chat.body).expect("Chat JSON");
+        assert_eq!(
+            chat["choices"][0]["message"]["reasoning_content"], "plan",
+            "{name}"
+        );
+
+        if name != "refusal" {
+            let ollama = encode_response_events_counted(Protocol::Ollama, &events)
+                .expect("Ollama thinking passthrough");
+            assert!(ollama.losses.is_empty(), "{name}");
+            let ollama: Value = serde_json::from_slice(&ollama.body).expect("Ollama JSON");
+            assert_eq!(ollama["message"]["thinking"], "plan", "{name}");
+        }
+
+        assert_eq!(
+            encode_response_events(Protocol::Gemini, &events)
+                .expect_err("Gemini has no plain reasoning member")
+                .issue,
+            ResponseEventIssue::Unrepresentable,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn plain_chat_reasoning_without_output_stays_a_typed_error() {
+    for (name, content) in [
+        ("absent", None),
+        ("null", Some(Value::Null)),
+        ("empty string", Some(json!(""))),
+    ] {
+        let mut message = json!({"role": "assistant", "reasoning_content": "plan"});
+        if let Some(content) = content {
+            message["content"] = content;
+        }
+        let body = json!({
+            "id": "chat_1",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": message,
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let events = decoded("openai-chat", &body);
+        assert_eq!(events.parts.len(), 1, "{name}: {events:?}");
+        assert_eq!(events.parts[0].kind, ResponsePartKind::Thinking, "{name}");
+        assert_eq!(events.parts[0].origin, Some(Protocol::OpenAiChat), "{name}");
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let error = encode_response_events_counted(target, &events)
+                .expect_err("reasoning-only has no safe omission");
+            assert_eq!(
+                error.issue,
+                ResponseEventIssue::Unrepresentable,
+                "{name} -> {target:?}"
+            );
+        }
+        let chat: Value =
+            serde_json::from_slice(&encode_response_events(Protocol::OpenAiChat, &events).unwrap())
+                .unwrap();
+        assert_eq!(
+            chat["choices"][0]["message"]["reasoning_content"], "plan",
+            "{name}"
+        );
+    }
+
+    assert_eq!(
+        decode_response_events(
+            Protocol::OpenAiChat,
+            br#"{"model":"m","choices":[{"index":0,
+                "message":{"role":"assistant","reasoning_content":42,"content":"answer"},
+                "finish_reason":"stop"}]}"#,
+        )
+        .expect_err("non-string reasoning_content is invalid")
+        .issue,
+        ResponseEventIssue::Malformed
+    );
+}
+
+#[test]
+fn legacy_and_structured_chat_reasoning_never_takes_the_plain_loss() {
+    let alias = decoded(
+        "openai-chat",
+        r#"{"id":"chat_1","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","reasoning":"plan","content":"answer"},
+            "finish_reason":"stop"}]}"#,
+    );
+    assert_eq!(alias.parts[0].kind, ResponsePartKind::Thinking);
+    assert_eq!(
+        alias.parts[0].origin, None,
+        "the legacy alias must not be marked as plain reasoning_content"
+    );
+    for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        let error = encode_response_events_counted(target, &alias)
+            .expect_err("the legacy alias must not be silently dropped");
+        assert_eq!(
+            error.issue,
+            ResponseEventIssue::Unrepresentable,
+            "{target:?}"
+        );
+    }
+    assert_eq!(
+        encoded("openai-chat", &alias)["choices"][0]["message"]["reasoning_content"],
+        "plan"
+    );
+
+    let structured = decoded(
+        "openai-chat",
+        r#"{"id":"chat_1","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"answer"}]},
+            "finish_reason":"stop"}]}"#,
+    );
+    assert_eq!(structured.parts[0].kind, ResponsePartKind::Thinking);
+    assert_eq!(
+        structured.parts[0].origin, None,
+        "structured thinking is not the plain field"
+    );
+    for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        let error = encode_response_events_counted(target, &structured)
+            .expect_err("structured Chat thinking has no cross-family spelling");
+        assert_eq!(
+            error.issue,
+            ResponseEventIssue::Unrepresentable,
+            "{target:?}"
+        );
+    }
+
+    // A plain field equal to a structured thinking block is still structured:
+    // the normalized value has two sources, so it must not take the plain-field
+    // omission and silently drop the thinking block.
+    let equal_values = decoded(
+        "openai-chat",
+        r#"{"id":"chat_1","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","reasoning_content":"plan","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"answer"}]},
+            "finish_reason":"stop"}]}"#,
+    );
+    assert_eq!(equal_values.parts[0].kind, ResponsePartKind::Thinking);
+    assert_eq!(equal_values.parts[0].text, "plan");
+    assert_eq!(
+        equal_values.parts[0].origin, None,
+        "equal structured thinking must not be marked as the plain field"
+    );
+    for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        let error = encode_response_events_counted(target, &equal_values)
+            .expect_err("equal structured thinking must not be silently dropped");
+        assert_eq!(
+            error.issue,
+            ResponseEventIssue::Unrepresentable,
+            "{target:?}"
+        );
+    }
+
+    let empty_field = decoded(
+        "openai-chat",
+        r#"{"id":"chat_1","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","reasoning_content":"","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"answer"}]},
+            "finish_reason":"stop"}]}"#,
+    );
+    assert_eq!(empty_field.parts[0].kind, ResponsePartKind::Thinking);
+    assert_eq!(
+        empty_field.parts[0].origin, None,
+        "an empty plain field does not mark joined structured reasoning"
+    );
+    for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        assert_eq!(
+            encode_response_events_counted(target, &empty_field)
+                .expect_err("empty field leaves structured thinking")
+                .issue,
+            ResponseEventIssue::Unrepresentable,
+            "{target:?}"
+        );
+    }
+
+    // A structured thinking block stays structured even when it joins to empty
+    // text, including a signed empty block. The normalized reasoning keeps the
+    // pre-C4 foreign-target rejection instead of taking the plain-field
+    // omission merely because the join was empty.
+    for block in [
+        r#"{"type":"thinking","thinking":""}"#,
+        r#"{"type":"thinking","thinking":[]}"#,
+        r#"{"type":"thinking","thinking":"","signature":"sig"}"#,
+    ] {
+        let body = format!(
+            r#"{{"id":"chat_1","model":"m","choices":[{{"index":0,
+                "message":{{"role":"assistant","reasoning_content":"plan","content":[
+                    {{"type":"text","text":"done"}},{block}]}},
+                "finish_reason":"stop"}}]}}"#
+        );
+        let events = decoded("openai-chat", &body);
+        assert_eq!(events.parts.len(), 2, "{block}: {events:?}");
+        assert_eq!(events.parts[0].kind, ResponsePartKind::Thinking, "{block}");
+        assert_eq!(events.parts[0].text, "plan", "{block}");
+        assert_eq!(
+            events.parts[0].origin, None,
+            "an empty structured thinking block must not mark the plain field: {block}"
+        );
+        for (target, detail) in [
+            (
+                Protocol::AnthropicMessages,
+                "thinking cannot be represented in Messages",
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "thinking cannot be represented in Responses",
+            ),
+        ] {
+            let error = encode_response_events_counted(target, &events)
+                .expect_err("empty structured thinking must not be silently dropped");
+            assert_eq!(
+                error.issue,
+                ResponseEventIssue::Unrepresentable,
+                "{block} -> {target:?}"
+            );
+            assert_eq!(error.detail(), detail, "{block} -> {target:?}");
+            assert_eq!(
+                encode_response_events(target, &events)
+                    .expect_err("historical encode keeps the same rejection"),
+                error,
+                "{block} -> {target:?}"
+            );
+        }
+    }
+
+    // A differing nonempty structured block keeps the pre-C4 source conflict
+    // and its exact native diagnostic.
+    let conflict = decode_response_events(
+        Protocol::OpenAiChat,
+        br#"{"id":"chat_1","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","reasoning_content":"plan","content":[
+                {"type":"text","text":"done"},
+                {"type":"thinking","thinking":"other","signature":"sig"}]},
+            "finish_reason":"stop"}]}"#,
+    )
+    .unwrap_err();
+    assert_eq!(conflict.issue, ResponseEventIssue::Unsupported);
+    assert_eq!(
+        conflict.detail(),
+        "message thinking conflicts with its reasoning field"
+    );
 }
 
 #[test]
