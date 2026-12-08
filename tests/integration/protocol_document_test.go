@@ -633,6 +633,41 @@ func TestMediaCoreDocuments(t *testing.T) {
 		documentRequireRoundTrip(t, protocol.AnthropicMessages, protocol.AnthropicMessages, parts)
 	})
 
+	t.Run("anthropic_unknown_citation_field_is_stripped", func(t *testing.T) {
+		const unknownValue = "DOCUMENT_CORE_CITATION_MODE_SENTINEL"
+		document := documentPDFPart(documentPDFBytes("citation-unknown"), "", false)
+		document.citations = documentBool(false)
+		f := newProtocolCore(t, protocol.AnthropicMessages, protocol.AnthropicMessages)
+		protocolMediaPrivacy(t, f, true, true, nil)
+		setJSONReply(t, f, protocolUpstreamResponse(protocol.AnthropicMessages, false, false))
+		body := wireJSON(map[string]any{
+			"model": protocolRouteID, "max_tokens": 64,
+			"messages": []any{map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": documentPrivateSentinel},
+				map[string]any{"type": "document", "citations": map[string]any{"enabled": false, "mode": unknownValue}, "source": map[string]any{
+					"type": "base64", "media_type": "application/pdf", "data": document.data,
+				}},
+			}}},
+		})
+		before := len(f.Upstream.Sends())
+		status, _, raw := f.SendClient(t, protocol.AnthropicMessages, false, protocolSessionID, body)
+		requireClientSuccess(t, status, raw)
+		sends := f.Upstream.Sends()
+		if len(sends) != before+1 {
+			t.Fatalf("unknown citation field sends=%d want=1", len(sends)-before)
+		}
+		documentRequireParts(t, protocol.AnthropicMessages, sends[before].Body, []documentPart{
+			documentTextPart(documentPrivateSentinel),
+			document,
+		})
+		if bytes.Contains(sends[before].Body, []byte(`"mode"`)) || bytes.Contains(sends[before].Body, []byte(unknownValue)) {
+			t.Fatalf("unknown citation field was forwarded: %s", sends[before].Body)
+		}
+		if bytes.Contains(raw, []byte(unknownValue)) {
+			t.Fatalf("unknown citation field leaked to the client: %s", raw)
+		}
+	})
+
 	t.Run("native_gemini_pdf", func(t *testing.T) {
 		first := documentPDFPart(documentPDFBytes("gemini-first"), "", false)
 		second := documentPDFPart(documentPDFBytes("gemini-second"), "", false)
@@ -879,14 +914,6 @@ func TestMediaCoreDocuments(t *testing.T) {
 				"model": protocolRouteID, "max_tokens": 64, "messages": []any{map[string]any{"role": "user", "content": []any{
 					map[string]any{"type": "text", "text": documentPrivateSentinel},
 					map[string]any{"type": "document", "citations": nil, "source": map[string]any{
-						"type": "base64", "media_type": "application/pdf", "data": pdf,
-					}},
-				}}},
-			})},
-			{"anthropic_citations_unknown_field", protocol.AnthropicMessages, protocol.AnthropicMessages, wireJSON(map[string]any{
-				"model": protocolRouteID, "max_tokens": 64, "messages": []any{map[string]any{"role": "user", "content": []any{
-					map[string]any{"type": "text", "text": documentPrivateSentinel},
-					map[string]any{"type": "document", "citations": map[string]any{"enabled": false, "mode": "x"}, "source": map[string]any{
 						"type": "base64", "media_type": "application/pdf", "data": pdf,
 					}},
 				}}},

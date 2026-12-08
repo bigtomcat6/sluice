@@ -116,6 +116,73 @@ cargo +1.94.0 test -p sluice-protocol --test c4_requests --locked --offline
 
 Result: eleven tests passed, zero failed, zero ignored.
 
+### C4b unknown request members
+
+`tests/c4b_unknown_fields.rs` covers unknown sibling members on recognized
+protocol-owned objects for Chat, Responses and Messages. A member the codec
+does not know is removed rather than emitted, and the result reports one exact
+`RequestLoss::UnknownField` plus a value-free `UnknownField { path }` for it.
+Paths are sorted, deduplicated RFC 6901 JSON Pointers; `~` and `/` in a member
+name become `~0` and `~1`. Counts are occurrences of stripped members, never
+bytes, tokens or values.
+
+The protocol-owned objects are the top-level request object, message or input
+item objects, content parts/blocks and their source objects, tool declarations,
+tool calls/results, `tool_choice`, text/response-format objects, reasoning
+option/item objects, and system/result content envelopes. Messages `metadata`
+is protocol-owned and names only `user_id`: a known value keeps its validation
+and safety-identifier mapping, while an unknown sibling is dropped and reported
+as `/metadata/<name>`. Chat and Responses `metadata`, and Responses
+`client_metadata`, stay opaque and free-form. Chat message paths are collected
+from the caller's array before tool-result images are moved into the synthetic
+user message, so a pointer still names the original message and content-part
+positions.
+Opaque values are not inspected or rewritten: tool argument strings, tool
+schema and property names, Chat/Responses free-form `metadata` and
+`client_metadata`, Messages `context_management.edits` members, retained
+document/format schema values and existing `prompt_cache_options` handling keep
+their prior behavior.
+
+The details are available without changing `decode_request`'s signature:
+`RequestIr::unknown_fields()` returns the sorted paths. A successful
+`ConvertedRequest` and `PublicRequestOutcome` also carry `unknown_fields`, and
+`RequestLosses::count(RequestLoss::UnknownField)` matches their length. A
+`RequestView` that contains an unknown member uses the canonical fallback
+(`direct = false`); its bytes, errors, loss count and paths match the canonical
+conversion. A clean request keeps its former direct lane and the frozen C2
+allocation budgets.
+
+Explicit semantic refusals are unchanged: Chat `web_search_options`, `n` other
+than one and invalid recognized `stream_options` values; Responses
+`previous_response_id`, `conversation`, `prompt`, `item_reference`, stateful
+`background`/`store`/`include` rules and non-empty `stream_options`; known
+cross-protocol names such as Chat `input` or Responses `max_tokens`; known
+media sources such as Responses `file_id`; and every unknown item, content or
+tool discriminator still fail. Malformed known types, duplicate-key checks and
+existing limits are likewise not relaxed.
+
+The same-wire Responses raw passthrough keeps every known field byte-for-byte
+and adds `passthrough_responses_with_report`, which strips only unknown
+top-level names and returns their paths. It does not re-encode nested history,
+so nested unknown siblings stay raw on that path; the canonical conversion is
+the path that reports and removes them. `passthrough_responses` returns the
+same sanitized body without the report.
+
+Scoped limitations: Gemini and Ollama request decoding are untouched; only the
+three conversation protocols are in scope. Go/Core paths and the C ABI are not
+changed here.
+
+Verified on 2026-12-09 with:
+
+```sh
+cargo +1.94.0 test -p sluice-protocol --test c4b_unknown_fields --locked --offline
+cargo +1.94.0 test -p sluice-protocol --test allocation_budget --locked --offline
+cargo +1.94.0 clippy -p sluice-protocol --all-targets --locked --offline -- -D warnings
+```
+
+Result: twelve C4b tests and the full allocation-budget suite passed, with
+clippy clean.
+
 ## Public view direct coverage
 
 `public_view_matches_the_canonical_oracle` builds one `RequestView` per accepted

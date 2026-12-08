@@ -261,10 +261,11 @@ func TestCandidateSourceNeedsToolsOverlaysAndErrors(t *testing.T) {
 }
 
 // Chat-to-Chat keeps the raw assembled body: original tool-call arguments,
-// numeric literals and unknown vendor members are not re-encoded through a
-// shared IR, while the frozen budget is still written.
+// numeric literals and opaque configured metadata are not re-encoded through a
+// shared IR, while the frozen budget is still written. C4b strips only unknown
+// siblings, so the opaque map uses a known member.
 func TestEvaluateCandidateChatRawCompatibilityAndBudget(t *testing.T) {
-	raw := `{"model":"route","temperature":{"any":[1]},"reasoning_effort":null,"vendor":"{env:KEEP}",` +
+	raw := `{"model":"route","temperature":{"any":[1]},"reasoning_effort":null,"metadata":{"keep":"{env:KEEP}"},` +
 		`"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"f","arguments":"not json {"}}]},` +
 		`{"role":"tool","tool_call_id":"one","content":"x"}]}`
 	req := capacityRequest(t, raw)
@@ -273,7 +274,7 @@ func TestEvaluateCandidateChatRawCompatibilityAndBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	top := capacityTop(t, evaluation.Body)
-	for _, want := range []string{`"temperature":{"any":[1]}`, `"reasoning_effort":null`, `"vendor":"{env:KEEP}"`, `"arguments":"not json {"`} {
+	for _, want := range []string{`"temperature":{"any":[1]}`, `"reasoning_effort":null`, `"metadata":{"keep":"{env:KEEP}"}`, `"arguments":"not json {"`} {
 		if !bytes.Contains(evaluation.Body, []byte(want)) {
 			t.Fatalf("raw Chat member %s changed: %s", want, evaluation.Body)
 		}

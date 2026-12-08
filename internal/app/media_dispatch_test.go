@@ -219,6 +219,33 @@ func (r *mediaAppRecorder) Bodies() []string {
 func mediaAppTransport() *mediaAppRecorder { return &mediaAppRecorder{} }
 
 func TestMediaDispatchPolicy(t *testing.T) {
+	t.Run("chat_image_rejects_nested_cache_control_when_allowed", func(t *testing.T) {
+		rec := mediaAppTransport()
+		d, _ := mediaAppDispatcher(t, 1, rec)
+		mediaAppPrivacy(t, d, false, true, nil)
+		const url = "https://example.invalid/image.png"
+		image := mediaAppImagePart(url)
+		source := image["image_url"].(map[string]any)
+		source["synthetic_unknown"] = true
+		source["cache_control"] = map[string]any{"type": "ephemeral"}
+		w, err := mediaAppDispatch(t, d, mediaAppChatBody(t, []any{image}), false)
+		if err == nil || w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"unsupported_content"`) {
+			t.Fatalf("wrong-wire image field: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+		}
+		if sent := rec.Bodies(); len(sent) != 0 {
+			t.Fatalf("refused image dispatched %d sends", len(sent))
+		}
+
+		delete(source, "cache_control")
+		w, err = mediaAppDispatch(t, d, mediaAppChatBody(t, []any{image}), false)
+		if err != nil || w.Code != http.StatusOK {
+			t.Fatalf("allowed image: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+		}
+		if sent := rec.Bodies(); len(sent) != 1 || !strings.Contains(sent[0], url) || strings.Contains(sent[0], `"synthetic_unknown"`) {
+			t.Fatalf("expected one image send with the unknown sibling stripped, got %v", sent)
+		}
+	})
+
 	t.Run("default_deny_zero_send", func(t *testing.T) {
 		rec := mediaAppTransport()
 		d, _ := mediaAppDispatcher(t, 2, rec)

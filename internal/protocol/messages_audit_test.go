@@ -295,20 +295,32 @@ func TestMessagesCodecRejectsLoss(t *testing.T) {
 		"server_tool":                 `{"model":"m1","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"server_tool_use","id":"x","name":"web_search","input":{}}]}]}`,
 		"document_missing_media_type": `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"x"}}]}]}`,
 		"unknown_block":               `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"audio","source":{}}]}]}`,
-		"nested":                      `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"x","private-extension":true}]}]}`,
 		"thinking_zero":               `{"model":"m1","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":0},"messages":[{"role":"user","content":"x"}]}`,
 		"thinking_kind":               `{"model":"m1","max_tokens":64,"thinking":{"type":"mystery"},"messages":[{"role":"user","content":"x"}]}`,
 		"choice_type":                 `{"model":"m1","max_tokens":64,"tool_choice":{"type":"mystery"},"messages":[{"role":"user","content":"x"}]}`,
-		"choice_extra":                `{"model":"m1","max_tokens":64,"tool_choice":{"type":"auto","private-extension":true},"messages":[{"role":"user","content":"x"}]}`,
 		"orphan_result":               `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"x"}]}]}`,
 		"duplicate":                   `{"model":"m1","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}},{"type":"tool_use","id":"c","name":"g","input":{}}]}]}`,
-		"unknown_top":                 `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":"x"}],"private-extension":true}`,
 	}
 	for name, body := range rejected {
 		t.Run(name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(AnthropicMessages, []byte(body), RequestOptions{}); err == nil {
 				t.Fatal("unaudited Messages request accepted")
 			}
+		})
+	}
+
+	// Unknown siblings are stripped at the boundary and reported once; they
+	// are no longer request-side unsupported semantics.
+	for name, tc := range map[string]struct {
+		body string
+		path string
+	}{
+		"nested":       {`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"x","private-extension":true}]}]}`, "/messages/0/content/0/private-extension"},
+		"choice_extra": {`{"model":"m1","max_tokens":64,"tool_choice":{"type":"auto","private-extension":true},"messages":[{"role":"user","content":"x"}]}`, "/tool_choice/private-extension"},
+		"unknown_top":  {`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":"x"}],"private-extension":true}`, "/private-extension"},
+	} {
+		t.Run("stripped_"+name, func(t *testing.T) {
+			requireUnknownStripped(t, AnthropicMessages, []byte(tc.body), tc.path)
 		})
 	}
 

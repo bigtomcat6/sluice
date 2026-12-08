@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -84,16 +85,23 @@ func TestStrictRequestLogConversionDiagnostics(t *testing.T) {
 		name, extra, wantField string
 		status, sends          int
 		wantLosses             []string
+		sentStripped           bool
 	}{
-		{"failed send", `"prompt_cache_key":"` + privateHint + `"`, "", http.StatusBadGateway, 1, []string{"hint_field"}},
-		{"known field refusal", `"previous_response_id":"` + privateHint + `"`, "previous_response_id", http.StatusBadRequest, 0, nil},
-		{"unknown field refusal", `"` + privateHint + `":true`, "unknown field", http.StatusBadRequest, 0, nil},
+		{"failed send", `"prompt_cache_key":"` + privateHint + `"`, "", http.StatusBadGateway, 1, []string{"hint_field"}, false},
+		{"known field refusal", `"previous_response_id":"` + privateHint + `"`, "previous_response_id", http.StatusBadRequest, 0, nil, false},
+		// C4b strips an unknown sibling instead of refusing it. This strict
+		// fixture crosses wires through the FFI v2 bridge, which does not carry
+		// the new Rust loss enum, so only the stripped send and the absence of
+		// the client key in the log are asserted here.
+		{"unknown field stripped", `"` + privateHint + `":true`, "", http.StatusBadGateway, 1, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := allocationAppDocument([]routepolicy.Card{{Provider: "a"}}, nil, 1)
 			allocationMainProviderProtocol(&doc, "a", protocol.AnthropicMessages)
 			f := newAllocationAppFixture(t, doc, 100*time.Millisecond)
-			f.transport.set(func(*http.Request) (*http.Response, error) {
+			var sentBody []byte
+			f.transport.set(func(r *http.Request) (*http.Response, error) {
+				sentBody, _ = io.ReadAll(r.Body)
 				return hotResponse(http.StatusServiceUnavailable, `{}`), nil
 			})
 			a := strictselection.NewAuthority()
@@ -122,6 +130,9 @@ func TestStrictRequestLogConversionDiagnostics(t *testing.T) {
 			h.ServeHTTP(w, req)
 			if sends := f.transport.count("a.invalid"); w.Code != tc.status || sends != tc.sends {
 				t.Fatalf("status=%d sends=%d, want %d/%d: %s", w.Code, sends, tc.status, tc.sends, w.Body.String())
+			}
+			if tc.sentStripped && bytes.Contains(sentBody, []byte(privateHint)) {
+				t.Errorf("sent body retained the unknown field: %s", sentBody)
 			}
 			wantCode := ""
 			if tc.wantField != "" {

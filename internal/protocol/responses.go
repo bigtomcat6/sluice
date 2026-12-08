@@ -758,6 +758,9 @@ func documentFileExtension(name string) string {
 // an ordinary URL keeps its original string. A file_id source and the Chat
 // object form are not part of this release.
 func decodeResponsesImage(item object) (Part, error) {
+	if _, exists := item["file_id"]; exists {
+		return Part{}, unsupportedf("image file sources cannot be converted")
+	}
 	if len(restOf(item, "type", "image_url", "detail")) > 0 {
 		return Part{}, unsupportedf("image part contains an unsupported field")
 	}

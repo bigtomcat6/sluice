@@ -67,13 +67,23 @@ func TestValidateMediaTargetProjectsOnlyMedia(t *testing.T) {
 		{"tool result image", OpenAIResponses, `{"input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"` + inline + `"}]}]}`},
 		{"Gemini file resource", Gemini, `{"contents":[{"parts":[{"fileData":{"mimeType":"image/png","fileUri":"https://media.example.test/a.png"}}]}]}`},
 		{"provider URL resource", OpenAIChat, strings.Replace(wrap(OpenAIChat, chatURL), "https://media.example.test/a.png", "https://api.openai.com/v1/%66iles/a", 1)},
-		{"unknown image structure", OpenAIChat, strings.Replace(wrap(OpenAIChat, chatImage), `"image_url":{"url":`, `"image_url":{"extra":true,"url":`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := ValidateMediaTarget(tc.from, OpenAIChat, []byte(tc.body)); err == nil {
 				t.Fatal("projection hid an unsupported source media slot")
 			}
 		})
+	}
+
+	// Unknown siblings are removed by the request boundary before this
+	// projection check, so an extra source member cannot hide a media slot.
+	unknown := strings.Replace(wrap(OpenAIChat, chatImage), `"image_url":{"url":`, `"image_url":{"extra":true,"url":`, 1)
+	if stripped, paths, err := StripUnknownRequestFields(OpenAIChat, []byte(unknown)); err != nil {
+		t.Fatalf("strip: %v", err)
+	} else if len(paths) != 2 || paths[0] != "/messages/0/content/0/image_url/extra" {
+		t.Fatalf("paths = %v", paths)
+	} else if err := ValidateMediaTarget(OpenAIChat, OpenAIChat, stripped); err != nil {
+		t.Fatalf("stripped image structure rejected: %v", err)
 	}
 }
 

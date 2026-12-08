@@ -579,20 +579,16 @@ func validateContentParts(raw json.RawMessage, allowMedia bool) error {
 	return nil
 }
 
-// validateImageContentPart checks Chat's nested image shape. The shared
-// request-media inspector owns the URL, data URL, base64, media type and
-// detail vocabulary, so an image part never inherits a file ID or an unknown
-// field from a vendor extension.
+// validateImageContentPart checks Chat's nested image shape. Unknown siblings
+// are stripped by the request boundary; the shared request-media inspector
+// owns the URL, data URL, base64, media type and detail vocabulary.
 func validateImageContentPart(part json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(part, &fields); err != nil {
 		return errf(CodeInvalidMessages, "content part must be an object")
 	}
-	for key := range fields {
-		if key != "type" && key != "image_url" {
-			return errf(CodeUnsupportedContent, "image content part contains an unsupported field")
-		}
-	}
+	// Unknown siblings are stripped by the request boundary. Only the known
+	// image members decide the media shape below.
 	rawImage, ok := fields["image_url"]
 	if !ok {
 		return errf(CodeInvalidMessages, "image content part requires image_url")
@@ -600,11 +596,6 @@ func validateImageContentPart(part json.RawMessage) error {
 	var image map[string]json.RawMessage
 	if err := json.Unmarshal(rawImage, &image); err != nil || image == nil {
 		return errf(CodeInvalidMessages, "image_url must be an object")
-	}
-	for key := range image {
-		if key != "url" && key != "detail" {
-			return errf(CodeUnsupportedContent, "image source contains an unsupported field")
-		}
 	}
 	rawURL, ok := image["url"]
 	if !ok {
@@ -626,18 +617,19 @@ func validateImageContentPart(part json.RawMessage) error {
 	return nil
 }
 
-// validateAudioContentPart checks Chat's exact user input_audio shape. Chat
-// carries no URL, file ID or MIME type in this part: only data and format are
-// admitted. The shared request-media inspector still owns the base64, format
-// and byte-signature rules, so this whitelist cannot admit an unsupported
-// format or inline source.
+// validateAudioContentPart checks Chat's exact user input_audio shape. Unknown
+// siblings are stripped by the request boundary, but a remote source, file ID
+// or video metadata stays an explicit semantic refusal. Chat carries no MIME
+// type in this part: only data and format are admitted. The shared
+// request-media inspector still owns the base64, format and byte-signature
+// rules.
 func validateAudioContentPart(part json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(part, &fields); err != nil || fields == nil {
 		return errf(CodeInvalidMessages, "content part must be an object")
 	}
-	for key := range fields {
-		if key != "type" && key != "input_audio" {
+	for _, key := range []string{"url", "file_id", "videoMetadata"} {
+		if _, exists := fields[key]; exists {
 			return errf(CodeUnsupportedContent, "audio content part contains an unsupported field")
 		}
 	}
@@ -652,8 +644,8 @@ func validateAudioContentPart(part json.RawMessage) error {
 	if err := json.Unmarshal(rawAudio, &audio); err != nil || audio == nil {
 		return errf(CodeInvalidMessages, "input_audio must be an object")
 	}
-	for key := range audio {
-		if key != "data" && key != "format" {
+	for _, key := range []string{"url", "file_id", "videoMetadata"} {
+		if _, exists := audio[key]; exists {
 			return errf(CodeUnsupportedContent, "input_audio contains an unsupported field")
 		}
 	}

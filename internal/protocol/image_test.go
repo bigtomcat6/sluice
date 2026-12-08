@@ -215,10 +215,13 @@ func TestMediaImageSources(t *testing.T) {
 				code: CodeInvalidBody,
 			},
 			{
+				// file_id is an unknown sibling of the Chat image source, so
+				// the boundary strips it; the source then has no URL and the
+				// part is refused as invalid rather than unsupported.
 				name: "chat image file id",
 				id:   OpenAIChat,
 				body: `{"model":"m1","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"file_id":"file-abc"}}]}]}`,
-				code: CodeUnsupported,
+				code: CodeInvalidBody,
 			},
 			{
 				name: "chat image bad url",

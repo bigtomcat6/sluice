@@ -161,16 +161,28 @@ func TestResponsesCodecStateless(t *testing.T) {
 		"include_other":     `{"model":"m1","include":["reasoning.summary_text"],"input":"hi"}`,
 		"include_null":      `{"model":"m1","include":null,"input":"hi"}`,
 		"stream_options":    `{"model":"m1","stream_options":{"include_usage":true},"input":"hi"}`,
-		"unknown":           `{"model":"m1","input":"hi","private-extension":true}`,
 		"builtin_tool":      `{"model":"m1","input":"hi","tools":[{"type":"web_search"}]}`,
 		"image":             `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":{"url":"https://x"}}]}]}`,
-		"message_field":     `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"x","private-extension":true}]}]}`,
 	}
 	for name, body := range rejected {
 		t.Run("reject_"+name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(OpenAIResponses, []byte(body), RequestOptions{}); err == nil {
 				t.Fatal("stateful or unaudited request accepted")
 			}
+		})
+	}
+
+	// Unknown siblings of known Responses objects are stripped and reported;
+	// the known content still decodes.
+	for name, tc := range map[string]struct {
+		body string
+		path string
+	}{
+		"unknown":       {`{"model":"m1","input":"hi","private-extension":true}`, "/private-extension"},
+		"message_field": {`{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"x","private-extension":true}]}]}`, "/input/0/content/0/private-extension"},
+	} {
+		t.Run("stripped_"+name, func(t *testing.T) {
+			requireUnknownStripped(t, OpenAIResponses, []byte(tc.body), tc.path)
 		})
 	}
 
@@ -203,20 +215,33 @@ func TestResponsesCodecStateless(t *testing.T) {
 			}
 		})
 	}
-	// Stateless metadata must stay bounded: state references, unknown members,
-	// non-completed assistant status and non-string ids are still rejected.
+	// Stateless metadata must stay bounded: state references, non-completed
+	// assistant status and non-string ids are still rejected.
 	for name, body := range map[string]string{
-		"assistant_incomplete":    `{"model":"m1","input":[{"type":"message","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"x"}]}]}`,
-		"assistant_unknown_field": `{"model":"m1","input":[{"type":"message","role":"assistant","id":"m","status":"completed","private-extension":true,"content":[{"type":"output_text","text":"x"}]}]}`,
-		"assistant_reference":     `{"model":"m1","input":[{"type":"message","role":"assistant","ref":"item_1","content":[{"type":"output_text","text":"x"}]}]}`,
-		"assistant_bad_id":        `{"model":"m1","input":[{"type":"message","role":"assistant","id":7,"status":"completed","content":[{"type":"output_text","text":"x"}]}]}`,
-		"assistant_bad_status":    `{"model":"m1","input":[{"type":"message","role":"assistant","status":true,"content":[{"type":"output_text","text":"x"}]}]}`,
-		"assistant_empty_status":  `{"model":"m1","input":[{"type":"message","role":"assistant","status":"","content":[{"type":"output_text","text":"x"}]}]}`,
+		"assistant_incomplete":   `{"model":"m1","input":[{"type":"message","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"x"}]}]}`,
+		"assistant_bad_id":       `{"model":"m1","input":[{"type":"message","role":"assistant","id":7,"status":"completed","content":[{"type":"output_text","text":"x"}]}]}`,
+		"assistant_bad_status":   `{"model":"m1","input":[{"type":"message","role":"assistant","status":true,"content":[{"type":"output_text","text":"x"}]}]}`,
+		"assistant_empty_status": `{"model":"m1","input":[{"type":"message","role":"assistant","status":"","content":[{"type":"output_text","text":"x"}]}]}`,
 	} {
 		t.Run("reject_"+name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(OpenAIResponses, []byte(body), RequestOptions{}); err == nil {
 				t.Fatal("out-of-scope assistant metadata accepted")
 			}
+		})
+	}
+
+	// A private sibling and an unrecognized replay reference on an assistant
+	// message are unknown siblings: the boundary strips and reports them, so
+	// the assistant text still decodes.
+	for name, tc := range map[string]struct {
+		body string
+		path string
+	}{
+		"assistant_unknown_field": {`{"model":"m1","input":[{"type":"message","role":"assistant","id":"m","status":"completed","private-extension":true,"content":[{"type":"output_text","text":"x"}]}]}`, "/input/0/private-extension"},
+		"assistant_reference":     {`{"model":"m1","input":[{"type":"message","role":"assistant","ref":"item_1","content":[{"type":"output_text","text":"x"}]}]}`, "/input/0/ref"},
+	} {
+		t.Run("stripped_"+name, func(t *testing.T) {
+			requireUnknownStripped(t, OpenAIResponses, []byte(tc.body), tc.path)
 		})
 	}
 

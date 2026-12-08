@@ -156,24 +156,21 @@ func mediaOpenAIDocument(t *testing.T) {
 			return `{"model":"m1","messages":[{"role":"user","content":[` + part + `]}]}`
 		}
 		for name, body := range map[string]string{
-			"file_id":            userPart(`{"type":"file","file":{"file_id":"file-abc"}}`),
-			"file_url":           userPart(`{"type":"file","file":{"file_url":"https://example.com/a.pdf"}}`),
-			"file_data_and_url":  userPart(`{"type":"file","file":{"file_data":"` + pdf + `","file_url":"https://example.com/a.pdf"}}`),
-			"missing_source":     userPart(`{"type":"file","file":{"filename":"a.pdf"}}`),
-			"null_source":        userPart(`{"type":"file","file":{"file_data":null}}`),
-			"null_filename":      userPart(`{"type":"file","file":{"file_data":"` + pdf + `","filename":null}}`),
-			"empty_filename":     userPart(`{"type":"file","file":{"file_data":"` + pdf + `","filename":""}}`),
-			"unknown_file_field": userPart(`{"type":"file","file":{"file_data":"` + pdf + `","private":true}}`),
-			"detail":             userPart(`{"type":"file","file":{"file_data":"` + pdf + `","detail":"high"}}`),
-			"non_pdf":            userPart(`{"type":"file","file":{"file_data":"` + docxURL + `","filename":"a.docx"}}`),
-			"markdown":           userPart(`{"type":"file","file":{"file_data":"` + markdownURL + `","filename":"a.md"}}`),
-			"text_plain":         userPart(`{"type":"file","file":{"file_data":"` + textURL + `","filename":"a.txt"}}`),
-			"bare_non_pdf":       userPart(`{"type":"file","file":{"file_data":"` + docx + `","filename":"a.docx"}}`),
-			"bad_base64":         userPart(`{"type":"file","file":{"file_data":"!!!!"}}`),
-			"bad_pdf_signature":  userPart(`{"type":"file","file":{"file_data":"` + docx + `"}}`),
-			"assistant":          `{"model":"m1","messages":[{"role":"assistant","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
-			"system":             `{"model":"m1","messages":[{"role":"system","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
-			"tool_result":        `{"model":"m1","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
+			"file_id":           userPart(`{"type":"file","file":{"file_id":"file-abc"}}`),
+			"file_url":          userPart(`{"type":"file","file":{"file_url":"https://example.com/a.pdf"}}`),
+			"missing_source":    userPart(`{"type":"file","file":{"filename":"a.pdf"}}`),
+			"null_source":       userPart(`{"type":"file","file":{"file_data":null}}`),
+			"null_filename":     userPart(`{"type":"file","file":{"file_data":"` + pdf + `","filename":null}}`),
+			"empty_filename":    userPart(`{"type":"file","file":{"file_data":"` + pdf + `","filename":""}}`),
+			"non_pdf":           userPart(`{"type":"file","file":{"file_data":"` + docxURL + `","filename":"a.docx"}}`),
+			"markdown":          userPart(`{"type":"file","file":{"file_data":"` + markdownURL + `","filename":"a.md"}}`),
+			"text_plain":        userPart(`{"type":"file","file":{"file_data":"` + textURL + `","filename":"a.txt"}}`),
+			"bare_non_pdf":      userPart(`{"type":"file","file":{"file_data":"` + docx + `","filename":"a.docx"}}`),
+			"bad_base64":        userPart(`{"type":"file","file":{"file_data":"!!!!"}}`),
+			"bad_pdf_signature": userPart(`{"type":"file","file":{"file_data":"` + docx + `"}}`),
+			"assistant":         `{"model":"m1","messages":[{"role":"assistant","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
+			"system":            `{"model":"m1","messages":[{"role":"system","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
+			"tool_result":       `{"model":"m1","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"file","file":{"file_data":"` + pdf + `"}}]}]}`,
 		} {
 			t.Run(name, func(t *testing.T) {
 				if _, _, err := DecodeRequest(OpenAIChat, []byte(body), RequestOptions{}); err == nil {
@@ -182,6 +179,21 @@ func mediaOpenAIDocument(t *testing.T) {
 				if _, err := ConvertRequest(OpenAIChat, OpenAIChat, []byte(body), RequestOptions{}); err == nil {
 					t.Fatal("same-protocol Chat file bypass accepted")
 				}
+			})
+		}
+
+		// file_url and detail are outside the Chat file vocabulary; the
+		// boundary strips them and keeps the known inline source.
+		for name, tc := range map[string]struct {
+			body string
+			path string
+		}{
+			"unknown_file_field": {userPart(`{"type":"file","file":{"file_data":"` + pdf + `","private":true}}`), "/messages/0/content/0/file/private"},
+			"file_data_and_url":  {userPart(`{"type":"file","file":{"file_data":"` + pdf + `","file_url":"https://example.com/a.pdf"}}`), "/messages/0/content/0/file/file_url"},
+			"detail":             {userPart(`{"type":"file","file":{"file_data":"` + pdf + `","detail":"high"}}`), "/messages/0/content/0/file/detail"},
+		} {
+			t.Run("stripped_"+name, func(t *testing.T) {
+				requireUnknownStripped(t, OpenAIChat, []byte(tc.body), tc.path)
 			})
 		}
 	})
@@ -396,7 +408,6 @@ func mediaOpenAIDocument(t *testing.T) {
 			"both_sources":         userPart(`{"type":"input_file","file_data":"` + pdfURL + `","file_url":"https://example.com/a.pdf"}`),
 			"missing_source":       userPart(`{"type":"input_file","filename":"a.pdf"}`),
 			"bare_base64":          userPart(`{"type":"input_file","file_data":"` + pdf + `"}`),
-			"unknown_field":        userPart(`{"type":"input_file","file_data":"` + pdfURL + `","private":true}`),
 			"null_filename":        userPart(`{"type":"input_file","file_data":"` + pdfURL + `","filename":null}`),
 			"empty_filename":       userPart(`{"type":"input_file","file_data":"` + pdfURL + `","filename":""}`),
 			"null_detail":          userPart(`{"type":"input_file","file_data":"` + pdfURL + `","filename":"a.pdf","detail":null}`),
@@ -423,6 +434,11 @@ func mediaOpenAIDocument(t *testing.T) {
 				}
 			})
 		}
+
+		// A private sibling of a known input_file is stripped and reported.
+		requireUnknownStripped(t, OpenAIResponses,
+			[]byte(userPart(`{"type":"input_file","file_data":"`+pdfURL+`","private":true}`)),
+			"/input/0/content/0/private")
 	})
 
 	t.Run("responses_ir_metadata_loss_rejected", func(t *testing.T) {

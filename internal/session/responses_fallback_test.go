@@ -65,7 +65,11 @@ func TestLegacyResponsesFallbackDoesNotSkipInvalidSource(t *testing.T) {
 	in := legacyCapabilityInput(true, true)
 	in.Providers[0].API = "openai-responses"
 	model := in.Providers[1].Models["deepseek"]
-	model.Body = map[string]json.RawMessage{"vendor_unsupported": json.RawMessage(`true`)}
+	// An unknown top-level member is now tolerated by the request unknown-field
+	// work, so this invalid source uses an unsupported Responses input item
+	// type: a genuine semantic refusal that is not a candidate-only
+	// incompatibility.
+	model.Body = map[string]json.RawMessage{"input": json.RawMessage(`[{"type":"vendor_unsupported"}]`)}
 	in.Providers[1].Models["deepseek"] = model
 	r := hotNew(t, NewRuntime(capacityView(t, in, strings.Repeat("f", 64))), hotStoreReturn(t))
 	request := protocolNativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIResponses},

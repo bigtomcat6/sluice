@@ -259,7 +259,6 @@ func TestMediaResponsesImage(t *testing.T) {
 			"missing_url":            `{"type":"input_image"}`,
 			"null_url":               `{"type":"input_image","image_url":null}`,
 			"empty_url":              `{"type":"input_image","image_url":""}`,
-			"unknown_field":          `{"type":"input_image","image_url":"https://example.com/a.png","private":true}`,
 			"detail_null":            `{"type":"input_image","image_url":"https://example.com/a.png","detail":null}`,
 			"detail_original":        `{"type":"input_image","image_url":"https://example.com/a.png","detail":"original"}`,
 			"detail_unknown":         `{"type":"input_image","image_url":"https://example.com/a.png","detail":"medium"}`,
@@ -285,6 +284,12 @@ func TestMediaResponsesImage(t *testing.T) {
 				}
 			})
 		}
+
+		// An extra sibling of the known input_image is stripped and reported;
+		// the known URL source still decodes.
+		requireUnknownStripped(t, OpenAIResponses,
+			[]byte(userBody(`{"type":"input_image","image_url":"https://example.com/a.png","private":true}`)),
+			"/input/0/content/0/private")
 	})
 
 	t.Run("error_does_not_echo_media", func(t *testing.T) {

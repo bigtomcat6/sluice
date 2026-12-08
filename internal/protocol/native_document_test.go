@@ -126,14 +126,11 @@ func TestMediaNativeDocument(t *testing.T) {
 			"base64 text":          body(document(`{"type":"base64","media_type":"text/plain","data":"`+pdf+`"}`, "")),
 			"text pdf":             body(document(`{"type":"text","media_type":"application/pdf","data":"`+pdf+`"}`, "")),
 			"url data":             body(document(`{"type":"url","url":"data:application/pdf;base64,`+pdf+`"}`, "")),
-			"unknown source field": body(document(`{"type":"url","url":"`+docURL+`","media_type":"application/pdf"}`, "")),
 			"citations true":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{"enabled":true}`)),
 			"citations null":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":null`)),
 			"citations empty":      body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{}`)),
-			"citations unknown":    body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{"enabled":false,"mode":"x"}`)),
 			"title null":           body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":null`)),
 			"title empty":          body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":""`)),
-			"filename field":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"filename":"a.pdf"`)),
 			"assistant document":   []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"assistant","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}`),
 			"system document":      []byte(`{"model":"m1","max_tokens":64,"system":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `],"messages":[{"role":"user","content":"x"}]}`),
 			"tool result document": []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}]}`),
@@ -143,6 +140,21 @@ func TestMediaNativeDocument(t *testing.T) {
 				if _, _, err := DecodeRequest(AnthropicMessages, raw, RequestOptions{Strict: true}); err == nil {
 					t.Fatal("unsupported document accepted")
 				}
+			})
+		}
+
+		// Unknown siblings of the known document block, media source and
+		// citations object are stripped and reported, not refused.
+		for name, tc := range map[string]struct {
+			body string
+			path string
+		}{
+			"unknown source field": {string(body(document(`{"type":"url","url":"`+docURL+`","media_type":"application/pdf"}`, ""))), "/messages/0/content/0/source/media_type"},
+			"citations unknown":    {string(body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{"enabled":false,"mode":"x"}`))), "/messages/0/content/0/citations/mode"},
+			"filename field":       {string(body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"filename":"a.pdf"`))), "/messages/0/content/0/filename"},
+		} {
+			t.Run("stripped_"+name, func(t *testing.T) {
+				requireUnknownStripped(t, AnthropicMessages, []byte(tc.body), tc.path)
 			})
 		}
 

@@ -705,34 +705,6 @@ fn chat_fast_path_keeps_the_general_map_and_role_allowlist_refusals() {
             br#"{"model":"build","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":["f","{}"]}]}]}"#,
         ),
         (
-            "null tool_calls on user",
-            br#"{"model":"build","messages":[{"role":"user","content":"Q","tool_calls":null}]}"#,
-        ),
-        (
-            "null tool_call_id on assistant",
-            br#"{"model":"build","messages":[{"role":"assistant","content":"Q","tool_call_id":null}]}"#,
-        ),
-        (
-            "empty tool_call_id on assistant",
-            br#"{"model":"build","messages":[{"role":"assistant","content":"Q","tool_call_id":""}]}"#,
-        ),
-        (
-            "null tool_calls on system",
-            br#"{"model":"build","messages":[{"role":"system","content":"S","tool_calls":null}]}"#,
-        ),
-        (
-            "empty tool_calls on user",
-            br#"{"model":"build","messages":[{"role":"user","content":"Q","tool_calls":[]}]}"#,
-        ),
-        (
-            "null tool_call_id on user",
-            br#"{"model":"build","messages":[{"role":"user","content":"Q","tool_call_id":null}]}"#,
-        ),
-        (
-            "null tool_calls on tool",
-            br#"{"model":"build","messages":[{"role":"tool","tool_call_id":"c","content":"R","tool_calls":null}]}"#,
-        ),
-        (
             "null role",
             br#"{"model":"build","messages":[{"role":null,"content":"Q"}]}"#,
         ),
@@ -764,6 +736,12 @@ fn chat_fast_path_keeps_the_general_map_and_role_allowlist_refusals() {
         br#"{"model":"build","messages":[{"role":"user","content":[{"type":"text","text":"Q"}]}]}"#
             .as_slice(),
         br#"{"model":"build","messages":[{"role":"assistant","content":"Q","tool_calls":null}]}"#
+            .as_slice(),
+        br#"{"model":"build","messages":[{"role":"user","content":"Q","tool_calls":null}]}"#
+            .as_slice(),
+        br#"{"model":"build","messages":[{"role":"assistant","content":"Q","tool_call_id":null}]}"#
+            .as_slice(),
+        br#"{"model":"build","messages":[{"role":"user","content":"Q","tool_call_id":null}]}"#
             .as_slice(),
     ] {
         let (snapshot, _, stream) =

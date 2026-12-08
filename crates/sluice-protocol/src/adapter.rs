@@ -142,16 +142,6 @@ impl AdapterError {
         }
     }
 
-    /// A field-shaped refusal for a client-chosen key that is not in the fixed
-    /// known-field table. The key is never retained or echoed.
-    pub(crate) fn unknown_field(message: impl Into<String>) -> Self {
-        Self {
-            conversion: AdapterConversion::UnsupportedField,
-            field: None,
-            ..Self::new(message)
-        }
-    }
-
     pub(crate) fn invalid_tool_call_id(message: impl Into<String>) -> Self {
         Self {
             conversion: AdapterConversion::InvalidToolCallId,

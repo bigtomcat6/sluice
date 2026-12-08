@@ -58,9 +58,11 @@ func TestContextEstimateUsesDecodedContent(t *testing.T) {
 }
 
 // A body that the raw Chat path preserves but the strict codec cannot decode
-// has an unknown size. Unknown never becomes a context mismatch.
+// has an unknown size. Unknown never becomes a context mismatch. C4b strips
+// unknown siblings, so this uses a known opaque member whose tolerated shape
+// keeps the strict decode unavailable.
 func TestUnknownContextEstimateNeverRejects(t *testing.T) {
-	raw := `{"model":"route","vendor":"` + strings.Repeat("v", 1<<16) + `","messages":[{"role":"user","content":"x"}]}`
+	raw := `{"model":"route","temperature":{"any":["` + strings.Repeat("v", 1<<16) + `"]},"messages":[{"role":"user","content":"x"}]}`
 	evaluation, err := EvaluateCandidate(capacityRequest(t, raw), capacityRoute("openai-compatible", 1, 1024), RequestBudget{Output: 64})
 	if err != nil {
 		t.Fatal(err)

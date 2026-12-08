@@ -254,12 +254,11 @@ func parseDocumentDataURL(raw string) (string, string, error) {
 }
 
 // inspectChatDocumentPart validates Chat's user file content part. Chat admits
-// only inline PDF bytes; a file ID, a file URL, a detail or any unknown member
-// is refused rather than forwarded.
+// only inline PDF bytes. Unknown siblings are stripped at the request
+// boundary; this inspector reads only the source members it owns.
 func inspectChatDocumentPart(item object) error {
-	if len(restOf(item, "type", "file")) > 0 {
-		return unsupportedf("document content part contains an unsupported field")
-	}
+	// Unknown siblings were already removed by the request boundary. Known
+	// source alternatives this wire cannot carry stay typed refusals.
 	rawFile, ok := item.get("file")
 	if !ok {
 		return invalidf("document content part source is required")
@@ -267,9 +266,6 @@ func inspectChatDocumentPart(item object) error {
 	file, err := decodeObject(rawFile, "file")
 	if err != nil {
 		return err
-	}
-	if len(restOf(file, "file_data", "filename")) > 0 {
-		return unsupportedf("Chat file contains an unsupported field")
 	}
 	filename, err := documentWireString(file, "filename", "file filename", false)
 	if err != nil {
@@ -293,8 +289,8 @@ func inspectChatDocumentPart(item object) error {
 // file_data and file_url is allowed; file_id is not a first-release source.
 // Inline data must be a data URL so the media type is explicit.
 func inspectResponsesDocumentPart(item object) error {
-	if len(restOf(item, "type", "file_data", "file_url", "filename", "detail")) > 0 {
-		return unsupportedf("document content part contains an unsupported field")
+	if _, exists := item["file_id"]; exists {
+		return unsupportedf("document file sources cannot be converted")
 	}
 	_, hasData := item["file_data"]
 	_, hasURL := item["file_url"]
@@ -336,11 +332,9 @@ func inspectResponsesDocumentPart(item object) error {
 
 // inspectAnthropicDocumentBlock validates one user document block. Anthropic's
 // PDF base64/url forms and its explicit text/plain form are admitted here;
-// file IDs, container uploads, enabled citations and unknown members are not.
+// file IDs, container uploads and enabled citations are not. Unknown siblings
+// were already removed by the request boundary.
 func inspectAnthropicDocumentBlock(block object) error {
-	if len(restOf(block, "type", "source", "title", "context", "citations", "cache_control")) > 0 {
-		return unsupportedf("document block contains an unsupported field")
-	}
 	title, err := documentWireString(block, "title", "document title", false)
 	if err != nil {
 		return err
@@ -368,9 +362,6 @@ func inspectAnthropicDocumentBlock(block object) error {
 	var document DocumentInput
 	switch kind {
 	case "base64":
-		if len(restOf(source, "type", "media_type", "data")) > 0 {
-			return unsupportedf("document source contains an unsupported field")
-		}
 		mediaType, err := documentWireString(source, "media_type", "document media type", true)
 		if err != nil {
 			return err
@@ -384,9 +375,6 @@ func inspectAnthropicDocumentBlock(block object) error {
 		}
 		document = DocumentInput{MediaType: mediaType, Data: data}
 	case "text":
-		if len(restOf(source, "type", "media_type", "data")) > 0 {
-			return unsupportedf("document source contains an unsupported field")
-		}
 		mediaType, err := documentWireString(source, "media_type", "document media type", true)
 		if err != nil {
 			return err
@@ -400,9 +388,6 @@ func inspectAnthropicDocumentBlock(block object) error {
 		}
 		document = DocumentInput{MediaType: mediaType, Data: data}
 	case "url":
-		if len(restOf(source, "type", "url")) > 0 {
-			return unsupportedf("document source contains an unsupported field")
-		}
 		ref, err := documentWireString(source, "url", "document URL", true)
 		if err != nil {
 			return err
@@ -428,9 +413,6 @@ func documentCitations(block object) (*bool, error) {
 	citations, err := decodeObject(raw, "document citations")
 	if err != nil {
 		return nil, err
-	}
-	if len(restOf(citations, "enabled")) > 0 {
-		return nil, unsupportedf("document citations contain an unsupported field")
 	}
 	rawEnabled, present := citations["enabled"]
 	if !present {

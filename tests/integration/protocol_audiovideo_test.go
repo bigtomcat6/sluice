@@ -452,6 +452,35 @@ func TestMediaCoreAudioVideo(t *testing.T) {
 		avRequireRoundTrip(t, protocol.OpenAIChat, protocol.OpenAIChat, parts)
 	})
 
+	t.Run("chat_unknown_audio_part_field_is_stripped", func(t *testing.T) {
+		const unknownValue = "AUDIO_VIDEO_CORE_UNKNOWN_FIELD_SENTINEL"
+		wav := avEncodedWAV("chat-unknown-duration")
+		f := newProtocolCore(t, protocol.OpenAIChat, protocol.OpenAIChat)
+		protocolMediaPrivacy(t, f, true, true, nil)
+		setJSONReply(t, f, protocolUpstreamResponse(protocol.OpenAIChat, false, false))
+		body := wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "input_audio", "input_audio": map[string]any{
+					"data": wav, "format": "wav",
+				}, "duration": unknownValue},
+			}},
+		}})
+		before := len(f.Upstream.Sends())
+		status, _, raw := f.SendClient(t, protocol.OpenAIChat, false, protocolSessionID, body)
+		requireClientSuccess(t, status, raw)
+		sends := f.Upstream.Sends()
+		if len(sends) != before+1 {
+			t.Fatalf("unknown audio field sends=%d want=1", len(sends)-before)
+		}
+		avRequireParts(t, protocol.OpenAIChat, sends[before].Body, []avPart{avAudio("", wav, "wav")})
+		if bytes.Contains(sends[before].Body, []byte("duration")) || bytes.Contains(sends[before].Body, []byte(unknownValue)) {
+			t.Fatalf("unknown audio field was forwarded: %s", sends[before].Body)
+		}
+		if bytes.Contains(raw, []byte(unknownValue)) {
+			t.Fatalf("unknown audio field leaked to the client: %s", raw)
+		}
+	})
+
 	t.Run("native_gemini_audio_video_and_metadata", func(t *testing.T) {
 		wav := avEncodedWAV("gemini-wav")
 		mp3 := avEncodedMP3("gemini-mp3")
@@ -482,6 +511,9 @@ func TestMediaCoreAudioVideo(t *testing.T) {
 		chatBody := func(messages []any) []byte {
 			return wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": messages})
 		}
+		// Unknown audio-part metadata is stripped at the request boundary. A
+		// remote audio reference or video metadata on an audio part stays an
+		// explicit semantic refusal.
 		cases := []struct {
 			name string
 			body []byte
@@ -500,13 +532,6 @@ func TestMediaCoreAudioVideo(t *testing.T) {
 			})},
 			{"video_part_type", chatBody([]any{map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": "video", "video": map[string]any{"mimeType": "video/mp4", "data": avEncodedMP4("chat-video")}},
-			}}})},
-			{"unknown_part_field", chatBody([]any{map[string]any{"role": "user", "content": []any{
-				func() map[string]any {
-					part := audio(wav, "wav")
-					part["duration"] = 1
-					return part
-				}(),
 			}}})},
 			{"audio_url_field", chatBody([]any{map[string]any{"role": "user", "content": []any{
 				func() map[string]any {

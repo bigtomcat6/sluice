@@ -197,30 +197,27 @@ func TestMediaMessagesImage(t *testing.T) {
 
 	t.Run("rejected_sources", func(t *testing.T) {
 		sources := map[string]string{
-			"file_source":          `{"type":"file","file_id":"file_1"}`,
-			"unknown_source_type":  `{"type":"auto","url":"` + messagesURL + `"}`,
-			"missing_source_type":  `{"media_type":"image/png","data":"` + messagesPNG + `"}`,
-			"null_source_type":     `{"type":null,"media_type":"image/png","data":"` + messagesPNG + `"}`,
-			"missing_media_type":   `{"type":"base64","data":"` + messagesPNG + `"}`,
-			"null_media_type":      `{"type":"base64","media_type":null,"data":"` + messagesPNG + `"}`,
-			"typed_media_type":     `{"type":"base64","media_type":7,"data":"` + messagesPNG + `"}`,
-			"missing_data":         `{"type":"base64","media_type":"image/png"}`,
-			"null_data":            `{"type":"base64","media_type":"image/png","data":null}`,
-			"data_url_not_bare":    `{"type":"base64","media_type":"image/png","data":"data:image/png;base64,` + messagesPNG + `"}`,
-			"bad_base64":           `{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo*"}`,
-			"mime_magic_mismatch":  `{"type":"base64","media_type":"image/png","data":"` + messagesJPEG + `"}`,
-			"unlisted_media_type":  `{"type":"base64","media_type":"image/gif","data":"` + messagesGIF + `"}`,
-			"empty_data":           `{"type":"base64","media_type":"image/png","data":""}`,
-			"base64_with_url":      `{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `","url":"` + messagesURL + `"}`,
-			"url_with_media_type":  `{"type":"url","url":"` + messagesURL + `","media_type":"image/png"}`,
-			"missing_url":          `{"type":"url"}`,
-			"null_url":             `{"type":"url","url":null}`,
-			"empty_url":            `{"type":"url","url":""}`,
-			"data_url_in_url":      `{"type":"url","url":"data:image/png;base64,` + messagesPNG + `"}`,
-			"http_url":             `{"type":"url","url":"http://cdn.example.test/x.png?X-Amz-Signature=SENTINELSIG"}`,
-			"url_userinfo":         `{"type":"url","url":"https://user:pass@cdn.example.test/x.png"}`,
-			"url_fragment":         `{"type":"url","url":"https://cdn.example.test/x.png#SENTINELSIG"}`,
-			"source_unknown_field": `{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `","private-extension":true}`,
+			"file_source":         `{"type":"file","file_id":"file_1"}`,
+			"unknown_source_type": `{"type":"auto","url":"` + messagesURL + `"}`,
+			"missing_source_type": `{"media_type":"image/png","data":"` + messagesPNG + `"}`,
+			"null_source_type":    `{"type":null,"media_type":"image/png","data":"` + messagesPNG + `"}`,
+			"missing_media_type":  `{"type":"base64","data":"` + messagesPNG + `"}`,
+			"null_media_type":     `{"type":"base64","media_type":null,"data":"` + messagesPNG + `"}`,
+			"typed_media_type":    `{"type":"base64","media_type":7,"data":"` + messagesPNG + `"}`,
+			"missing_data":        `{"type":"base64","media_type":"image/png"}`,
+			"null_data":           `{"type":"base64","media_type":"image/png","data":null}`,
+			"data_url_not_bare":   `{"type":"base64","media_type":"image/png","data":"data:image/png;base64,` + messagesPNG + `"}`,
+			"bad_base64":          `{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo*"}`,
+			"mime_magic_mismatch": `{"type":"base64","media_type":"image/png","data":"` + messagesJPEG + `"}`,
+			"unlisted_media_type": `{"type":"base64","media_type":"image/gif","data":"` + messagesGIF + `"}`,
+			"empty_data":          `{"type":"base64","media_type":"image/png","data":""}`,
+			"missing_url":         `{"type":"url"}`,
+			"null_url":            `{"type":"url","url":null}`,
+			"empty_url":           `{"type":"url","url":""}`,
+			"data_url_in_url":     `{"type":"url","url":"data:image/png;base64,` + messagesPNG + `"}`,
+			"http_url":            `{"type":"url","url":"http://cdn.example.test/x.png?X-Amz-Signature=SENTINELSIG"}`,
+			"url_userinfo":        `{"type":"url","url":"https://user:pass@cdn.example.test/x.png"}`,
+			"url_fragment":        `{"type":"url","url":"https://cdn.example.test/x.png#SENTINELSIG"}`,
 		}
 		for name, source := range sources {
 			t.Run(name, func(t *testing.T) {
@@ -235,14 +232,12 @@ func TestMediaMessagesImage(t *testing.T) {
 		}
 
 		blocks := map[string]string{
-			"missing_source":      `{"type":"image"}`,
-			"null_source":         `{"type":"image","source":null}`,
-			"string_source":       `{"type":"image","source":"` + messagesURL + `"}`,
-			"array_source":        `{"type":"image","source":[]}`,
-			"detail_field":        `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"detail":"high"}`,
-			"unknown_block_field": `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"private-extension":true}`,
-			"document":            `{"type":"document","source":{"type":"text","data":"x"}}`,
-			"audio_block":         `{"type":"audio","source":{}}`,
+			"missing_source": `{"type":"image"}`,
+			"null_source":    `{"type":"image","source":null}`,
+			"string_source":  `{"type":"image","source":"` + messagesURL + `"}`,
+			"array_source":   `{"type":"image","source":[]}`,
+			"document":       `{"type":"document","source":{"type":"text","data":"x"}}`,
+			"audio_block":    `{"type":"audio","source":{}}`,
 		}
 		for name, block := range blocks {
 			t.Run(name, func(t *testing.T) {
@@ -253,6 +248,24 @@ func TestMediaMessagesImage(t *testing.T) {
 				if strings.Contains(err.Error(), "SENTINEL") {
 					t.Fatalf("diagnostic leaked media: %v", err)
 				}
+			})
+		}
+
+		// A known source/block carrying an extra member from another variant is
+		// an unknown sibling: the boundary strips and reports it, and the known
+		// source stays representable.
+		for name, tc := range map[string]struct {
+			body []byte
+			path string
+		}{
+			"base64_with_url":      {messagesImageBody(messagesUserImageMessage(`{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `","url":"` + messagesURL + `"}`)), "/messages/0/content/0/source/url"},
+			"url_with_media_type":  {messagesImageBody(messagesUserImageMessage(`{"type":"url","url":"` + messagesURL + `","media_type":"image/png"}`)), "/messages/0/content/0/source/media_type"},
+			"source_unknown_field": {messagesImageBody(messagesUserImageMessage(`{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `","private-extension":true}`)), "/messages/0/content/0/source/private-extension"},
+			"detail_field":         {messagesImageBody(`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"detail":"high"}]}`), "/messages/0/content/0/detail"},
+			"unknown_block_field":  {messagesImageBody(`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + messagesPNG + `"},"private-extension":true}]}`), "/messages/0/content/0/private-extension"},
+		} {
+			t.Run("stripped_"+name, func(t *testing.T) {
+				requireUnknownStripped(t, AnthropicMessages, tc.body, tc.path)
 			})
 		}
 	})

@@ -91,7 +91,7 @@ func TestMistralChatFirstStream(t *testing.T) {
 		if refusal != nil {
 			return refusal, nil
 		}
-		if string(top["stream_options"]) != `{"include_usage":false,"vendor":9007199254740993}` || r.Header.Get("Accept") != "text/event-stream" {
+		if string(top["stream_options"]) != `{"include_usage":false}` || r.Header.Get("Accept") != "text/event-stream" {
 			t.Errorf("stream options=%s accept=%s", top["stream_options"], r.Header.Get("Accept"))
 		}
 		resp := hotResponse(200, sse)
@@ -126,7 +126,7 @@ func TestMistralChatToolRoundTrip(t *testing.T) {
 		}
 		for i, want := range map[int]string{
 			0: `"earlier"`,
-			1: `[{"type":"thinking","thinking":[{"type":"text","text":"alias"}]},{ "type":"text", "text":"visible", "vendor":9007199254740993 }]`,
+			1: `[{"type":"thinking","thinking":[{"type":"text","text":"alias"}]},{"type":"text","text":"visible"}]`,
 			3: `"no thinking"`,
 			5: `[{"type":"thinking","thinking":[{"type":"text","text":" think first "}]}]`,
 		} {

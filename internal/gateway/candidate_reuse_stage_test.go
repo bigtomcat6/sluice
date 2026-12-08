@@ -57,7 +57,10 @@ func TestCandidateReuseStageSelectedFit(t *testing.T) {
 			}
 			budget := RequestBudget{Output: 32}
 			want, wantErr := legacyEvaluateCandidate(req, target, budget)
-			if wantErr != nil || want.Fit.InputKnown != route.plain || (want.Fit.Mismatch == MismatchContextEstimate) != route.plain {
+			// The provider overlay's `stream_options.vendor_flag` is stripped as
+			// an unknown sibling, so both routes now share a known, over-context
+			// estimate. The reuse path must still match the legacy evaluation.
+			if wantErr != nil || !want.Fit.InputKnown || want.Fit.Mismatch != MismatchContextEstimate {
 				t.Fatalf("legacy fixture fit: %+v, err=%v", want.Fit, wantErr)
 			}
 			got, gotErr := EvaluateCandidateReuse(cache, req, target, budget)

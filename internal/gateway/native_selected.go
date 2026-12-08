@@ -46,12 +46,29 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 		body, err := validateSelectedDecision(req, route, source, target)
 		return body, upstream.ThinkingSendUnset, nil, err
 	}
+	// A same-wire target keeps the client's own vocabulary. Sanitize unknown
+	// siblings from the client body before configured overlays are assembled,
+	// so both the raw preserve branch and the same-wire codec path see the
+	// admitted protocol shape. Cross-wire bodies stay untouched for the Rust
+	// request operation, which owns their source paths.
+	sourceBody := req.Body
+	sameWireLossy := []string(nil)
+	if source == target && sameWireUnknownProtocol(source) {
+		var stripErr error
+		sourceBody, sameWireLossy, stripErr = stripSameWireUnknown(source, req)
+		if stripErr != nil {
+			return nil, upstream.ThinkingSendUnset, nil, stripErr
+		}
+		if len(sameWireLossy) > 0 && lossy != nil {
+			*lossy = mergeLosses(*lossy, sameWireLossy)
+		}
+	}
 	var body json.RawMessage
 	var err error
-	if preflight != nil {
+	if preflight != nil && len(sameWireLossy) == 0 {
 		body = preflight.body
 	} else {
-		body, err = upstream.AssembleNativeSourceBodyWithin(route, req.Body, req.bodyLimits().HardCapLimit())
+		body, err = upstream.AssembleNativeSourceBodyWithin(route, sourceBody, req.bodyLimits().HardCapLimit())
 	}
 	if err != nil {
 		if sizeError(err) != nil {
@@ -244,9 +261,12 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 // falls back to the Rust operation, and the Rust operation never runs first.
 func selectedSameWireBody(req ValidatedRequest, route configured.Route, source protocol.ID, intent *protocol.Reasoning, options decisions.ConversationOptions, checkOutputBound bool, output *int64, body json.RawMessage, lossy *[]string) (json.RawMessage, error) {
 	protocolOptions := selectedProtocolRequestOptions(options)
-	decoded, _, err := protocol.DecodeRequestWithin(source, body, protocolOptions, req.bodyLimits().HardCapLimit())
+	decoded, _, unknown, err := protocol.DecodeRequestDetailedWithin(source, body, protocolOptions, req.bodyLimits().HardCapLimit())
 	if err != nil {
 		return nil, selectedProtocolError(err)
+	}
+	if len(unknown) > 0 && lossy != nil {
+		*lossy = mergeLosses(*lossy, []string{protocol.LossUnknownField})
 	}
 	if decoded.Stream != req.Stream {
 		return nil, errf(CodeInvalidRequest, "the effective stream mode changed")

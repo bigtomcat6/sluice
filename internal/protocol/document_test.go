@@ -186,16 +186,21 @@ func TestMediaDocumentSources(t *testing.T) {
 				documents: 1,
 			},
 			{
+				// file_id is outside the Chat file vocabulary, so the boundary
+				// strips it and the part then lacks its inline source. It stays
+				// a hard refusal, now typed invalid rather than unsupported.
 				name: "chat file id",
 				id:   OpenAIChat,
 				body: `{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-abc"}}]}]}`,
-				code: CodeUnsupported,
+				code: CodeInvalidBody,
 			},
 			{
+				// file_url is outside the Chat file vocabulary, so the boundary
+				// strips it and the part then lacks its inline source.
 				name: "chat file url",
 				id:   OpenAIChat,
 				body: `{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"https://example.com/a.pdf"}}]}]}`,
-				code: CodeUnsupported,
+				code: CodeInvalidBody,
 			},
 			{
 				name: "chat non-pdf file",
@@ -240,10 +245,12 @@ func TestMediaDocumentSources(t *testing.T) {
 				code: CodeInvalidBody,
 			},
 			{
-				name: "chat file detail",
-				id:   OpenAIChat,
-				body: `{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"` + pdf + `","detail":"high"}}]}]}`,
-				code: CodeUnsupported,
+				// An unknown sibling of the Chat file object is stripped and
+				// reported; the inline PDF itself stays valid.
+				name:      "chat file detail",
+				id:        OpenAIChat,
+				body:      `{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"` + pdf + `","detail":"high"}}]}]}`,
+				documents: 1,
 			},
 			{
 				name:      "responses inline pdf",
@@ -360,10 +367,13 @@ func TestMediaDocumentSources(t *testing.T) {
 				code: CodeInvalidBody,
 			},
 			{
-				name: "anthropic citations unknown field",
-				id:   AnthropicMessages,
-				body: `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"citations":{"enabled":false,"mode":"x"}}]}]}`,
-				code: CodeUnsupported,
+				// citations.mode is an unknown sibling of the known citations
+				// object: the boundary strips it and explicit enabled=false
+				// still decodes as one document.
+				name:      "anthropic citations unknown field",
+				id:        AnthropicMessages,
+				body:      `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"citations":{"enabled":false,"mode":"x"}}]}]}`,
+				documents: 1,
 			},
 			{
 				name: "anthropic citations null",
@@ -519,6 +529,16 @@ func TestMediaDocumentSources(t *testing.T) {
 				}
 			})
 		}
+
+		// The direct inspector no longer owns unknown-sibling refusal: the
+		// request boundary strips and reports those paths, and these bodies
+		// are then accepted with the known document intact.
+		requireUnknownStripped(t, OpenAIChat, []byte(
+			`{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"`+pdf+`","detail":"high"}}]}]}`),
+			"/messages/0/content/0/file/detail")
+		requireUnknownStripped(t, AnthropicMessages, []byte(
+			`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"},"citations":{"enabled":false,"mode":"x"}}]}]}`),
+			"/messages/0/content/0/citations/mode")
 
 		if _, err := InspectRequestMedia(OpenAIChat, []byte(strings.Repeat(" ", maxRequestBytes+1))); err == nil {
 			t.Fatal("oversize body accepted")
