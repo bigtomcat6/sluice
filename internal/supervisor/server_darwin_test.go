@@ -511,12 +511,8 @@ func TestManagedRestartSamePathCandidateTransitionsAtStoppedBoundary(t *testing.
 	ctx := context.Background()
 	id := startReadyCore(t, ctx, opts.Host)
 	t.Cleanup(func() { cleanupTestOwnedPID(t, int(id.PID)) })
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := stagePolicyCandidate(t, executable, opts.Paths, strings.Repeat("a", 40), lifecycle.Pairing{})
-	successor := stagePolicyCandidate(t, executable, opts.Paths, strings.Repeat("b", 40), lifecycle.Pairing{SourceBuildID: source.Build.BuildID, Evidence: "verified-pair"})
+	source := stagePolicyCandidate(t, restartProofRouter(t), opts.Paths, strings.Repeat("a", 40), lifecycle.Pairing{})
+	successor := stagePolicyCandidate(t, restartProofRouter(t), opts.Paths, strings.Repeat("b", 40), lifecycle.Pairing{SourceBuildID: source.Build.BuildID, Evidence: "verified-pair"})
 	fixture := newPolicyCoreFixture(t, opts.Paths, source.Build)
 	fixture.identity = lifecycle.Identity{PID: id.PID, StartedAt: id.StartedAt + 1000}
 	core := fixture.identity
@@ -552,24 +548,33 @@ func TestManagedRestartSamePathCandidateTransitionsAtStoppedBoundary(t *testing.
 		return nil
 	}
 	restartID := lifecycle.OperationID("d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1")
-	replyAccepted(t, server.Handle(ctx, restartRequest(restartID, server.currentJournal().Revision, core, successor.CandidateID)))
+	reply := server.Handle(ctx, restartRequest(restartID, server.currentJournal().Revision, core, successor.CandidateID))
+	if reply.Error != nil {
+		t.Fatalf("restart admission = %+v; observation=%+v", reply.Error, opts.Host.LiveObservation())
+	}
+	replyAccepted(t, reply)
+	// The effect runs in a background worker that re-verifies both frozen
+	// candidates. A loaded host (the sharded fast suite runs several supervisor
+	// shards and real Core fixtures at once) must not turn that bounded wall
+	// clock into a failure.
+	const effectWait = 20 * time.Second
 	select {
 	case target := <-stopped:
 		if target.CandidateID != source.CandidateID || target.ConfigPath != configPath || target.StateDir != stateDir {
 			t.Fatalf("target changed before the stopped boundary: %+v", target)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("restart did not reach the stopped boundary")
+	case <-time.After(effectWait):
+		t.Fatalf("restart did not reach the stopped boundary: observation=%+v receipts=%+v", opts.Host.LiveObservation(), server.currentJournal().RecentCommands)
 	}
 	select {
 	case target := <-started:
 		if target.CandidateID != successor.CandidateID || target.ConfigPath != configPath || target.StateDir != stateDir {
 			t.Fatalf("restart effect target = %+v", target)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("restart did not start the approved successor")
+	case <-time.After(effectWait):
+		t.Fatalf("restart did not start the approved successor: observation=%+v receipts=%+v", opts.Host.LiveObservation(), server.currentJournal().RecentCommands)
 	}
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, effectWait, func() bool {
 		journal, loadErr := store.Load()
 		if loadErr != nil {
 			return false

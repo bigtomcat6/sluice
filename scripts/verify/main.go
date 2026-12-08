@@ -56,9 +56,16 @@ const (
 	// internal/supervisor also has no t.Parallel and launches real Core
 	// subprocesses. It outgrew the former whole-package timeout in release
 	// regression, so fast shards it like internal/app instead of leaving it in
-	// the aggregate. The override is separate so either package can be
+	// the aggregate. Five shards stay for per-shard headroom, but they run as
+	// their own sequential step after the app/aggregate group instead of beside
+	// it: compared with the earlier three-shard profile's 903s, five shards in
+	// that group raised the summed supervisor process time to 1,203s and
+	// stretched real-process tests from 131s to 206s with a 309s shard maximum,
+	// despite a predicted 231s maximum. Isolation can lengthen fast's total
+	// wall time, but keeps every shard process inside the unchanged 10m
+	// test-binary bound. The override is separate so either package can be
 	// diagnosed without changing the other's shard count.
-	defaultInternalSupervisorShards = 3
+	defaultInternalSupervisorShards = 5
 	internalSupervisorShardsEnv     = "ROUTER_INTERNAL_SUPERVISOR_SHARDS"
 	// shardPortsEnv hands every shard process its own "lo-hi" loopback port
 	// window (tests/integration/loopback_ports_test.go reads it). The windows
@@ -78,9 +85,11 @@ const (
 	// shorten the former whole-package timeout.
 	defaultGoTestTimeout = "10m"
 	// fastGoGroup marks consecutive fast steps that must run concurrently. The
-	// sharded internal/app and internal/supervisor processes and the aggregate
-	// run of every other internal package overlap; the Bun step stays sequential
-	// after all succeed.
+	// sharded internal/app processes and the aggregate run of every other
+	// internal package overlap. The sharded internal/supervisor step stays out
+	// of the group and runs as its own sequential step afterwards, so its
+	// real-Core processes do not compete with them; the Bun step stays
+	// sequential after every Go phase.
 	fastGoGroup = "fast-go-internal"
 )
 
@@ -311,9 +320,10 @@ func main() {
 			}
 			continue
 		}
-		// Consecutive steps in the same group (the two fast Go steps) run
-		// concurrently. Stop selecting further steps only after the whole
-		// group reports, so one failure does not hide its sibling's result.
+		// Consecutive steps in the same group (the sharded app and aggregate
+		// fast Go steps) run concurrently. Stop selecting further steps only
+		// after the whole group reports, so one failure does not hide its
+		// sibling's result.
 		end := i + 1
 		for end < len(steps) && steps[end].group == s.group && steps[end].notRun == "" {
 			end++
@@ -478,9 +488,10 @@ func usage() {
 
 entries:
   fast         go test ./internal/... + Bun pure API/state/key/render tests;
-               internal/app and internal/supervisor run as
-               `+strconv.Itoa(defaultInternalAppShards)+` and `+strconv.Itoa(defaultInternalSupervisorShards)+` concurrent processes, and every other internal
-               package runs concurrently in one (`+internalAppShardsEnv+`=1 or
+               internal/app runs as `+strconv.Itoa(defaultInternalAppShards)+` concurrent processes alongside the
+               aggregate of every other internal package; internal/supervisor
+               then runs as `+strconv.Itoa(defaultInternalSupervisorShards)+` concurrent processes in its own sequential
+               step (`+internalAppShardsEnv+`=1 or
                `+internalSupervisorShardsEnv+`=1 restores the original single
                ./internal/... command for local diagnosis)
   integration  go test ./tests/integration (split across `+strconv.Itoa(defaultIntegrationShards)+` processes;
@@ -499,11 +510,12 @@ The live entry is never selected by CI or by any other entry.
 `)
 }
 
-// fastSteps replaces the concurrent fast Go steps with the original single
-// `go test ./internal/... -count=1` command when either per-package shard
-// override is 1 or GOFLAGS cannot be safely used across shards. That fallback
-// keeps -p=1 and an aggregate -coverprofile meaningful: one go test driver,
-// exactly as before sharding. The Bun step is untouched.
+// fastSteps replaces the concurrent app/aggregate group and the separate
+// supervisor step with the original single `go test ./internal/... -count=1`
+// command when either per-package shard override is 1 or GOFLAGS cannot be
+// safely used across shards. That fallback keeps -p=1 and an aggregate
+// -coverprofile meaningful: one go test driver, exactly as before sharding.
+// The Bun step is untouched.
 func fastSteps(steps []step) []step {
 	if len(steps) == 0 || steps[0].name != "go-internal-app" {
 		return steps
@@ -528,7 +540,9 @@ func fastSteps(steps []step) []step {
 	}
 	rest := make([]step, 0, len(steps))
 	for _, s := range steps {
-		if s.group == fastGoGroup {
+		// Drop the app/aggregate group and the separately sharded supervisor
+		// step so the fallback runs each package exactly once.
+		if s.group == fastGoGroup || s.shardEnv != "" {
 			continue
 		}
 		rest = append(rest, s)
@@ -544,10 +558,12 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 	case "fast":
 		steps := []step{
 			// internal/app and internal/supervisor have no t.Parallel and wait
-			// on real clocks and subprocesses, so together they dominate fast's
-			// critical path. Shard both like the integration suite while every
-			// other internal package runs in one aggregate process at the same
-			// time. The Bun step follows all of them.
+			// on real clocks and subprocesses, so both are sharded. internal/app
+			// runs together with the aggregate of every other internal package.
+			// internal/supervisor deliberately runs as its own sequential step
+			// after that group instead of beside it: five real-Core shards mixed
+			// with the app and aggregate raised summed supervisor process time
+			// and individual deadlines. The Bun step follows every Go phase.
 			{
 				name:     "go-internal-app",
 				required: true,
@@ -560,6 +576,15 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 				group:          fastGoGroup,
 			},
 			{
+				name:            "go-internal-other",
+				required:        true,
+				args:            []string{"go", "test", "./internal/...", "-count=1"},
+				excludePackages: []string{"./internal/app", "./internal/supervisor"},
+				group:           fastGoGroup,
+			},
+			{
+				// No group: this step starts only after the app/aggregate group
+				// has finished, so its shards get the host to themselves.
 				name:     "go-internal-supervisor",
 				required: true,
 				args:     []string{"go", "test", "./internal/supervisor", "-count=1"},
@@ -569,14 +594,6 @@ func stepsFor(entry string, allowLive bool) ([]step, bool) {
 				// internal/app so the sharded supervisor preserves its former
 				// whole-package go test semantics.
 				inheritGoFlags: true,
-				group:          fastGoGroup,
-			},
-			{
-				name:            "go-internal-other",
-				required:        true,
-				args:            []string{"go", "test", "./internal/...", "-count=1"},
-				excludePackages: []string{"./internal/app", "./internal/supervisor"},
-				group:           fastGoGroup,
 			},
 		}
 		bun := bunBinary()

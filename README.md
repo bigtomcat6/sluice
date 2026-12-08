@@ -941,10 +941,17 @@ go run ./scripts/verify fast         # internal Go (internal/app and internal/su
 go run ./scripts/verify integration  # integration + compatibility corpus
 ```
 
-`fast` shards `internal/app` and `internal/supervisor` into three concurrent test
-processes each while every other `./internal/...` package runs concurrently in
-one aggregate `go test`, so the app's serial real-clock waits and the
-supervisor's Core subprocesses overlap instead of extending the critical path.
+`fast` runs `internal/app` as three concurrent test processes together with one
+aggregate `go test` for every other `./internal/...` package, so the app's serial
+real-clock waits overlap the rest of the internal suite. `internal/supervisor`
+then runs as its own five-process step, after that group has finished: mixing
+five shards into the app/aggregate phase raised the measured summed supervisor
+process time from the three-shard profile's 903s to 1,203s and stretched
+real-process tests from 131s to 206s with a 309s shard maximum, despite a
+predicted 231s maximum.
+Isolating the phase keeps each supervisor process inside the unchanged
+10-minute test-binary timeout; the tradeoff is that `fast`'s total wall time can
+grow even as per-process time falls.
 Every shard still gets `-count=1`, the whole-suite `go test` vet pass runs on the
 shared compile step, and each app or supervisor shard keeps the previous
 whole-package timeout (`GOFLAGS=-timeout=...`; the last occurrence wins, `10m`
@@ -952,14 +959,16 @@ when unset). `GOFLAGS=-shuffle=on` (and the other forwarded run-only test flags
 such as `-failfast`, `-short` and `-v`) reaches each shard too, for stability
 validation; the integration shards keep their fixed 20m bound. The shard counts
 are controlled by `ROUTER_INTERNAL_APP_SHARDS` and
-`ROUTER_INTERNAL_SUPERVISOR_SHARDS` (1–16, default 3). Setting either to 1, or a
+`ROUTER_INTERNAL_SUPERVISOR_SHARDS` (1–16; defaults 3 for app and 5 for
+supervisor). Setting either to 1, or a
 `GOFLAGS` that changes test selection, package concurrency or output and cannot
 be split across shards (such as `-coverprofile`, `-json`, `-run` or `-p=1`),
 falls back to the original single `go test ./internal/... -count=1` command for
 local diagnosis (so `-p=1` and an aggregate `-coverprofile` keep their meaning)
-and does not affect `ROUTER_INTEGRATION_SHARDS`. One `fast-go-internal` wall-time
-line covers all three fast Go steps, the package discovery they do, and the
-per-shard times. All shard test names together equal the independent
+and does not affect `ROUTER_INTEGRATION_SHARDS`. The `fast-go-internal` wall-time
+line covers the concurrent app/aggregate phase, and the supervisor step reports
+its own elapsed time.
+All shard test names together equal the independent
 `go test -list` inventory of their package, with actual `-test.run` selectors
 checked by `scripts/verify/main_test.go`; a failing shard names itself and its
 failed tests in the `FAIL` line.

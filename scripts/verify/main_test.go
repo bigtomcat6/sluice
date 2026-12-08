@@ -79,18 +79,17 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 		}
 	})
 
-	t.Run("fast shards internal/app and internal/supervisor and runs remaining internal packages", func(t *testing.T) {
+	t.Run("fast shards internal/app and internal/supervisor and isolates supervisor", func(t *testing.T) {
 		steps, ok := stepsFor("fast", false)
 		if !ok {
 			t.Fatal("fast entry is unknown")
 		}
-		// Fast's Go work is three parallel-capable steps plus the existing Bun
-		// TUI step: sharded steps for internal/app and internal/supervisor and
-		// one aggregate step for every other internal package. The exact
-		// ordering keeps app first because it is the critical path; bun stays
-		// last.
+		// Fast's Go work is one concurrent app/aggregate phase followed by the
+		// isolated supervisor phase, plus the existing Bun TUI step. The
+		// app/aggregate group starts first as the critical path; the supervisor
+		// shards wait for it so they cannot compete with it; Bun stays last.
 		if len(steps) != 4 {
-			t.Fatalf("fast steps = %+v, want go-internal-app, go-internal-supervisor (both sharded), go-internal-other and bun-tui", steps)
+			t.Fatalf("fast steps = %+v, want app, other, sharded supervisor and bun-tui", steps)
 		}
 
 		appStep := steps[0]
@@ -107,23 +106,9 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 			t.Fatal("go-internal-app must inherit GOFLAGS run-only test flags (-shuffle etc.) in its shards")
 		}
 
-		supervisorStep := steps[1]
-		if supervisorStep.name != "go-internal-supervisor" || !supervisorStep.required {
-			t.Fatalf("second fast step = %+v, want a required go-internal-supervisor step", supervisorStep)
-		}
-		if supervisorStep.shards != defaultInternalSupervisorShards {
-			t.Fatalf("go-internal-supervisor shards = %d, want %d (override with %s)", supervisorStep.shards, defaultInternalSupervisorShards, internalSupervisorShardsEnv)
-		}
-		if !reflect.DeepEqual(supervisorStep.args, []string{"go", "test", "./internal/supervisor", "-count=1"}) {
-			t.Fatalf("go-internal-supervisor args = %v, want [go test ./internal/supervisor -count=1]", supervisorStep.args)
-		}
-		if !supervisorStep.inheritGoFlags {
-			t.Fatal("go-internal-supervisor must inherit GOFLAGS run-only test flags (-shuffle etc.) in its shards")
-		}
-
-		otherStep := steps[2]
+		otherStep := steps[1]
 		if otherStep.name != "go-internal-other" || !otherStep.required {
-			t.Fatalf("third fast step = %+v, want a required go-internal-other step", otherStep)
+			t.Fatalf("second fast step = %+v, want a required go-internal-other step", otherStep)
 		}
 		if otherStep.shards != 0 {
 			t.Fatalf("go-internal-other must not be sharded (got shards=%d); only internal/app and internal/supervisor are split", otherStep.shards)
@@ -135,8 +120,33 @@ func TestCompatibilityVerifyEntry(t *testing.T) {
 		if !reflect.DeepEqual(otherStep.excludePackages, []string{"./internal/app", "./internal/supervisor"}) {
 			t.Fatalf("go-internal-other excludePackages = %v, want [./internal/app ./internal/supervisor] so neither sharded package is run twice", otherStep.excludePackages)
 		}
-		if otherStep.group != appStep.group || supervisorStep.group != appStep.group || appStep.group == "" {
-			t.Fatalf("fast Go steps must run concurrently: app group=%q supervisor group=%q other group=%q", appStep.group, supervisorStep.group, otherStep.group)
+		if appStep.group != fastGoGroup || otherStep.group != fastGoGroup || fastGoGroup == "" {
+			t.Fatalf("the app/aggregate fast Go steps must run concurrently in %q: app group=%q other group=%q", fastGoGroup, appStep.group, otherStep.group)
+		}
+
+		supervisorStep := steps[2]
+		if supervisorStep.name != "go-internal-supervisor" || !supervisorStep.required {
+			t.Fatalf("third fast step = %+v, want a required go-internal-supervisor step", supervisorStep)
+		}
+		if supervisorStep.shards != defaultInternalSupervisorShards {
+			t.Fatalf("go-internal-supervisor shards = %d, want %d (override with %s)", supervisorStep.shards, defaultInternalSupervisorShards, internalSupervisorShardsEnv)
+		}
+		if !reflect.DeepEqual(supervisorStep.args, []string{"go", "test", "./internal/supervisor", "-count=1"}) {
+			t.Fatalf("go-internal-supervisor args = %v, want [go test ./internal/supervisor -count=1]", supervisorStep.args)
+		}
+		if !supervisorStep.inheritGoFlags {
+			t.Fatal("go-internal-supervisor must inherit GOFLAGS run-only test flags (-shuffle etc.) in its shards")
+		}
+		// The supervisor step must be an ungrouped sequential step declared
+		// after the app/aggregate group: grouping it would let its real-Core
+		// shards compete with that group again.
+		if supervisorStep.group != "" {
+			t.Fatalf("go-internal-supervisor group = %q, want none (it runs as its own sequential step after the app/aggregate group)", supervisorStep.group)
+		}
+		for _, s := range []step{appStep, supervisorStep} {
+			if s.shardTimeout != "" {
+				t.Fatalf("%s shardTimeout = %q, want the unchanged default/GOFLAGS test-binary timeout", s.name, s.shardTimeout)
+			}
 		}
 
 		bunStep := steps[3]
@@ -473,17 +483,17 @@ func TestShardArgsOnlyFastInheritsGoFlags(t *testing.T) {
 // package summary line excluded explicitly) so a shared parser bug cannot hide
 // a missing or duplicated test.
 func TestFastInternalAppShardsCoverEveryListedTest(t *testing.T) {
-	checkFastShardCoverage(t, "./internal/app", defaultInternalAppShards, "defaultInternalAppShards", internalAppShardsEnv)
+	checkFastShardCoverage(t, "./internal/app", defaultInternalAppShards, 3, "defaultInternalAppShards", internalAppShardsEnv)
 }
 
 func TestFastInternalSupervisorShardsCoverEveryListedTest(t *testing.T) {
-	checkFastShardCoverage(t, "./internal/supervisor", defaultInternalSupervisorShards, "defaultInternalSupervisorShards", internalSupervisorShardsEnv)
+	checkFastShardCoverage(t, "./internal/supervisor", defaultInternalSupervisorShards, 5, "defaultInternalSupervisorShards", internalSupervisorShardsEnv)
 }
 
-func checkFastShardCoverage(t *testing.T, pkg string, shards int, defaultName, envName string) {
+func checkFastShardCoverage(t *testing.T, pkg string, shards, wantDefault int, defaultName, envName string) {
 	t.Helper()
-	if shards != 3 {
-		t.Fatalf("%s = %d, want the reviewed default 3 (override with %s); update this test and the PR timing evidence deliberately", defaultName, shards, envName)
+	if shards != wantDefault {
+		t.Fatalf("%s = %d, want the reviewed default %d (override with %s); update this test and the PR timing evidence deliberately", defaultName, shards, wantDefault, envName)
 	}
 	root := filepath.Join("..", "..")
 	cmd := exec.Command("go", "test", pkg, "-list", ".*")
