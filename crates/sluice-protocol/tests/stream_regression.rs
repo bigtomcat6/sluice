@@ -2,18 +2,25 @@
 //! Stream framing and incremental conversion regressions.
 //!
 //! The cost harness reports the modeled runtime boundary (`ParsedFrame`).
-//! These tests add two guards that the report alone does not provide:
+//! These tests add guards that the report alone does not provide:
 //!
 //! - SSE framing must not allocate one copy per line, including the direct
 //!   relay consumer's one-record-per-push shape, and every line split must
 //!   preserve the same event sequence.
-//! - The text-delta fast paths for `openai-chat -> openai-responses` and
-//!   `anthropic-messages -> openai-chat` must stay at or below five allocating
-//!   operations per steady increment and linear amortized growth. The first
-//!   increment owns target setup and is bounded separately. The Responses
-//!   target retains message text as one contiguous string, so a capacity
-//!   doubling can realloc and copy the retained prefix in one increment; the
-//!   harness allows that bounded spike instead of requiring per-delta nodes.
+//! - The text-delta fast paths are guarded per direction: `openai-chat ->
+//!   openai-responses` and `anthropic-messages -> openai-chat` stay at or
+//!   below five allocating operations per steady increment, `openai-chat ->
+//!   anthropic-messages` at most eight on the first text increment and at most
+//!   three on every steady increment, and `openai-responses -> openai-chat`
+//!   at most four on a warmed steady window.
+//!   The first increment owns target setup and is bounded separately. The
+//!   Responses target retains message text as one contiguous string, so a
+//!   capacity doubling can realloc and copy the retained prefix in one
+//!   increment; the harness allows that bounded spike instead of requiring
+//!   per-delta nodes. The Responses source also retains its full text for
+//!   completion validation; the warmed steady guard covers per-delta work, and
+//!   the retained expansion itself is deliberately left to a retained-state
+//!   budget.
 
 mod support;
 
@@ -71,6 +78,7 @@ fn feed_frames(
 
 struct Increment {
     stats: AllocStats,
+    output_frames: usize,
     output_bytes: usize,
 }
 
@@ -82,9 +90,10 @@ fn measure_text_increments(from: Protocol, to: Protocol) -> Vec<Increment> {
     let mut increments = Vec::with_capacity(count);
     for frame in &frames[start..start + count] {
         let (result, stats) = measure(|| feed_one(&mut translator, frame));
-        let (_, output_bytes, _) = result.expect("increment converts");
+        let (output_frames, output_bytes, _) = result.expect("increment converts");
         increments.push(Increment {
             stats,
+            output_frames,
             output_bytes,
         });
     }
@@ -411,6 +420,776 @@ fn chat_text_fast_path_preserves_generic_validation() {
     assert_eq!(
         terminal.pointer("/response/usage/input_tokens"),
         Some(&Value::from(1))
+    );
+}
+
+/// The Messages target writes hot delta frames and block starts directly. They
+/// must stay byte-identical to the sorted value encoder, including escaping and
+/// the tool identity, so a client sees no framing change from the faster path.
+#[test]
+fn messages_target_direct_frames_match_sorted_json() {
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "build",
+        "resp_fixture",
+    );
+    let mut frames = translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}),
+    );
+    let thinking = "pull \" quote \\ slash \n \t \u{1} \u{2603}";
+    frames.extend(translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({"choices": [{"index": 0, "delta": {"reasoning_content": thinking}, "finish_reason": null}]}),
+    ));
+    let text = "push \" quote \\ slash \n \t \u{1} \u{2603}";
+    frames.extend(translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_a",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{\"x\":1}"},
+            }]}, "finish_reason": null}],
+        }),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        None,
+        &serde_json::json!({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2}}),
+    ));
+
+    for frame in &frames {
+        if frame_body(frame) != "[DONE]" {
+            let _: Value = serde_json::from_str(frame_body(frame)).expect("Messages frame is JSON");
+        }
+    }
+
+    let expected = [
+        "event: message_start\ndata: {\"message\":{\"content\":[],\"id\":\"resp_fixture\",\"model\":\"build\",\"role\":\"assistant\",\"stop_reason\":null,\"stop_sequence\":null,\"type\":\"message\",\"usage\":{}},\"type\":\"message_start\"}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"content_block\":{\"signature\":\"\",\"thinking\":\"\",\"type\":\"thinking\"},\"index\":0,\"type\":\"content_block_start\"}\n\n".to_string(),
+        format!(
+            "event: content_block_delta\ndata: {{\"delta\":{{\"thinking\":{},\"type\":\"thinking_delta\"}},\"index\":0,\"type\":\"content_block_delta\"}}\n\n",
+            serde_json::to_string(thinking).expect("thinking JSON"),
+        ),
+        "event: content_block_start\ndata: {\"content_block\":{\"text\":\"\",\"type\":\"text\"},\"index\":1,\"type\":\"content_block_start\"}\n\n".to_string(),
+        format!(
+            "event: content_block_delta\ndata: {{\"delta\":{{\"text\":{},\"type\":\"text_delta\"}},\"index\":1,\"type\":\"content_block_delta\"}}\n\n",
+            serde_json::to_string(text).expect("text JSON"),
+        ),
+        "event: content_block_start\ndata: {\"content_block\":{\"id\":\"call_a\",\"input\":{},\"name\":\"read\",\"type\":\"tool_use\"},\"index\":2,\"type\":\"content_block_start\"}\n\n".to_string(),
+        format!(
+            "event: content_block_delta\ndata: {{\"delta\":{{\"partial_json\":{},\"type\":\"input_json_delta\"}},\"index\":2,\"type\":\"content_block_delta\"}}\n\n",
+            serde_json::to_string("{\"x\":1}").expect("arguments JSON"),
+        ),
+    ];
+    for frame in expected {
+        assert!(
+            frames.iter().any(|actual| actual == frame.as_bytes()),
+            "missing exact Messages frame {frame:?}"
+        );
+    }
+}
+
+/// The source role record emits `message_start`, and the first Chat text delta
+/// keeps the block start and the delta in wire order. Direct writes and inline
+/// block state must keep every byte of that fixed phase layout.
+#[test]
+fn messages_target_first_text_keeps_lifecycle_bytes_and_order() {
+    let frames = fixture::stream_frames(Protocol::OpenAiChat);
+    let (start, _) = fixture::stream_delta_scope(Protocol::OpenAiChat);
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        fixture::MODEL,
+        "resp_fixture",
+    );
+    let mut actual = Vec::new();
+    for frame in &frames[..start] {
+        let fixture::Frame::Json(frame) = frame else {
+            panic!("Chat lifecycle frame is JSON");
+        };
+        actual.extend(translated_frames(
+            &mut translator,
+            frame.event,
+            &frame.value,
+        ));
+    }
+    let fixture::Frame::Json(frame) = &frames[start] else {
+        panic!("first text delta is a JSON frame");
+    };
+    let text = frame.value["choices"][0]["delta"]["content"]
+        .as_str()
+        .expect("fixture text delta carries content");
+    actual.extend(translated_frames(
+        &mut translator,
+        frame.event,
+        &frame.value,
+    ));
+
+    let message_start = format!(
+        "event: message_start\ndata: {}\n\n",
+        serde_json::to_string(&serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "resp_fixture",
+                "type": "message",
+                "role": "assistant",
+                "model": fixture::MODEL,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {},
+            }
+        }))
+        .expect("message start JSON"),
+    );
+    let block_start = format!(
+        "event: content_block_start\ndata: {}\n\n",
+        serde_json::to_string(&serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }))
+        .expect("block start JSON"),
+    );
+    let text_delta = format!(
+        "event: content_block_delta\ndata: {}\n\n",
+        serde_json::to_string(&serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text},
+        }))
+        .expect("text delta JSON"),
+    );
+    assert_eq!(
+        actual,
+        vec![
+            message_start.into_bytes(),
+            block_start.into_bytes(),
+            text_delta.into_bytes(),
+        ]
+    );
+}
+
+/// The Chat target writes thinking and tool chunks directly. Their identities
+/// must not be cloned into a value tree, and their member order must stay the
+/// sorted order the value encoder emitted.
+#[test]
+fn chat_target_direct_chunks_match_sorted_json() {
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        "build",
+        "resp_fixture",
+    );
+    let mut frames = translated_frames(
+        &mut translator,
+        Some("response.created"),
+        &serde_json::json!({"type": "response.created", "response": {"id": "r", "object": "response", "model": "build", "status": "in_progress", "output": []}}),
+    );
+    let thinking = "think \" quote \\ slash \n \t \u{1} \u{2603}";
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.output_item.added"),
+        &serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": [], "content": []}}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.reasoning_summary_text.delta"),
+        &serde_json::json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0, "summary_index": 0, "delta": thinking}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.output_item.done"),
+        &serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": thinking}], "content": []}}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.output_item.added"),
+        &serde_json::json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_a", "name": "read", "arguments": ""}}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.function_call_arguments.delta"),
+        &serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "{\"x\":1}"}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.function_call_arguments.done"),
+        &serde_json::json!({"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 1, "arguments": "{\"x\":1}"}),
+    ));
+    frames.extend(translated_frames(
+        &mut translator,
+        Some("response.completed"),
+        &serde_json::json!({"type": "response.completed", "response": {"id": "r", "object": "response", "model": "build", "status": "completed", "output": []}}),
+    ));
+
+    let created = serde_json::from_str::<Value>(frame_body(&frames[0])).expect("start JSON")
+        ["created"]
+        .as_i64()
+        .expect("created");
+
+    for frame in &frames {
+        if frame_body(frame) != "[DONE]" {
+            let _: Value = serde_json::from_str(frame_body(frame)).expect("Chat frame is JSON");
+        }
+    }
+
+    let wrap = |delta: String, finish: &str| {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{delta},\"finish_reason\":{finish},\"index\":0}}],\"created\":{created},\"id\":\"resp_fixture\",\"model\":\"build\",\"object\":\"chat.completion.chunk\"}}\n\n"
+        )
+    };
+    let expected = [
+        wrap(
+            format!(
+                "{{\"reasoning_content\":{}}}",
+                serde_json::to_string(thinking).expect("thinking JSON"),
+            ),
+            "null",
+        ),
+        wrap(
+            "{\"tool_calls\":[{\"function\":{\"arguments\":\"\",\"name\":\"read\"},\"id\":\"call_a\",\"index\":0,\"type\":\"function\"}]}".to_string(),
+            "null",
+        ),
+        wrap(
+            format!(
+                "{{\"tool_calls\":[{{\"function\":{{\"arguments\":{}}},\"index\":0}}]}}",
+                serde_json::to_string("{\"x\":1}").expect("arguments JSON"),
+            ),
+            "null",
+        ),
+        wrap("{}".to_string(), "\"tool_calls\""),
+    ];
+    for frame in expected {
+        assert!(
+            frames.iter().any(|actual| actual == frame.as_bytes()),
+            "missing exact Chat frame {frame:?}"
+        );
+    }
+}
+
+/// A first delta for a head block must keep the public step split: the source
+/// role record installs `message_start` (not semantic), the first segment
+/// `push` installs the block start (not semantic), and the next `drain` returns
+/// the delta (semantic). The runtime commits on `semantic`, so folding the
+/// delta into the push would change observable behavior even though the
+/// concatenated wire bytes match.
+#[test]
+fn messages_target_first_segment_keeps_push_and_drain_boundaries() {
+    for (key, block_type, delta_type, text) in [
+        ("content", "text", "text_delta", "first text"),
+        (
+            "reasoning_content",
+            "thinking",
+            "thinking_delta",
+            "first thought",
+        ),
+    ] {
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            "build",
+            "resp_fixture",
+        );
+        // The source role record installs the single `message_start`; it is a
+        // lifecycle step and must not commit the stream.
+        let started = translator
+            .push(ParsedFrame::Json {
+                event: None,
+                value: &serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}),
+            })
+            .expect("role segment converts");
+        assert!(
+            !started.semantic,
+            "{key}: lifecycle start alone must not commit"
+        );
+        assert!(!started.terminal);
+        let started_frames: Vec<Value> = started
+            .into_frames()
+            .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+            .collect();
+        assert_eq!(
+            started_frames.len(),
+            1,
+            "{key}: the role push carries only message_start"
+        );
+        assert_eq!(started_frames[0]["type"], "message_start");
+        assert!(
+            translator.drain().expect("empty drain succeeds").is_none(),
+            "{key}: the role push is the whole lifecycle step"
+        );
+
+        let mut delta = serde_json::Map::new();
+        delta.insert(key.to_string(), Value::String(text.to_string()));
+        let value = serde_json::json!({
+            "choices": [{"index": 0, "delta": Value::Object(delta), "finish_reason": null}],
+        });
+        let pushed = translator
+            .push(ParsedFrame::Json {
+                event: None,
+                value: &value,
+            })
+            .expect("first segment converts");
+        assert!(!pushed.semantic, "{key}: block start alone must not commit");
+        assert!(!pushed.terminal);
+        let pushed_frames: Vec<Value> = pushed
+            .into_frames()
+            .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+            .collect();
+        assert_eq!(
+            pushed_frames.len(),
+            1,
+            "{key}: push carries the block start"
+        );
+        assert_eq!(pushed_frames[0]["type"], "content_block_start");
+        assert_eq!(pushed_frames[0]["content_block"]["type"], block_type);
+        assert_eq!(pushed_frames[0]["index"], 0);
+
+        let drained = translator
+            .drain()
+            .expect("drain succeeds")
+            .expect("the first segment drains separately");
+        assert!(drained.semantic, "{key}: the delta is the commit");
+        assert!(!drained.terminal);
+        let drained_frames: Vec<Value> = drained
+            .into_frames()
+            .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+            .collect();
+        assert_eq!(drained_frames.len(), 1, "{key}: one delta frame drains");
+        assert_eq!(drained_frames[0]["type"], "content_block_delta");
+        assert_eq!(drained_frames[0]["index"], 0);
+        assert_eq!(drained_frames[0]["delta"]["type"], delta_type);
+        assert_eq!(drained_frames[0]["delta"][block_type], text);
+        assert!(
+            translator.drain().expect("empty drain succeeds").is_none(),
+            "{key}: the first segment is the last queued step"
+        );
+    }
+
+    // A source frame that carries both the first text and the finish reason
+    // without a prior role still exposes `message_start`, the block start, the
+    // delta and the block close as separate steps: the start record is absent,
+    // so the fixed phase layout installs `message_start` from the source start
+    // event before the first block.
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        "build",
+        "resp_fixture",
+    );
+    let pushed = translator
+        .push(ParsedFrame::Json {
+            event: None,
+            value: &serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "done"},
+                    "finish_reason": "stop",
+                }],
+            }),
+        })
+        .expect("first text and finish convert");
+    assert!(!pushed.semantic);
+    let pushed: Vec<Value> = pushed
+        .into_frames()
+        .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+        .collect();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["type"], "message_start");
+    let block = translator
+        .drain()
+        .expect("drain succeeds")
+        .expect("the block start drains separately");
+    assert!(!block.semantic);
+    let block: Vec<Value> = block
+        .into_frames()
+        .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+        .collect();
+    assert_eq!(block.len(), 1);
+    assert_eq!(block[0]["type"], "content_block_start");
+    assert_eq!(block[0]["index"], 0);
+    let delta = translator
+        .drain()
+        .expect("drain succeeds")
+        .expect("the delta drains separately");
+    assert!(delta.semantic);
+    assert_eq!(delta.into_frames().count(), 1);
+    let close = translator
+        .drain()
+        .expect("drain succeeds")
+        .expect("the block close drains separately");
+    assert!(!close.semantic);
+    let close: Vec<Value> = close
+        .into_frames()
+        .map(|frame| serde_json::from_str(frame_body(&frame)).expect("Messages frame JSON"))
+        .collect();
+    assert_eq!(close.len(), 1);
+    assert_eq!(close[0]["type"], "content_block_stop");
+    assert_eq!(close[0]["index"], 0);
+    assert!(
+        translator.drain().expect("empty drain succeeds").is_none(),
+        "the block close is the last queued step before the terminal"
+    );
+}
+
+fn frame_body(frame: &[u8]) -> &str {
+    std::str::from_utf8(frame)
+        .expect("SSE frame is UTF-8")
+        .split_once("data: ")
+        .expect("SSE frame keeps its data field")
+        .1
+        .trim_end_matches('\n')
+}
+
+fn translated_frames(
+    translator: &mut StreamTranslator,
+    event: Option<&str>,
+    value: &Value,
+) -> Vec<Vec<u8>> {
+    let step = translator
+        .push(ParsedFrame::Json { event, value })
+        .expect("source frame converts");
+    let mut frames = step
+        .into_frames()
+        .map(|frame| frame.to_vec())
+        .collect::<Vec<_>>();
+    while let Some(step) = translator.drain().expect("translated step drains") {
+        frames.extend(step.into_frames().map(|frame| frame.to_vec()));
+    }
+    frames
+}
+
+/// A steady `openai-responses -> openai-chat` text increment costs at most
+/// four allocating operations.
+///
+/// The Responses decoder retains the complete output text to validate the
+/// final `response.output_text.done` snapshot. A cold stream reallocates that
+/// string when it doubles capacity; on the pinned Rust 1.94.0 fixture 8 of the
+/// 160 text increments carry such a reallocation (5 operations instead of 4).
+/// Those retained-text expansion spikes are state growth, not per-delta
+/// framing, and this guard deliberately does not bound their bytes or absolute
+/// compaction. Initialization is separate too: the first source text delta owns
+/// the Chat target start and its first fan-out. This test warms both outside
+/// every measured scope, then measures every fixture text delta, each of which
+/// appends without growing capacity.
+/// `stats.count` still includes alloc and realloc operations, so the window is
+/// not made to pass by filtering reallocations, and the expected frame and byte
+/// counts prevent shrinking the workload.
+#[test]
+fn responses_source_chat_target_steady_text_increments_stay_within_the_allocation_target() {
+    const EXPECTED_FRAME_BYTES: usize = 268;
+    const WARM_BYTES: usize = 64 * 1024;
+    let frames = fixture::stream_frames(Protocol::OpenAiResponses);
+    let (start, count) = fixture::stream_delta_scope(Protocol::OpenAiResponses);
+    assert_eq!(count, fixture::STREAM_DELTAS);
+    let mut translator = StreamTranslator::new(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        fixture::MODEL,
+        "resp_fixture",
+    );
+    feed_frames(&mut translator, &frames[..start]).expect("Responses lifecycle converts");
+
+    // Both warm deltas are outside every measured scope. The first owns the
+    // Chat start and fills the fresh retained string exactly; the one-byte
+    // append then doubles its capacity, so the fixture reply below fits
+    // without a reallocation.
+    let warm = [
+        responses_text_event(&"w".repeat(WARM_BYTES)),
+        responses_text_event("w"),
+    ];
+    for frame in &warm {
+        feed_one(&mut translator, frame).expect("warm text converts");
+    }
+
+    let mut increments = Vec::with_capacity(count);
+    for frame in &frames[start..start + count] {
+        let (result, stats) = measure(|| feed_one(&mut translator, frame));
+        let (output_frames, output_bytes, _) = result.expect("steady text converts");
+        increments.push(Increment {
+            stats,
+            output_frames,
+            output_bytes,
+        });
+    }
+    assert_eq!(
+        increments.len(),
+        fixture::STREAM_DELTAS,
+        "every text event in the fixture must be measured"
+    );
+    assert_eq!(
+        increments
+            .iter()
+            .map(|step| step.output_frames)
+            .sum::<usize>(),
+        fixture::STREAM_DELTAS,
+        "each steady source text event emits one Chat chunk"
+    );
+    assert_eq!(
+        increments
+            .iter()
+            .map(|step| step.output_bytes)
+            .sum::<usize>(),
+        fixture::STREAM_DELTAS * EXPECTED_FRAME_BYTES,
+        "the steady window must emit every fixture delta byte"
+    );
+    for (index, step) in increments.iter().enumerate() {
+        assert_eq!(
+            step.output_bytes, EXPECTED_FRAME_BYTES,
+            "increment {index} emitted {} bytes instead of {EXPECTED_FRAME_BYTES}",
+            step.output_bytes
+        );
+        assert_eq!(
+            step.stats.realloc_count, 0,
+            "increment {index} reallocated; warming must leave retained capacity for the steady window"
+        );
+        assert!(
+            step.stats.count <= 4,
+            "increment {index} allocated {} operations",
+            step.stats.count
+        );
+    }
+}
+
+fn responses_text_event(text: &str) -> fixture::Frame {
+    fixture::Frame::Json(fixture::SourceFrame {
+        event: Some("response.output_text.delta"),
+        value: serde_json::json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_fixture",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": text,
+        }),
+    })
+}
+
+/// Every text increment to the Messages target keeps the exact downstream
+/// frames and stays within the allocation target over the whole `push + drain`
+/// of each source event: at most eight allocating operations on the first text
+/// increment, at most three on every steady increment, and at most twice the
+/// emitted wire bytes in growth mode.
+///
+/// The Messages encoder emits `message_start` from the source role record, so
+/// the first measured text increment is `content_block_start` plus
+/// `content_block_delta` (328 bytes) and every steady increment is exactly one
+/// 211-byte text delta. `message_start` must be emitted exactly once, on the
+/// role record, and never repeated by a text segment. The direct writer
+/// measures 7/3 operations here; the generic per-delta path measures 36/17 and
+/// must fail.
+#[test]
+fn messages_target_text_increments_stay_within_the_allocation_target() {
+    // Pinned emitted sizes keep the fixture from shrinking the measured work:
+    // `message_start` is 206 bytes, the first text increment carries the
+    // 117-byte block start plus the first 211-byte delta, and every steady
+    // increment carries one 96-byte source delta in its 211-byte frame.
+    const MESSAGE_START_BYTES: usize = 206;
+    const BLOCK_START_BYTES: usize = 117;
+    const STEADY_INCREMENT_BYTES: usize = 211;
+    const FIRST_TEXT_BYTES: usize = BLOCK_START_BYTES + STEADY_INCREMENT_BYTES;
+
+    let frames = fixture::stream_frames(Protocol::OpenAiChat);
+    let (start, count) = fixture::stream_delta_scope(Protocol::OpenAiChat);
+    assert_eq!(
+        count,
+        fixture::STREAM_DELTAS,
+        "every text event in the fixture must be measured"
+    );
+
+    // Build the exact frames the Messages target must emit. `message_start`
+    // belongs to the role record; the first text segment starts the text block
+    // and emits its first delta.
+    let message_start = format!(
+        "event: message_start\ndata: {}\n\n",
+        serde_json::to_string(&serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "resp_fixture",
+                "type": "message",
+                "role": "assistant",
+                "model": fixture::MODEL,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {},
+            }
+        }))
+        .expect("message start JSON"),
+    );
+    let block_start = format!(
+        "event: content_block_start\ndata: {}\n\n",
+        serde_json::to_string(&serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }))
+        .expect("block start JSON"),
+    );
+    let text_delta = |text: &str| {
+        format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::to_string(&serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+            }))
+            .expect("text delta JSON"),
+        )
+    };
+    assert_eq!(
+        message_start.len(),
+        MESSAGE_START_BYTES,
+        "message_start must keep its exact 206-byte frame"
+    );
+    assert_eq!(
+        block_start.len(),
+        BLOCK_START_BYTES,
+        "the text block start must keep its exact 117-byte frame"
+    );
+
+    let fixture::Frame::Json(first) = &frames[start] else {
+        panic!("first text delta is a JSON frame");
+    };
+    let first_text = first.value["choices"][0]["delta"]["content"]
+        .as_str()
+        .expect("fixture text delta carries content");
+    let first_delta = text_delta(first_text);
+    assert_eq!(
+        first_delta.len(),
+        STEADY_INCREMENT_BYTES,
+        "the first text delta must keep its exact 211-byte frame"
+    );
+
+    // Replay the stream outside every measured scope to pin the ordered frame
+    // sequence. This pass does not feed the allocation guard.
+    let mut shape = StreamTranslator::new(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        fixture::MODEL,
+        "resp_fixture",
+    );
+    let mut lifecycle = Vec::new();
+    for frame in &frames[..start] {
+        let fixture::Frame::Json(frame) = frame else {
+            panic!("Chat lifecycle frame is JSON");
+        };
+        lifecycle.extend(translated_frames(&mut shape, frame.event, &frame.value));
+    }
+    assert_eq!(
+        lifecycle,
+        vec![message_start.clone().into_bytes()],
+        "the Chat role record must emit exactly the single message_start frame"
+    );
+    let first_shape = translated_frames(&mut shape, first.event, &first.value);
+    let expected_first = vec![block_start.into_bytes(), first_delta.clone().into_bytes()];
+    assert_eq!(
+        first_shape, expected_first,
+        "the first text increment must emit exactly the pinned frame sequence"
+    );
+    let start_count = lifecycle
+        .iter()
+        .chain(first_shape.iter())
+        .filter(|frame| frame.as_slice() == message_start.as_bytes())
+        .count();
+    assert_eq!(
+        start_count, 1,
+        "message_start must be emitted exactly once, on the role record"
+    );
+
+    // Every steady increment must be exactly one text delta frame. A shape
+    // change is rejected here rather than being absorbed by the byte bound.
+    for (offset, frame) in frames[start + 1..start + count].iter().enumerate() {
+        let fixture::Frame::Json(frame) = frame else {
+            panic!("Chat text delta is a JSON frame");
+        };
+        let text = frame.value["choices"][0]["delta"]["content"]
+            .as_str()
+            .expect("fixture text delta carries content");
+        assert_eq!(
+            translated_frames(&mut shape, frame.event, &frame.value),
+            vec![text_delta(text).into_bytes()],
+            "steady increment {offset} must emit exactly one text delta frame"
+        );
+    }
+
+    // The guard still measures the whole push plus every drain for each source
+    // text event; the shape replay above is not part of the measured scope.
+    let increments = measure_text_increments(Protocol::OpenAiChat, Protocol::AnthropicMessages);
+    assert_eq!(
+        increments.len(),
+        fixture::STREAM_DELTAS,
+        "every text event in the fixture must be measured"
+    );
+    let first = &increments[0];
+    assert_eq!(
+        first.output_frames,
+        expected_first.len(),
+        "the measured first increment must consume the pinned frame count"
+    );
+    assert_eq!(
+        first.output_bytes, FIRST_TEXT_BYTES,
+        "first increment emitted {} bytes instead of {FIRST_TEXT_BYTES}",
+        first.output_bytes
+    );
+
+    // Check both operation bounds together so a failing baseline reports its
+    // real first and steady costs instead of stopping at the first one.
+    let first_ops = first.stats.count;
+    let steady_worst = increments[1..]
+        .iter()
+        .map(|step| step.stats.count)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        first_ops <= 8 && steady_worst <= 3,
+        "allocation target missed: first increment allocated {first_ops} operations \
+         (limit 8), steady worst allocated {steady_worst} (limit 3)"
+    );
+
+    let mut growth = 0u64;
+    let mut output = 0u64;
+    for (index, step) in increments.iter().enumerate() {
+        growth += step.stats.growth_bytes;
+        output += step.output_bytes as u64;
+        if index > 0 {
+            assert_eq!(
+                step.output_frames, 1,
+                "increment {index} emitted {} frames instead of one text delta",
+                step.output_frames
+            );
+            assert_eq!(
+                step.output_bytes, STEADY_INCREMENT_BYTES,
+                "increment {index} emitted {} bytes instead of {STEADY_INCREMENT_BYTES}",
+                step.output_bytes
+            );
+        }
+        assert!(
+            step.stats.growth_bytes <= 2 * step.output_bytes as u64,
+            "increment {index} grew {} bytes for {} output bytes",
+            step.stats.growth_bytes,
+            step.output_bytes
+        );
+    }
+    assert!(
+        growth <= 2 * output,
+        "text increments grew {growth} bytes for {output} output bytes"
     );
 }
 

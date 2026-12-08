@@ -11,6 +11,13 @@ use super::{Cow, Fields, IndexedValue, StrictJsonError};
 const MAX_DEPTH: usize = 64;
 const MAX_MEMBERS: usize = 2_097_152;
 const MAX_TOKENS: usize = 8_388_608;
+// Match the historical serde_json limit for a standalone configured value.
+pub(crate) const BODY_OVERRIDE_MAX_DEPTH: usize = 127;
+
+pub(crate) enum NumberTokenSource {
+    SelectedBody,
+    BodyOverride,
+}
 
 pub(super) fn index(body: &[u8]) -> Result<Fields<'_>, ()> {
     let mut scan = Scanner {
@@ -43,20 +50,25 @@ struct Scanner<'a> {
     tokens: usize,
 }
 
-/// Materialize just one codec field (or an embedded argument string). The
-/// caller supplies the representation for a validated numeric token.
+/// Materialize one codec field, embedded argument string, or configured value.
+/// The caller supplies the representation for a validated numeric token.
 pub(crate) fn decode_number_tokens(
     input: &str,
+    source: NumberTokenSource,
     mut number: impl FnMut(&str) -> Number,
 ) -> Result<Value, StrictJsonError> {
+    let (max_depth, members, tokens) = match source {
+        NumberTokenSource::SelectedBody => (MAX_DEPTH, MAX_MEMBERS, MAX_TOKENS),
+        NumberTokenSource::BodyOverride => (BODY_OVERRIDE_MAX_DEPTH, usize::MAX, usize::MAX),
+    };
     let mut scan = Scanner {
         rest: input,
-        members: MAX_MEMBERS,
-        tokens: MAX_TOKENS,
+        members,
+        tokens,
     };
     let mut duplicate = false;
     let value = scan
-        .decoded_value(1, &mut number, &mut duplicate)
+        .decoded_value(max_depth, &mut number, &mut duplicate)
         .map_err(|()| {
             if duplicate {
                 StrictJsonError::DuplicateKey
@@ -191,13 +203,13 @@ impl<'a> Scanner<'a> {
 
     fn decoded_value(
         &mut self,
-        depth: usize,
+        depth_left: usize,
         number: &mut impl FnMut(&str) -> Number,
         duplicate: &mut bool,
     ) -> Result<Value, ()> {
         self.space();
         match self.peek().ok_or(())? {
-            b'{' if depth <= MAX_DEPTH => {
+            b'{' if depth_left > 0 => {
                 self.token()?;
                 self.take(b'{')?;
                 let mut members = Map::new();
@@ -209,25 +221,25 @@ impl<'a> Scanner<'a> {
                     }
                     members.insert(
                         key.into_owned(),
-                        scan.decoded_value(depth + 1, number, duplicate)?,
+                        scan.decoded_value(depth_left - 1, number, duplicate)?,
                     );
                     Ok(())
                 })?;
                 Ok(Value::Object(members))
             }
-            b'[' if depth <= MAX_DEPTH => {
+            b'[' if depth_left > 0 => {
                 self.token()?;
                 self.take(b'[')?;
                 let mut items = Vec::new();
                 self.container(b']', |scan| {
-                    items.push(scan.decoded_value(depth + 1, number, duplicate)?);
+                    items.push(scan.decoded_value(depth_left - 1, number, duplicate)?);
                     Ok(())
                 })?;
                 Ok(Value::Array(items))
             }
             b'{' | b'[' => Err(()),
             first => {
-                let raw = self.value(depth)?;
+                let raw = self.value(1)?; // Scalars don't consume a level.
                 match first {
                     b'-' | b'0'..=b'9' => Ok(Value::Number(number(raw))),
                     b'"' => decode_string(raw).map(Value::String),
@@ -360,7 +372,7 @@ fn take_hex4(rest: &mut &str) -> Result<u16, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_number_tokens, MAX_DEPTH, MAX_MEMBERS, MAX_TOKENS};
+    use super::{decode_number_tokens, NumberTokenSource, MAX_DEPTH, MAX_MEMBERS, MAX_TOKENS};
     use crate::snapshot::{RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
     use crate::Protocol;
 
@@ -437,7 +449,7 @@ mod tests {
             r#""\ude80""#,
         ] {
             assert_eq!(
-                decode_number_tokens(raw, |_| unreachable!()).ok(),
+                decode_number_tokens(raw, NumberTokenSource::SelectedBody, |_| unreachable!()).ok(),
                 serde_json::from_str::<serde_json::Value>(raw).ok(),
             );
         }

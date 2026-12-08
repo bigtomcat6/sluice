@@ -215,6 +215,54 @@ pub fn chat_request_body() -> &'static [u8] {
     BODY.get_or_init(chat_body)
 }
 
+/// The three public request lanes with one inline image and one reasoning
+/// turn appended to the agent-shaped body. The payload is synthetic and
+/// deterministic; the extra turns make `inspect_public_request` observe both
+/// media and thinking history. Gemini and Ollama have no public direct request
+/// lane and return `None`.
+fn rich_body(source: Protocol) -> Option<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(source_body(source)).ok()?;
+    let data = format!("iVBORw0KGgo{}=", "A".repeat(4096));
+    let url = format!("data:image/png;base64,{data}");
+    let thought = "Synthetic planning history with no user data. ".repeat(24);
+    let (key, user, assistant) = match source {
+        Protocol::OpenAiChat => (
+            "messages",
+            json!({"role":"user","content":[{"type":"text","text":"Inspect test image"},{"type":"image_url","image_url":{"url":url}}]}),
+            json!({"role":"assistant","content":"synthetic output","reasoning_content":thought}),
+        ),
+        Protocol::AnthropicMessages => (
+            "messages",
+            json!({"role":"user","content":[{"type":"text","text":"Inspect test image"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}]}),
+            json!({"role":"assistant","content":[{"type":"thinking","thinking":thought,"signature":"test-only"},{"type":"text","text":"synthetic output"}]}),
+        ),
+        Protocol::OpenAiResponses => (
+            "input",
+            json!({"role":"user","content":[{"type":"input_text","text":"Inspect test image"},{"type":"input_image","image_url":url}]}),
+            json!({"type":"reasoning","summary":[{"type":"summary_text","text":thought}],"encrypted_content":"test-only"}),
+        ),
+        Protocol::Gemini | Protocol::Ollama => return None,
+    };
+    let turns = value[key].as_array_mut()?;
+    turns.push(user);
+    turns.push(assistant);
+    serde_json::to_vec(&value).ok()
+}
+
+/// One rich source body per public request lane, built once.
+pub fn rich_source_body(protocol: Protocol) -> &'static [u8] {
+    static BODIES: OnceLock<Vec<Option<Vec<u8>>>> = OnceLock::new();
+    let bodies = BODIES.get_or_init(|| {
+        protocols()
+            .iter()
+            .map(|&protocol| rich_body(protocol))
+            .collect()
+    });
+    bodies[index(protocol)].as_deref().unwrap_or_else(|| {
+        panic!("rich request fixture covers the three public request lanes only")
+    })
+}
+
 /// Optional real request body for a local-only comparison. Set
 /// `SLUICE_PROTOCOL_BENCH_REQUEST` to a Chat request path when running the
 /// ignored `report_external_request_cost` harness. No path is built in.
@@ -362,8 +410,12 @@ pub enum Frame {
     CleanEof,
 }
 
-fn chat_stream() -> Vec<Frame> {
-    let mut frames = Vec::with_capacity(STREAM_DELTAS + 4);
+fn text_chunks() -> Vec<String> {
+    (0..STREAM_DELTAS).map(text_delta).collect()
+}
+
+fn chat_stream(chunks: &[String]) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(chunks.len() + 4);
     frames.push(Frame::Json(SourceFrame {
         event: None,
         value: json!({
@@ -374,13 +426,13 @@ fn chat_stream() -> Vec<Frame> {
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
         }),
     }));
-    for index in 0..STREAM_DELTAS {
+    for text in chunks {
         frames.push(Frame::Json(SourceFrame {
             event: None,
             value: json!({
                 "choices": [{
                     "index": 0,
-                    "delta": {"content": text_delta(index)},
+                    "delta": {"content": text},
                     "finish_reason": null
                 }]
             }),
@@ -400,9 +452,9 @@ fn chat_stream() -> Vec<Frame> {
     frames
 }
 
-fn responses_stream() -> Vec<Frame> {
-    let full = full_text();
-    let mut frames = Vec::with_capacity(STREAM_DELTAS + 8);
+fn responses_stream(chunks: &[String]) -> Vec<Frame> {
+    let full = chunks.concat();
+    let mut frames = Vec::with_capacity(chunks.len() + 8);
     frames.push(Frame::Json(SourceFrame {
         event: Some("response.created"),
         value: json!({
@@ -440,7 +492,7 @@ fn responses_stream() -> Vec<Frame> {
             "part": {"type": "output_text", "text": "", "annotations": []}
         }),
     }));
-    for index in 0..STREAM_DELTAS {
+    for text in chunks {
         frames.push(Frame::Json(SourceFrame {
             event: Some("response.output_text.delta"),
             value: json!({
@@ -448,7 +500,7 @@ fn responses_stream() -> Vec<Frame> {
                 "item_id": "msg_fixture",
                 "output_index": 0,
                 "content_index": 0,
-                "delta": text_delta(index)
+                "delta": text
             }),
         }));
     }
@@ -509,8 +561,8 @@ fn responses_stream() -> Vec<Frame> {
     frames
 }
 
-fn messages_stream() -> Vec<Frame> {
-    let mut frames = Vec::with_capacity(STREAM_DELTAS + 6);
+fn messages_stream(chunks: &[String]) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(chunks.len() + 6);
     frames.push(Frame::Json(SourceFrame {
         event: Some("message_start"),
         value: json!({
@@ -532,13 +584,13 @@ fn messages_stream() -> Vec<Frame> {
             "content_block": {"type": "text", "text": ""}
         }),
     }));
-    for index in 0..STREAM_DELTAS {
+    for text in chunks {
         frames.push(Frame::Json(SourceFrame {
             event: Some("content_block_delta"),
             value: json!({
                 "type": "content_block_delta",
                 "index": 0,
-                "delta": {"type": "text_delta", "text": text_delta(index)}
+                "delta": {"type": "text_delta", "text": text}
             }),
         }));
     }
@@ -561,15 +613,15 @@ fn messages_stream() -> Vec<Frame> {
     frames
 }
 
-fn gemini_stream() -> Vec<Frame> {
-    let mut frames = Vec::with_capacity(STREAM_DELTAS + 1);
-    for index in 0..STREAM_DELTAS {
+fn gemini_stream(chunks: &[String]) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(chunks.len() + 1);
+    for text in chunks {
         frames.push(Frame::Json(SourceFrame {
             event: None,
             value: json!({
                 "candidates": [{
                     "index": 0,
-                    "content": {"role": "model", "parts": [{"text": text_delta(index)}]}
+                    "content": {"role": "model", "parts": [{"text": text}]}
                 }]
             }),
         }));
@@ -589,15 +641,15 @@ fn gemini_stream() -> Vec<Frame> {
     frames
 }
 
-fn ollama_stream() -> Vec<Frame> {
-    let mut frames = Vec::with_capacity(STREAM_DELTAS + 1);
-    for index in 0..STREAM_DELTAS {
+fn ollama_stream(chunks: &[String]) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(chunks.len() + 1);
+    for text in chunks {
         frames.push(Frame::Json(SourceFrame {
             event: None,
             value: json!({
                 "model": MODEL,
                 "created_at": "2026-01-01T00:00:00Z",
-                "message": {"role": "assistant", "content": text_delta(index)},
+                "message": {"role": "assistant", "content": text},
                 "done": false
             }),
         }));
@@ -628,18 +680,51 @@ fn ollama_stream() -> Vec<Frame> {
 pub fn stream_frames(protocol: Protocol) -> &'static [Frame] {
     static FRAMES: OnceLock<Vec<Vec<Frame>>> = OnceLock::new();
     let all = FRAMES.get_or_init(|| {
+        let chunks = text_chunks();
         protocols()
             .iter()
-            .map(|protocol| match protocol {
-                Protocol::OpenAiChat => chat_stream(),
-                Protocol::OpenAiResponses => responses_stream(),
-                Protocol::AnthropicMessages => messages_stream(),
-                Protocol::Gemini => gemini_stream(),
-                Protocol::Ollama => ollama_stream(),
-            })
+            .map(|protocol| stream_frames_with(*protocol, &chunks))
             .collect()
     });
     &all[index(protocol)]
+}
+
+fn stream_frames_with(protocol: Protocol, chunks: &[String]) -> Vec<Frame> {
+    match protocol {
+        Protocol::OpenAiChat => chat_stream(chunks),
+        Protocol::OpenAiResponses => responses_stream(chunks),
+        Protocol::AnthropicMessages => messages_stream(chunks),
+        Protocol::Gemini => gemini_stream(chunks),
+        Protocol::Ollama => ollama_stream(chunks),
+    }
+}
+
+/// The same protocol stream with the reply text repartitioned into chunks of
+/// at most `chunk_bytes` bytes. Only the text-carrying source frames change;
+/// lifecycle and terminal frames keep their exact default shape. The fixture
+/// is ASCII, so byte boundaries are also character boundaries.
+pub fn stream_frames_chunked(protocol: Protocol, chunk_bytes: usize) -> Vec<Frame> {
+    assert!(chunk_bytes > 0, "chunk size must be positive");
+    let full = full_text();
+    let mut chunks = Vec::with_capacity(full.len().div_ceil(chunk_bytes));
+    let bytes = full.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = (start + chunk_bytes).min(bytes.len());
+        chunks.push(full[start..end].to_string());
+        start = end;
+    }
+    stream_frames_with(protocol, &chunks)
+}
+
+/// Number of source frames before the first text delta.
+pub fn stream_lifecycle_frames(protocol: Protocol) -> usize {
+    stream_delta_scope(protocol).0
+}
+
+/// Number of source frames after the last text delta.
+pub fn stream_terminal_frames(protocol: Protocol) -> usize {
+    stream_frames(protocol).len() - stream_lifecycle_frames(protocol) - STREAM_DELTAS
 }
 
 /// FNV-1a over the exact fixture bytes. The allocation guard pins these
