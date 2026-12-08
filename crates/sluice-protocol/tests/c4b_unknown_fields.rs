@@ -598,6 +598,10 @@ fn unknown_members_do_not_mask_malformed_known_shapes() {
             r#"{"model":"wire","x_top":1,"messages":[{"role":"user"}]}"#,
         ),
         (
+            Protocol::OpenAiChat,
+            r#"{"model":"wire","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}},{"type":"text"}]}]}"#,
+        ),
+        (
             Protocol::OpenAiResponses,
             r#"{"model":"wire","x_top":1,"input":[{"role":"user","content":7}]}"#,
         ),

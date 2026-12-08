@@ -579,10 +579,9 @@ func validateContentParts(raw json.RawMessage, allowMedia bool) error {
 	return nil
 }
 
-// validateImageContentPart checks Chat's nested image shape. The shared
-// request-media inspector owns the URL, data URL, base64, media type and
-// detail vocabulary, so an image part never inherits a file ID or an unknown
-// field from a vendor extension.
+// validateImageContentPart checks Chat's nested image shape. Unknown siblings
+// are stripped by the request boundary; the shared request-media inspector
+// owns the URL, data URL, base64, media type and detail vocabulary.
 func validateImageContentPart(part json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(part, &fields); err != nil {
@@ -618,11 +617,12 @@ func validateImageContentPart(part json.RawMessage) error {
 	return nil
 }
 
-// validateAudioContentPart checks Chat's exact user input_audio shape. Chat
-// carries no URL, file ID or MIME type in this part: only data and format are
-// admitted. The shared request-media inspector still owns the base64, format
-// and byte-signature rules, so this whitelist cannot admit an unsupported
-// format or inline source.
+// validateAudioContentPart checks Chat's exact user input_audio shape. Unknown
+// siblings are stripped by the request boundary, but a remote source, file ID
+// or video metadata stays an explicit semantic refusal. Chat carries no MIME
+// type in this part: only data and format are admitted. The shared
+// request-media inspector still owns the base64, format and byte-signature
+// rules.
 func validateAudioContentPart(part json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(part, &fields); err != nil || fields == nil {
