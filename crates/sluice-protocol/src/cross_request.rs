@@ -14,6 +14,7 @@
 //! than reinterpreting it, matching the gateway's recorded loss. This module
 //! has no loss list, so the same unrepresentable cases return [`AdapterError`].
 
+use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -30,7 +31,15 @@ use crate::media::{
 };
 use crate::protocol::Protocol;
 use crate::snapshot::{
-    decode_number_tokens, strict_json_value, BodyOverrides, RequestSnapshot, StrictJsonError,
+    decode_number_tokens, strict_json_value, BodyOverrides, NumberTokenSource, RequestSnapshot,
+    StrictJsonError,
+};
+
+mod public;
+pub use public::{
+    encode_public_request, inspect_public_request, prepare_public_request, BorrowedRequestImage,
+    BorrowedRequestPart, BorrowedRequestThinking, PublicRequestOptions, PublicRequestOutcome,
+    PublicRequestPlan, RequestView,
 };
 
 /// Selected conversion keeps ordinary i64s inline. Other numbers live in a
@@ -38,37 +47,83 @@ use crate::snapshot::{
 /// That range cannot contain an input integer in the selected IR: even a
 /// literal in the reserved range is interned. The typed integer readers and
 /// wire serializers below are the only consumers of these handles.
-#[derive(Default)]
-struct RequestNumbers(Option<RefCell<Vec<Box<RawValue>>>>);
+#[derive(Clone, Default)]
+struct RequestNumbers {
+    tokens: Option<RefCell<Vec<Box<RawValue>>>>,
+    admit_source: bool,
+}
 
 impl RequestNumbers {
     const FIRST_HANDLE: u64 = i64::MAX as u64 + 1;
 
     fn exact() -> Self {
-        Self(Some(RefCell::new(Vec::new())))
+        Self {
+            tokens: Some(RefCell::new(Vec::new())),
+            admit_source: false,
+        }
+    }
+
+    fn exact_admitted() -> Self {
+        Self {
+            admit_source: true,
+            ..Self::exact()
+        }
     }
 
     fn decode(&self, raw: &str) -> Result<Value, StrictJsonError> {
-        let Some(tokens) = &self.0 else {
+        let Some(tokens) = &self.tokens else {
             return strict_json_value(raw);
         };
+        Self::decode_exact(
+            raw,
+            tokens,
+            NumberTokenSource::SelectedBody,
+            self.admit_source,
+        )
+    }
+
+    fn decode_exact(
+        raw: &str,
+        tokens: &RefCell<Vec<Box<RawValue>>>,
+        source: NumberTokenSource,
+        admitted: bool,
+    ) -> Result<Value, StrictJsonError> {
         let mut tokens = tokens.borrow_mut();
-        decode_number_tokens(raw, |raw| {
+        let mut invalid_number = false;
+        let value = decode_number_tokens(raw, source, |raw| {
             if raw != "-0" {
                 if let Ok(integer) = raw.parse::<i64>() {
                     return integer.into();
                 }
             }
+            if admitted && serde_json::from_str::<Number>(raw).is_err() {
+                invalid_number = true;
+            }
             let handle = Self::FIRST_HANDLE + tokens.len() as u64;
             let raw = serde_json::from_str::<&RawValue>(raw).expect("validated number token");
             tokens.push(raw.to_owned());
             handle.into()
-        })
+        })?;
+        if invalid_number {
+            return Err(StrictJsonError::Invalid);
+        }
+        Ok(value)
+    }
+
+    /// Configured values use the override depth limit, not the client body's.
+    /// Exact decoding protects the handle range; legacy decoding keeps
+    /// `serde_json` semantics, including last-key-wins for duplicate members.
+    fn decode_override(&self, raw: &str) -> Result<Value, StrictJsonError> {
+        if let Some(tokens) = &self.tokens {
+            Self::decode_exact(raw, tokens, NumberTokenSource::BodyOverride, false)
+        } else {
+            serde_json::from_str(raw).map_err(|_| StrictJsonError::Invalid)
+        }
     }
 
     fn raw(&self, number: &Number) -> Option<Ref<'_, RawValue>> {
         let index = usize::try_from(number.as_u64()?.checked_sub(Self::FIRST_HANDLE)?).ok()?;
-        Ref::filter_map(self.0.as_ref()?.borrow(), |tokens| {
+        Ref::filter_map(self.tokens.as_ref()?.borrow(), |tokens| {
             tokens.get(index).map(Box::as_ref)
         })
         .ok()
@@ -76,14 +131,18 @@ impl RequestNumbers {
 
     fn integer(&self, value: &Value) -> Option<i64> {
         let number = value.as_number()?;
-        number
-            .as_i64()
-            .or_else(|| self.raw(number)?.get().parse().ok())
+        number.as_i64().or_else(|| {
+            let raw = self.raw(number)?;
+            if self.admit_source && raw.get() == "-0" {
+                return None;
+            }
+            raw.get().parse().ok()
+        })
     }
 
     // Embedded JSON is serialized as data, not as a protocol envelope.
     fn json_text(&self, value: &Value) -> serde_json::Result<String> {
-        if self.0.is_some() {
+        if self.tokens.is_some() {
             serde_json::to_string(&RequestWire {
                 value,
                 numbers: self,
@@ -508,7 +567,7 @@ fn decode_request_with(
     let responses_input = if from == Protocol::OpenAiResponses {
         if admission {
             Some(
-                validate_responses_profile(snapshot, responses_stream(snapshot))
+                validate_responses_profile_with(snapshot, responses_stream(snapshot))
                     .map_err(AdapterError::invalid_admission)?,
             )
         } else {
@@ -664,8 +723,10 @@ impl Serialize for RequestWire<'_> {
 }
 
 /// Serialize a plain-text/tool Responses request without first building a
-/// `Value` object tree. Every object in that tree would allocate its own
-/// BTreeMap nodes, which dominate the conversion cost for an agent transcript.
+/// complete `Value` object tree. Every object in that tree would allocate its
+/// own BTreeMap nodes, which dominate the conversion cost for an agent
+/// transcript; embedded source subtrees such as tool schemas still arrive as
+/// `Value` and are written directly.
 /// Returns `None` for media-bearing requests, every refusal, and every shape
 /// this focused writer does not cover, so the caller falls back to the general
 /// encoder. The general encoder is therefore authoritative for error text and
@@ -814,12 +875,12 @@ fn encode_responses_plain<'a>(
     }
     if let Some(number) = &ir.temperature {
         write_direct_field(&mut out, &mut first, "temperature", |out| {
-            write_direct_value(out, &Value::Number(number.clone()))
+            write_direct_number(out, number)
         })?;
     }
     if let Some(number) = &ir.top_p {
         write_direct_field(&mut out, &mut first, "top_p", |out| {
-            write_direct_value(out, &Value::Number(number.clone()))
+            write_direct_number(out, number)
         })?;
     }
     if ir.reasoning.is_some() || ir.reasoning_summary.is_some() {
@@ -1133,6 +1194,18 @@ fn write_direct_value(out: &mut LimitedOutput<'_>, value: &Value) -> Result<(), 
     .map_err(|_| AdapterError::new("converted request could not be encoded"))
 }
 
+/// Write one scalar `Number` without wrapping it in a one-node `Value`. The
+/// exact-number table still owns the source token when one exists.
+fn write_direct_number(out: &mut LimitedOutput<'_>, number: &Number) -> Result<(), AdapterError> {
+    let numbers = out.numbers;
+    if let Some(raw) = numbers.raw(number) {
+        out.extend_from_slice(raw.get().as_bytes());
+    } else {
+        out.extend_from_slice(number.to_string().as_bytes());
+    }
+    Ok(())
+}
+
 fn direct_escaped_len(text: &str) -> usize {
     let mut len = 2;
     for byte in text.bytes() {
@@ -1292,6 +1365,18 @@ fn encode_request_value_with(
     options: &EncodeOptions<'_>,
     numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
+    encode_request_value_with_removed(to, ir, model, overrides, &[], options, numbers)
+}
+
+fn encode_request_value_with_removed(
+    to: Protocol,
+    ir: &RequestIr,
+    model: &str,
+    overrides: &BodyOverrides,
+    removed: &[&str],
+    options: &EncodeOptions<'_>,
+    numbers: &RequestNumbers,
+) -> Result<Value, AdapterError> {
     if to != Protocol::Gemini {
         refuse_foreign_signatures(ir, to)?;
     }
@@ -1302,7 +1387,7 @@ fn encode_request_value_with(
         Protocol::Gemini => encode_gemini(ir, numbers)?,
         Protocol::Ollama => encode_ollama(ir, model, numbers)?,
     };
-    finalize_body(value, to, ir.stream, model, overrides)
+    finalize_body(value, to, ir.stream, model, overrides, removed, numbers)
 }
 
 /// Build one same-protocol Responses body without decoding it into the shared
@@ -1374,6 +1459,19 @@ fn validate_responses_profile(
     snapshot: &RequestSnapshot<'_>,
     stream: bool,
 ) -> Result<Value, AdapterError> {
+    validate_responses_profile_with(
+        &RequestFields {
+            snapshot,
+            numbers: &RequestNumbers::default(),
+        },
+        stream,
+    )
+}
+
+fn validate_responses_profile_with(
+    snapshot: &RequestFields<'_, '_>,
+    stream: bool,
+) -> Result<Value, AdapterError> {
     for key in RESPONSES_STATEFUL_FIELDS {
         if snapshot.raw_field(key).is_some() {
             reject_responses_stateful_field(key)?;
@@ -1381,13 +1479,17 @@ fn validate_responses_profile(
     }
     for key in RESPONSES_CONTROL_FIELDS {
         if let Some(raw) = snapshot.raw_field(key) {
-            validate_responses_field(key, &parse_json_value(raw, key)?, stream)?;
+            validate_responses_field(
+                key,
+                &parse_json_value_with(raw, key, snapshot.numbers)?,
+                stream,
+            )?;
         }
     }
     let raw = snapshot
         .raw_field("input")
         .ok_or_else(|| AdapterError::invalid("input is required"))?;
-    let input = parse_json_value(raw, "input")?;
+    let input = parse_json_value_with(raw, "input", snapshot.numbers)?;
     validate_responses_turn(&input)?;
     Ok(input)
 }
@@ -5744,11 +5846,7 @@ fn encode_responses(
                 ))
             }
             Some(RequestReasoning::Effort(effort)) => {
-                let exact = matches!(
-                    effort.as_str(),
-                    "minimal" | "low" | "medium" | "high" | "xhigh"
-                ) || (options.allow_max_effort && effort == "max");
-                if !exact {
+                if !responses_effort_exact(effort, options.allow_max_effort) {
                     return Err(AdapterError::unsupported(
                         "reasoning effort has no exact Responses spelling",
                     ));
@@ -7016,24 +7114,33 @@ fn finalize_body(
     stream: bool,
     model: &str,
     overrides: &BodyOverrides,
+    removed: &[&str],
+    numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
     {
         let map = value
             .as_object_mut()
             .ok_or_else(|| AdapterError::invalid("encoded request must be a JSON object"))?;
+        for key in removed {
+            if *key != "model" && *key != "stream" {
+                map.remove(*key);
+            }
+        }
         for (key, raw) in overrides.iter() {
-            let value: Value = serde_json::from_str(raw)
+            let value = numbers
+                .decode_override(raw)
                 .map_err(|_| AdapterError::invalid("body override is not valid JSON"))?;
             map.insert(key.to_string(), value);
         }
         for key in DEFAULT_FIELDS {
-            if map.contains_key(*key) {
+            if map.contains_key(*key) || (removed.contains(key) && overrides.get(key).is_none()) {
                 continue;
             }
             let Some(raw) = overrides.get_default(key) else {
                 continue;
             };
-            let value: Value = serde_json::from_str(raw)
+            let value = numbers
+                .decode_override(raw)
                 .map_err(|_| AdapterError::invalid("body default is not valid JSON"))?;
             map.insert((*key).to_string(), value);
         }
@@ -7049,17 +7156,23 @@ fn finalize_body(
         match to {
             Protocol::OpenAiChat => {
                 if stream {
-                    match map.get_mut("stream_options") {
-                        Some(Value::Object(options)) => {
-                            options.insert("include_usage".into(), Value::Bool(true));
-                        }
-                        Some(_) => {
-                            return Err(AdapterError::invalid(
-                                "stream_options must be an object for Chat",
-                            ))
-                        }
-                        None => {
-                            map.insert("stream_options".into(), json!({"include_usage": true}));
+                    let keep_stream_options = !removed.contains(&"stream_options")
+                        || overrides.get("stream_options").is_some();
+                    if !keep_stream_options {
+                        map.remove("stream_options");
+                    } else {
+                        match map.get_mut("stream_options") {
+                            Some(Value::Object(options)) => {
+                                options.insert("include_usage".into(), Value::Bool(true));
+                            }
+                            Some(_) => {
+                                return Err(AdapterError::invalid(
+                                    "stream_options must be an object for Chat",
+                                ))
+                            }
+                            None => {
+                                map.insert("stream_options".into(), json!({"include_usage": true}));
+                            }
                         }
                     }
                 } else {
@@ -7070,7 +7183,8 @@ fn finalize_body(
                 // `store` is a real Responses control: an explicit client or
                 // override value is preserved, and the encoder already wrote
                 // the stateless false default when it was omitted.
-                if !map.contains_key("store") {
+                let keep_store = !removed.contains(&"store") || overrides.get("store").is_some();
+                if keep_store && !map.contains_key("store") {
                     map.insert("store".into(), Value::Bool(false));
                 }
             }
@@ -7263,17 +7377,87 @@ pub fn convert_request(
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
 ) -> Result<ConvertedRequest, RequestConversionFailure> {
+    convert_request_with_policy(
+        source,
+        target,
+        snapshot,
+        options,
+        &BodyOverrides::default(),
+        &[],
+    )
+}
+
+/// Internal conversion entry shared by the old public API and the public
+/// request writer. `overrides` and `removed` are target top-level mutations;
+/// when they are empty the borrowed lanes keep their exact old behavior.
+pub(crate) fn convert_request_with_policy(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+    overrides: &BodyOverrides,
+    removed: &[&str],
+) -> Result<ConvertedRequest, RequestConversionFailure> {
     if !options.strict || options.model.is_empty() {
         return Err(RequestConversionError::InvalidBody.into());
     }
-    if let Some(result) = convert_request_borrowed(source, target, snapshot, options) {
-        return result;
+    if overrides.is_empty() && removed.is_empty() {
+        if let Some(result) = convert_request_borrowed(source, target, snapshot, options) {
+            return result;
+        }
     }
     let numbers = RequestNumbers::exact();
-    let fields = RequestFields {
-        snapshot,
-        numbers: &numbers,
+    let (ir, restore_losses) = prepare_request_ir(source, snapshot, options, &numbers)?;
+    let encode_options = EncodeOptions {
+        chat_reasoning_field: options.chat_reasoning_field,
+        allow_max_effort: options.allow_max_effort,
+        default_max_tokens: options.default_max_tokens,
     };
+    let direct =
+        if target == Protocol::OpenAiResponses && overrides.is_empty() && removed.is_empty() {
+            encode_responses_direct(&ir, options.model, options.hard_cap, &numbers)
+        } else {
+            None
+        };
+    let body = match direct {
+        Some(result) => result,
+        None => {
+            let value = encode_request_value_with_removed(
+                target,
+                &ir,
+                options.model,
+                overrides,
+                removed,
+                &encode_options,
+                &numbers,
+            )
+            .map_err(|error| RequestConversionFailure {
+                error: RequestConversionError::from_adapter(error),
+                restore_losses,
+            })?;
+            serialize_bounded(&value, options.hard_cap, &numbers)
+        }
+    }
+    .map_err(|error| RequestConversionFailure {
+        error,
+        restore_losses,
+    })?;
+    // Encoder observations exist only after the output was bounded and encoded.
+    let losses = completed_request_losses(target, &ir, &encode_options, restore_losses);
+    Ok(ConvertedRequest {
+        body,
+        dropped_hints: losses.hint_field,
+        losses,
+    })
+}
+
+fn prepare_request_ir(
+    source: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+    numbers: &RequestNumbers,
+) -> Result<(RequestIr, RequestLosses), RequestConversionFailure> {
+    let fields = RequestFields { snapshot, numbers };
     let mut ir = decode_request_with(source, &fields, options.stream, false).map_err(|error| {
         RequestConversionFailure::from(RequestConversionError::from_adapter(error))
     })?;
@@ -7298,47 +7482,18 @@ pub fn convert_request(
             });
         }
     }
-    let encode_options = EncodeOptions {
-        chat_reasoning_field: options.chat_reasoning_field,
-        allow_max_effort: options.allow_max_effort,
-        default_max_tokens: options.default_max_tokens,
-    };
-    let direct = if target == Protocol::OpenAiResponses {
-        encode_responses_direct(&ir, options.model, options.hard_cap, &numbers)
-    } else {
-        None
-    };
-    let body = match direct {
-        Some(result) => result,
-        None => {
-            let value = encode_request_value_with(
-                target,
-                &ir,
-                options.model,
-                &BodyOverrides::default(),
-                &encode_options,
-                &numbers,
-            )
-            .map_err(|error| RequestConversionFailure {
-                error: RequestConversionError::from_adapter(error),
-                restore_losses,
-            })?;
-            serialize_bounded(&value, options.hard_cap, &numbers)
-        }
-    }
-    .map_err(|error| RequestConversionFailure {
-        error,
-        restore_losses,
-    })?;
-    // Encoder observations exist only after the output was bounded and
-    // encoded; the restore observations above survive an earlier failure.
-    let mut losses = restore_losses.union(encoder_losses(target, &ir, &encode_options));
-    losses.hint_field = hint_dropped(target, &ir);
-    Ok(ConvertedRequest {
-        body,
-        dropped_hints: losses.hint_field,
-        losses,
-    })
+    Ok((ir, restore_losses))
+}
+
+fn completed_request_losses(
+    target: Protocol,
+    ir: &RequestIr,
+    options: &EncodeOptions<'_>,
+    restore_losses: RequestLosses,
+) -> RequestLosses {
+    let mut losses = restore_losses.union(encoder_losses(target, ir, options));
+    losses.hint_field = hint_dropped(target, ir);
+    losses
 }
 
 /// Fixed losses a target encoder records. Foreign thinking signatures and
@@ -7659,6 +7814,27 @@ struct RawJsonCursor<'a> {
     rest: &'a str,
 }
 
+// Skip whole words of plain text; escape, quote and control handling stays in
+// the scalar parser. Borrow can cause false positives, not missed bytes.
+fn json_plain_prefix(bytes: &[u8]) -> usize {
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONE * 128;
+    let mut prefix = 0;
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"));
+        let quotes = word ^ (ONE * u64::from(b'"'));
+        let escapes = word ^ (ONE * u64::from(b'\\'));
+        let special = (quotes.wrapping_sub(ONE) & !quotes)
+            | (escapes.wrapping_sub(ONE) & !escapes)
+            | (word.wrapping_sub(ONE * 32) & !word);
+        if special & HIGH != 0 {
+            break;
+        }
+        prefix += 8;
+    }
+    prefix
+}
+
 impl<'a> RawJsonCursor<'a> {
     fn new(raw: &'a str) -> Self {
         Self { rest: raw }
@@ -7703,7 +7879,9 @@ impl<'a> RawJsonCursor<'a> {
         let start = self.rest;
         let bytes = start.as_bytes();
         let mut index = 1;
-        while let Some(&byte) = bytes.get(index) {
+        while index < bytes.len() {
+            index += json_plain_prefix(&bytes[index..]);
+            let &byte = bytes.get(index)?;
             index += 1;
             match byte {
                 b'"' => {
@@ -7908,6 +8086,10 @@ fn json_string_literal_valid(raw: &str) -> bool {
     }
     let mut index = 1;
     while index < end {
+        index += json_plain_prefix(&bytes[index..end]);
+        if index == end {
+            break;
+        }
         match bytes[index] {
             b'\\' => {
                 index += 1;
@@ -8021,6 +8203,13 @@ fn validate_json_strings_value(cursor: &mut RawJsonCursor<'_>) -> Option<()> {
             let raw = cursor.take_string()?;
             json_string_literal_valid(raw).then_some(())
         }
+        b'-' | b'0'..=b'9' => {
+            let raw = cursor.parse_value()?;
+            // Match the canonical decoder's number range: a token that
+            // serde_json cannot represent (for example `1e999`) is a source
+            // invalid body, not a value to pass through unchanged.
+            serde_json::from_str::<Value>(raw).ok().map(|_| ())
+        }
         _ => cursor.skip_value(),
     }
 }
@@ -8028,6 +8217,10 @@ fn validate_json_strings_value(cursor: &mut RawJsonCursor<'_>) -> Option<()> {
 fn raw_i64(raw: Option<&str>) -> Result<Option<i64>, ()> {
     match raw {
         None | Some("null") => Ok(None),
+        // `-0` is valid JSON but the canonical decoder reads it as a float
+        // value, not an integer. Keep that source-admission behavior instead
+        // of accepting it through the exact-number borrowing path.
+        Some("-0") => Err(()),
         Some(raw) => raw.parse::<i64>().map(Some).map_err(|_| ()),
     }
 }
@@ -8041,7 +8234,12 @@ fn raw_number(raw: Option<&str>) -> Result<Option<&str>, ()> {
                 .first()
                 .is_some_and(|byte| *byte == b'-' || byte.is_ascii_digit()) =>
         {
-            Ok(Some(raw))
+            let value: Value = serde_json::from_str(raw).map_err(|_| ())?;
+            if value.is_number() {
+                Ok(Some(raw))
+            } else {
+                Err(())
+            }
         }
         Some(_) => Err(()),
     }
@@ -8060,6 +8258,7 @@ fn raw_bool(raw: &str) -> Option<bool> {
 /// reservation, and the cumulative positive growth stays near the final size.
 struct RawOutput {
     out: Vec<u8>,
+    hint: usize,
     limit: usize,
     exceeded: bool,
 }
@@ -8067,7 +8266,8 @@ struct RawOutput {
 impl RawOutput {
     fn new(input_len: usize, limit: usize) -> Self {
         Self {
-            out: Vec::with_capacity(input_len.min(limit)),
+            out: Vec::new(),
+            hint: input_len.min(limit),
             limit,
             exceeded: false,
         }
@@ -8089,8 +8289,13 @@ impl std::io::Write for RawOutput {
             // Grow with headroom so a slightly larger target needs one exact
             // reservation instead of a reallocation per small write. The cap
             // still bounds both growth and a runaway output.
-            let headroom = (self.out.capacity() / 16).max(4096);
-            let reserve_to = needed.max(self.out.capacity() + headroom).min(self.limit);
+            let initial = self.out.capacity() == 0 && needed <= self.hint;
+            let reserve_to = if initial {
+                self.hint
+            } else {
+                let headroom = (self.out.capacity() / 16).max(4096);
+                needed.max(self.out.capacity() + headroom).min(self.limit)
+            };
             self.out.reserve_exact(reserve_to - self.out.len());
         }
         self.out.extend_from_slice(bytes);
@@ -8102,14 +8307,389 @@ impl std::io::Write for RawOutput {
     }
 }
 
+/// Frozen target policy for a direct request writer. It carries only the
+/// fields the borrowed writers need; the canonical converter still receives the
+/// full public option record.
+#[derive(Clone, Copy)]
+struct TargetPolicy<'a> {
+    model: &'a str,
+    stream: bool,
+    body_stream: bool,
+    max_tokens_override: Option<i64>,
+    default_max_tokens: Option<i64>,
+    intent: Option<&'a RequestReasoning>,
+    allow_max_effort: bool,
+    chat_reasoning_field: &'a str,
+    output_limit: Option<i64>,
+    overrides: Option<&'a BodyOverrides>,
+    removed: &'a [&'a str],
+    hard_cap: usize,
+    /// The public path resolves the exact target output limit after the source
+    /// shape is known and stores `Some(value)` so validation and output cannot
+    /// disagree. The legacy one-shot API leaves this `None` and keeps each
+    /// writer's historical resolution.
+    resolved_max_tokens: Option<Option<i64>>,
+}
+
+impl<'a> TargetPolicy<'a> {
+    fn from_request_options<'b>(options: &'a RequestOptions<'b>) -> Self
+    where
+        'b: 'a,
+    {
+        Self {
+            model: options.model,
+            stream: options.stream,
+            body_stream: options.body_stream,
+            max_tokens_override: options.max_tokens_override,
+            default_max_tokens: options.default_max_tokens,
+            intent: options.intent.as_ref(),
+            allow_max_effort: options.allow_max_effort,
+            chat_reasoning_field: options.chat_reasoning_field,
+            output_limit: options.output_limit,
+            overrides: None,
+            removed: &[],
+            hard_cap: options.hard_cap,
+            resolved_max_tokens: None,
+        }
+    }
+
+    fn override_raw(&self, key: &str) -> Option<&'a str> {
+        self.overrides.and_then(|overrides| overrides.get(key))
+    }
+
+    fn override_default_raw(&self, key: &str) -> Option<&'a str> {
+        self.overrides
+            .and_then(|overrides| overrides.get_default(key))
+    }
+
+    fn is_removed(&self, key: &str) -> bool {
+        self.removed.contains(&key)
+    }
+
+    fn default_if_missing(&self, key: &str, generated: bool) -> Option<&'a str> {
+        if generated || self.is_removed(key) || self.override_raw(key).is_some() {
+            return None;
+        }
+        self.override_default_raw(key)
+    }
+}
+
+/// Freeze the exact output limit a target will emit from the typed, default,
+/// removal and raw override layers. The public path calls this once after the
+/// source shape is known and stores the result in `TargetPolicy`, so the same
+/// number drives validation and the final field. A raw override wins over the
+/// typed/source value and the removal; a typed `max_tokens_override` wins over
+/// the source; the typed default supplies a missing Messages limit before a
+/// raw default does.
+///
+/// `Ok(None)` means the public path does not need to replace the writer's
+/// legacy resolution (a raw non-integer Chat/Responses override is forwarded
+/// as before). `Ok(Some(None))` means the target will not emit a limit.
+fn resolve_target_max_tokens(
+    target: Protocol,
+    source: Option<i64>,
+    policy: &TargetPolicy<'_>,
+) -> Result<Option<Option<i64>>, RequestConversionError> {
+    let key = match target {
+        Protocol::OpenAiChat | Protocol::AnthropicMessages => "max_tokens",
+        Protocol::OpenAiResponses => "max_output_tokens",
+        _ => return Ok(None),
+    };
+    if target == Protocol::OpenAiChat {
+        // The merge can emit either or both Chat spellings. Even an alias
+        // added by a default must obey the cap when it reaches the wire.
+        let alias = "max_completion_tokens";
+        if let Some(raw) = policy
+            .override_raw(alias)
+            .or_else(|| policy.default_if_missing(alias, false))
+        {
+            validate_raw_target_max(raw, policy.output_limit, false)?;
+        }
+    }
+    let base = policy.max_tokens_override.or(source).or_else(|| {
+        (target == Protocol::AnthropicMessages)
+            .then_some(policy.default_max_tokens)
+            .flatten()
+    });
+    let raw = policy.override_raw(key);
+    if raw.is_none() && policy.is_removed(key) {
+        return match target {
+            // The canonical finalizer removes the member and then cannot read
+            // the positive Messages limit it requires.
+            Protocol::AnthropicMessages => Err(RequestConversionError::InvalidBody),
+            _ => Ok(Some(None)),
+        };
+    }
+    if let Some(raw) = raw.or_else(|| policy.default_if_missing(key, base.is_some())) {
+        return Ok(validate_raw_target_max(
+            raw,
+            policy.output_limit,
+            target == Protocol::AnthropicMessages,
+        )?
+        .map(Some));
+    }
+    if target == Protocol::AnthropicMessages && base.is_none() {
+        return Err(RequestConversionError::MissingMaxTokens);
+    }
+    validate_target_max(base, policy.output_limit)?;
+    Ok(Some(base))
+}
+
+fn validate_target_max(value: Option<i64>, cap: Option<i64>) -> Result<(), RequestConversionError> {
+    if value.is_some_and(|value| value < 1 || cap.is_some_and(|cap| value > cap)) {
+        return Err(RequestConversionError::MissingMaxTokens);
+    }
+    Ok(())
+}
+
+fn validate_raw_target_max(
+    raw: &str,
+    cap: Option<i64>,
+    required: bool,
+) -> Result<Option<i64>, RequestConversionError> {
+    let raw = raw.trim();
+    if let Ok(Some(value)) = raw_i64(Some(raw)) {
+        validate_target_max(Some(value), cap)?;
+        return Ok(Some(value));
+    }
+    if required || cap.is_some() {
+        return Err(RequestConversionError::InvalidBody);
+    }
+    // Keep the existing opaque raw-overlay contract for optional, uncapped
+    // OpenAI controls. A cap cannot be enforced on such a spelling.
+    Ok(None)
+}
+
+/// Freeze the stream and output-limit policy for one public direct plan. The
+/// stream check keeps the canonical order: a changed stream is refused before
+/// any output-limit category.
+fn apply_target_policy(
+    target: Protocol,
+    source: Option<i64>,
+    policy: &mut TargetPolicy<'_>,
+) -> Result<(), RequestConversionError> {
+    if policy.body_stream != policy.stream {
+        return Err(RequestConversionError::StreamChanged);
+    }
+    policy.resolved_max_tokens = resolve_target_max_tokens(target, source, policy)?;
+    Ok(())
+}
+
+/// Top-level keys a Chat writer may emit. It bounds the "already written"
+/// bitmap so an override for an absent field is appended exactly once.
+const CHAT_TARGET_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "response_format",
+    "reasoning_effort",
+    "thinking",
+    "verbosity",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "service_tier",
+    "store",
+    "stream",
+    "stream_options",
+];
+
+const MESSAGES_TARGET_KEYS: &[&str] = &[
+    "model",
+    "system",
+    "messages",
+    "tools",
+    "tool_choice",
+    "max_tokens",
+    "thinking",
+    "output_config",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "stream",
+];
+
+const RESPONSES_TARGET_KEYS: &[&str] = &[
+    "model",
+    "instructions",
+    "input",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "reasoning",
+    "text",
+    "prompt_cache_key",
+    "safety_identifier",
+    "user",
+    "metadata",
+    "client_metadata",
+    "service_tier",
+    "include",
+    "stream",
+    "store",
+];
+
+/// Policy-aware top-level writer shared by the borrowed request lanes.
+///
+/// A generated field is written unless `removed` names it; a raw override
+/// wins over both, and the structural model/stream fields are always the
+/// frozen policy values. Defaults use the same known-field list as
+/// `finalize_body`, so a borrowed writer and the canonical value path agree.
+struct TargetWriter<'a, 'p, W: std::io::Write> {
+    out: &'a mut W,
+    first: bool,
+    policy: &'a TargetPolicy<'p>,
+    keys: &'static [&'static str],
+    written: u64,
+}
+
+impl<'a, 'p, W: std::io::Write> TargetWriter<'a, 'p, W> {
+    fn new(out: &'a mut W, policy: &'a TargetPolicy<'p>, keys: &'static [&'static str]) -> Self {
+        debug_assert!(keys.len() <= 64, "the written bitmap is 64 keys wide");
+        Self {
+            out,
+            first: true,
+            policy,
+            keys,
+            written: 0,
+        }
+    }
+
+    fn mark(&mut self, key: &str) {
+        if let Some(index) = self.keys.iter().position(|candidate| *candidate == key) {
+            self.written |= 1u64 << index;
+        }
+    }
+
+    fn was_written(&self, key: &str) -> bool {
+        self.keys
+            .iter()
+            .position(|candidate| *candidate == key)
+            .is_some_and(|index| self.written & (1u64 << index) != 0)
+    }
+
+    /// Write one generated field, unless an override replaces it or a removal
+    /// drops it. The override always wins over the removal.
+    fn generated(
+        &mut self,
+        key: &'static str,
+        write: impl FnOnce(&mut W) -> Option<()>,
+    ) -> Option<()> {
+        self.mark(key);
+        if let Some(raw) = self.policy.override_raw(key) {
+            write_key(self.out, &mut self.first, key)?;
+            self.out.write_all(raw.as_bytes()).ok()?;
+            return Some(());
+        }
+        if self.policy.is_removed(key) {
+            return Some(());
+        }
+        write_key(self.out, &mut self.first, key)?;
+        write(self.out)
+    }
+
+    fn generated_raw(&mut self, key: &'static str, raw: &str) -> Option<()> {
+        self.generated(key, |out| out.write_all(raw.as_bytes()).ok())
+    }
+
+    /// Write a structural field. `model` and `stream` are owned by the frozen
+    /// policy and cannot be replaced or removed.
+    fn required(
+        &mut self,
+        key: &'static str,
+        write: impl FnOnce(&mut W) -> Option<()>,
+    ) -> Option<()> {
+        self.mark(key);
+        write_key(self.out, &mut self.first, key)?;
+        write(self.out)
+    }
+
+    /// Write a field whose override has already been merged into the generated
+    /// bytes. Removals still suppress it when no override exists.
+    fn merged(
+        &mut self,
+        key: &'static str,
+        write: impl FnOnce(&mut W) -> Option<()>,
+    ) -> Option<()> {
+        self.mark(key);
+        if self.policy.is_removed(key) && self.policy.override_raw(key).is_none() {
+            return Some(());
+        }
+        write_key(self.out, &mut self.first, key)?;
+        write(self.out)
+    }
+
+    /// Prevent an override/default for a field the target normalization would
+    /// remove. The key is marked as handled without emitting it.
+    fn suppress(&mut self, key: &'static str) {
+        self.mark(key);
+    }
+
+    fn write_max(&mut self, key: &'static str, legacy: Option<i64>) -> Option<()> {
+        match self.policy.resolved_max_tokens {
+            Some(Some(value)) => self.merged(key, |out| write_i64(out, value)),
+            Some(None) => {
+                self.suppress(key);
+                Some(())
+            }
+            None => match legacy {
+                Some(value) => self.generated(key, |out| write_i64(out, value)),
+                None => Some(()),
+            },
+        }
+    }
+
+    fn finish(&mut self) -> Option<()> {
+        let Some(overrides) = self.policy.overrides else {
+            return Some(());
+        };
+        for (key, raw) in overrides.iter() {
+            if key == "model" || key == "stream" || self.was_written(key) {
+                continue;
+            }
+            write_key(self.out, &mut self.first, key)?;
+            self.out.write_all(raw.as_bytes()).ok()?;
+        }
+        for &key in DEFAULT_FIELDS {
+            if key == "model" || key == "stream" {
+                continue;
+            }
+            let Some(raw) = self.policy.default_if_missing(key, self.was_written(key)) else {
+                continue;
+            };
+            write_key(self.out, &mut self.first, key)?;
+            self.out.write_all(raw.as_bytes()).ok()?;
+        }
+        Some(())
+    }
+}
+
+fn write_json_string<W: std::io::Write>(out: &mut W, value: &str) -> Option<()> {
+    serde_json::to_writer(out, value).ok()
+}
+
 fn write_key<W: std::io::Write>(out: &mut W, first: &mut bool, key: &str) -> Option<()> {
     if !*first {
         out.write_all(b",").ok()?;
     }
     *first = false;
-    out.write_all(b"\"").ok()?;
-    out.write_all(key.as_bytes()).ok()?;
-    out.write_all(b"\":").ok()?;
+    write_json_string(out, key)?;
+    out.write_all(b":").ok()?;
     Some(())
 }
 
@@ -8121,9 +8701,340 @@ fn write_bool<W: std::io::Write>(out: &mut W, value: bool) -> Option<()> {
     out.write_all(if value { b"true" } else { b"false" }).ok()
 }
 
+/// One validated image source, kept as borrowed wire spans. The admitted body
+/// already proved the data URL/media-type pairing, so projection and every
+/// target writer reuse these spans instead of scanning and validating the raw
+/// part again.
+#[derive(Clone, Copy)]
+struct OpenAiImagePart<'a> {
+    media_type: &'a str,
+    data: &'a str,
+    url: &'a str,
+    detail: &'a str,
+}
+
+/// One validated user document. `data` is the bare base64 payload for a data
+/// URL (or the bare PDF reference admitted from Chat) and `url` is an HTTPS
+/// reference. Chat/Responses differ in which source form they admit; both
+/// keep the exact admitted spans here.
+#[derive(Clone, Copy)]
+struct OpenAiDocumentPart<'a> {
+    media_type: &'a str,
+    data: &'a str,
+    url: &'a str,
+    filename: &'a str,
+    detail: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum OpenAiUserPart<'a> {
+    Text(&'a str),
+    Image(OpenAiImagePart<'a>),
+    Document(OpenAiDocumentPart<'a>),
+}
+
+fn parse_openai_image<'a>(reference: &'a str, detail: &'a str) -> Option<OpenAiImagePart<'a>> {
+    media::validate_image_wire_source(reference, detail).ok()?;
+    if let Some(rest) = reference.strip_prefix("data:") {
+        let (media_type, data) = rest.split_once(";base64,")?;
+        Some(OpenAiImagePart {
+            media_type,
+            data,
+            url: "",
+            detail,
+        })
+    } else {
+        Some(OpenAiImagePart {
+            media_type: "",
+            data: "",
+            url: reference,
+            detail,
+        })
+    }
+}
+
+fn parse_openai_document<'a>(
+    reference: &'a str,
+    filename: &'a str,
+    detail: &'a str,
+    allow_bare: bool,
+) -> Option<OpenAiDocumentPart<'a>> {
+    media::validate_document_wire_data(reference, filename, detail, allow_bare).ok()?;
+    if let Some(rest) = reference.strip_prefix("data:") {
+        let (media_type, data) = rest.split_once(";base64,")?;
+        Some(OpenAiDocumentPart {
+            media_type,
+            data,
+            url: "",
+            filename,
+            detail,
+        })
+    } else if allow_bare {
+        Some(OpenAiDocumentPart {
+            media_type: DOCUMENT_PDF,
+            data: reference,
+            url: "",
+            filename,
+            detail,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_openai_document_url<'a>(
+    url: &'a str,
+    filename: &'a str,
+    detail: &'a str,
+) -> Option<OpenAiDocumentPart<'a>> {
+    media::validate_document_values("", "", url, filename, "", "", detail, None).ok()?;
+    Some(OpenAiDocumentPart {
+        media_type: "",
+        data: "",
+        url,
+        filename,
+        detail,
+    })
+}
+
+fn parse_openai_user_part(raw: &str, responses: bool) -> Option<OpenAiUserPart<'_>> {
+    let (mut kind, mut value, mut detail, mut annotations) = (None, None, None, None);
+    let (mut file, mut file_data, mut file_url, mut filename) = (None, None, None, None);
+    for_each_member(raw, |key, raw| {
+        match key {
+            "\"type\"" => kind = Some(simple_string_value(raw)?),
+            "\"image_url\"" if value.is_none() => value = Some(("image", raw)),
+            "\"text\"" if value.is_none() => value = Some(("text", raw)),
+            "\"refusal\"" if value.is_none() => value = Some(("refusal", raw)),
+            "\"file\"" if !responses && file.is_none() => file = Some(raw),
+            "\"file_data\"" if responses && file_data.is_none() => file_data = Some(raw),
+            "\"file_url\"" if responses && file_url.is_none() => file_url = Some(raw),
+            "\"filename\"" if responses => filename = Some(raw),
+            "\"detail\"" => detail = Some(raw),
+            "\"annotations\"" if responses => annotations = Some(raw),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let kind = kind?;
+    if !responses && kind == "file" {
+        if value.is_some() || annotations.is_some() || file_data.is_some() || file_url.is_some() {
+            return None;
+        }
+        let mut data = None;
+        let mut name = None;
+        for_each_member(file?, |key, raw| {
+            match key {
+                "\"file_data\"" => data = Some(raw),
+                "\"filename\"" => name = Some(raw),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let reference = simple_string_value(data?)?;
+        let filename = match name {
+            Some(raw) => simple_string_value(raw)?,
+            None => "",
+        };
+        let document = parse_openai_document(reference, filename, "", true)?;
+        if document.media_type != media::DOCUMENT_PDF {
+            return None;
+        }
+        return Some(OpenAiUserPart::Document(document));
+    }
+    if responses && kind == "input_file" {
+        if value.is_some() || annotations.is_some() || file.is_some() {
+            return None;
+        }
+        let filename = match filename {
+            Some(raw) => simple_string_value(raw)?,
+            None => "",
+        };
+        let detail = match detail {
+            Some(raw) => simple_string_value(raw)?,
+            None => "",
+        };
+        return match (file_data, file_url) {
+            (Some(data), None) => {
+                parse_openai_document(simple_string_value(data)?, filename, detail, false)
+                    .map(OpenAiUserPart::Document)
+            }
+            (None, Some(url)) => {
+                parse_openai_document_url(simple_string_value(url)?, filename, detail)
+                    .map(OpenAiUserPart::Document)
+            }
+            _ => None,
+        };
+    }
+    let (field, raw) = value?;
+    match (responses, kind, field) {
+        (false, "text", "text") => {
+            (detail.is_none() && annotations.is_none() && json_string_literal_valid(raw))
+                .then_some(OpenAiUserPart::Text(raw))
+        }
+        (false, "refusal", "refusal") if detail.is_none() && annotations.is_none() => {
+            json_string_literal_valid(raw).then_some(OpenAiUserPart::Text(raw))
+        }
+        (true, "input_text" | "output_text", "text") => {
+            if detail.is_some() {
+                return None;
+            }
+            if let Some(annotations) = annotations {
+                empty_array_raw(annotations)?;
+            }
+            json_string_literal_valid(raw).then_some(OpenAiUserPart::Text(raw))
+        }
+        // The canonical decoder accepts a Responses `text` part only with
+        // `type` and `text`; any annotations member is a refusal.
+        (true, "text", "text") => {
+            (detail.is_none() && annotations.is_none() && json_string_literal_valid(raw))
+                .then_some(OpenAiUserPart::Text(raw))
+        }
+        (true, "refusal", "refusal") if detail.is_none() && annotations.is_none() => {
+            json_string_literal_valid(raw).then_some(OpenAiUserPart::Text(raw))
+        }
+        (false, "image_url", "image") => {
+            let mut url = None;
+            for_each_member(raw, |key, raw| {
+                match key {
+                    "\"url\"" => url = Some(raw),
+                    "\"detail\"" => detail = Some(raw),
+                    _ => return None,
+                }
+                Some(())
+            })?;
+            let reference = simple_string_value(url?)?;
+            let detail = match detail {
+                Some(raw) => simple_string_value(raw)?,
+                None => "",
+            };
+            parse_openai_image(reference, detail).map(OpenAiUserPart::Image)
+        }
+        (true, "input_image", "image") if annotations.is_none() => {
+            let reference = simple_string_value(raw)?;
+            let detail = match detail {
+                Some(raw) => simple_string_value(raw)?,
+                None => "",
+            };
+            parse_openai_image(reference, detail).map(OpenAiUserPart::Image)
+        }
+        _ => None,
+    }
+}
+
+fn write_text_part(out: &mut impl std::io::Write, raw: &str, responses: bool) -> Option<()> {
+    out.write_all(if responses {
+        b"{\"type\":\"input_text\",\"text\":"
+    } else {
+        b"{\"type\":\"text\",\"text\":"
+    })
+    .ok()?;
+    out.write_all(raw.as_bytes()).ok()?;
+    out.write_all(b"}").ok()
+}
+
+fn write_openai_user_parts(
+    out: &mut impl std::io::Write,
+    parts: &[OpenAiUserPart<'_>],
+    source_responses: bool,
+) -> Option<()> {
+    let mut first = true;
+    for part in parts {
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        match part {
+            OpenAiUserPart::Text(raw) => write_text_part(out, raw, !source_responses)?,
+            OpenAiUserPart::Image(image) => {
+                write_openai_image(out, image, source_responses)?;
+            }
+            OpenAiUserPart::Document(document) => {
+                write_openai_document(out, document, source_responses)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn write_openai_image(
+    out: &mut impl std::io::Write,
+    image: &OpenAiImagePart<'_>,
+    source_responses: bool,
+) -> Option<()> {
+    out.write_all(if source_responses {
+        b"{\"type\":\"image_url\",\"image_url\":{\"url\":"
+    } else {
+        b"{\"type\":\"input_image\",\"image_url\":"
+    })
+    .ok()?;
+    out.write_all(b"\"").ok()?;
+    if image.url.is_empty() {
+        out.write_all(b"data:").ok()?;
+        out.write_all(image.media_type.as_bytes()).ok()?;
+        out.write_all(b";base64,").ok()?;
+        out.write_all(image.data.as_bytes()).ok()?;
+    } else {
+        out.write_all(image.url.as_bytes()).ok()?;
+    }
+    out.write_all(b"\"").ok()?;
+    if !image.detail.is_empty() {
+        out.write_all(b",\"detail\":").ok()?;
+        write_json_string(out, image.detail)?;
+    }
+    out.write_all(if source_responses { b"}}" } else { b"}" })
+        .ok()
+}
+
+fn write_openai_document(
+    out: &mut impl std::io::Write,
+    document: &OpenAiDocumentPart<'_>,
+    source_responses: bool,
+) -> Option<()> {
+    if source_responses {
+        // Chat has no URL document and no document detail. The canonical
+        // writer also keeps only filename plus the bare base64 payload.
+        if !document.url.is_empty() || !document.detail.is_empty() {
+            return None;
+        }
+        if document.media_type != DOCUMENT_PDF {
+            return None;
+        }
+        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":")
+            .ok()?;
+        write_json_string(out, document.data)?;
+        if !document.filename.is_empty() {
+            out.write_all(b",\"filename\":").ok()?;
+            write_json_string(out, document.filename)?;
+        }
+        out.write_all(b"}}").ok()
+    } else {
+        out.write_all(b"{\"type\":\"input_file\",\"").ok()?;
+        if !document.url.is_empty() {
+            out.write_all(b"file_url\":").ok()?;
+            write_json_string(out, document.url)?;
+        } else {
+            out.write_all(b"file_data\":\"data:").ok()?;
+            out.write_all(document.media_type.as_bytes()).ok()?;
+            out.write_all(b";base64,").ok()?;
+            out.write_all(document.data.as_bytes()).ok()?;
+            out.write_all(b"\"").ok()?;
+        }
+        if !document.filename.is_empty() {
+            out.write_all(b",\"filename\":").ok()?;
+            write_json_string(out, document.filename)?;
+        }
+        if !document.detail.is_empty() {
+            out.write_all(b",\"detail\":").ok()?;
+            write_json_string(out, document.detail)?;
+        }
+        out.write_all(b"}").ok()
+    }
+}
+
 const EMPTY_SCHEMA: &[u8] = b"{\"type\":\"object\",\"properties\":{}}";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChatMessageRole {
     System,
     User,
@@ -8135,6 +9046,10 @@ struct ChatMessageView<'a> {
     role: ChatMessageRole,
     content: Option<&'a str>,
     content_other: bool,
+    has_thinking: bool,
+    /// The raw reasoning string literal, when the source carried one. The
+    /// public request view exposes this span without decoding it again.
+    thinking: Option<&'a str>,
     tool_calls: Option<&'a str>,
     tool_calls_present: bool,
     tool_calls_other: bool,
@@ -8142,6 +9057,11 @@ struct ChatMessageView<'a> {
     tool_call_id_present: bool,
     tool_call_id_other: bool,
     calls: std::ops::Range<usize>,
+    /// Start and length of a parsed user content array in
+    /// `ChatResponsesShape::user_parts`. Two `u32`s keep the per-message
+    /// struct at its previous allocation size.
+    parts_start: u32,
+    parts_len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -8151,11 +9071,132 @@ struct ChatCallView<'a> {
     arguments: Option<&'a str>,
 }
 
-fn parse_chat_message(raw: &str) -> Option<ChatMessageView<'_>> {
+#[derive(Clone)]
+enum ToolChoiceView<'a> {
+    Auto,
+    None,
+    Required,
+    Tool(Cow<'a, str>),
+}
+
+fn raw_text_value<'a>(raw: &'a str) -> Option<Cow<'a, str>> {
+    match simple_string_value(raw) {
+        Some(value) => Some(Cow::Borrowed(value)),
+        None => serde_json::from_str::<String>(raw).ok().map(Cow::Owned),
+    }
+}
+
+fn parse_chat_tool_choice(raw: &str) -> Option<ToolChoiceView<'_>> {
+    if let Some(mode) = simple_string_value(raw) {
+        return match mode {
+            "auto" => Some(ToolChoiceView::Auto),
+            "none" => Some(ToolChoiceView::None),
+            "required" => Some(ToolChoiceView::Required),
+            _ => None,
+        };
+    }
+    let mut kind = None;
+    let mut function = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(raw_text_value(value)?),
+            "\"function\"" => function = Some(value),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if kind.as_deref() != Some("function") {
+        return None;
+    }
+    let mut name = None;
+    for_each_member(function?, |key, value| {
+        if key != "\"name\"" {
+            return None;
+        }
+        name = Some(raw_text_value(value)?);
+        Some(())
+    })?;
+    Some(ToolChoiceView::Tool(name?))
+}
+
+struct OpenAiFormat<'a> {
+    kind: RequestFormatKind,
+    name: Cow<'a, str>,
+    description: Cow<'a, str>,
+    schema: Option<&'a str>,
+    strict: Option<bool>,
+}
+
+fn parse_schema_format<'a>(raw: &'a str) -> Option<OpenAiFormat<'a>> {
+    let (mut name, mut description, mut schema, mut strict) = (None, None, None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"name\"" => name = Some(raw_text_value(value)?),
+            "\"description\"" => description = Some(raw_text_value(value)?),
+            "\"schema\"" => {
+                if !value.starts_with('{') || !validate_json_strings(value) {
+                    return None;
+                }
+                schema = Some(value);
+            }
+            "\"strict\"" => strict = Some(raw_bool(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some(OpenAiFormat {
+        kind: RequestFormatKind::JsonSchema,
+        name: name.unwrap_or(Cow::Borrowed("")),
+        description: description.unwrap_or(Cow::Borrowed("")),
+        schema,
+        strict,
+    })
+}
+
+fn parse_chat_response_format(raw: &str) -> Option<OpenAiFormat<'_>> {
+    let mut kind = None;
+    let mut spec = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(raw_text_value(value)?),
+            "\"json_schema\"" => {
+                if !value.starts_with('{') {
+                    return None;
+                }
+                spec = Some(value);
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    match kind.as_deref()? {
+        "text" if spec.is_none() => Some(OpenAiFormat {
+            kind: RequestFormatKind::Text,
+            name: Cow::Borrowed(""),
+            description: Cow::Borrowed(""),
+            schema: None,
+            strict: None,
+        }),
+        "json_object" if spec.is_none() => Some(OpenAiFormat {
+            kind: RequestFormatKind::JsonObject,
+            name: Cow::Borrowed(""),
+            description: Cow::Borrowed(""),
+            schema: None,
+            strict: None,
+        }),
+        "json_schema" => parse_schema_format(spec?),
+        _ => None,
+    }
+}
+
+fn parse_chat_message(raw: &str, rich: bool) -> Option<(ChatMessageView<'_>, Option<&'_ str>)> {
     let mut role = None;
     let mut content = RawField::Missing;
     let mut tool_calls = RawField::Missing;
     let mut tool_call_id = RawField::Missing;
+    let mut thinking = None;
+    let mut refusal = None;
+    let mut reasoning_fields = 0u8;
     for_each_member(raw, |key, value| {
         match key {
             "\"role\"" => {
@@ -8173,12 +9214,36 @@ fn parse_chat_message(raw: &str) -> Option<ChatMessageView<'_>> {
             "\"content\"" => content = RawField::parse(Some(value)),
             "\"tool_calls\"" => tool_calls = RawField::parse(Some(value)),
             "\"tool_call_id\"" => tool_call_id = RawField::parse(Some(value)),
+            "\"refusal\"" if rich => {
+                let RawField::String(raw) = RawField::parse(Some(value)) else {
+                    return None;
+                };
+                refusal = Some(raw);
+            }
+            "\"reasoning\"" | "\"reasoning_content\"" if rich => {
+                // The canonical Chat decoder refuses an assistant message that
+                // names both reasoning members, even when one is empty.
+                reasoning_fields += 1;
+                if reasoning_fields > 1 {
+                    return None;
+                }
+                thinking = Some(value);
+            }
             _ => return None,
         }
         Some(())
     })?;
+    let role = role?;
+    if thinking.is_some() && role != ChatMessageRole::Assistant {
+        return None;
+    }
     let (content, content_other) = match content {
         RawField::String(raw) => (Some(raw), false),
+        RawField::Array(raw)
+            if rich && matches!(role, ChatMessageRole::User | ChatMessageRole::Assistant) =>
+        {
+            (Some(raw), false)
+        }
         RawField::Missing | RawField::Null => (None, false),
         RawField::Array(_) | RawField::Object(_) | RawField::Other => (None, true),
     };
@@ -8194,28 +9259,79 @@ fn parse_chat_message(raw: &str) -> Option<ChatMessageView<'_>> {
         RawField::Other | RawField::Array(_) | RawField::Object(_) => (None, true),
         RawField::Missing | RawField::Null => (None, false),
     };
-    Some(ChatMessageView {
-        role: role?,
-        content,
-        content_other,
-        tool_calls,
-        tool_calls_present,
-        tool_calls_other,
-        tool_call_id,
-        tool_call_id_present,
-        tool_call_id_other,
-        calls: 0..0,
-    })
+    let thinking = nonempty_literal(thinking)?;
+    let refusal = nonempty_literal(refusal)?;
+    Some((
+        ChatMessageView {
+            role,
+            content,
+            content_other,
+            has_thinking: thinking.is_some(),
+            thinking,
+            tool_calls,
+            tool_calls_present,
+            tool_calls_other,
+            tool_call_id,
+            tool_call_id_present,
+            tool_call_id_other,
+            calls: 0..0,
+            parts_start: 0,
+            parts_len: 0,
+        },
+        refusal,
+    ))
+}
+
+fn chat_assistant_part(raw: &str) -> Option<OpenAiUserPart<'_>> {
+    let mut kind = None;
+    let mut text = None;
+    let mut refusal = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = simple_string_value(value),
+            "\"text\"" => text = Some(value),
+            "\"refusal\"" => refusal = Some(value),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let raw = match kind? {
+        "text" if refusal.is_none() => text?,
+        "refusal" if text.is_none() => refusal?,
+        _ => return None,
+    };
+    json_string_literal_valid(raw).then_some(OpenAiUserPart::Text(raw))
+}
+
+fn chat_assistant_texts<'a, 's>(
+    message: &ChatMessageView<'a>,
+    parts: &'s [OpenAiUserPart<'a>],
+) -> impl Iterator<Item = &'a str> + 's
+where
+    'a: 's,
+{
+    let start = message.parts_start as usize;
+    let scalar = message.content.filter(|raw| !raw.starts_with('['));
+    scalar.into_iter().chain(
+        parts[start..start + message.parts_len as usize]
+            .iter()
+            .filter_map(|part| match part {
+                OpenAiUserPart::Text(raw) => Some(*raw),
+                _ => None,
+            }),
+    )
 }
 
 fn for_each_chat_message<'a>(
     raw: &'a str,
-    mut message: impl FnMut(ChatMessageView<'a>) -> Option<()>,
+    rich: bool,
+    mut visit: impl FnMut(ChatMessageView<'a>, Option<&'a str>) -> Option<()>,
 ) -> Option<()> {
     let mut any = false;
     for_each_element(raw, |element| {
         any = true;
-        message(parse_chat_message(element)?)
+        let (message, refusal) = parse_chat_message(element, rich)?;
+        visit(message, refusal)
     })?;
     any.then_some(())
 }
@@ -8294,33 +9410,64 @@ fn for_each_chat_call<'a>(
 struct ChatResponsesShape<'a> {
     messages: Vec<ChatMessageView<'a>>,
     calls: Vec<ChatCallView<'a>>,
+    /// Validated user content parts, indexed by each message's `parts_start`.
+    user_parts: Vec<OpenAiUserPart<'a>>,
+    /// Assistant refusals, keyed by message index. Only the uncommon shape
+    /// allocates this list.
+    refusals: Vec<(usize, &'a str)>,
     input_items: usize,
     system_parts: usize,
     has_tools: bool,
+    tool_choice: Option<ToolChoiceView<'a>>,
+    parallel_tool_calls: Option<bool>,
     max_tokens: Option<i64>,
     temperature: Option<&'a str>,
     top_p: Option<&'a str>,
+    top_k: Option<i64>,
+    stop: Option<Vec<Cow<'a, str>>>,
+    seed: Option<i64>,
+    presence_penalty: Option<&'a str>,
+    frequency_penalty: Option<&'a str>,
+    response_format: Option<OpenAiFormat<'a>>,
+    verbosity: Option<Cow<'a, str>>,
+    prompt_cache_key: Option<Cow<'a, str>>,
+    safety_identifier: Option<Cow<'a, str>>,
+    user: Option<Cow<'a, str>>,
+    metadata: Option<&'a str>,
+    service_tier: Option<Cow<'a, str>>,
+    store: Option<bool>,
+    has_thinking: bool,
 }
 
-fn validate_chat_messages<'a>(
-    raw: &'a str,
-) -> Option<(
+type ChatShapeParts<'a> = (
     Vec<ChatMessageView<'a>>,
     Vec<ChatCallView<'a>>,
+    Vec<OpenAiUserPart<'a>>,
+    Vec<(usize, &'a str)>,
     usize,
     usize,
-)> {
+);
+
+fn validate_chat_messages<'a>(raw: &'a str, rich: bool) -> Option<ChatShapeParts<'a>> {
     let mut messages = Vec::new();
     let mut call_views = Vec::new();
+    let mut user_parts = Vec::new();
+    let mut refusals = Vec::new();
     let mut calls: Vec<(&str, bool)> = Vec::new();
     let mut conversation = false;
     let mut input_items = 0usize;
     let mut system_parts = 0usize;
-    for_each_chat_message(raw, |message| {
+    for_each_chat_message(raw, rich, |mut message, refusal| {
         let call_start = call_views.len();
+        let part_start = user_parts.len();
+        let message_index = messages.len();
         match message.role {
             ChatMessageRole::System => {
-                if conversation || message.tool_calls_present || message.tool_call_id_present {
+                if conversation
+                    || message.tool_calls_present
+                    || message.tool_call_id_present
+                    || refusal.is_some()
+                {
                     return None;
                 }
                 if message.content_other {
@@ -8333,14 +9480,24 @@ fn validate_chat_messages<'a>(
                 system_parts += 1;
             }
             ChatMessageRole::User => {
-                if message.tool_calls_present || message.tool_call_id_present {
+                if message.tool_calls_present || message.tool_call_id_present || refusal.is_some() {
                     return None;
                 }
                 if message.content_other {
                     return None;
                 }
                 let raw = message.content?;
-                if !json_string_literal_valid(raw) {
+                if raw.starts_with('[') {
+                    let mut any = false;
+                    for_each_element(raw, |part| {
+                        user_parts.push(parse_openai_user_part(part, false)?);
+                        any = true;
+                        Some(())
+                    })?;
+                    if !any {
+                        return None;
+                    }
+                } else if !json_string_literal_valid(raw) {
                     return None;
                 }
                 conversation = true;
@@ -8353,12 +9510,26 @@ fn validate_chat_messages<'a>(
                 if message.content_other || message.tool_calls_other {
                     return None;
                 }
+                conversation |= message.has_thinking || refusal.is_some();
                 if let Some(raw) = message.content {
-                    if !json_string_literal_valid(raw) {
+                    let has_parts = if raw.starts_with('[') {
+                        for_each_element(raw, |part| {
+                            user_parts.push(chat_assistant_part(part)?);
+                            Some(())
+                        })?;
+                        part_start != user_parts.len()
+                    } else if json_string_literal_valid(raw) {
+                        true
+                    } else {
                         return None;
-                    }
+                    };
+                    conversation |= has_parts;
+                    input_items += usize::from(has_parts);
+                }
+                if let Some(refusal) = refusal {
                     conversation = true;
                     input_items += 1;
+                    refusals.push((message_index, refusal));
                 }
                 if let Some(raw) = message.tool_calls {
                     for_each_chat_call(raw, |call| {
@@ -8381,7 +9552,7 @@ fn validate_chat_messages<'a>(
                 }
             }
             ChatMessageRole::Tool => {
-                if message.tool_calls_present || message.tool_call_id_other {
+                if message.tool_calls_present || message.tool_call_id_other || refusal.is_some() {
                     return None;
                 }
                 let raw_id = message.tool_call_id?;
@@ -8402,14 +9573,22 @@ fn validate_chat_messages<'a>(
                 input_items += 1;
             }
         }
-        let message = ChatMessageView {
-            calls: call_start..call_views.len(),
-            ..message
-        };
+        if part_start != user_parts.len() {
+            message.parts_start = u32::try_from(part_start).ok()?;
+            message.parts_len = u32::try_from(user_parts.len() - part_start).ok()?;
+        }
+        message.calls = call_start..call_views.len();
         messages.push(message);
         Some(())
     })?;
-    Some((messages, call_views, input_items, system_parts))
+    Some((
+        messages,
+        call_views,
+        user_parts,
+        refusals,
+        input_items,
+        system_parts,
+    ))
 }
 
 fn validate_chat_stream_options(raw: &str) -> Option<()> {
@@ -8498,6 +9677,7 @@ fn validate_chat_tools(raw: &str) -> Option<usize> {
 
 fn validate_chat_responses<'a>(
     snapshot: &'a RequestSnapshot<'_>,
+    rich: bool,
 ) -> Option<ChatResponsesShape<'a>> {
     if !snapshot.field_names().all(|key| {
         matches!(
@@ -8505,18 +9685,43 @@ fn validate_chat_responses<'a>(
             "model"
                 | "stream"
                 | "stream_options"
+                | "n"
                 | "messages"
                 | "tools"
+                | "tool_choice"
+                | "parallel_tool_calls"
                 | "max_tokens"
                 | "max_completion_tokens"
                 | "temperature"
                 | "top_p"
+                | "top_k"
+                | "stop"
+                | "seed"
+                | "presence_penalty"
+                | "frequency_penalty"
+                | "response_format"
+                | "reasoning_effort"
+                | "verbosity"
+                | "textVerbosity"
+                | "prompt_cache_key"
+                | "safety_identifier"
+                | "user"
+                | "metadata"
+                | "service_tier"
+                | "store"
         )
     }) {
         return None;
     }
     if snapshot.raw_field("max_tokens").is_some()
         && snapshot.raw_field("max_completion_tokens").is_some()
+    {
+        return None;
+    }
+    if matches!(snapshot.raw_field("max_tokens"), Some("null"))
+        || matches!(snapshot.raw_field("max_completion_tokens"), Some("null"))
+        || matches!(snapshot.raw_field("temperature"), Some("null"))
+        || matches!(snapshot.raw_field("top_p"), Some("null"))
     {
         return None;
     }
@@ -8534,25 +9739,125 @@ fn validate_chat_responses<'a>(
             validate_chat_stream_options(raw)?;
         }
     }
+    if let Some(raw) = snapshot.raw_field("n") {
+        if raw != "null" && raw_i64(Some(raw)).ok()? != Some(1) {
+            return None;
+        }
+    }
+    let tool_choice = match snapshot.raw_field("tool_choice") {
+        None | Some("null") => None,
+        Some(raw) => Some(parse_chat_tool_choice(raw)?),
+    };
+    let parallel_tool_calls = match snapshot.raw_field("parallel_tool_calls") {
+        None => None,
+        Some("null") => return None,
+        Some(raw) => Some(raw_bool(raw)?),
+    };
     let temperature = raw_number(snapshot.raw_field("temperature")).ok()?;
     let top_p = raw_number(snapshot.raw_field("top_p")).ok()?;
+    let top_k = raw_i64(snapshot.raw_field("top_k")).ok()?;
+    let stop = match snapshot.raw_field("stop") {
+        None | Some("null") => None,
+        Some(raw) => Some(parse_stop_view(raw)?),
+    };
+    let seed = raw_i64(snapshot.raw_field("seed")).ok()?;
+    let presence_penalty = raw_number(snapshot.raw_field("presence_penalty")).ok()?;
+    let frequency_penalty = raw_number(snapshot.raw_field("frequency_penalty")).ok()?;
+    let response_format = match snapshot.raw_field("response_format") {
+        None | Some("null") => None,
+        Some(raw) => Some(parse_chat_response_format(raw)?),
+    };
+    if let Some(raw) = snapshot.raw_field("reasoning_effort") {
+        if raw != "null" {
+            let effort = raw_text_value(raw)?;
+            normalize_effort(&effort).ok()?;
+        }
+    }
+    let mut verbosity = match snapshot.raw_field("verbosity") {
+        None | Some("null") => None,
+        Some(raw) => Some(raw_text_value(raw)?),
+    };
+    if let Some(raw) = snapshot.raw_field("textVerbosity") {
+        if raw != "null" {
+            let value = raw_text_value(raw)?;
+            if verbosity.as_ref().is_some_and(|current| current != &value) {
+                return None;
+            }
+            verbosity = Some(value);
+        }
+    }
+    let prompt_cache_key = optional_raw_text(snapshot.raw_field("prompt_cache_key"))?;
+    let safety_identifier = optional_raw_text(snapshot.raw_field("safety_identifier"))?;
+    let user = optional_raw_text(snapshot.raw_field("user"))?;
+    let metadata = match snapshot.raw_field("metadata") {
+        None | Some("null") => None,
+        Some(raw) if raw.starts_with('{') && validate_json_strings(raw) => Some(raw),
+        Some(_) => return None,
+    };
+    let service_tier = optional_raw_text(snapshot.raw_field("service_tier"))?;
+    let store = match snapshot.raw_field("store") {
+        None => None,
+        Some("null") => return None,
+        Some(raw) => Some(raw_bool(raw)?),
+    };
     let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
-        RawField::Missing | RawField::Null => false,
+        RawField::Missing => false,
         RawField::Array(raw) => validate_chat_tools(raw)? > 0,
         _ => return None,
     };
-    let (messages, calls, input_items, system_parts) =
-        validate_chat_messages(snapshot.raw_field("messages")?)?;
+    let (messages, calls, user_parts, refusals, input_items, system_parts) =
+        validate_chat_messages(snapshot.raw_field("messages")?, rich)?;
+    let has_thinking = rich && messages.iter().any(|message| message.has_thinking);
     Some(ChatResponsesShape {
         messages,
         calls,
+        user_parts,
+        refusals,
         input_items,
         system_parts,
         has_tools,
+        tool_choice,
+        parallel_tool_calls,
         max_tokens,
         temperature,
         top_p,
+        top_k,
+        stop,
+        seed,
+        presence_penalty,
+        frequency_penalty,
+        response_format,
+        verbosity,
+        prompt_cache_key,
+        safety_identifier,
+        user,
+        metadata,
+        service_tier,
+        store,
+        has_thinking,
     })
+}
+
+fn optional_raw_text<'a>(raw: Option<&'a str>) -> Option<Option<Cow<'a, str>>> {
+    match raw {
+        None | Some("null") => Some(None),
+        Some(raw) => Some(Some(raw_text_value(raw)?)),
+    }
+}
+
+fn parse_stop_view(raw: &str) -> Option<Vec<Cow<'_, str>>> {
+    if let Some(text) = simple_string_value(raw) {
+        return Some(vec![Cow::Borrowed(text)]);
+    }
+    if !raw.starts_with('[') {
+        return None;
+    }
+    let mut stops = Vec::new();
+    for_each_element(raw, |element| {
+        stops.push(raw_text_value(element)?);
+        Some(())
+    })?;
+    Some(stops)
 }
 
 fn write_chat_system_instructions<W: std::io::Write>(
@@ -8579,10 +9884,12 @@ fn write_chat_response_items<W: std::io::Write>(
     out: &mut W,
     messages: &[ChatMessageView<'_>],
     calls: &[ChatCallView<'_>],
+    user_parts: &[OpenAiUserPart<'_>],
+    refusals: &[(usize, &str)],
 ) -> Option<()> {
     out.write_all(b"[").ok()?;
     let mut first_item = true;
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message.role {
             ChatMessageRole::System => {}
             ChatMessageRole::User => {
@@ -8591,25 +9898,40 @@ fn write_chat_response_items<W: std::io::Write>(
                     out.write_all(b",").ok()?;
                 }
                 first_item = false;
-                out.write_all(
-                    b"{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":",
-                )
-                .ok()?;
-                out.write_all(raw.as_bytes()).ok()?;
-                out.write_all(b"}]}").ok()?;
+                out.write_all(b"{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+                    .ok()?;
+                if raw.starts_with('[') {
+                    let start = message.parts_start as usize;
+                    let end = start + message.parts_len as usize;
+                    write_openai_user_parts(out, &user_parts[start..end], false)?;
+                } else {
+                    write_text_part(out, raw, true)?;
+                }
+                out.write_all(b"]}").ok()?;
             }
             ChatMessageRole::Assistant => {
-                if let Some(raw) = message.content {
+                let refusal = refusals
+                    .iter()
+                    .find_map(|(message, text)| (*message == index).then_some(*text));
+                let mut texts = chat_assistant_texts(message, user_parts)
+                    .chain(refusal)
+                    .peekable();
+                if texts.peek().is_some() {
                     if !first_item {
                         out.write_all(b",").ok()?;
                     }
                     first_item = false;
-                    out.write_all(
-                        b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
-                    )
-                    .ok()?;
-                    out.write_all(raw.as_bytes()).ok()?;
-                    out.write_all(b"}]}").ok()?;
+                    out.write_all(b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[")
+                        .ok()?;
+                    for (index, raw) in texts.enumerate() {
+                        if index != 0 {
+                            out.write_all(b",").ok()?;
+                        }
+                        out.write_all(b"{\"type\":\"output_text\",\"text\":").ok()?;
+                        out.write_all(raw.as_bytes()).ok()?;
+                        out.write_all(b"}").ok()?;
+                    }
+                    out.write_all(b"]}").ok()?;
                 }
                 if message.tool_calls.is_some() {
                     for call in &calls[message.calls.clone()] {
@@ -8623,6 +9945,9 @@ fn write_chat_response_items<W: std::io::Write>(
                         out.write_all(b"\",\"name\":").ok()?;
                         out.write_all(call.name.as_bytes()).ok()?;
                         out.write_all(b",\"arguments\":").ok()?;
+                        // A Chat source keeps its own argument string, including
+                        // the empty spelling; the canonical decoder does not
+                        // materialize an object for Chat.
                         match call.arguments {
                             Some(raw) => out.write_all(raw.as_bytes()).ok()?,
                             None => out.write_all(b"\"\"").ok()?,
@@ -8727,71 +10052,227 @@ fn write_chat_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<(
 fn write_chat_responses<W: std::io::Write>(
     out: &mut W,
     snapshot: &RequestSnapshot<'_>,
-    model: &str,
-    stream: bool,
+    policy: &TargetPolicy<'_>,
     shape: &ChatResponsesShape<'_>,
 ) -> Option<()> {
+    // These accepted Chat controls have no exact Responses member. The
+    // canonical encoder refuses the target combination; decline the borrowed
+    // writer so that refusal stays authoritative.
+    if shape.stop.is_some()
+        || shape.seed.is_some()
+        || shape.presence_penalty.is_some()
+        || shape.frequency_penalty.is_some()
+        || shape.top_k.is_some()
+    {
+        return None;
+    }
     out.write_all(b"{").ok()?;
-    let mut first = true;
-    write_key(out, &mut first, "model")?;
-    serde_json::to_writer(&mut *out, model).ok()?;
+    let mut fields = TargetWriter::new(out, policy, RESPONSES_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
     if shape.system_parts > 0 {
-        write_key(out, &mut first, "instructions")?;
-        write_chat_system_instructions(out, &shape.messages)?;
+        fields.generated("instructions", |out| {
+            write_chat_system_instructions(out, &shape.messages)
+        })?;
     }
-    write_key(out, &mut first, "input")?;
-    if shape.input_items == 0 {
-        out.write_all(b"null").ok()?;
-    } else {
-        write_chat_response_items(out, &shape.messages, &shape.calls)?;
-    }
+    fields.generated("input", |out| {
+        if shape.input_items == 0 {
+            out.write_all(b"null").ok()?;
+        } else {
+            write_chat_response_items(
+                out,
+                &shape.messages,
+                &shape.calls,
+                &shape.user_parts,
+                &shape.refusals,
+            )?;
+        }
+        Some(())
+    })?;
     if shape.has_tools {
-        write_key(out, &mut first, "tools")?;
-        write_chat_tools(out, snapshot.raw_field("tools")?)?;
+        fields.generated("tools", |out| {
+            write_chat_tools(out, snapshot.raw_field("tools")?)
+        })?;
     }
-    if let Some(max_tokens) = shape.max_tokens {
-        write_key(out, &mut first, "max_output_tokens")?;
-        write_i64(out, max_tokens)?;
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_tool_choice_responses(out, choice)
+        })?;
     }
+    if let Some(parallel) = shape.parallel_tool_calls {
+        fields.generated("parallel_tool_calls", |out| write_bool(out, parallel))?;
+    }
+    fields.write_max(
+        "max_output_tokens",
+        policy.max_tokens_override.or(shape.max_tokens),
+    )?;
     if let Some(raw) = shape.temperature {
-        write_key(out, &mut first, "temperature")?;
-        out.write_all(raw.as_bytes()).ok()?;
+        fields.generated_raw("temperature", raw)?;
     }
     if let Some(raw) = shape.top_p {
-        write_key(out, &mut first, "top_p")?;
-        out.write_all(raw.as_bytes()).ok()?;
+        fields.generated_raw("top_p", raw)?;
     }
-    write_key(out, &mut first, "stream")?;
-    write_bool(out, stream)?;
-    write_key(out, &mut first, "store")?;
-    out.write_all(b"false").ok()?;
+    write_responses_reasoning(&mut fields, policy)?;
+    if shape.response_format.is_some() || shape.verbosity.is_some() {
+        fields.generated("text", |out| {
+            out.write_all(b"{").ok()?;
+            let mut first = true;
+            if let Some(format) = &shape.response_format {
+                write_key(out, &mut first, "format")?;
+                write_responses_format(out, format)?;
+            }
+            if let Some(verbosity) = &shape.verbosity {
+                write_key(out, &mut first, "verbosity")?;
+                write_json_string(out, verbosity)?;
+            }
+            out.write_all(b"}").ok()
+        })?;
+    }
+    if let Some(value) = &shape.prompt_cache_key {
+        fields.generated("prompt_cache_key", |out| write_json_string(out, value))?;
+    }
+    if let Some(value) = &shape.safety_identifier {
+        fields.generated("safety_identifier", |out| write_json_string(out, value))?;
+    }
+    if let Some(value) = &shape.user {
+        fields.generated("user", |out| write_json_string(out, value))?;
+    }
+    if let Some(raw) = shape.metadata {
+        fields.generated_raw("metadata", raw)?;
+    }
+    if let Some(value) = &shape.service_tier {
+        fields.generated("service_tier", |out| write_json_string(out, value))?;
+    }
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    fields.generated("store", |out| write_bool(out, shape.store.unwrap_or(false)))?;
+    fields.finish()?;
     out.write_all(b"}").ok()
+}
+
+fn write_tool_choice_responses(
+    out: &mut impl std::io::Write,
+    choice: &ToolChoiceView<'_>,
+) -> Option<()> {
+    match choice {
+        ToolChoiceView::Auto => out.write_all(b"\"auto\"").ok(),
+        ToolChoiceView::None => out.write_all(b"\"none\"").ok(),
+        ToolChoiceView::Required => out.write_all(b"\"required\"").ok(),
+        ToolChoiceView::Tool(name) => {
+            out.write_all(b"{\"type\":\"function\",\"name\":").ok()?;
+            write_json_string(out, name)?;
+            out.write_all(b"}").ok()
+        }
+    }
+}
+
+fn write_responses_format(out: &mut impl std::io::Write, format: &OpenAiFormat<'_>) -> Option<()> {
+    out.write_all(b"{\"type\":").ok()?;
+    write_json_string(
+        out,
+        match format.kind {
+            RequestFormatKind::Text => "text",
+            RequestFormatKind::JsonObject => "json_object",
+            RequestFormatKind::JsonSchema => "json_schema",
+        },
+    )?;
+    if format.kind == RequestFormatKind::JsonSchema {
+        let name = if format.name.is_empty() {
+            "response"
+        } else {
+            &format.name
+        };
+        out.write_all(b",\"name\":").ok()?;
+        write_json_string(out, name)?;
+        if !format.description.is_empty() {
+            out.write_all(b",\"description\":").ok()?;
+            write_json_string(out, &format.description)?;
+        }
+        if let Some(schema) = format.schema {
+            out.write_all(b",\"schema\":").ok()?;
+            public::raw::write_compact_value(out, schema)?;
+        }
+        if let Some(strict) = format.strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+    }
+    out.write_all(b"}").ok()
+}
+
+fn write_responses_reasoning<W: std::io::Write>(
+    fields: &mut TargetWriter<'_, '_, W>,
+    policy: &TargetPolicy<'_>,
+) -> Option<()> {
+    let Some(intent) = policy.intent else {
+        return Some(());
+    };
+    // Validate before `generated` consults overrides/removals: the canonical
+    // encoder refuses the typed intent regardless of the later merge.
+    if reasoning_refusal(Protocol::OpenAiResponses, intent, policy.allow_max_effort).is_some() {
+        return None;
+    }
+    fields.generated("reasoning", |out| {
+        out.write_all(b"{").ok()?;
+        let mut first = true;
+        match intent {
+            RequestReasoning::Disabled => {
+                write_key(out, &mut first, "effort")?;
+                write_json_string(out, "none")?;
+            }
+            RequestReasoning::Effort(effort) if effort == "none" => {
+                write_key(out, &mut first, "effort")?;
+                write_json_string(out, "none")?;
+            }
+            RequestReasoning::Budget(_) | RequestReasoning::Adaptive => return None,
+            RequestReasoning::Effort(effort) => {
+                if !responses_effort_exact(effort, policy.allow_max_effort) {
+                    return None;
+                }
+                write_key(out, &mut first, "effort")?;
+                write_json_string(out, effort)?;
+            }
+        }
+        out.write_all(b"}").ok()
+    })
+}
+
+fn chat_to_responses_checked<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+) -> Option<Result<(), RequestConversionError>> {
+    let shape = validate_chat_responses(snapshot, false)?;
+    if policy.body_stream != policy.stream {
+        return Some(Err(RequestConversionError::StreamChanged));
+    }
+    if let Some(max_tokens) = policy.max_tokens_override.or(shape.max_tokens) {
+        if max_tokens < 1 || policy.output_limit.is_some_and(|limit| max_tokens > limit) {
+            return Some(Err(RequestConversionError::MissingMaxTokens));
+        }
+    }
+    write_chat_responses(out, snapshot, policy, &shape)?;
+    Some(Ok(()))
 }
 
 fn convert_chat_to_responses_raw(
     snapshot: &RequestSnapshot<'_>,
-    options: &RequestOptions<'_>,
+    policy: &TargetPolicy<'_>,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
-    let shape = validate_chat_responses(snapshot)?;
-    if options.body_stream != options.stream {
-        return Some(Err(RequestConversionError::StreamChanged.into()));
-    }
-    if let Some(max_tokens) = shape.max_tokens {
-        if max_tokens < 1 || options.output_limit.is_some_and(|limit| max_tokens > limit) {
-            return Some(Err(RequestConversionError::MissingMaxTokens.into()));
+    let mut body = RawOutput::new(snapshot.body_len(), policy.hard_cap);
+    match chat_to_responses_checked(&mut body, snapshot, policy)? {
+        Ok(()) => {
+            // The borrowed writer forwards escapes and padded schemas verbatim,
+            // so it can be longer than the canonical encoder. Let the general
+            // converter decide whether the encoded output actually exceeds the
+            // cap.
+            let body = body.finish()?;
+            Some(Ok(ConvertedRequest {
+                body,
+                dropped_hints: false,
+                losses: RequestLosses::default(),
+            }))
         }
+        Err(error) => Some(Err(error.into())),
     }
-    let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
-    write_chat_responses(&mut body, snapshot, options.model, options.stream, &shape)?;
-    // The borrowed writer forwards escapes and padded schemas verbatim, so it
-    // can be longer than the canonical encoder. Let the general converter
-    // decide whether the encoded output actually exceeds the cap.
-    let body = body.finish()?;
-    Some(Ok(ConvertedRequest {
-        body,
-        dropped_hints: false,
-        losses: RequestLosses::default(),
-    }))
 }
 
 fn convert_request_borrowed(
@@ -8800,18 +10281,26 @@ fn convert_request_borrowed(
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    // The historical `convert_request` entry keeps its exact path selection:
+    // an explicit intent or token override already forced the general
+    // converter before the public snapshot API existed, and Responses → Chat
+    // stays on the general path as well. The public writer uses the same
+    // borrowed writers directly with a `TargetPolicy`, so it can apply those
+    // overrides and the Responses → Chat lane without moving the old API's
+    // measured baseline.
     if !options.carry.is_empty()
         || options.intent.is_some()
         || options.max_tokens_override.is_some()
     {
         return None;
     }
+    let policy = TargetPolicy::from_request_options(options);
     match (source, target) {
         (Protocol::OpenAiChat, Protocol::OpenAiResponses) => {
-            convert_chat_to_responses_raw(snapshot, options)
+            convert_chat_to_responses_raw(snapshot, &policy)
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiChat) => {
-            convert_messages_to_chat_raw(snapshot, options)
+            convert_messages_to_chat_raw(snapshot, &policy)
         }
         _ => None,
     }
@@ -8831,6 +10320,20 @@ struct MessagesMessageView {
 #[derive(Clone, Copy)]
 enum MessagesBlockKind<'a> {
     Text(&'a str),
+    Image {
+        source: &'a str,
+        media_type: Option<&'a str>,
+    },
+    Document {
+        source: &'a str,
+        media_type: Option<&'a str>,
+    },
+    Thinking {
+        text: Option<&'a str>,
+        signature: Option<&'a str>,
+        opaque: Option<&'a str>,
+        sealed: bool,
+    },
     ToolCall {
         id: &'a str,
         name: &'a str,
@@ -8906,7 +10409,7 @@ fn parse_messages_message(raw: &str) -> Option<(MessagesRole, RawField<'_>)> {
     Some((role?, content))
 }
 
-fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
+fn parse_messages_block(raw: &str, rich: bool) -> Option<MessagesBlockView<'_>> {
     let mut kind = None;
     let mut text = RawField::Missing;
     let mut id = RawField::Missing;
@@ -8915,6 +10418,10 @@ fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
     let mut tool_use_id = RawField::Missing;
     let mut content = RawField::Missing;
     let mut is_error = None;
+    let mut history = None;
+    let mut signature = None;
+    let mut source = None;
+    let mut data = None;
     for_each_member(raw, |key, value| {
         match key {
             "\"type\"" => {
@@ -8930,11 +10437,77 @@ fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
             "\"tool_use_id\"" => tool_use_id = RawField::parse(Some(value)),
             "\"content\"" => content = RawField::parse(Some(value)),
             "\"is_error\"" => is_error = Some(raw_bool(value)?),
+            "\"thinking\"" if rich => history = Some(value),
+            "\"signature\"" if rich => signature = Some(value),
+            "\"source\"" if rich => source = Some(value),
+            "\"data\"" if rich => data = Some(value),
             _ => return None,
         }
         Some(())
     })?;
     let kind = simple_string_value(kind?)?;
+    if kind == "document" {
+        if text.present()
+            || id.present()
+            || name.present()
+            || input.present()
+            || tool_use_id.present()
+            || content.present()
+            || is_error.is_some()
+            || history.is_some()
+            || signature.is_some()
+            || data.is_some()
+        {
+            return None;
+        }
+        return Some(MessagesBlockView {
+            kind: parse_direct_messages_document(source?)?,
+        });
+    }
+    if matches!(kind, "image" | "thinking" | "redacted_thinking") {
+        if text.present()
+            || id.present()
+            || name.present()
+            || input.present()
+            || tool_use_id.present()
+            || content.present()
+            || is_error.is_some()
+        {
+            return None;
+        }
+        let kind = match kind {
+            "image" if history.is_none() && signature.is_none() && data.is_none() => {
+                parse_direct_messages_image(source?)?
+            }
+            "thinking" if source.is_none() && data.is_none() => {
+                let signature = nonempty_literal(signature)?;
+                MessagesBlockKind::Thinking {
+                    text: nonempty_literal(history)?,
+                    signature,
+                    opaque: None,
+                    sealed: signature.is_some(),
+                }
+            }
+            "redacted_thinking" if history.is_none() && signature.is_none() && source.is_none() => {
+                let data = data?;
+                if !json_string_literal_valid(data) {
+                    return None;
+                }
+                let opaque = (data.len() > 2).then_some(data);
+                MessagesBlockKind::Thinking {
+                    text: None,
+                    signature: None,
+                    opaque,
+                    sealed: opaque.is_some(),
+                }
+            }
+            _ => return None,
+        };
+        return Some(MessagesBlockView { kind });
+    }
+    if history.is_some() || signature.is_some() || source.is_some() || data.is_some() {
+        return None;
+    }
     match kind {
         "text" => {
             if id.present()
@@ -9004,8 +10577,78 @@ fn parse_messages_block(raw: &str) -> Option<MessagesBlockView<'_>> {
     }
 }
 
+fn nonempty_literal(raw: Option<&str>) -> Option<Option<&str>> {
+    match raw {
+        None | Some("null" | "\"\"") => Some(None),
+        Some(raw) => json_string_literal_valid(raw).then_some(Some(raw)),
+    }
+}
+
+fn parse_direct_messages_image(raw: &str) -> Option<MessagesBlockKind<'_>> {
+    let (mut kind, mut media_type, mut data, mut url) = (None, None, None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(simple_string_value(value)?),
+            "\"media_type\"" => media_type = Some(simple_string_value(value)?),
+            "\"data\"" => data = Some(simple_string_value(value)?),
+            "\"url\"" => url = Some(simple_string_value(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    match (kind?, media_type, data, url) {
+        ("url", None, None, Some(source)) => {
+            media::validate_image_values("", "", source, "").ok()?;
+            Some(MessagesBlockKind::Image {
+                source,
+                media_type: None,
+            })
+        }
+        ("base64", Some(media_type), Some(source), None) => {
+            media::validate_image_values(media_type, source, "", "").ok()?;
+            Some(MessagesBlockKind::Image {
+                source,
+                media_type: Some(media_type),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_direct_messages_document(raw: &str) -> Option<MessagesBlockKind<'_>> {
+    let (mut kind, mut media_type, mut data, mut url) = (None, None, None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(simple_string_value(value)?),
+            "\"media_type\"" => media_type = Some(simple_string_value(value)?),
+            "\"data\"" => data = Some(simple_string_value(value)?),
+            "\"url\"" => url = Some(simple_string_value(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    match (kind?, media_type, data, url) {
+        ("url", None, None, Some(source)) => {
+            media::validate_media_reference(source).ok()?;
+            Some(MessagesBlockKind::Document {
+                source,
+                media_type: None,
+            })
+        }
+        ("base64", Some(media_type), Some(source), None) if media_type == DOCUMENT_PDF => {
+            media::validate_document_values(media_type, source, "", "", "", "", "", None).ok()?;
+            Some(MessagesBlockKind::Document {
+                source,
+                media_type: Some(media_type),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn for_each_messages_block<'a>(
     content: RawField<'a>,
+    rich: bool,
     mut block: impl FnMut(MessagesBlockView<'a>) -> Option<()>,
 ) -> Option<()> {
     match content {
@@ -9021,7 +10664,7 @@ fn for_each_messages_block<'a>(
             let mut any = false;
             for_each_element(raw, |element| {
                 any = true;
-                block(parse_messages_block(element)?)
+                block(parse_messages_block(element, rich)?)
             })?;
             any.then_some(())
         }
@@ -9031,7 +10674,7 @@ fn for_each_messages_block<'a>(
 
 fn validate_messages_system(raw: Option<&str>) -> Option<usize> {
     match raw {
-        None | Some("null") => Some(0),
+        None => Some(0),
         Some(raw) if raw.starts_with('"') => json_string_literal_valid(raw).then_some(1),
         Some(raw) if raw.starts_with('[') => {
             let mut count = 0usize;
@@ -9105,17 +10748,60 @@ fn validate_messages_tools(raw: &str) -> Option<bool> {
     Some(count > 0)
 }
 
+#[derive(Clone)]
+enum MessagesToolChoiceView<'a> {
+    Auto,
+    None,
+    Required,
+    Tool(Cow<'a, str>),
+}
+
 struct MessagesChatShape<'a> {
     messages: Vec<MessagesMessageView>,
     blocks: Vec<MessagesBlockView<'a>>,
     system_parts: usize,
     has_tools: bool,
+    tool_choice: Option<MessagesToolChoiceView<'a>>,
+    parallel_tool_calls: Option<bool>,
     max_tokens: i64,
+    top_k: Option<i64>,
+    stop: Option<Vec<Cow<'a, str>>>,
+    has_thinking_text: bool,
+    has_sealed_thinking: bool,
+    has_tool_error: bool,
     temperature: Option<&'a str>,
     top_p: Option<&'a str>,
 }
 
-fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<MessagesChatShape<'a>> {
+fn parse_messages_tool_choice(raw: &str) -> Option<(MessagesToolChoiceView<'_>, Option<bool>)> {
+    let (mut kind, mut name, mut disable) = (None, None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(raw_text_value(value)?),
+            "\"name\"" => name = Some(raw_text_value(value)?),
+            "\"disable_parallel_tool_use\"" => disable = Some(raw_bool(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let kind = kind?;
+    if kind != "tool" && name.is_some() {
+        return None;
+    }
+    let choice = match kind.as_ref() {
+        "auto" => MessagesToolChoiceView::Auto,
+        "none" => MessagesToolChoiceView::None,
+        "any" => MessagesToolChoiceView::Required,
+        "tool" => MessagesToolChoiceView::Tool(name?),
+        _ => return None,
+    };
+    Some((choice, disable.map(|disable| !disable)))
+}
+
+fn validate_messages_chat<'a>(
+    snapshot: &'a RequestSnapshot<'_>,
+    rich: bool,
+) -> Option<MessagesChatShape<'a>> {
     if !snapshot.field_names().all(|key| {
         matches!(
             key,
@@ -9125,8 +10811,13 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                 | "system"
                 | "messages"
                 | "tools"
+                | "tool_choice"
+                | "thinking"
+                | "output_config"
                 | "temperature"
                 | "top_p"
+                | "top_k"
+                | "stop_sequences"
         )
     }) {
         return None;
@@ -9137,14 +10828,43 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
     }
     let system_parts = validate_messages_system(snapshot.raw_field("system"))?;
     let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
-        RawField::Missing | RawField::Null => false,
+        RawField::Missing => false,
         RawField::Array(raw) => validate_messages_tools(raw)?,
         _ => return None,
     };
-    if let Some(raw) = snapshot.raw_field("top_k") {
-        if raw != "null" {
-            return None;
+    let (tool_choice, parallel_tool_calls) = match snapshot.raw_field("tool_choice") {
+        None | Some("null") => (None, None),
+        Some(raw) => {
+            let (choice, parallel) = parse_messages_tool_choice(raw)?;
+            (Some(choice), parallel)
         }
+    };
+    let mut thinking = None;
+    if let Some(raw) = snapshot.raw_field("thinking") {
+        if raw != "null" {
+            let value = parse_json_value(raw, "thinking").ok()?;
+            thinking = Some(decode_messages_thinking(&value, &RequestNumbers::exact()).ok()?);
+        }
+    }
+    if let Some(raw) = snapshot.raw_field("output_config") {
+        if raw != "null" {
+            let value = parse_json_value(raw, "output_config").ok()?;
+            let mut ir = RequestIr {
+                reasoning: thinking,
+                ..RequestIr::default()
+            };
+            decode_messages_output_config(&value, &mut ir).ok()?;
+        }
+    }
+    let top_k = raw_i64(snapshot.raw_field("top_k")).ok()?;
+    let stop = match snapshot.raw_field("stop_sequences") {
+        None | Some("null") => None,
+        Some(raw) => Some(parse_stop_view(raw)?),
+    };
+    if matches!(snapshot.raw_field("temperature"), Some("null"))
+        || matches!(snapshot.raw_field("top_p"), Some("null"))
+    {
+        return None;
     }
     let temperature = raw_number(snapshot.raw_field("temperature")).ok()?;
     let top_p = raw_number(snapshot.raw_field("top_p")).ok()?;
@@ -9154,13 +10874,15 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
     let mut messages = Vec::new();
     let mut blocks = Vec::new();
     let mut any = false;
+    let (mut has_thinking_text, mut has_sealed_thinking) = (false, false);
+    let mut has_tool_error = false;
     for_each_element(raw_messages, |element| {
         any = true;
         let (role, content) = parse_messages_message(element)?;
         let block_start = blocks.len();
         match role {
             MessagesRole::User => {
-                for_each_messages_block(content, |block| {
+                for_each_messages_block(content, rich, |block| {
                     blocks.push(block);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
@@ -9173,9 +10895,7 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                             content,
                             is_error,
                         } => {
-                            if is_error {
-                                return None;
-                            }
+                            has_tool_error |= is_error;
                             let id = simple_string_value(id)?;
                             let position = open_calls.iter().position(|open| *open == id)?;
                             open_calls.remove(position);
@@ -9190,14 +10910,17 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                                 _ => return None,
                             }
                         }
-                        MessagesBlockKind::ToolCall { .. } => return None,
+                        MessagesBlockKind::Image { .. } | MessagesBlockKind::Document { .. } => {}
+                        MessagesBlockKind::ToolCall { .. } | MessagesBlockKind::Thinking { .. } => {
+                            return None
+                        }
                     }
                     Some(())
                 })?;
             }
             MessagesRole::Assistant => {
                 let mut parts = 0usize;
-                for_each_messages_block(content, |block| {
+                for_each_messages_block(content, rich, |block| {
                     blocks.push(block);
                     match block.kind {
                         MessagesBlockKind::Text(raw) => {
@@ -9207,7 +10930,12 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                             parts += 1;
                         }
                         MessagesBlockKind::ToolCall { id, name, input } => {
-                            if !json_string_literal_valid(name) || !validate_json_strings(input) {
+                            if !json_string_literal_valid(name)
+                                || !(validate_json_strings(input)
+                                    || (rich
+                                        && input.contains('\\')
+                                        && public::raw::valid_override(input)))
+                            {
                                 return None;
                             }
                             let id = simple_string_value(id)?;
@@ -9218,7 +10946,14 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
                             open_calls.push(id);
                             parts += 1;
                         }
-                        MessagesBlockKind::ToolResult { .. } => return None,
+                        MessagesBlockKind::Thinking { text, sealed, .. } => {
+                            has_thinking_text |= text.is_some();
+                            has_sealed_thinking |= sealed;
+                            parts += 1;
+                        }
+                        MessagesBlockKind::Image { .. }
+                        | MessagesBlockKind::Document { .. }
+                        | MessagesBlockKind::ToolResult { .. } => return None,
                     }
                     Some(())
                 })?;
@@ -9241,7 +10976,14 @@ fn validate_messages_chat<'a>(snapshot: &'a RequestSnapshot<'_>) -> Option<Messa
         blocks,
         system_parts,
         has_tools,
+        tool_choice,
+        parallel_tool_calls,
         max_tokens,
+        top_k,
+        stop,
+        has_thinking_text,
+        has_sealed_thinking,
+        has_tool_error,
         temperature,
         top_p,
     })
@@ -9321,6 +11063,7 @@ fn write_messages_user<W: std::io::Write>(
     first_message: &mut bool,
 ) -> Option<()> {
     let mut has_text = false;
+    let mut has_media = false;
     for block in blocks {
         match block.kind {
             MessagesBlockKind::ToolResult {
@@ -9342,43 +11085,174 @@ fn write_messages_user<W: std::io::Write>(
                 write_messages_tool_result_content(out, content)?;
                 out.write_all(b"}").ok()?;
             }
-            MessagesBlockKind::ToolCall { .. } => return None,
+            MessagesBlockKind::Image { .. } | MessagesBlockKind::Document { .. } => {
+                has_media = true
+            }
+            MessagesBlockKind::Thinking { .. } | MessagesBlockKind::ToolCall { .. } => return None,
             MessagesBlockKind::Text(_) => has_text = true,
         }
     }
-    if has_text {
+    if has_media || has_text {
         if !*first_message {
             out.write_all(b",").ok()?;
         }
         *first_message = false;
-        out.write_all(b"{\"role\":\"user\",\"content\":\"").ok()?;
-        for block in blocks {
-            if let MessagesBlockKind::Text(raw) = block.kind {
-                out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+        out.write_all(b"{\"role\":\"user\",\"content\":").ok()?;
+        if has_media {
+            out.write_all(b"[").ok()?;
+            let mut first = true;
+            for block in blocks {
+                if !matches!(
+                    block.kind,
+                    MessagesBlockKind::Image { .. }
+                        | MessagesBlockKind::Document { .. }
+                        | MessagesBlockKind::Text(_)
+                ) {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b",").ok()?;
+                }
+                first = false;
+                match block.kind {
+                    MessagesBlockKind::Image { source, media_type } => {
+                        out.write_all(b"{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                            .ok()?;
+                        if let Some(media_type) = media_type {
+                            out.write_all(b"\"data:").ok()?;
+                            out.write_all(media_type.as_bytes()).ok()?;
+                            out.write_all(b";base64,").ok()?;
+                            out.write_all(source.as_bytes()).ok()?;
+                            out.write_all(b"\"").ok()?;
+                        } else {
+                            write_json_string(out, source)?;
+                        }
+                        out.write_all(b"}}").ok()?;
+                    }
+                    MessagesBlockKind::Document { source, media_type } => {
+                        let Some(media_type) = media_type else {
+                            // Chat has no URL document source.
+                            return None;
+                        };
+                        if media_type != DOCUMENT_PDF {
+                            return None;
+                        }
+                        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":")
+                            .ok()?;
+                        write_json_string(out, source)?;
+                        out.write_all(b"}}").ok()?;
+                    }
+                    MessagesBlockKind::Text(raw) => {
+                        out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                        out.write_all(raw.as_bytes()).ok()?;
+                        out.write_all(b"}").ok()?;
+                    }
+                    _ => return None,
+                }
             }
+            out.write_all(b"]").ok()?;
+        } else {
+            out.write_all(b"\"").ok()?;
+            for block in blocks {
+                if let MessagesBlockKind::Text(raw) = block.kind {
+                    out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+                }
+            }
+            out.write_all(b"\"").ok()?;
         }
-        out.write_all(b"\"}").ok()?;
+        out.write_all(b"}").ok()?;
     }
     Some(())
 }
 
+/// Whether a raw JSON value is already in the canonical form the general
+/// encoder would produce: every object has strictly increasing, unescaped
+/// member names and no string or key contains an escape that serde_json might
+/// normalize. Numbers keep their exact source tokens through `RequestNumbers`,
+/// so they do not block the fast path.
+fn canonical_json_text(raw: &str) -> bool {
+    if raw.contains('\\') {
+        return false;
+    }
+    let mut cursor = RawJsonCursor::new(raw);
+    canonical_json_value(&mut cursor).is_some() && cursor.at_end()
+}
+
+fn canonical_json_value(cursor: &mut RawJsonCursor<'_>) -> Option<()> {
+    cursor.skip_space();
+    match cursor.peek()? {
+        b'{' => {
+            cursor.expect(b'{')?;
+            cursor.skip_space();
+            if cursor.eat(b'}') {
+                return Some(());
+            }
+            let mut previous: Option<&str> = None;
+            loop {
+                cursor.skip_space();
+                let key = cursor.take_string()?;
+                let name = &key[1..key.len() - 1];
+                if previous.is_some_and(|previous| previous >= name) {
+                    return None;
+                }
+                previous = Some(name);
+                cursor.skip_space();
+                cursor.expect(b':')?;
+                canonical_json_value(cursor)?;
+                cursor.skip_space();
+                if cursor.eat(b',') {
+                    continue;
+                }
+                cursor.expect(b'}')?;
+                return Some(());
+            }
+        }
+        b'[' => {
+            cursor.expect(b'[')?;
+            cursor.skip_space();
+            if cursor.eat(b']') {
+                return Some(());
+            }
+            loop {
+                canonical_json_value(cursor)?;
+                cursor.skip_space();
+                if cursor.eat(b',') {
+                    continue;
+                }
+                cursor.expect(b']')?;
+                return Some(());
+            }
+        }
+        b'"' => {
+            let raw = cursor.take_string()?;
+            json_string_literal_valid(raw).then_some(())
+        }
+        _ => cursor.skip_value(),
+    }
+}
+
+/// Write `text` as the contents of a JSON string, escaping only the quote and
+/// backslash bytes. The caller has already proved the text contains no
+/// backslash, but keeping the branch makes the helper locally correct.
 fn write_messages_assistant<W: std::io::Write>(
     out: &mut W,
     blocks: &[MessagesBlockView<'_>],
     numbers: &RequestNumbers,
+    policy: &TargetPolicy<'_>,
     first_message: &mut bool,
 ) -> Option<()> {
     let mut has_text = false;
     let mut has_calls = false;
+    let mut has_thinking_text = false;
     for block in blocks {
         match block.kind {
             MessagesBlockKind::Text(_) => has_text = true,
             MessagesBlockKind::ToolCall { .. } => has_calls = true,
-            MessagesBlockKind::ToolResult { .. } => return None,
+            MessagesBlockKind::Thinking { text, .. } => has_thinking_text |= text.is_some(),
+            MessagesBlockKind::Image { .. }
+            | MessagesBlockKind::Document { .. }
+            | MessagesBlockKind::ToolResult { .. } => return None,
         }
-    }
-    if !has_text && !has_calls {
-        return None;
     }
     if !*first_message {
         out.write_all(b",").ok()?;
@@ -9386,7 +11260,7 @@ fn write_messages_assistant<W: std::io::Write>(
     *first_message = false;
     out.write_all(b"{\"role\":\"assistant\",\"content\":")
         .ok()?;
-    if has_text {
+    if has_text || !has_calls {
         out.write_all(b"\"").ok()?;
         for block in blocks {
             if let MessagesBlockKind::Text(raw) = block.kind {
@@ -9396,6 +11270,25 @@ fn write_messages_assistant<W: std::io::Write>(
         out.write_all(b"\"").ok()?;
     } else {
         out.write_all(b"null").ok()?;
+    }
+    if has_thinking_text && !policy.chat_reasoning_field.is_empty() {
+        let mut first = false;
+        write_key(out, &mut first, policy.chat_reasoning_field)?;
+        out.write_all(b"\"").ok()?;
+        let mut first = true;
+        for block in blocks {
+            if let MessagesBlockKind::Thinking {
+                text: Some(raw), ..
+            } = block.kind
+            {
+                if !first {
+                    out.write_all(b"\\n\\n").ok()?;
+                }
+                first = false;
+                out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+            }
+        }
+        out.write_all(b"\"").ok()?;
     }
     if has_calls {
         out.write_all(b",\"tool_calls\":[").ok()?;
@@ -9414,14 +11307,18 @@ fn write_messages_assistant<W: std::io::Write>(
                 .ok()?;
             out.write_all(name.as_bytes()).ok()?;
             out.write_all(b",\"arguments\":").ok()?;
-            // The Chat shape carries arguments as a JSON string, and the
-            // general encoder canonicalizes the source object through the
-            // exact-number decoder. Reuse that decode here only for tool
-            // inputs, so key order, escapes and number tokens stay identical
-            // without giving up the borrowed path for the rest of the request.
-            let input = numbers.decode(input).ok()?;
-            let input = numbers.json_text(&input).ok()?;
-            serde_json::to_writer(&mut *out, &input).ok()?;
+            // The Chat shape carries arguments as a JSON string. The compact
+            // raw writer sorts object keys, drops insignificant whitespace
+            // (including a pretty-printed source object) and keeps exact number
+            // tokens without building a `Value`. Wide objects can still use
+            // the exact decoder for this subtree.
+            if let Some(()) = public::raw::write_tool_arguments(out, input) {
+                // Already written.
+            } else {
+                let input = numbers.decode(input).ok()?;
+                let input = numbers.json_text(&input).ok()?;
+                serde_json::to_writer(&mut *out, &input).ok()?;
+            }
             out.write_all(b"}}").ok()?;
         }
         out.write_all(b"]").ok()?;
@@ -9488,89 +11385,2571 @@ fn write_messages_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Opti
     out.write_all(b"]").ok()
 }
 
-fn write_messages_chat<W: std::io::Write>(
+/// Whether a Responses target can spell this typed reasoning effort. The
+/// public writer and the canonical encoder share this predicate so an
+/// override or removal cannot hide a refused intent.
+fn responses_effort_exact(effort: &str, allow_max_effort: bool) -> bool {
+    matches!(effort, "minimal" | "low" | "medium" | "high" | "xhigh")
+        || (allow_max_effort && effort == "max")
+}
+
+/// The typed reasoning refusal for one target, independent of any top-level
+/// override or removal. `None` means the target can spell the intent.
+fn reasoning_refusal(
+    target: Protocol,
+    intent: &RequestReasoning,
+    allow_max_effort: bool,
+) -> Option<&'static str> {
+    match (target, intent) {
+        (Protocol::OpenAiChat, RequestReasoning::Budget(_)) => {
+            Some("reasoning budget has no exact Chat spelling")
+        }
+        (Protocol::OpenAiResponses, RequestReasoning::Budget(_)) => {
+            Some("reasoning budget has no exact Responses spelling")
+        }
+        (Protocol::OpenAiResponses, RequestReasoning::Adaptive) => {
+            Some("Responses cannot express thinking without a level")
+        }
+        (Protocol::OpenAiResponses, RequestReasoning::Effort(effort))
+            if effort != "none" && !responses_effort_exact(effort, allow_max_effort) =>
+        {
+            Some("reasoning effort has no exact Responses spelling")
+        }
+        _ => None,
+    }
+}
+
+fn write_chat_reasoning<W: std::io::Write>(
+    fields: &mut TargetWriter<'_, '_, W>,
+    policy: &TargetPolicy<'_>,
+) -> Option<()> {
+    let Some(intent) = policy.intent else {
+        return Some(());
+    };
+    if reasoning_refusal(Protocol::OpenAiChat, intent, policy.allow_max_effort).is_some() {
+        return None;
+    }
+    match intent {
+        RequestReasoning::Disabled => {
+            fields.generated("reasoning_effort", |out| write_json_string(out, "none"))
+        }
+        RequestReasoning::Effort(effort) if effort == "none" => {
+            fields.generated("reasoning_effort", |out| write_json_string(out, "none"))
+        }
+        RequestReasoning::Effort(effort) => {
+            fields.generated("reasoning_effort", |out| write_json_string(out, effort))
+        }
+        RequestReasoning::Budget(_) => None,
+        RequestReasoning::Adaptive => fields.generated("thinking", |out| {
+            out.write_all(b"{\"type\":\"enabled\"}").ok()
+        }),
+    }
+}
+
+fn write_chat_stream_options<W: std::io::Write>(
+    fields: &mut TargetWriter<'_, '_, W>,
+    policy: &TargetPolicy<'_>,
+) -> Option<()> {
+    let Some(raw) = policy.override_raw("stream_options") else {
+        return fields.generated("stream_options", |out| {
+            out.write_all(b"{\"include_usage\":true}").ok()
+        });
+    };
+    let mut cursor = RawJsonCursor::new(raw);
+    cursor.skip_space();
+    if cursor.peek() != Some(b'{') {
+        // The canonical assembler owns this error category.
+        return None;
+    }
+    fields.merged("stream_options", |out| {
+        out.write_all(b"{\"include_usage\":true").ok()?;
+        public::raw::members(raw, |key, value| {
+            if key != "include_usage" {
+                out.write_all(b",").ok()?;
+                write_json_string(out, &key)?;
+                out.write_all(b":").ok()?;
+                out.write_all(value.as_bytes()).ok()?;
+            }
+            Some(())
+        })?;
+        out.write_all(b"}").ok()
+    })
+}
+
+fn write_messages_tools_to_responses<W: std::io::Write>(
+    out: &mut W,
+    raw_tools: &str,
+) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => {
+                    if !matches!(simple_string_value(value)?, "" | "custom") {
+                        return None;
+                    }
+                }
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"input_schema\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(name) = name else {
+            return None;
+        };
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"type\":\"function\",\"name\":").ok()?;
+        out.write_all(name.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"parameters\":").ok()?;
+        match parameters {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => public::raw::write_compact_value(out, raw)?,
+            _ => return None,
+        }
+        if let Some(strict) = strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+        out.write_all(b"}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn write_arguments_string_from_object<W: std::io::Write>(out: &mut W, input: &str) -> Option<()> {
+    // The borrowed scanner already validated this object (including unique
+    // keys). Keep the writable raw spans instead of materializing a `Value` in
+    // both the count and the write pass; non-canonical member order is sorted
+    // by the compact writer, matching the exact-number fallback.
+    if let Some(()) = public::raw::write_tool_arguments(out, input) {
+        return Some(());
+    }
+    let numbers = RequestNumbers::exact();
+    let value = numbers.decode(input).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let text = numbers.json_text(&value).ok()?;
+    write_json_string(out, &text)
+}
+
+fn write_messages_system_responses<W: std::io::Write>(
     out: &mut W,
     snapshot: &RequestSnapshot<'_>,
-    model: &str,
-    stream: bool,
-    numbers: &RequestNumbers,
     shape: &MessagesChatShape<'_>,
 ) -> Option<()> {
-    out.write_all(b"{").ok()?;
-    let mut first = true;
-    write_key(out, &mut first, "model")?;
-    serde_json::to_writer(&mut *out, model).ok()?;
-    write_key(out, &mut first, "messages")?;
+    if shape.system_parts == 0 {
+        return out.write_all(b"null").ok();
+    }
+    match RawField::parse(snapshot.raw_field("system")) {
+        RawField::String(raw) => out.write_all(raw.as_bytes()).ok(),
+        RawField::Array(raw) => write_messages_text_blocks_joined(out, raw, b"\\n\\n"),
+        _ => None,
+    }
+}
+
+fn write_messages_responses_input<W: std::io::Write>(
+    out: &mut W,
+    shape: &MessagesChatShape<'_>,
+) -> Option<()> {
     out.write_all(b"[").ok()?;
-    let mut first_message = true;
-    write_messages_system(out, snapshot, shape, &mut first_message)?;
+    let mut first_item = true;
     for message in &shape.messages {
         let blocks = &shape.blocks[message.blocks.clone()];
         match message.role {
             MessagesRole::User => {
-                write_messages_user(out, blocks, &mut first_message)?;
+                let mut content_open = false;
+                for block in blocks {
+                    match block.kind {
+                        MessagesBlockKind::Text(raw) => {
+                            if !content_open {
+                                if !first_item {
+                                    out.write_all(b",").ok()?;
+                                }
+                                first_item = false;
+                                content_open = true;
+                                out.write_all(
+                                    b"{\"type\":\"message\",\"role\":\"user\",\"content\":[",
+                                )
+                                .ok()?;
+                            } else {
+                                out.write_all(b",").ok()?;
+                            }
+                            out.write_all(b"{\"type\":\"input_text\",\"text\":").ok()?;
+                            out.write_all(raw.as_bytes()).ok()?;
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::Image { source, media_type } => {
+                            if !content_open {
+                                if !first_item {
+                                    out.write_all(b",").ok()?;
+                                }
+                                first_item = false;
+                                content_open = true;
+                                out.write_all(
+                                    b"{\"type\":\"message\",\"role\":\"user\",\"content\":[",
+                                )
+                                .ok()?;
+                            } else {
+                                out.write_all(b",").ok()?;
+                            }
+                            out.write_all(b"{\"type\":\"input_image\",\"image_url\":")
+                                .ok()?;
+                            if let Some(media_type) = media_type {
+                                out.write_all(b"\"data:").ok()?;
+                                out.write_all(media_type.as_bytes()).ok()?;
+                                out.write_all(b";base64,").ok()?;
+                                out.write_all(source.as_bytes()).ok()?;
+                                out.write_all(b"\"").ok()?;
+                            } else {
+                                write_json_string(out, source)?;
+                            }
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::Document { source, media_type } => {
+                            if !content_open {
+                                if !first_item {
+                                    out.write_all(b",").ok()?;
+                                }
+                                first_item = false;
+                                content_open = true;
+                                out.write_all(
+                                    b"{\"type\":\"message\",\"role\":\"user\",\"content\":[",
+                                )
+                                .ok()?;
+                            } else {
+                                out.write_all(b",").ok()?;
+                            }
+                            out.write_all(b"{\"type\":\"input_file\",\"").ok()?;
+                            if let Some(media_type) = media_type {
+                                out.write_all(b"file_data\":\"data:").ok()?;
+                                out.write_all(media_type.as_bytes()).ok()?;
+                                out.write_all(b";base64,").ok()?;
+                                out.write_all(source.as_bytes()).ok()?;
+                                out.write_all(b"\"").ok()?;
+                            } else {
+                                out.write_all(b"file_url\":").ok()?;
+                                write_json_string(out, source)?;
+                            }
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::ToolResult { .. } => {
+                            if content_open {
+                                out.write_all(b"]}").ok()?;
+                                content_open = false;
+                            }
+                            let MessagesBlockKind::ToolResult { id, content, .. } = block.kind
+                            else {
+                                unreachable!()
+                            };
+                            if !first_item {
+                                out.write_all(b",").ok()?;
+                            }
+                            first_item = false;
+                            out.write_all(b"{\"type\":\"function_call_output\",\"call_id\":")
+                                .ok()?;
+                            write_json_string(out, simple_string_value(id)?)?;
+                            out.write_all(b",\"output\":").ok()?;
+                            write_messages_tool_result_content(out, content)?;
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::Thinking { .. } | MessagesBlockKind::ToolCall { .. } => {
+                            return None
+                        }
+                    }
+                }
+                if content_open {
+                    out.write_all(b"]}").ok()?;
+                }
             }
             MessagesRole::Assistant => {
-                write_messages_assistant(out, blocks, numbers, &mut first_message)?;
+                let mut content_open = false;
+                for block in blocks {
+                    match block.kind {
+                        MessagesBlockKind::Text(raw) => {
+                            if !content_open {
+                                if !first_item {
+                                    out.write_all(b",").ok()?;
+                                }
+                                first_item = false;
+                                content_open = true;
+                                out.write_all(
+                                    b"{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+                                )
+                                .ok()?;
+                            } else {
+                                out.write_all(b",").ok()?;
+                            }
+                            out.write_all(b"{\"type\":\"output_text\",\"text\":").ok()?;
+                            out.write_all(raw.as_bytes()).ok()?;
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::Thinking { .. } => {}
+                        MessagesBlockKind::ToolCall { id, name, input } => {
+                            if content_open {
+                                out.write_all(b"]}").ok()?;
+                                content_open = false;
+                            }
+                            if !first_item {
+                                out.write_all(b",").ok()?;
+                            }
+                            first_item = false;
+                            out.write_all(b"{\"type\":\"function_call\",\"call_id\":")
+                                .ok()?;
+                            write_json_string(out, simple_string_value(id)?)?;
+                            out.write_all(b",\"name\":").ok()?;
+                            write_json_string(out, simple_string_value(name)?)?;
+                            out.write_all(b",\"arguments\":").ok()?;
+                            write_arguments_string_from_object(out, input)?;
+                            out.write_all(b"}").ok()?;
+                        }
+                        MessagesBlockKind::Image { .. }
+                        | MessagesBlockKind::Document { .. }
+                        | MessagesBlockKind::ToolResult { .. } => return None,
+                    }
+                }
+                if content_open {
+                    out.write_all(b"]}").ok()?;
+                }
             }
         }
     }
-    out.write_all(b"]").ok()?;
-    if shape.has_tools {
-        write_key(out, &mut first, "tools")?;
-        write_messages_tools(out, snapshot.raw_field("tools")?)?;
+    out.write_all(b"]").ok()
+}
+
+fn write_messages_responses<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+    shape: &MessagesChatShape<'_>,
+) -> Option<()> {
+    if shape.top_k.is_some() || shape.stop.is_some() {
+        return None;
     }
-    write_key(out, &mut first, "max_tokens")?;
-    write_i64(out, shape.max_tokens)?;
+    out.write_all(b"{").ok()?;
+    let mut fields = TargetWriter::new(out, policy, RESPONSES_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
+    if shape.system_parts > 0 {
+        fields.generated("instructions", |out| {
+            write_messages_system_responses(out, snapshot, shape)
+        })?;
+    }
+    fields.generated("input", |out| write_messages_responses_input(out, shape))?;
+    if shape.has_tools {
+        fields.generated("tools", |out| {
+            write_messages_tools_to_responses(out, snapshot.raw_field("tools")?)
+        })?;
+    }
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_responses_tool_choice_view(out, choice)
+        })?;
+    }
+    if let Some(parallel) = shape.parallel_tool_calls {
+        fields.generated("parallel_tool_calls", |out| write_bool(out, parallel))?;
+    }
+    fields.write_max(
+        "max_output_tokens",
+        Some(policy.max_tokens_override.unwrap_or(shape.max_tokens)),
+    )?;
     if let Some(raw) = shape.temperature {
-        write_key(out, &mut first, "temperature")?;
-        out.write_all(raw.as_bytes()).ok()?;
+        fields.generated_raw("temperature", raw)?;
     }
     if let Some(raw) = shape.top_p {
-        write_key(out, &mut first, "top_p")?;
-        out.write_all(raw.as_bytes()).ok()?;
+        fields.generated_raw("top_p", raw)?;
     }
-    write_key(out, &mut first, "stream")?;
-    write_bool(out, stream)?;
-    if stream {
-        write_key(out, &mut first, "stream_options")?;
-        out.write_all(b"{\"include_usage\":true}").ok()?;
+    write_responses_reasoning(&mut fields, policy)?;
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    fields.generated("store", |out| out.write_all(b"false").ok())?;
+    fields.finish()?;
+    out.write_all(b"}").ok()
+}
+
+fn write_messages_chat<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+    numbers: &RequestNumbers,
+    shape: &MessagesChatShape<'_>,
+) -> Option<()> {
+    // Chat has no spelling for a failed tool result or top-k sampling.
+    if shape.has_tool_error || shape.top_k.is_some() {
+        return None;
+    }
+    out.write_all(b"{").ok()?;
+    let mut fields = TargetWriter::new(out, policy, CHAT_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
+    fields.generated("messages", |out| {
+        out.write_all(b"[").ok()?;
+        let mut first_message = true;
+        write_messages_system(out, snapshot, shape, &mut first_message)?;
+        for message in &shape.messages {
+            let blocks = &shape.blocks[message.blocks.clone()];
+            match message.role {
+                MessagesRole::User => {
+                    write_messages_user(out, blocks, &mut first_message)?;
+                }
+                MessagesRole::Assistant => {
+                    write_messages_assistant(out, blocks, numbers, policy, &mut first_message)?;
+                }
+            }
+        }
+        out.write_all(b"]").ok()?;
+        Some(())
+    })?;
+    if shape.has_tools {
+        fields.generated("tools", |out| {
+            write_messages_tools(out, snapshot.raw_field("tools")?)
+        })?;
+    }
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_chat_tool_choice_view(out, choice)
+        })?;
+    }
+    if let Some(parallel) = shape.parallel_tool_calls {
+        fields.generated("parallel_tool_calls", |out| write_bool(out, parallel))?;
+    }
+    fields.write_max(
+        "max_tokens",
+        Some(policy.max_tokens_override.unwrap_or(shape.max_tokens)),
+    )?;
+    if let Some(raw) = shape.temperature {
+        fields.generated_raw("temperature", raw)?;
+    }
+    if let Some(raw) = shape.top_p {
+        fields.generated_raw("top_p", raw)?;
+    }
+    if let Some(stop) = &shape.stop {
+        fields.generated("stop", |out| {
+            out.write_all(b"[").ok()?;
+            let mut first = true;
+            for value in stop {
+                if !first {
+                    out.write_all(b",").ok()?;
+                }
+                first = false;
+                write_json_string(out, value)?;
+            }
+            out.write_all(b"]").ok()
+        })?;
+    }
+    write_chat_reasoning(&mut fields, policy)?;
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    if policy.stream {
+        write_chat_stream_options(&mut fields, policy)?;
+    } else {
+        fields.suppress("stream_options");
+    }
+    fields.finish()?;
+    out.write_all(b"}").ok()
+}
+
+fn write_chat_tools_to_messages<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut function = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => {
+                    if simple_string_value(value)? != "function" {
+                        return None;
+                    }
+                }
+                "\"function\"" => function = Some(value),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(function?, |key, value| {
+            match key {
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"parameters\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        // Messages has no spelling for a strict function tool.
+        if strict == Some(true) {
+            return None;
+        }
+        let RawField::String(name) = name else {
+            return None;
+        };
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"name\":").ok()?;
+        out.write_all(name.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"input_schema\":").ok()?;
+        match parameters {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => public::raw::write_compact_value(out, raw)?,
+            _ => return None,
+        }
+        out.write_all(b"}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn decode_json_string_into(raw: &str, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = raw.as_bytes();
+    let end = bytes.len().checked_sub(1)?;
+    if bytes.first() != Some(&b'"') || bytes.get(end) != Some(&b'"') {
+        return None;
+    }
+    out.clear();
+    let mut index = 1usize;
+    while index < end {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                let escaped = *bytes.get(index)?;
+                index += 1;
+                match escaped {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let code = hex4(bytes, index, end)?;
+                        index += 4;
+                        let code = if (0xd800..=0xdbff).contains(&code) {
+                            if bytes.get(index) != Some(&b'\\')
+                                || bytes.get(index + 1) != Some(&b'u')
+                            {
+                                return None;
+                            }
+                            let low = hex4(bytes, index + 2, end)?;
+                            if !(0xdc00..=0xdfff).contains(&low) {
+                                return None;
+                            }
+                            index += 6;
+                            0x10000 + ((u32::from(code) - 0xd800) << 10) + (u32::from(low) - 0xdc00)
+                        } else if (0xdc00..=0xdfff).contains(&code) {
+                            return None;
+                        } else {
+                            u32::from(code)
+                        };
+                        let mut encoded = [0u8; 4];
+                        out.extend_from_slice(
+                            char::from_u32(code)?.encode_utf8(&mut encoded).as_bytes(),
+                        );
+                    }
+                    _ => return None,
+                }
+            }
+            byte if byte < 0x20 => return None,
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn write_chat_arguments_object<W: std::io::Write>(
+    out: &mut W,
+    arguments: Option<&str>,
+    scratch: &mut Vec<u8>,
+) -> Option<()> {
+    let Some(raw) = arguments else {
+        return out.write_all(b"{}").ok();
+    };
+    // Chat/Responses carry tool arguments as a JSON string, so the admissible
+    // object bytes are the decoded string contents, not the escaped literal.
+    decode_json_string_into(raw, scratch)?;
+    let content = std::str::from_utf8(scratch).ok()?;
+    if content.trim().is_empty() {
+        return out.write_all(b"{}").ok();
+    }
+    if canonical_json_text(content) {
+        return public::raw::write_compact_value(out, content);
+    }
+    let numbers = RequestNumbers::exact();
+    let value = numbers.decode(content).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    write_request_value(out, &value, &numbers).ok()
+}
+
+fn write_chat_tool_choice_view<W: std::io::Write>(
+    out: &mut W,
+    choice: &MessagesToolChoiceView<'_>,
+) -> Option<()> {
+    match choice {
+        MessagesToolChoiceView::Auto => out.write_all(b"\"auto\"").ok(),
+        MessagesToolChoiceView::None => out.write_all(b"\"none\"").ok(),
+        MessagesToolChoiceView::Required => out.write_all(b"\"required\"").ok(),
+        MessagesToolChoiceView::Tool(name) => {
+            out.write_all(b"{\"type\":\"function\",\"function\":{\"name\":")
+                .ok()?;
+            write_json_string(out, name)?;
+            out.write_all(b"}}").ok()
+        }
+    }
+}
+
+fn write_chat_tool_choice_openai<W: std::io::Write>(
+    out: &mut W,
+    choice: &ToolChoiceView<'_>,
+) -> Option<()> {
+    match choice {
+        ToolChoiceView::Auto => out.write_all(b"\"auto\"").ok(),
+        ToolChoiceView::None => out.write_all(b"\"none\"").ok(),
+        ToolChoiceView::Required => out.write_all(b"\"required\"").ok(),
+        ToolChoiceView::Tool(name) => {
+            out.write_all(b"{\"type\":\"function\",\"function\":{\"name\":")
+                .ok()?;
+            write_json_string(out, name)?;
+            out.write_all(b"}}").ok()
+        }
+    }
+}
+
+fn write_chat_format_view<W: std::io::Write>(out: &mut W, format: &OpenAiFormat<'_>) -> Option<()> {
+    out.write_all(b"{\"type\":").ok()?;
+    write_json_string(
+        out,
+        match format.kind {
+            RequestFormatKind::Text => "text",
+            RequestFormatKind::JsonObject => "json_object",
+            RequestFormatKind::JsonSchema => "json_schema",
+        },
+    )?;
+    if format.kind == RequestFormatKind::JsonSchema {
+        let name = if format.name.is_empty() {
+            "response"
+        } else {
+            &format.name
+        };
+        out.write_all(b",\"json_schema\":{\"name\":").ok()?;
+        write_json_string(out, name)?;
+        if !format.description.is_empty() {
+            out.write_all(b",\"description\":").ok()?;
+            write_json_string(out, &format.description)?;
+        }
+        if let Some(schema) = format.schema {
+            out.write_all(b",\"schema\":").ok()?;
+            public::raw::write_compact_value(out, schema)?;
+        }
+        if let Some(strict) = format.strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+        out.write_all(b"}").ok()?;
     }
     out.write_all(b"}").ok()
 }
 
-fn convert_messages_to_chat_raw(
-    snapshot: &RequestSnapshot<'_>,
-    options: &RequestOptions<'_>,
-) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
-    let shape = validate_messages_chat(snapshot)?;
-    if options.body_stream != options.stream {
-        return Some(Err(RequestConversionError::StreamChanged.into()));
+fn write_responses_tool_choice_view<W: std::io::Write>(
+    out: &mut W,
+    choice: &MessagesToolChoiceView<'_>,
+) -> Option<()> {
+    match choice {
+        MessagesToolChoiceView::Auto => out.write_all(b"\"auto\"").ok(),
+        MessagesToolChoiceView::None => out.write_all(b"\"none\"").ok(),
+        MessagesToolChoiceView::Required => out.write_all(b"\"required\"").ok(),
+        MessagesToolChoiceView::Tool(name) => {
+            out.write_all(b"{\"type\":\"function\",\"name\":").ok()?;
+            write_json_string(out, name)?;
+            out.write_all(b"}").ok()
+        }
     }
-    if options
-        .output_limit
-        .is_some_and(|limit| shape.max_tokens > limit)
+}
+
+fn write_messages_choice<W: std::io::Write>(
+    out: &mut W,
+    kind: &str,
+    name: Option<&str>,
+    disable_parallel: bool,
+) -> Option<()> {
+    out.write_all(b"{").ok()?;
+    let mut first = true;
+    write_key(out, &mut first, "type")?;
+    write_json_string(out, kind)?;
+    if let Some(name) = name {
+        write_key(out, &mut first, "name")?;
+        write_json_string(out, name)?;
+    }
+    if disable_parallel {
+        write_key(out, &mut first, "disable_parallel_tool_use")?;
+        out.write_all(b"true").ok()?;
+    }
+    out.write_all(b"}").ok()
+}
+
+fn write_messages_tool_choice<W: std::io::Write>(
+    out: &mut W,
+    choice: &ToolChoiceView<'_>,
+    disable_parallel: bool,
+) -> Option<()> {
+    let (kind, name) = match choice {
+        ToolChoiceView::Auto => ("auto", None),
+        ToolChoiceView::None => ("none", None),
+        ToolChoiceView::Required => ("any", None),
+        ToolChoiceView::Tool(name) => ("tool", Some(name.as_ref())),
+    };
+    write_messages_choice(out, kind, name, disable_parallel)
+}
+
+fn write_messages_reasoning<W: std::io::Write>(
+    fields: &mut TargetWriter<'_, '_, W>,
+    policy: &TargetPolicy<'_>,
+) -> Option<()> {
+    let Some(intent) = policy.intent else {
+        return Some(());
+    };
+    match intent {
+        RequestReasoning::Disabled => fields.generated("thinking", |out| {
+            out.write_all(b"{\"type\":\"disabled\"}").ok()
+        }),
+        RequestReasoning::Budget(budget) => {
+            if *budget < 1024 {
+                return None;
+            }
+            fields.generated("thinking", |out| {
+                out.write_all(b"{\"type\":\"enabled\",\"budget_tokens\":")
+                    .ok()?;
+                write_i64(out, *budget)?;
+                out.write_all(b"}").ok()
+            })
+        }
+        RequestReasoning::Effort(effort) if effort == "none" => fields
+            .generated("thinking", |out| {
+                out.write_all(b"{\"type\":\"disabled\"}").ok()
+            }),
+        RequestReasoning::Effort(effort) => {
+            if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                return None;
+            }
+            fields.generated("thinking", |out| {
+                out.write_all(b"{\"type\":\"adaptive\"}").ok()
+            })?;
+            fields.generated("output_config", |out| {
+                out.write_all(b"{\"effort\":").ok()?;
+                write_json_string(out, effort)?;
+                out.write_all(b"}").ok()
+            })
+        }
+        RequestReasoning::Adaptive => fields.generated("thinking", |out| {
+            out.write_all(b"{\"type\":\"adaptive\"}").ok()
+        }),
+    }
+}
+
+fn messages_reasoning_on(policy: &TargetPolicy<'_>) -> bool {
+    match policy.intent {
+        Some(RequestReasoning::Disabled) => false,
+        Some(RequestReasoning::Effort(effort)) => effort != "none",
+        Some(RequestReasoning::Budget(_) | RequestReasoning::Adaptive) => true,
+        None => false,
+    }
+}
+
+struct ChatMessagesWriter<'a, W: std::io::Write> {
+    out: &'a mut W,
+    first_message: bool,
+    open: Option<MessagesRole>,
+}
+
+impl<'a, W: std::io::Write> ChatMessagesWriter<'a, W> {
+    fn begin(&mut self, role: MessagesRole) -> Option<()> {
+        if self.open == Some(role) {
+            return self.out.write_all(b",").ok();
+        }
+        self.end();
+        if !self.first_message {
+            self.out.write_all(b",").ok()?;
+        }
+        self.first_message = false;
+        self.out.write_all(b"{\"role\":").ok()?;
+        write_json_string(
+            self.out,
+            match role {
+                MessagesRole::User => "user",
+                MessagesRole::Assistant => "assistant",
+            },
+        )?;
+        self.out.write_all(b",\"content\":[").ok()?;
+        self.open = Some(role);
+        Some(())
+    }
+
+    fn end(&mut self) {
+        if self.open.take().is_some() {
+            let _ = self.out.write_all(b"]}");
+        }
+    }
+
+    fn finish(mut self) -> Option<()> {
+        self.end();
+        self.out.write_all(b"]").ok()
+    }
+}
+
+fn write_chat_to_messages_messages<W: std::io::Write>(
+    out: &mut W,
+    shape: &ChatResponsesShape<'_>,
+) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut scratch = Vec::new();
+    let mut writer = ChatMessagesWriter {
+        out,
+        first_message: true,
+        open: None,
+    };
+    for (index, message) in shape.messages.iter().enumerate() {
+        match message.role {
+            ChatMessageRole::System => {}
+            ChatMessageRole::User => {
+                let raw = message.content?;
+                let start = message.parts_start as usize;
+                let end = start + message.parts_len as usize;
+                let has_block = if raw.starts_with('[') {
+                    shape.user_parts[start..end]
+                        .iter()
+                        .any(|part| !matches!(part, OpenAiUserPart::Text(text) if *text == "\"\""))
+                } else {
+                    raw != "\"\""
+                };
+                if !has_block {
+                    continue;
+                }
+                writer.begin(MessagesRole::User)?;
+                if raw.starts_with('[') {
+                    for part in &shape.user_parts[start..end] {
+                        match part {
+                            OpenAiUserPart::Text(raw) if raw.len() > 2 => {
+                                writer.out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                                writer.out.write_all(raw.as_bytes()).ok()?;
+                                writer.out.write_all(b"}").ok()?;
+                            }
+                            OpenAiUserPart::Text(_) => {}
+                            OpenAiUserPart::Image(image) => {
+                                if !image.detail.is_empty() {
+                                    return None;
+                                }
+                                writer
+                                    .out
+                                    .write_all(b"{\"type\":\"image\",\"source\":{")
+                                    .ok()?;
+                                if !image.url.is_empty() {
+                                    writer.out.write_all(b"\"type\":\"url\",\"url\":").ok()?;
+                                    write_json_string(writer.out, image.url)?;
+                                } else {
+                                    writer
+                                        .out
+                                        .write_all(b"\"type\":\"base64\",\"media_type\":")
+                                        .ok()?;
+                                    write_json_string(writer.out, image.media_type)?;
+                                    writer.out.write_all(b",\"data\":").ok()?;
+                                    write_json_string(writer.out, image.data)?;
+                                }
+                                writer.out.write_all(b"}}").ok()?;
+                            }
+                            OpenAiUserPart::Document(document) => {
+                                if !document.filename.is_empty() || !document.detail.is_empty() {
+                                    return None;
+                                }
+                                writer
+                                    .out
+                                    .write_all(b"{\"type\":\"document\",\"source\":{")
+                                    .ok()?;
+                                if !document.url.is_empty() {
+                                    writer.out.write_all(b"\"type\":\"url\",\"url\":").ok()?;
+                                    write_json_string(writer.out, document.url)?;
+                                } else {
+                                    writer
+                                        .out
+                                        .write_all(b"\"type\":\"base64\",\"media_type\":")
+                                        .ok()?;
+                                    write_json_string(writer.out, document.media_type)?;
+                                    writer.out.write_all(b",\"data\":").ok()?;
+                                    write_json_string(writer.out, document.data)?;
+                                }
+                                writer.out.write_all(b"}}").ok()?;
+                            }
+                        }
+                    }
+                } else {
+                    writer.out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                    writer.out.write_all(raw.as_bytes()).ok()?;
+                    writer.out.write_all(b"}").ok()?;
+                }
+            }
+            ChatMessageRole::Assistant => {
+                let refusal = shape
+                    .refusals
+                    .iter()
+                    .find_map(|(message, text)| (*message == index).then_some(*text));
+                let mut texts = chat_assistant_texts(message, &shape.user_parts)
+                    .chain(refusal)
+                    .filter(|raw| *raw != "\"\"")
+                    .peekable();
+                if texts.peek().is_none() && message.calls.is_empty() {
+                    continue;
+                }
+                writer.begin(MessagesRole::Assistant)?;
+                let mut first_block = true;
+                let mut open_block = |writer: &mut ChatMessagesWriter<'_, W>| -> Option<()> {
+                    if !std::mem::take(&mut first_block) {
+                        writer.out.write_all(b",").ok()?;
+                    }
+                    Some(())
+                };
+                for raw in texts {
+                    open_block(&mut writer)?;
+                    writer.out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                    writer.out.write_all(raw.as_bytes()).ok()?;
+                    writer.out.write_all(b"}").ok()?;
+                }
+                if message.tool_calls.is_some() {
+                    for call in &shape.calls[message.calls.clone()] {
+                        open_block(&mut writer)?;
+                        writer
+                            .out
+                            .write_all(b"{\"type\":\"tool_use\",\"id\":")
+                            .ok()?;
+                        write_json_string(writer.out, call.id)?;
+                        writer.out.write_all(b",\"name\":").ok()?;
+                        writer.out.write_all(call.name.as_bytes()).ok()?;
+                        writer.out.write_all(b",\"input\":").ok()?;
+                        write_chat_arguments_object(writer.out, call.arguments, &mut scratch)?;
+                        writer.out.write_all(b"}").ok()?;
+                    }
+                }
+            }
+            ChatMessageRole::Tool => {
+                writer.begin(MessagesRole::User)?;
+                writer
+                    .out
+                    .write_all(b"{\"type\":\"tool_result\",\"tool_use_id\":")
+                    .ok()?;
+                write_json_string(writer.out, simple_string_value(message.tool_call_id?)?)?;
+                writer.out.write_all(b",\"content\":").ok()?;
+                match message.content {
+                    Some(raw) => writer.out.write_all(raw.as_bytes()).ok()?,
+                    None => writer.out.write_all(b"\"\"").ok()?,
+                }
+                writer.out.write_all(b"}").ok()?;
+            }
+        }
+    }
+    writer.finish()
+}
+
+fn write_chat_messages<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+    shape: &ChatResponsesShape<'_>,
+) -> Option<()> {
+    if shape.seed.is_some()
+        || shape.presence_penalty.is_some()
+        || shape.frequency_penalty.is_some()
+        || shape
+            .response_format
+            .as_ref()
+            .is_some_and(|format| format.kind != RequestFormatKind::Text)
+        || (messages_reasoning_on(policy)
+            && (shape.temperature.is_some() || shape.top_p.is_some() || shape.top_k.is_some()))
     {
-        return Some(Err(RequestConversionError::MissingMaxTokens.into()));
+        return None;
+    }
+    let max_tokens = policy
+        .max_tokens_override
+        .or(shape.max_tokens)
+        .or(policy.default_max_tokens);
+    out.write_all(b"{").ok()?;
+    let mut fields = TargetWriter::new(out, policy, MESSAGES_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
+    if shape.system_parts > 0 {
+        fields.generated("system", |out| {
+            write_chat_system_instructions(out, &shape.messages)
+        })?;
+    }
+    fields.generated("messages", |out| {
+        write_chat_to_messages_messages(out, shape)
+    })?;
+    if shape.has_tools {
+        fields.generated("tools", |out| {
+            write_chat_tools_to_messages(out, snapshot.raw_field("tools")?)
+        })?;
+    }
+    let disable_parallel = shape.parallel_tool_calls == Some(false) && shape.has_tools;
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_messages_tool_choice(out, choice, disable_parallel)
+        })?;
+    } else if disable_parallel {
+        fields.generated("tool_choice", |out| {
+            write_messages_tool_choice(out, &ToolChoiceView::Auto, true)
+        })?;
+    }
+    fields.write_max("max_tokens", max_tokens)?;
+    if let Some(raw) = shape.temperature {
+        fields.generated_raw("temperature", raw)?;
+    }
+    if let Some(raw) = shape.top_p {
+        fields.generated_raw("top_p", raw)?;
+    }
+    if let Some(top_k) = shape.top_k {
+        fields.generated("top_k", |out| write_i64(out, top_k))?;
+    }
+    if let Some(stop) = &shape.stop {
+        fields.generated("stop_sequences", |out| {
+            out.write_all(b"[").ok()?;
+            let mut first = true;
+            for value in stop {
+                if !first {
+                    out.write_all(b",").ok()?;
+                }
+                first = false;
+                write_json_string(out, value)?;
+            }
+            out.write_all(b"]").ok()
+        })?;
+    }
+    write_messages_reasoning(&mut fields, policy)?;
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    fields.finish()?;
+    out.write_all(b"}").ok()
+}
+
+fn messages_to_chat_checked<W: std::io::Write>(
+    out: &mut W,
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+) -> Option<Result<(), RequestConversionError>> {
+    let shape = validate_messages_chat(snapshot, false)?;
+    if policy.body_stream != policy.stream {
+        return Some(Err(RequestConversionError::StreamChanged));
+    }
+    let max_tokens = policy.max_tokens_override.unwrap_or(shape.max_tokens);
+    if max_tokens < 1 || policy.output_limit.is_some_and(|limit| max_tokens > limit) {
+        return Some(Err(RequestConversionError::MissingMaxTokens));
     }
     let numbers = RequestNumbers::exact();
-    let mut body = RawOutput::new(snapshot.body_len(), options.hard_cap);
-    write_messages_chat(
-        &mut body,
-        snapshot,
-        options.model,
-        options.stream,
-        &numbers,
-        &shape,
+    write_messages_chat(out, snapshot, policy, &numbers, &shape)?;
+    Some(Ok(()))
+}
+
+fn convert_messages_to_chat_raw(
+    snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
+    let mut body = RawOutput::new(snapshot.body_len(), policy.hard_cap);
+    match messages_to_chat_checked(&mut body, snapshot, policy)? {
+        Ok(()) => {
+            // See the Chat writer: only the general encoder may decide TooLarge
+            // once the canonical form is shorter than the borrowed spans.
+            let body = body.finish()?;
+            Some(Ok(ConvertedRequest {
+                body,
+                dropped_hints: false,
+                losses: RequestLosses::default(),
+            }))
+        }
+        Err(error) => Some(Err(error.into())),
+    }
+}
+
+#[derive(Clone)]
+enum ResponsesChatItem<'a> {
+    System(&'a str),
+    /// A user message and the range of its validated parts in
+    /// `ResponsesChatShape::user_parts`. String content has an empty range.
+    User(&'a str, std::ops::Range<usize>),
+    Assistant(&'a str),
+    Thinking {
+        text: Option<Cow<'a, str>>,
+        id: Option<&'a str>,
+        opaque: Option<&'a str>,
+        sealed: bool,
+    },
+    Call {
+        id: &'a str,
+        name: &'a str,
+        arguments: Option<&'a str>,
+    },
+    Output {
+        call_id: &'a str,
+        output: &'a str,
+    },
+}
+
+struct ResponsesChatShape<'a> {
+    items: Vec<ResponsesChatItem<'a>>,
+    /// Parsed user content parts, indexed by each `User` item's range.
+    user_parts: Vec<OpenAiUserPart<'a>>,
+    instructions: Option<&'a str>,
+    tools: Option<&'a str>,
+    tool_choice: Option<ToolChoiceView<'a>>,
+    max_tokens: Option<i64>,
+    temperature: Option<&'a str>,
+    top_p: Option<&'a str>,
+    parallel_tool_calls: Option<bool>,
+    store: Option<bool>,
+    reasoning_summary: Option<Cow<'a, str>>,
+    response_format: Option<OpenAiFormat<'a>>,
+    verbosity: Option<Cow<'a, str>>,
+    prompt_cache_key: Option<Cow<'a, str>>,
+    safety_identifier: Option<Cow<'a, str>>,
+    user: Option<Cow<'a, str>>,
+    metadata: Option<&'a str>,
+    client_metadata: Option<&'a str>,
+    service_tier: Option<Cow<'a, str>>,
+    include_encrypted: bool,
+    has_thinking_text: bool,
+    has_sealed_thinking: bool,
+}
+
+fn empty_array_raw(raw: &str) -> Option<()> {
+    let mut cursor = RawJsonCursor::new(raw);
+    cursor.skip_space();
+    cursor.expect(b'[')?;
+    cursor.skip_space();
+    cursor.eat(b']').then_some(())?;
+    cursor.at_end().then_some(())
+}
+
+fn parse_responses_chat_text_part(raw: &str) -> Option<&str> {
+    let mut kind = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        if key == "\"type\"" {
+            kind = RawField::parse(Some(value));
+        }
+        Some(())
+    })?;
+    let RawField::String(raw_kind) = kind else {
+        return None;
+    };
+    let kind = simple_string_value(raw_kind)?;
+    let mut text = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        match (kind, key) {
+            ("input_text" | "output_text", "\"type\"") => {}
+            ("input_text" | "output_text", "\"annotations\"") => empty_array_raw(value)?,
+            ("input_text" | "output_text", "\"text\"") => text = RawField::parse(Some(value)),
+            // The canonical decoder accepts `text` only with `type` and
+            // `text`; an annotations member, even empty, is a refusal.
+            ("text", "\"type\"") => {}
+            ("text", "\"text\"") => text = RawField::parse(Some(value)),
+            ("refusal", "\"type\"") => {}
+            ("refusal", "\"refusal\"") => text = RawField::parse(Some(value)),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    let RawField::String(text) = text else {
+        return None;
+    };
+    json_string_literal_valid(text).then_some(text)
+}
+
+fn validate_responses_chat_content(raw: &str) -> Option<()> {
+    if raw.starts_with('"') {
+        return json_string_literal_valid(raw).then_some(());
+    }
+    if !raw.starts_with('[') {
+        return None;
+    }
+    for_each_element(raw, |element| {
+        parse_responses_chat_text_part(element).map(|_| ())
+    })
+}
+
+fn parse_responses_chat_item<'a>(
+    raw: &'a str,
+    rich: bool,
+    user_parts: &mut Vec<OpenAiUserPart<'a>>,
+) -> Option<ResponsesChatItem<'a>> {
+    let mut kind = RawField::Missing;
+    let mut role = RawField::Missing;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = RawField::parse(Some(value)),
+            "\"role\"" => role = RawField::parse(Some(value)),
+            _ => {}
+        }
+        Some(())
+    })?;
+    let kind = match kind {
+        RawField::Missing if role.present() => "message",
+        RawField::String(raw_kind) => simple_string_value(raw_kind)?,
+        _ => return None,
+    };
+    let role_name = match role {
+        RawField::String(raw_role) => Some(simple_string_value(raw_role)?),
+        _ => None,
+    };
+    match kind {
+        "message" => {
+            let role_name = role_name?;
+            let assistant = role_name == "assistant";
+            let system = matches!(role_name, "system" | "developer");
+            if !matches!(role_name, "user" | "assistant" | "system" | "developer") {
+                return None;
+            }
+            let mut content = RawField::Missing;
+            for_each_member(raw, |key, value| {
+                match key {
+                    "\"type\"" | "\"role\"" | "\"content\"" => {}
+                    "\"id\"" | "\"status\"" | "\"phase\"" if assistant => {}
+                    _ => return None,
+                }
+                if key == "\"content\"" {
+                    content = RawField::parse(Some(value));
+                }
+                if key == "\"status\"" && assistant {
+                    let value = RawField::parse(Some(value));
+                    let RawField::String(raw_status) = value else {
+                        return None;
+                    };
+                    if simple_string_value(raw_status)? != "completed" {
+                        return None;
+                    }
+                }
+                if key == "\"phase\"" && assistant {
+                    match RawField::parse(Some(value)) {
+                        RawField::Null => {}
+                        RawField::String(raw) if json_string_literal_valid(raw) => {}
+                        _ => return None,
+                    }
+                }
+                if key == "\"id\"" && assistant {
+                    let RawField::String(raw_id) = RawField::parse(Some(value)) else {
+                        return None;
+                    };
+                    if !json_string_literal_valid(raw_id) {
+                        return None;
+                    }
+                }
+                Some(())
+            })?;
+            let content = match content {
+                RawField::String(raw) | RawField::Array(raw) => raw,
+                _ => return None,
+            };
+            if rich && role_name == "user" && content.starts_with('[') {
+                let start = user_parts.len();
+                for_each_element(content, |element| {
+                    user_parts.push(parse_openai_user_part(element, true)?);
+                    Some(())
+                })?;
+                return Some(ResponsesChatItem::User(content, start..user_parts.len()));
+            }
+            validate_responses_chat_content(content)?;
+            if system {
+                Some(ResponsesChatItem::System(content))
+            } else if assistant {
+                Some(ResponsesChatItem::Assistant(content))
+            } else {
+                Some(ResponsesChatItem::User(content, 0..0))
+            }
+        }
+        "reasoning" if rich && !role.present() => {
+            let (mut summary, mut content, mut opaque, mut id) = (None, None, None, None);
+            for_each_member(raw, |key, value| {
+                match key {
+                    "\"type\"" => {}
+                    "\"summary\"" => summary = Some(value),
+                    "\"content\"" => content = Some(value),
+                    "\"encrypted_content\"" => opaque = Some(value),
+                    "\"id\"" => {
+                        id = nonempty_literal(Some(value))?;
+                    }
+                    "\"status\"" => {
+                        if !validate_json_strings(value) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                Some(())
+            })?;
+            let summary = summary.filter(|value| *value != "null");
+            let content = content.filter(|value| *value != "null");
+            // The canonical codec joins several summary entries with two
+            // newlines. Keep the same joined JSON string literal so every
+            // writer can forward it without decoding the history again.
+            let text = match (summary, content) {
+                (Some(raw), None) => parse_reasoning_text_join(raw, "summary_text")?,
+                (None, Some(raw)) => parse_reasoning_text_join(raw, "reasoning_text")?,
+                (None, None) => None,
+                _ => return None,
+            };
+            let opaque = nonempty_literal(opaque)?;
+            Some(ResponsesChatItem::Thinking {
+                text,
+                id,
+                opaque,
+                sealed: opaque.is_some(),
+            })
+        }
+        "function_call" => {
+            let mut call_id = RawField::Missing;
+            let mut name = RawField::Missing;
+            let mut arguments = RawField::Missing;
+            for_each_member(raw, |key, value| {
+                match key {
+                    "\"type\"" => {}
+                    // `id` and `status` are ignored replay bookkeeping, but the
+                    // canonical decoder still parses the whole item, so an
+                    // unpaired surrogate here must fall back to it.
+                    "\"id\"" | "\"status\"" => {
+                        if !validate_json_strings(value) {
+                            return None;
+                        }
+                    }
+                    "\"call_id\"" => call_id = RawField::parse(Some(value)),
+                    "\"name\"" => name = RawField::parse(Some(value)),
+                    "\"arguments\"" => arguments = RawField::parse(Some(value)),
+                    _ => return None,
+                }
+                Some(())
+            })?;
+            let RawField::String(call_id) = call_id else {
+                return None;
+            };
+            let RawField::String(name) = name else {
+                return None;
+            };
+            if !json_string_literal_valid(call_id)
+                || !json_string_literal_valid(name)
+                || simple_string_value(name)?.is_empty()
+            {
+                return None;
+            }
+            let arguments = match arguments {
+                RawField::Missing => None,
+                RawField::String(raw) if json_string_literal_valid(raw) => Some(raw),
+                _ => return None,
+            };
+            Some(ResponsesChatItem::Call {
+                id: call_id,
+                name,
+                arguments,
+            })
+        }
+        "function_call_output" => {
+            let mut call_id = RawField::Missing;
+            let mut output = RawField::Missing;
+            for_each_member(raw, |key, value| {
+                match key {
+                    "\"type\"" => {}
+                    // See the function call arm: the canonical decoder parses
+                    // ignored bookkeeping members too.
+                    "\"id\"" | "\"status\"" => {
+                        if !validate_json_strings(value) {
+                            return None;
+                        }
+                    }
+                    "\"call_id\"" => call_id = RawField::parse(Some(value)),
+                    "\"output\"" => output = RawField::parse(Some(value)),
+                    _ => return None,
+                }
+                Some(())
+            })?;
+            let RawField::String(call_id) = call_id else {
+                return None;
+            };
+            if !json_string_literal_valid(call_id) || simple_string_value(call_id)?.is_empty() {
+                return None;
+            }
+            let output = match output {
+                RawField::String(raw) | RawField::Array(raw) => raw,
+                _ => return None,
+            };
+            validate_responses_chat_content(output)?;
+            Some(ResponsesChatItem::Output { call_id, output })
+        }
+        _ => None,
+    }
+}
+
+fn parse_reasoning_text_join<'a>(raw: &'a str, kind: &str) -> Option<Option<Cow<'a, str>>> {
+    let mut texts = Vec::new();
+    for_each_element(raw, |raw| {
+        let (mut value, mut entry_kind) = (None, None);
+        for_each_member(raw, |key, raw| {
+            match key {
+                "\"type\"" => entry_kind = Some(simple_string_value(raw)?),
+                "\"text\"" => value = Some(raw),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        if entry_kind? != kind || !json_string_literal_valid(value?) {
+            return None;
+        }
+        texts.push(value?);
+        Some(())
+    })?;
+    match texts.as_slice() {
+        [] => Some(None),
+        [text] => nonempty_literal(Some(*text)).map(|text| text.map(Cow::Borrowed)),
+        texts => {
+            let mut joined = String::from("\"");
+            for (index, text) in texts.iter().enumerate() {
+                if index != 0 {
+                    joined.push_str("\\n\\n");
+                }
+                joined.push_str(&text[1..text.len() - 1]);
+            }
+            joined.push('"');
+            Some((joined.len() > 2).then_some(Cow::Owned(joined)))
+        }
+    }
+}
+
+fn validate_responses_chat_input<'a>(
+    raw: &'a str,
+    rich: bool,
+) -> Option<(Vec<ResponsesChatItem<'a>>, Vec<OpenAiUserPart<'a>>)> {
+    if raw.starts_with('"') {
+        if !json_string_literal_valid(raw) {
+            return None;
+        }
+        return Some((vec![ResponsesChatItem::User(raw, 0..0)], Vec::new()));
+    }
+    if !raw.starts_with('[') {
+        return None;
+    }
+    let mut items = Vec::new();
+    let mut user_parts = Vec::new();
+    let mut conversation = false;
+    let mut seen_calls: Vec<&str> = Vec::new();
+    let mut open_calls: Vec<&str> = Vec::new();
+    for_each_element(raw, |element| {
+        let item = parse_responses_chat_item(element, rich, &mut user_parts)?;
+        // The admission profile requires every open call to be closed before
+        // a message or reasoning item. Only another call may follow a call.
+        if !open_calls.is_empty()
+            && !matches!(
+                item,
+                ResponsesChatItem::Call { .. } | ResponsesChatItem::Output { .. }
+            )
+        {
+            return None;
+        }
+        match &item {
+            ResponsesChatItem::System(_) => {
+                if conversation {
+                    return None;
+                }
+                // System/developer messages become `instructions`, not an
+                // input turn, so they cannot satisfy the canonical decoder's
+                // "input must contain a conversation turn" requirement.
+            }
+            ResponsesChatItem::Call { id, .. } => {
+                let id = simple_string_value(id)?;
+                if id.is_empty() || seen_calls.contains(&id) {
+                    return None;
+                }
+                seen_calls.push(id);
+                open_calls.push(id);
+                conversation = true;
+            }
+            ResponsesChatItem::Output { call_id, .. } => {
+                let call_id = simple_string_value(call_id)?;
+                let position = open_calls.iter().position(|open| *open == call_id)?;
+                open_calls.remove(position);
+                conversation = true;
+            }
+            _ => conversation = true,
+        }
+        items.push(item);
+        Some(())
+    })?;
+    // A turn cannot end with an unanswered function call.
+    if !open_calls.is_empty() {
+        return None;
+    }
+    conversation.then_some((items, user_parts))
+}
+
+fn validate_responses_chat_tools(raw: &str) -> Option<()> {
+    let mut any = false;
+    for_each_element(raw, |element| {
+        any = true;
+        let mut kind = RawField::Missing;
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => kind = RawField::parse(Some(value)),
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"parameters\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => {
+                    raw_bool(value)?;
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(raw_kind) = kind else {
+            return None;
+        };
+        if simple_string_value(raw_kind)? != "function" {
+            return None;
+        }
+        let RawField::String(raw_name) = name else {
+            return None;
+        };
+        if !json_string_literal_valid(raw_name) || simple_string_value(raw_name)?.is_empty() {
+            return None;
+        }
+        match description {
+            RawField::Missing => {}
+            RawField::String(raw) if json_string_literal_valid(raw) => {}
+            _ => return None,
+        }
+        match parameters {
+            RawField::Missing => {}
+            RawField::Object(raw) => {
+                if !validate_json_strings(raw) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    any.then_some(())
+}
+
+fn parse_responses_tool_choice(raw: &str) -> Option<ToolChoiceView<'_>> {
+    if let Some(mode) = simple_string_value(raw) {
+        return match mode {
+            "auto" => Some(ToolChoiceView::Auto),
+            "none" => Some(ToolChoiceView::None),
+            "required" => Some(ToolChoiceView::Required),
+            _ => None,
+        };
+    }
+    let (mut kind, mut name) = (None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"type\"" => kind = Some(raw_text_value(value)?),
+            "\"name\"" => name = Some(raw_text_value(value)?),
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if kind.as_deref() != Some("function") {
+        return None;
+    }
+    Some(ToolChoiceView::Tool(name?))
+}
+
+fn parse_responses_reasoning_view(raw: &str) -> Option<Option<Cow<'_, str>>> {
+    let mut summary: Option<Cow<'_, str>> = None;
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"effort\"" => {
+                if value != "null" {
+                    let value = raw_text_value(value)?;
+                    if !value.is_empty() {
+                        normalize_effort(&value).ok()?;
+                    }
+                }
+            }
+            "\"summary\"" => {
+                if value != "null" {
+                    let value = raw_text_value(value)?;
+                    summary = (!value.is_empty()).then_some(value);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some(summary)
+}
+
+fn parse_responses_text_view(
+    raw: &str,
+) -> Option<(Option<OpenAiFormat<'_>>, Option<Cow<'_, str>>)> {
+    let (mut format, mut verbosity) = (None, None);
+    for_each_member(raw, |key, value| {
+        match key {
+            "\"format\"" => {
+                if value != "null" {
+                    let (mut kind, mut extra) = (None, false);
+                    for_each_member(value, |key, value| {
+                        match key {
+                            "\"type\"" => kind = Some(raw_text_value(value)?),
+                            _ => {
+                                extra = true;
+                            }
+                        }
+                        Some(())
+                    })?;
+                    // The canonical Responses source reuses the Chat nested
+                    // schema parser and therefore refuses every flat JSON
+                    // schema spelling here. Preserve that incompatibility.
+                    if extra {
+                        return None;
+                    }
+                    format = match kind.as_deref()? {
+                        "text" => Some(OpenAiFormat {
+                            kind: RequestFormatKind::Text,
+                            name: Cow::Borrowed(""),
+                            description: Cow::Borrowed(""),
+                            schema: None,
+                            strict: None,
+                        }),
+                        "json_object" => Some(OpenAiFormat {
+                            kind: RequestFormatKind::JsonObject,
+                            name: Cow::Borrowed(""),
+                            description: Cow::Borrowed(""),
+                            schema: None,
+                            strict: None,
+                        }),
+                        _ => return None,
+                    };
+                }
+            }
+            "\"verbosity\"" => {
+                if value != "null" {
+                    let value = raw_text_value(value)?;
+                    verbosity = (!value.is_empty()).then_some(value);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some((format, verbosity))
+}
+
+fn validate_responses_chat<'a>(
+    snapshot: &'a RequestSnapshot<'_>,
+    rich: bool,
+) -> Option<ResponsesChatShape<'a>> {
+    if !snapshot.field_names().all(|key| {
+        matches!(
+            key,
+            "model"
+                | "stream"
+                | "input"
+                | "instructions"
+                | "tools"
+                | "tool_choice"
+                | "max_output_tokens"
+                | "temperature"
+                | "top_p"
+                | "parallel_tool_calls"
+                | "store"
+                | "reasoning"
+                | "reasoning_effort"
+                | "text"
+                | "verbosity"
+                | "textVerbosity"
+                | "prompt_cache_key"
+                | "safety_identifier"
+                | "user"
+                | "metadata"
+                | "client_metadata"
+                | "service_tier"
+                | "include"
+        )
+    }) {
+        return None;
+    }
+    let instructions = match RawField::parse(snapshot.raw_field("instructions")) {
+        RawField::Missing => None,
+        RawField::String(raw) if json_string_literal_valid(raw) => Some(raw),
+        _ => return None,
+    };
+    let tools = match RawField::parse(snapshot.raw_field("tools")) {
+        RawField::Missing => None,
+        RawField::Array(raw) => {
+            validate_responses_chat_tools(raw)?;
+            Some(raw)
+        }
+        _ => return None,
+    };
+    let tool_choice = match snapshot.raw_field("tool_choice") {
+        None | Some("null") => None,
+        Some(raw) => Some(parse_responses_tool_choice(raw)?),
+    };
+    if matches!(snapshot.raw_field("max_output_tokens"), Some("null"))
+        || matches!(snapshot.raw_field("temperature"), Some("null"))
+        || matches!(snapshot.raw_field("top_p"), Some("null"))
+    {
+        return None;
+    }
+    let max_tokens = raw_i64(snapshot.raw_field("max_output_tokens")).ok()?;
+    if max_tokens.is_some_and(|value| value < 0) {
+        return None;
+    }
+    let temperature = raw_number(snapshot.raw_field("temperature")).ok()?;
+    let top_p = raw_number(snapshot.raw_field("top_p")).ok()?;
+    let parallel_tool_calls = match snapshot.raw_field("parallel_tool_calls") {
+        None => None,
+        Some(raw) => Some(raw_bool(raw)?),
+    };
+    let store = match snapshot.raw_field("store") {
+        None => None,
+        Some("null") | Some("") => return None,
+        Some(raw) => Some(raw_bool(raw)?),
+    };
+    let mut reasoning_summary = match snapshot.raw_field("reasoning") {
+        None | Some("null") => None,
+        Some(raw) => parse_responses_reasoning_view(raw)?,
+    };
+    if let Some(raw) = snapshot.raw_field("reasoning_effort") {
+        if raw != "null" {
+            let effort = raw_text_value(raw)?;
+            normalize_effort(&effort).ok()?;
+        }
+    }
+    let (mut response_format, mut verbosity) = match snapshot.raw_field("text") {
+        None | Some("null") => (None, None),
+        Some(raw) => parse_responses_text_view(raw)?,
+    };
+    if let Some(raw) = snapshot.raw_field("verbosity") {
+        if raw != "null" {
+            let value = raw_text_value(raw)?;
+            if verbosity.as_ref().is_some_and(|current| current != &value) {
+                return None;
+            }
+            verbosity = Some(value);
+        }
+    }
+    if let Some(raw) = snapshot.raw_field("textVerbosity") {
+        if raw != "null" {
+            let value = raw_text_value(raw)?;
+            if verbosity.as_ref().is_some_and(|current| current != &value) {
+                return None;
+            }
+            verbosity = Some(value);
+        }
+    }
+    let prompt_cache_key = optional_raw_text(snapshot.raw_field("prompt_cache_key"))?;
+    let safety_identifier = optional_raw_text(snapshot.raw_field("safety_identifier"))?;
+    let user = optional_raw_text(snapshot.raw_field("user"))?;
+    let metadata = match snapshot.raw_field("metadata") {
+        None | Some("null") => None,
+        Some(raw) if raw.starts_with('{') && validate_json_strings(raw) => Some(raw),
+        Some(_) => return None,
+    };
+    let client_metadata = match snapshot.raw_field("client_metadata") {
+        None | Some("null") => None,
+        Some(raw) if raw.starts_with('{') && validate_json_strings(raw) => Some(raw),
+        Some(_) => return None,
+    };
+    let service_tier = optional_raw_text(snapshot.raw_field("service_tier"))?;
+    let include_encrypted = match snapshot.raw_field("include") {
+        None | Some("null") => false,
+        Some(raw) if raw.starts_with('[') => {
+            let mut encrypted = false;
+            for_each_element(raw, |element| {
+                if simple_string_value(element)? != "reasoning.encrypted_content" {
+                    return None;
+                }
+                encrypted = true;
+                Some(())
+            })?;
+            encrypted
+        }
+        Some(_) => return None,
+    };
+    let (items, user_parts) = validate_responses_chat_input(snapshot.raw_field("input")?, rich)?;
+    let mut has_thinking_text = false;
+    let mut has_sealed_thinking = false;
+    if rich {
+        for item in &items {
+            if let ResponsesChatItem::Thinking { text, sealed, .. } = item {
+                has_thinking_text |= text.is_some();
+                has_sealed_thinking |= sealed;
+            }
+        }
+    }
+    Some(ResponsesChatShape {
+        items,
+        user_parts,
+        instructions,
+        tools,
+        tool_choice,
+        max_tokens,
+        temperature,
+        top_p,
+        parallel_tool_calls,
+        store,
+        reasoning_summary: reasoning_summary.take(),
+        response_format: response_format.take(),
+        verbosity,
+        prompt_cache_key,
+        safety_identifier,
+        user,
+        metadata,
+        client_metadata,
+        service_tier,
+        include_encrypted,
+        has_thinking_text,
+        has_sealed_thinking,
+    })
+}
+
+fn write_responses_chat_text_contents<W: std::io::Write>(
+    out: &mut W,
+    content: &str,
+    separator: &[u8],
+    first: &mut bool,
+) -> Option<()> {
+    if content.starts_with('"') {
+        if !json_string_literal_valid(content) {
+            return None;
+        }
+        if !*first {
+            out.write_all(separator).ok()?;
+        }
+        *first = false;
+        out.write_all(&content.as_bytes()[1..content.len() - 1])
+            .ok()?;
+        return Some(());
+    }
+    for_each_element(content, |element| {
+        let text = parse_responses_chat_text_part(element)?;
+        if !*first {
+            out.write_all(separator).ok()?;
+        }
+        *first = false;
+        out.write_all(&text.as_bytes()[1..text.len() - 1]).ok()?;
+        Some(())
+    })
+}
+
+fn responses_chat_content_has_parts(content: &str) -> bool {
+    if content.starts_with('"') {
+        return true;
+    }
+    let mut any = false;
+    let _ = for_each_element(content, |_| {
+        any = true;
+        Some(())
+    });
+    any
+}
+
+fn responses_text_content_nonempty(content: &str) -> bool {
+    if content.starts_with('"') {
+        return content != "\"\"";
+    }
+    let mut any = false;
+    let _ = for_each_element(content, |element| {
+        if let Some(text) = parse_responses_chat_text_part(element) {
+            any |= text != "\"\"";
+        }
+        Some(())
+    });
+    any
+}
+
+fn responses_user_parts_nonempty(content: &str, parts: &[OpenAiUserPart<'_>]) -> bool {
+    if content.starts_with('"') {
+        return responses_text_content_nonempty(content);
+    }
+    parts.iter().any(|part| match part {
+        OpenAiUserPart::Text(raw) => *raw != "\"\"",
+        OpenAiUserPart::Image(_) | OpenAiUserPart::Document(_) => true,
+    })
+}
+
+fn write_responses_chat_messages<W: std::io::Write>(
+    out: &mut W,
+    shape: &ResponsesChatShape<'_>,
+    reasoning_field: &str,
+) -> Option<()> {
+    let mut has_system = shape
+        .instructions
+        .is_some_and(|instructions| instructions.len() > 2);
+    if !has_system {
+        has_system = shape.items.iter().any(|item| {
+            matches!(item, ResponsesChatItem::System(content) if responses_chat_content_has_parts(content))
+        });
+    }
+    let has_message = has_system
+        || shape.items.iter().any(|item| match item {
+            ResponsesChatItem::System(_) => false,
+            ResponsesChatItem::User(content, _) => responses_chat_content_has_parts(content),
+            ResponsesChatItem::Assistant(_)
+            | ResponsesChatItem::Thinking { .. }
+            | ResponsesChatItem::Call { .. }
+            | ResponsesChatItem::Output { .. } => true,
+        });
+    if !has_message {
+        // The Chat encoder writes a null messages member when no user,
+        // assistant or tool turn survives the source normalization.
+        out.write_all(b"null").ok()?;
+        return Some(());
+    }
+    out.write_all(b"[").ok()?;
+    let mut first_message = true;
+    let mut first_system = true;
+    if has_system {
+        if !first_message {
+            out.write_all(b",").ok()?;
+        }
+        first_message = false;
+        out.write_all(b"{\"role\":\"system\",\"content\":\"").ok()?;
+        if let Some(instructions) = shape.instructions {
+            if instructions.len() > 2 {
+                out.write_all(&instructions.as_bytes()[1..instructions.len() - 1])
+                    .ok()?;
+                first_system = false;
+            }
+        }
+        for item in &shape.items {
+            let ResponsesChatItem::System(content) = item else {
+                continue;
+            };
+            if responses_chat_content_has_parts(content) {
+                write_responses_chat_text_contents(out, content, b"\\n\\n", &mut first_system)?;
+            }
+        }
+        out.write_all(b"\"}").ok()?;
+    }
+    let mut index = 0usize;
+    while index < shape.items.len() {
+        match &shape.items[index] {
+            ResponsesChatItem::System(_) => index += 1,
+            ResponsesChatItem::User(content, parts) => {
+                if !responses_chat_content_has_parts(content) {
+                    index += 1;
+                    continue;
+                }
+                if !first_message {
+                    out.write_all(b",").ok()?;
+                }
+                first_message = false;
+                let parts = &shape.user_parts[parts.clone()];
+                let has_media = parts.iter().any(|part| {
+                    matches!(part, OpenAiUserPart::Image(_) | OpenAiUserPart::Document(_))
+                });
+                if has_media {
+                    out.write_all(b"{\"role\":\"user\",\"content\":[").ok()?;
+                    write_openai_user_parts(out, parts, true)?;
+                    out.write_all(b"]}").ok()?;
+                } else {
+                    out.write_all(b"{\"role\":\"user\",\"content\":\"").ok()?;
+                    let mut first = true;
+                    write_responses_chat_text_contents(out, content, b"", &mut first)?;
+                    out.write_all(b"\"}").ok()?;
+                }
+                index += 1;
+            }
+            ResponsesChatItem::Output { call_id, output } => {
+                if !first_message {
+                    out.write_all(b",").ok()?;
+                }
+                first_message = false;
+                out.write_all(b"{\"role\":\"tool\",\"tool_call_id\":")
+                    .ok()?;
+                out.write_all(call_id.as_bytes()).ok()?;
+                out.write_all(b",\"content\":\"").ok()?;
+                let mut first = true;
+                write_responses_chat_text_contents(out, output, b"\\n", &mut first)?;
+                out.write_all(b"\"}").ok()?;
+                index += 1;
+            }
+            ResponsesChatItem::Assistant(_)
+            | ResponsesChatItem::Thinking { .. }
+            | ResponsesChatItem::Call { .. } => {
+                let start = index;
+                while index < shape.items.len()
+                    && matches!(
+                        shape.items[index],
+                        ResponsesChatItem::Assistant(_)
+                            | ResponsesChatItem::Thinking { .. }
+                            | ResponsesChatItem::Call { .. }
+                    )
+                {
+                    index += 1;
+                }
+                if !first_message {
+                    out.write_all(b",").ok()?;
+                }
+                first_message = false;
+                out.write_all(b"{\"role\":\"assistant\",\"content\":")
+                    .ok()?;
+                let mut has_text = false;
+                let mut has_calls = false;
+                for item in &shape.items[start..index] {
+                    match item {
+                        ResponsesChatItem::Assistant(content)
+                            if responses_chat_content_has_parts(content) =>
+                        {
+                            has_text = true;
+                        }
+                        ResponsesChatItem::Call { .. } => has_calls = true,
+                        _ => {}
+                    }
+                }
+                if has_text || !has_calls {
+                    out.write_all(b"\"").ok()?;
+                    let mut first = true;
+                    for item in &shape.items[start..index] {
+                        if let ResponsesChatItem::Assistant(content) = item {
+                            write_responses_chat_text_contents(out, content, b"", &mut first)?;
+                        }
+                    }
+                    out.write_all(b"\"").ok()?;
+                } else {
+                    out.write_all(b"null").ok()?;
+                }
+                if !reasoning_field.is_empty() {
+                    let mut first_text = true;
+                    for item in &shape.items[start..index] {
+                        if let ResponsesChatItem::Thinking {
+                            text: Some(raw), ..
+                        } = item
+                        {
+                            if first_text {
+                                write_key(out, &mut false, reasoning_field)?;
+                                out.write_all(b"\"").ok()?;
+                                first_text = false;
+                            } else {
+                                out.write_all(b"\\n\\n").ok()?;
+                            }
+                            out.write_all(&raw.as_bytes()[1..raw.len() - 1]).ok()?;
+                        }
+                    }
+                    if !first_text {
+                        out.write_all(b"\"").ok()?;
+                    }
+                }
+                let mut first_call = true;
+                for item in &shape.items[start..index] {
+                    let ResponsesChatItem::Call {
+                        id,
+                        name,
+                        arguments,
+                    } = item
+                    else {
+                        continue;
+                    };
+                    if first_call {
+                        out.write_all(b",\"tool_calls\":[").ok()?;
+                    } else {
+                        out.write_all(b",").ok()?;
+                    }
+                    first_call = false;
+                    out.write_all(b"{\"id\":").ok()?;
+                    out.write_all(id.as_bytes()).ok()?;
+                    out.write_all(b",\"type\":\"function\",\"function\":{\"name\":")
+                        .ok()?;
+                    out.write_all(name.as_bytes()).ok()?;
+                    out.write_all(b",\"arguments\":").ok()?;
+                    // The canonical decoder materializes an empty or absent
+                    // Responses argument string as an empty object.
+                    match arguments {
+                        Some(raw) if raw.len() > 2 => out.write_all(raw.as_bytes()).ok()?,
+                        _ => out.write_all(b"\"{}\"").ok()?,
+                    }
+                    out.write_all(b"}}").ok()?;
+                }
+                if !first_call {
+                    out.write_all(b"]").ok()?;
+                }
+                out.write_all(b"}").ok()?;
+            }
+        }
+    }
+    out.write_all(b"]").ok()
+}
+
+fn write_responses_chat_tools<W: std::io::Write>(out: &mut W, raw_tools: &str) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => {}
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"parameters\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let RawField::String(name) = name else {
+            return None;
+        };
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"type\":\"function\",\"function\":{\"name\":")
+            .ok()?;
+        out.write_all(name.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"parameters\":").ok()?;
+        match parameters {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => out.write_all(raw.as_bytes()).ok()?,
+            _ => return None,
+        }
+        if let Some(strict) = strict {
+            out.write_all(b",\"strict\":").ok()?;
+            write_bool(out, strict)?;
+        }
+        out.write_all(b"}}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn write_responses_chat<W: std::io::Write>(
+    out: &mut W,
+    policy: &TargetPolicy<'_>,
+    shape: &ResponsesChatShape<'_>,
+) -> Option<()> {
+    out.write_all(b"{").ok()?;
+    let mut fields = TargetWriter::new(out, policy, CHAT_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
+    fields.generated("messages", |out| {
+        write_responses_chat_messages(out, shape, policy.chat_reasoning_field)
+    })?;
+    if let Some(raw_tools) = shape.tools {
+        fields.generated("tools", |out| write_responses_chat_tools(out, raw_tools))?;
+    }
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_chat_tool_choice_openai(out, choice)
+        })?;
+    }
+    fields.write_max(
+        "max_tokens",
+        policy.max_tokens_override.or(shape.max_tokens),
     )?;
-    // See the Chat writer: only the general encoder may decide TooLarge once
-    // the canonical form is shorter than the borrowed spans.
-    let body = body.finish()?;
-    Some(Ok(ConvertedRequest {
-        body,
-        dropped_hints: false,
-        losses: RequestLosses::default(),
-    }))
+    if let Some(raw) = shape.temperature {
+        fields.generated_raw("temperature", raw)?;
+    }
+    if let Some(raw) = shape.top_p {
+        fields.generated_raw("top_p", raw)?;
+    }
+    if let Some(parallel) = shape.parallel_tool_calls {
+        fields.generated("parallel_tool_calls", |out| write_bool(out, parallel))?;
+    }
+    if shape.response_format.is_some() {
+        fields.generated("response_format", |out| {
+            write_chat_format_view(out, shape.response_format.as_ref()?)
+        })?;
+    }
+    if let Some(verbosity) = &shape.verbosity {
+        fields.generated("verbosity", |out| write_json_string(out, verbosity))?;
+    }
+    if let Some(value) = &shape.prompt_cache_key {
+        fields.generated("prompt_cache_key", |out| write_json_string(out, value))?;
+    }
+    if let Some(value) = &shape.safety_identifier {
+        fields.generated("safety_identifier", |out| write_json_string(out, value))?;
+    }
+    if let Some(value) = &shape.user {
+        fields.generated("user", |out| write_json_string(out, value))?;
+    }
+    if let Some(raw) = shape.metadata {
+        fields.generated_raw("metadata", raw)?;
+    }
+    if let Some(value) = &shape.service_tier {
+        fields.generated("service_tier", |out| write_json_string(out, value))?;
+    }
+    if let Some(store) = shape.store {
+        fields.generated("store", |out| write_bool(out, store))?;
+    }
+    write_chat_reasoning(&mut fields, policy)?;
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    if policy.stream {
+        write_chat_stream_options(&mut fields, policy)?;
+    } else {
+        fields.suppress("stream_options");
+    }
+    fields.finish()?;
+    out.write_all(b"}").ok()
+}
+
+fn write_responses_text_blocks<W: std::io::Write>(
+    out: &mut W,
+    content: &str,
+    first_block: &mut bool,
+) -> Option<()> {
+    if content.starts_with('"') {
+        if !json_string_literal_valid(content) {
+            return None;
+        }
+        if content == "\"\"" {
+            return Some(());
+        }
+        if !std::mem::take(first_block) {
+            out.write_all(b",").ok()?;
+        }
+        out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+        out.write_all(content.as_bytes()).ok()?;
+        out.write_all(b"}").ok()?;
+        return Some(());
+    }
+    for_each_element(content, |element| {
+        let text = parse_responses_chat_text_part(element)?;
+        if text == "\"\"" {
+            return Some(());
+        }
+        if !std::mem::take(first_block) {
+            out.write_all(b",").ok()?;
+        }
+        out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+        out.write_all(text.as_bytes()).ok()?;
+        out.write_all(b"}").ok()?;
+        Some(())
+    })
+}
+
+fn write_responses_user_messages_blocks<W: std::io::Write>(
+    out: &mut W,
+    content: &str,
+    parts: &[OpenAiUserPart<'_>],
+    first_block: &mut bool,
+) -> Option<()> {
+    if content.starts_with('"') {
+        return write_responses_text_blocks(out, content, first_block);
+    }
+    for part in parts {
+        if !std::mem::take(first_block) {
+            out.write_all(b",").ok()?;
+        }
+        match part {
+            OpenAiUserPart::Text(raw) if raw.len() > 2 => {
+                out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+                out.write_all(b"}").ok()?;
+            }
+            OpenAiUserPart::Text(_) => {}
+            OpenAiUserPart::Image(image) => {
+                if !image.detail.is_empty() {
+                    return None;
+                }
+                out.write_all(b"{\"type\":\"image\",\"source\":{").ok()?;
+                if !image.url.is_empty() {
+                    out.write_all(b"\"type\":\"url\",\"url\":").ok()?;
+                    write_json_string(out, image.url)?;
+                } else {
+                    out.write_all(b"\"type\":\"base64\",\"media_type\":").ok()?;
+                    write_json_string(out, image.media_type)?;
+                    out.write_all(b",\"data\":").ok()?;
+                    write_json_string(out, image.data)?;
+                }
+                out.write_all(b"}}").ok()?;
+            }
+            OpenAiUserPart::Document(document) => {
+                if !document.filename.is_empty() || !document.detail.is_empty() {
+                    return None;
+                }
+                out.write_all(b"{\"type\":\"document\",\"source\":{").ok()?;
+                if !document.url.is_empty() {
+                    out.write_all(b"\"type\":\"url\",\"url\":").ok()?;
+                    write_json_string(out, document.url)?;
+                } else {
+                    if document.media_type != DOCUMENT_PDF {
+                        return None;
+                    }
+                    out.write_all(b"\"type\":\"base64\",\"media_type\":").ok()?;
+                    write_json_string(out, document.media_type)?;
+                    out.write_all(b",\"data\":").ok()?;
+                    write_json_string(out, document.data)?;
+                }
+                out.write_all(b"}}").ok()?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn write_responses_tools_to_messages<W: std::io::Write>(
+    out: &mut W,
+    raw_tools: &str,
+) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut first = true;
+    for_each_element(raw_tools, |element| {
+        let mut kind = RawField::Missing;
+        let mut name = RawField::Missing;
+        let mut description = RawField::Missing;
+        let mut parameters = RawField::Missing;
+        let mut strict = None;
+        for_each_member(element, |key, value| {
+            match key {
+                "\"type\"" => kind = RawField::parse(Some(value)),
+                "\"name\"" => name = RawField::parse(Some(value)),
+                "\"description\"" => description = RawField::parse(Some(value)),
+                "\"parameters\"" => parameters = RawField::parse(Some(value)),
+                "\"strict\"" => strict = Some(raw_bool(value)?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        if !matches!(kind, RawField::Missing | RawField::String(_))
+            || !matches!(name, RawField::String(_))
+        {
+            return None;
+        }
+        if let RawField::String(raw) = kind {
+            if !matches!(simple_string_value(raw)?, "" | "function") {
+                return None;
+            }
+        }
+        if strict == Some(true) {
+            return None;
+        }
+        let RawField::String(name) = name else {
+            return None;
+        };
+        if !first {
+            out.write_all(b",").ok()?;
+        }
+        first = false;
+        out.write_all(b"{\"name\":").ok()?;
+        out.write_all(name.as_bytes()).ok()?;
+        if let RawField::String(raw) = description {
+            if raw.len() > 2 {
+                out.write_all(b",\"description\":").ok()?;
+                out.write_all(raw.as_bytes()).ok()?;
+            }
+        }
+        out.write_all(b",\"input_schema\":").ok()?;
+        match parameters {
+            RawField::Missing => out.write_all(EMPTY_SCHEMA).ok()?,
+            RawField::Object(raw) => public::raw::write_compact_value(out, raw)?,
+            _ => return None,
+        }
+        out.write_all(b"}").ok()?;
+        Some(())
+    })?;
+    out.write_all(b"]").ok()
+}
+
+fn write_responses_system_messages<W: std::io::Write>(
+    out: &mut W,
+    shape: &ResponsesChatShape<'_>,
+) -> Option<()> {
+    let mut first = true;
+    out.write_all(b"\"").ok()?;
+    if let Some(instructions) = shape.instructions {
+        if instructions.len() > 2 {
+            out.write_all(&instructions.as_bytes()[1..instructions.len() - 1])
+                .ok()?;
+            first = false;
+        }
+    }
+    for item in &shape.items {
+        let ResponsesChatItem::System(content) = item else {
+            continue;
+        };
+        if !responses_chat_content_has_parts(content) {
+            continue;
+        }
+        if !first {
+            out.write_all(b"\\n\\n").ok()?;
+        }
+        first = false;
+        let mut part_first = true;
+        write_responses_chat_text_contents(out, content, b"\\n\\n", &mut part_first)?;
+    }
+    out.write_all(b"\"").ok()
+}
+
+fn write_responses_to_messages_messages<W: std::io::Write>(
+    out: &mut W,
+    shape: &ResponsesChatShape<'_>,
+) -> Option<()> {
+    out.write_all(b"[").ok()?;
+    let mut scratch = Vec::new();
+    let mut writer = ChatMessagesWriter {
+        out,
+        first_message: true,
+        open: None,
+    };
+    for item in &shape.items {
+        match item {
+            ResponsesChatItem::System(_) => {}
+            ResponsesChatItem::User(content, parts) => {
+                let parts = &shape.user_parts[parts.clone()];
+                if !responses_user_parts_nonempty(content, parts) {
+                    continue;
+                }
+                writer.begin(MessagesRole::User)?;
+                let mut first_block = true;
+                write_responses_user_messages_blocks(writer.out, content, parts, &mut first_block)?;
+            }
+            ResponsesChatItem::Output { call_id, output } => {
+                writer.begin(MessagesRole::User)?;
+                writer
+                    .out
+                    .write_all(b"{\"type\":\"tool_result\",\"tool_use_id\":")
+                    .ok()?;
+                write_json_string(writer.out, simple_string_value(call_id)?)?;
+                writer.out.write_all(b",\"content\":\"").ok()?;
+                let mut first = true;
+                write_responses_chat_text_contents(writer.out, output, b"\\n", &mut first)?;
+                writer.out.write_all(b"\"}").ok()?;
+            }
+            ResponsesChatItem::Assistant(content) => {
+                if !responses_text_content_nonempty(content) {
+                    continue;
+                }
+                writer.begin(MessagesRole::Assistant)?;
+                let mut first_block = true;
+                write_responses_text_blocks(writer.out, content, &mut first_block)?;
+            }
+            ResponsesChatItem::Thinking { .. } => {}
+            ResponsesChatItem::Call {
+                id,
+                name,
+                arguments,
+            } => {
+                writer.begin(MessagesRole::Assistant)?;
+                writer
+                    .out
+                    .write_all(b"{\"type\":\"tool_use\",\"id\":")
+                    .ok()?;
+                write_json_string(writer.out, simple_string_value(id)?)?;
+                writer.out.write_all(b",\"name\":").ok()?;
+                write_json_string(writer.out, simple_string_value(name)?)?;
+                writer.out.write_all(b",\"input\":").ok()?;
+                write_chat_arguments_object(writer.out, *arguments, &mut scratch)?;
+                writer.out.write_all(b"}").ok()?;
+            }
+        }
+    }
+    writer.finish()
+}
+
+fn write_responses_messages<W: std::io::Write>(
+    out: &mut W,
+    _snapshot: &RequestSnapshot<'_>,
+    policy: &TargetPolicy<'_>,
+    shape: &ResponsesChatShape<'_>,
+) -> Option<()> {
+    if shape
+        .response_format
+        .as_ref()
+        .is_some_and(|format| format.kind != RequestFormatKind::Text)
+        || (messages_reasoning_on(policy) && (shape.temperature.is_some() || shape.top_p.is_some()))
+    {
+        return None;
+    }
+    let max_tokens = policy
+        .max_tokens_override
+        .or(shape.max_tokens)
+        .or(policy.default_max_tokens);
+    out.write_all(b"{").ok()?;
+    let mut fields = TargetWriter::new(out, policy, MESSAGES_TARGET_KEYS);
+    fields.required("model", |out| write_json_string(out, policy.model))?;
+    if shape.instructions.is_some()
+        || shape
+            .items
+            .iter()
+            .any(|item| matches!(item, ResponsesChatItem::System(content) if responses_chat_content_has_parts(content)))
+    {
+        fields.generated("system", |out| {
+            write_responses_system_messages(out, shape)
+        })?;
+    }
+    fields.generated("messages", |out| {
+        write_responses_to_messages_messages(out, shape)
+    })?;
+    if let Some(tools) = shape.tools {
+        fields.generated("tools", |out| write_responses_tools_to_messages(out, tools))?;
+    }
+    if let Some(choice) = &shape.tool_choice {
+        fields.generated("tool_choice", |out| {
+            write_messages_tool_choice_from_responses(out, choice, shape)
+        })?;
+    } else if shape.parallel_tool_calls == Some(false) && shape.tools.is_some() {
+        fields.generated("tool_choice", |out| {
+            write_messages_tool_choice_from_responses(out, &ToolChoiceView::Auto, shape)
+        })?;
+    }
+    fields.write_max("max_tokens", max_tokens)?;
+    if let Some(raw) = shape.temperature {
+        fields.generated_raw("temperature", raw)?;
+    }
+    if let Some(raw) = shape.top_p {
+        fields.generated_raw("top_p", raw)?;
+    }
+    write_messages_reasoning(&mut fields, policy)?;
+    fields.required("stream", |out| write_bool(out, policy.stream))?;
+    fields.finish()?;
+    out.write_all(b"}").ok()
+}
+
+fn write_messages_tool_choice_from_responses<W: std::io::Write>(
+    out: &mut W,
+    choice: &ToolChoiceView<'_>,
+    shape: &ResponsesChatShape<'_>,
+) -> Option<()> {
+    let disable_parallel = shape.parallel_tool_calls == Some(false)
+        && shape.tools.is_some_and(|tools| !tools.is_empty());
+    let (kind, name) = match choice {
+        ToolChoiceView::Auto => ("auto", None),
+        ToolChoiceView::None => ("none", None),
+        ToolChoiceView::Required => ("any", None),
+        ToolChoiceView::Tool(name) => ("tool", Some(name.as_ref())),
+    };
+    write_messages_choice(out, kind, name, disable_parallel)
 }
 
 #[cfg(test)]
@@ -10944,5 +15323,59 @@ mod tests {
                 || error.to_string().contains("multimodal content"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn legacy_convert_request_borrowed_selection_excludes_responses_to_chat() {
+        let chat = parse_snapshot(
+            &json!({"model":"wire","stream":false,"messages":[{"role":"user","content":"q"}]}),
+            Protocol::OpenAiChat,
+            false,
+        );
+        let messages = parse_snapshot(
+            &json!({"model":"wire","max_tokens":7,"messages":[{"role":"user","content":"q"}]}),
+            Protocol::AnthropicMessages,
+            false,
+        );
+        let responses = parse_snapshot(
+            &json!({"model":"wire","stream":false,"input":"q"}),
+            Protocol::OpenAiResponses,
+            false,
+        );
+        let options = RequestOptions {
+            model: "wire-large",
+            stream: false,
+            body_stream: false,
+            default_max_tokens: Some(4096),
+            max_tokens_override: None,
+            intent: None,
+            allow_max_effort: false,
+            strict: true,
+            chat_reasoning_field: "",
+            output_limit: None,
+            hard_cap: crate::snapshot::SELECTED_REQUEST_MAX_BYTES,
+            carry: &[],
+        };
+        assert!(convert_request_borrowed(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            &chat,
+            &options
+        )
+        .is_some());
+        assert!(convert_request_borrowed(
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            &messages,
+            &options
+        )
+        .is_some());
+        assert!(convert_request_borrowed(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &responses,
+            &options
+        )
+        .is_none());
     }
 }

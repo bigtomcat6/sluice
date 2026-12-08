@@ -16,6 +16,12 @@
 //!
 //! Neither is live heap size or allocator usable size. `count` is the number of
 //! allocating operations; `alloc_count` and `realloc_count` split it by kind.
+//!
+//! A separate [`start_live`] scope samples the net bytes still allocated on the
+//! measuring thread. It is used only for retained-state tests: allocations made
+//! before the scope are not counted, and frees of those older allocations are
+//! clamped at zero. Sampling at quiescent points (after every downstream frame
+//! has been consumed) reports retained memory, not transient output buffers.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -30,6 +36,9 @@ thread_local! {
     static HISTOGRAM: Cell<[u64; HISTOGRAM_BUCKETS.len()]> =
         const { Cell::new([0; HISTOGRAM_BUCKETS.len()]) };
     static SIZES: Cell<[(usize, u64); 48]> = const { Cell::new([(0, 0); 48]) };
+    static LIVE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static LIVE_BYTES: Cell<u64> = const { Cell::new(0) };
+    static RETAINED_PEAK: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Upper bound of each allocation-size bucket, in requested bytes.
@@ -77,7 +86,19 @@ impl std::ops::AddAssign for AllocStats {
     }
 }
 
-fn record(size: usize, growth: usize, realloc: bool) {
+fn record(size: usize, growth: usize, live_delta: i64, realloc: bool) {
+    let _ = LIVE_ENABLED.try_with(|enabled| {
+        if enabled.get() {
+            LIVE_BYTES.with(|bytes| {
+                let current = bytes.get();
+                bytes.set(if live_delta >= 0 {
+                    current.saturating_add(live_delta as u64)
+                } else {
+                    current.saturating_sub(live_delta.unsigned_abs())
+                });
+            });
+        }
+    });
     let _ = ENABLED.try_with(|enabled| {
         if enabled.get() {
             BYTES.with(|bytes| bytes.set(bytes.get().saturating_add(size as u64)));
@@ -114,11 +135,24 @@ fn record(size: usize, growth: usize, realloc: bool) {
 }
 
 fn record_alloc(size: usize) {
-    record(size, size, false);
+    record(size, size, size as i64, false);
 }
 
 fn record_realloc(old_size: usize, new_size: usize) {
-    record(new_size, new_size.saturating_sub(old_size), true);
+    record(
+        new_size,
+        new_size.saturating_sub(old_size),
+        new_size as i64 - old_size as i64,
+        true,
+    );
+}
+
+fn record_free(size: usize) {
+    let _ = LIVE_ENABLED.try_with(|enabled| {
+        if enabled.get() {
+            LIVE_BYTES.with(|bytes| bytes.set(bytes.get().saturating_sub(size as u64)));
+        }
+    });
 }
 
 fn sizes_index(size: usize) -> usize {
@@ -146,6 +180,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_free(layout.size());
         unsafe { System.dealloc(ptr, layout) };
     }
 
@@ -191,6 +226,46 @@ pub fn measure<T>(f: impl FnOnce() -> T) -> (T, AllocStats) {
     (value, stats)
 }
 
+pub struct LiveGuard;
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        let _ = LIVE_ENABLED.try_with(|enabled| enabled.set(false));
+    }
+}
+
+impl LiveGuard {
+    /// Record the net bytes currently retained on this thread and return it.
+    ///
+    /// Call this only at quiescent points after every transient output frame
+    /// has been dropped. The returned value is the growth relative to
+    /// [`start_live`], not the process's total heap.
+    pub fn sample(&self) -> u64 {
+        let current = LIVE_BYTES.with(Cell::get);
+        RETAINED_PEAK.with(|peak| peak.set(peak.get().max(current)));
+        current
+    }
+
+    /// Largest value seen by [`LiveGuard::sample`] since the scope started.
+    pub fn peak(&self) -> u64 {
+        RETAINED_PEAK.with(Cell::get)
+    }
+}
+
+/// Start recording net retained allocation growth on this thread.
+///
+/// Nested scopes are rejected, matching [`measure`]. The guard disables live
+/// accounting when dropped; values already sampled stay readable through the
+/// guard only.
+pub fn start_live() -> LiveGuard {
+    let already = LIVE_ENABLED.with(Cell::get);
+    assert!(!already, "live measurement must not nest");
+    LIVE_BYTES.with(|bytes| bytes.set(0));
+    RETAINED_PEAK.with(|peak| peak.set(0));
+    LIVE_ENABLED.with(|enabled| enabled.set(true));
+    LiveGuard
+}
+
 /// Allocation counts by requested-size bucket for the last [`measure`].
 pub fn histogram() -> [u64; HISTOGRAM_BUCKETS.len()] {
     HISTOGRAM.with(Cell::get)
@@ -200,6 +275,6 @@ pub fn histogram() -> [u64; HISTOGRAM_BUCKETS.len()] {
 pub fn sizes() -> Vec<(usize, u64)> {
     let mut sizes = SIZES.with(Cell::get).to_vec();
     sizes.retain(|(size, count)| *size != 0 && *count != 0);
-    sizes.sort_by(|a, b| b.1.cmp(&a.1));
+    sizes.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     sizes
 }

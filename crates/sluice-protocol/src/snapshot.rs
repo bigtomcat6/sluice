@@ -22,7 +22,7 @@ use serde_json::{Map, Number, Value};
 use crate::protocol::Protocol;
 
 mod selected;
-pub(crate) use selected::decode_number_tokens;
+pub(crate) use selected::{decode_number_tokens, NumberTokenSource, BODY_OVERRIDE_MAX_DEPTH};
 
 const MAX_REQUEST_FIELDS: usize = 512;
 const MAX_OPTION_FIELDS: usize = 16;

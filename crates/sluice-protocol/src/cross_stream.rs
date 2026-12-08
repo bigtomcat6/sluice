@@ -3119,22 +3119,57 @@ impl ChatEncoder {
     }
 
     fn text_chunk(&mut self, text: &str) -> Result<Vec<Vec<u8>>, AdapterError> {
-        let mut frames = self.ensure_started()?;
-        frames.push(self.content_frame(text));
-        Ok(frames)
+        if !self.started {
+            // A text delta installs the start frame and its own frame together.
+            self.started = true;
+            return Ok(vec![self.start_frame(), self.content_frame(text)]);
+        }
+        Ok(vec![self.content_frame(text)])
     }
 
     fn chunk(&mut self, delta: Value, finish: Value) -> Result<Vec<Vec<u8>>, AdapterError> {
+        // Choice members sort as delta, finish_reason, index, and frame
+        // members as choices, created, id, model, object. Writing the fixed
+        // shape directly avoids cloning the identity into a value tree and
+        // growing a second serialization buffer for every chunk.
+        const PREFIX: &[u8] = b"data: {\"choices\":[{\"delta\":";
+        const FINISH: &[u8] = b",\"finish_reason\":";
+        const AFTER: &[u8] = b",\"index\":0}],\"created\":";
+        const ID: &[u8] = b",\"id\":";
+        const MODEL: &[u8] = b",\"model\":";
+        const END: &[u8] = b",\"object\":\"chat.completion.chunk\"}\n\n";
+        let was_started = self.started;
         let mut frames = self.ensure_started()?;
-        let value = json!({
-            "id": self.id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        });
-        frames.push(json_event(None, &value));
-        Ok(frames)
+        let capacity = PREFIX.len()
+            + 128
+            + FINISH.len()
+            + 8
+            + AFTER.len()
+            + decimal_len_i64(self.created)
+            + ID.len()
+            + json_string_len(&self.id)
+            + MODEL.len()
+            + json_string_len(&self.model)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        serde_json::to_writer(&mut out, &delta)
+            .expect("JSON delta fields serialize to a byte vector");
+        out.extend_from_slice(FINISH);
+        serde_json::to_writer(&mut out, &finish)
+            .expect("JSON finish field serializes to a byte vector");
+        out.extend_from_slice(AFTER);
+        write_decimal_i64(&mut out, self.created);
+        out.extend_from_slice(ID);
+        write_json_string(&mut out, &self.id);
+        out.extend_from_slice(MODEL);
+        write_json_string(&mut out, &self.model);
+        out.extend_from_slice(END);
+        if was_started {
+            return Ok(vec![out]);
+        }
+        let start = frames.pop().expect("first chunk carries its start frame");
+        Ok(vec![start, out])
     }
 
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
@@ -3266,8 +3301,8 @@ pub(crate) struct MessagesEncoder {
     id: String,
     started: bool,
     next_index: usize,
-    queue: VecDeque<BlockId>,
-    blocks: BTreeMap<BlockId, InterleaveBlock>,
+    queue: BlockQueue,
+    blocks: BlockMap,
     closed_through: Option<BlockId>,
     usage: Tokens,
     finish: Option<Finish>,
@@ -3307,6 +3342,109 @@ struct InterleaveBlock {
     meta_reserved: usize,
     /// Per-stream waiting tool-argument bytes held by this block.
     waiting_tool_bytes: usize,
+}
+
+/// Block state for the common single-block stream lives inline; a second block
+/// spills into the ordered map. A `BTreeMap` node for one block reserves eleven
+/// value slots, which is more than the block metadata itself.
+#[derive(Default)]
+struct BlockMap {
+    first: Option<(BlockId, InterleaveBlock)>,
+    rest: BTreeMap<BlockId, InterleaveBlock>,
+}
+
+impl BlockMap {
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    fn contains_key(&self, block: &BlockId) -> bool {
+        self.first.as_ref().is_some_and(|(first, _)| first == block)
+            || self.rest.contains_key(block)
+    }
+
+    fn get(&self, block: &BlockId) -> Option<&InterleaveBlock> {
+        match &self.first {
+            Some((first, state)) if first == block => Some(state),
+            _ => self.rest.get(block),
+        }
+    }
+
+    fn get_mut(&mut self, block: &BlockId) -> Option<&mut InterleaveBlock> {
+        match self.first.as_mut() {
+            Some((first, state)) if first == block => Some(state),
+            _ => self.rest.get_mut(block),
+        }
+    }
+
+    fn insert(&mut self, block: BlockId, state: InterleaveBlock) {
+        if let Some((first, existing)) = self.first.as_mut() {
+            if *first == block {
+                *existing = state;
+            } else {
+                self.rest.insert(block, state);
+            }
+        } else {
+            self.first = Some((block, state));
+        }
+    }
+
+    fn remove(&mut self, block: &BlockId) -> Option<InterleaveBlock> {
+        if self.first.as_ref().is_some_and(|(first, _)| first == block) {
+            return self.first.take().map(|(_, state)| state);
+        }
+        self.rest.remove(block)
+    }
+
+    fn clear(&mut self) {
+        self.first = None;
+        self.rest.clear();
+    }
+
+    fn values(&self) -> impl Iterator<Item = &InterleaveBlock> {
+        self.first
+            .iter()
+            .map(|(_, state)| state)
+            .chain(self.rest.values())
+    }
+}
+
+/// FIFO block order with its first entry inline. The order is independent of
+/// block IDs because a source may reuse or reorder its own indices.
+#[derive(Default)]
+struct BlockQueue {
+    first: Option<BlockId>,
+    rest: VecDeque<BlockId>,
+}
+
+impl BlockQueue {
+    fn push_back(&mut self, block: BlockId) {
+        match self.first {
+            Some(_) => self.rest.push_back(block),
+            None => self.first = Some(block),
+        }
+    }
+
+    fn front(&self) -> Option<&BlockId> {
+        self.first.as_ref()
+    }
+
+    fn pop_front(&mut self) -> Option<BlockId> {
+        let block = self.first.take()?;
+        self.first = self.rest.pop_front();
+        Some(block)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    fn any(&self, mut predicate: impl FnMut(&BlockId) -> bool) -> bool {
+        if self.first.as_ref().is_some_and(&mut predicate) {
+            return true;
+        }
+        self.rest.iter().any(predicate)
+    }
 }
 
 struct BufferedTool {
@@ -3350,8 +3488,8 @@ impl MessagesEncoder {
             },
             started: false,
             next_index: 0,
-            queue: VecDeque::new(),
-            blocks: BTreeMap::new(),
+            queue: BlockQueue::default(),
+            blocks: BlockMap::default(),
             closed_through: None,
             usage: Tokens::default(),
             finish: None,
@@ -3373,43 +3511,96 @@ impl MessagesEncoder {
             return Ok(Vec::new());
         }
         self.started = true;
+        Ok(vec![self.start_frame()])
+    }
+
+    /// Message start is a fixed frame except for its identity and the usage
+    /// observed so far. Writing it directly keeps the one-time lifecycle frame
+    /// from building and serializing a complete value tree.
+    fn start_frame(&self) -> Vec<u8> {
+        const PREFIX: &[u8] = b"event: message_start\ndata: {\"message\":{\"content\":[],\"id\":";
+        const MODEL: &[u8] = b",\"model\":";
+        const AFTER: &[u8] = b",\"role\":\"assistant\",\"stop_reason\":null,\"stop_sequence\":null,\"type\":\"message\",\"usage\":";
+        const END: &[u8] = b"},\"type\":\"message_start\"}\n\n";
         let usage = messages_usage(self.usage);
-        let value = json!({
-            "type": "message_start",
-            "message": {
-                "id": self.id,
-                "type": "message",
-                "role": "assistant",
-                "model": self.model,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": usage,
-            }
-        });
-        Ok(vec![json_event(Some("message_start"), &value)])
+        let capacity = PREFIX.len()
+            + json_string_len(&self.id)
+            + MODEL.len()
+            + json_string_len(&self.model)
+            + AFTER.len()
+            + messages_usage_len(self.usage)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        write_json_string(&mut out, &self.id);
+        out.extend_from_slice(MODEL);
+        write_json_string(&mut out, &self.model);
+        out.extend_from_slice(AFTER);
+        serde_json::to_writer(&mut out, &usage)
+            .expect("JSON usage fields serialize to a byte vector");
+        out.extend_from_slice(END);
+        debug_assert_eq!(out.len(), capacity, "message start sized exactly");
+        out
     }
 
     fn event(&self, kind: &str, value: Value) -> Vec<u8> {
         json_event(Some(kind), &value)
     }
 
-    fn delta_at(&self, index: usize, delta: Value) -> Vec<u8> {
-        let mut event = json!({"type": "content_block_delta", "index": index});
-        event["delta"] = delta;
-        self.event("content_block_delta", event)
+    /// One `content_block_start` frame. Outer and block members are written in
+    /// sorted order, so a caller supplies only the block body and its length.
+    fn content_block_start_frame(
+        index: u64,
+        payload_len: usize,
+        write_payload: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
+        const PREFIX: &[u8] = b"event: content_block_start\ndata: {\"content_block\":";
+        const INDEX: &[u8] = b",\"index\":";
+        const END: &[u8] = b",\"type\":\"content_block_start\"}\n\n";
+        let capacity =
+            PREFIX.len() + payload_len + INDEX.len() + decimal_len_u64(index) + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        write_payload(&mut out);
+        out.extend_from_slice(INDEX);
+        write_decimal(&mut out, index);
+        out.extend_from_slice(END);
+        out
     }
 
     fn segment_delta(&self, index: usize, segment: BlockSegment) -> Vec<u8> {
+        const PREFIX: &[u8] = b"event: content_block_delta\ndata: {\"delta\":{\"";
+        const KEY: &[u8] = b"\":";
+        const DELTA_TYPE: &[u8] = b",\"type\":\"";
+        const INDEX: &[u8] = b"\"},\"index\":";
+        const END: &[u8] = b",\"type\":\"content_block_delta\"}\n\n";
         let (kind, key, text) = match segment {
             BlockSegment::Text(text) => ("text_delta", "text", text),
             BlockSegment::Thinking(text) => ("thinking_delta", "thinking", text),
             BlockSegment::ToolArgs(text) => ("input_json_delta", "partial_json", text),
             BlockSegment::Signature(text) => ("signature_delta", "signature", text),
         };
-        let mut delta = json!({"type": kind});
-        delta[key] = Value::String(text);
-        self.delta_at(index, delta)
+        let index = index as u64;
+        let capacity = PREFIX.len()
+            + key.len()
+            + KEY.len()
+            + json_string_len(&text)
+            + DELTA_TYPE.len()
+            + kind.len()
+            + INDEX.len()
+            + decimal_len_u64(index)
+            + END.len();
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(PREFIX);
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(KEY);
+        write_json_string(&mut out, &text);
+        out.extend_from_slice(DELTA_TYPE);
+        out.extend_from_slice(kind.as_bytes());
+        out.extend_from_slice(INDEX);
+        write_decimal(&mut out, index);
+        out.extend_from_slice(END);
+        out
     }
 
     fn overflow(message: &'static str) -> AdapterError {
@@ -3455,7 +3646,7 @@ impl MessagesEncoder {
 
     fn abort(&mut self) {
         self.blocks.clear();
-        self.queue = VecDeque::new();
+        self.queue = BlockQueue::default();
         self.tool_ids.clear();
         self.closed_through = None;
         self.waiting_tool_bytes = 0;
@@ -3640,10 +3831,25 @@ impl MessagesEncoder {
         if waiting > 0 {
             self.waiting_tool_bytes = self.waiting_tool_bytes.saturating_sub(waiting);
         }
-        let mut frames = self.ensure_started()?;
+        let need_start = !self.started;
+        let mut frames = Vec::with_capacity(usize::from(need_start) + 1);
+        if need_start {
+            self.started = true;
+            frames.push(self.start_frame());
+        }
         let semantic = tool.is_some() || opaque.is_some();
-        let content_block = match kind {
-            BlockKind::Text => json!({"type": "text", "text": ""}),
+        const TEXT: &[u8] = b"{\"text\":\"\",\"type\":\"text\"}";
+        const REDACTED_PREFIX: &[u8] = b"{\"data\":";
+        const REDACTED_SUFFIX: &[u8] = b",\"type\":\"redacted_thinking\"}";
+        const THINKING: &[u8] = b"{\"signature\":\"\",\"thinking\":\"\",\"type\":\"thinking\"}";
+        const TOOL_PREFIX: &[u8] = b"{\"id\":";
+        const TOOL_NAME: &[u8] = b",\"input\":{},\"name\":";
+        const TOOL_SUFFIX: &[u8] = b",\"type\":\"tool_use\"}";
+        let index_u64 = index as u64;
+        let frame = match kind {
+            BlockKind::Text => Self::content_block_start_frame(index_u64, TEXT.len(), |out| {
+                out.extend_from_slice(TEXT);
+            }),
             BlockKind::Thinking => match opaque {
                 Some(data) => {
                     let charge = {
@@ -3653,9 +3859,17 @@ impl MessagesEncoder {
                     // Sealed reasoning moves into the start frame, so its
                     // reservation follows that frame until it is emitted.
                     self.detach_payload(charge);
-                    json!({"type": "redacted_thinking", "data": data})
+                    let payload_len =
+                        REDACTED_PREFIX.len() + json_string_len(&data) + REDACTED_SUFFIX.len();
+                    Self::content_block_start_frame(index_u64, payload_len, |out| {
+                        out.extend_from_slice(REDACTED_PREFIX);
+                        write_json_string(out, &data);
+                        out.extend_from_slice(REDACTED_SUFFIX);
+                    })
                 }
-                None => json!({"type": "thinking", "thinking": "", "signature": ""}),
+                None => Self::content_block_start_frame(index_u64, THINKING.len(), |out| {
+                    out.extend_from_slice(THINKING);
+                }),
             },
             BlockKind::Tool => {
                 let tool = tool.ok_or_else(|| AdapterError::new("tool block lost its identity"))?;
@@ -3663,16 +3877,25 @@ impl MessagesEncoder {
                 self.block(block)?.meta_reserved -= charge;
                 self.detach_payload(charge);
                 let id = if tool.id.is_empty() {
-                    Value::String("toolu_empty".to_string())
+                    "toolu_empty"
                 } else {
-                    Value::String(tool.id)
+                    &tool.id
                 };
-                json!({"type": "tool_use", "id": id, "name": tool.name, "input": {}})
+                let payload_len = TOOL_PREFIX.len()
+                    + json_string_len(id)
+                    + TOOL_NAME.len()
+                    + json_string_len(&tool.name)
+                    + TOOL_SUFFIX.len();
+                Self::content_block_start_frame(index_u64, payload_len, |out| {
+                    out.extend_from_slice(TOOL_PREFIX);
+                    write_json_string(out, id);
+                    out.extend_from_slice(TOOL_NAME);
+                    write_json_string(out, &tool.name);
+                    out.extend_from_slice(TOOL_SUFFIX);
+                })
             }
         };
-        let mut event = json!({"type": "content_block_start", "index": index});
-        event["content_block"] = content_block;
-        frames.push(self.event("content_block_start", event));
+        frames.push(frame);
         Ok(Encoded::new(frames, semantic))
     }
 
@@ -3960,7 +4183,6 @@ impl MessagesEncoder {
                 }
                 if self
                     .queue
-                    .iter()
                     .any(|block| self.blocks.get(block).is_some_and(|state| !state.ended))
                 {
                     return Err(AdapterError::new(
@@ -5708,6 +5930,38 @@ fn messages_usage(tokens: Tokens) -> Value {
     Value::Object(usage)
 }
 
+/// Exact serialized length of [`messages_usage`]. A frame sized with this
+/// length needs no reallocation and no boxed `Bytes` owner when it is handed
+/// downstream.
+fn messages_usage_len(tokens: Tokens) -> usize {
+    const INPUT: usize = "\"input_tokens\":".len();
+    const CACHE_WRITE: usize = "\"cache_creation_input_tokens\":".len();
+    const CACHE_READ: usize = "\"cache_read_input_tokens\":".len();
+    const OUTPUT: usize = "\"output_tokens\":".len();
+    let mut fields = 0usize;
+    let mut len = 2usize;
+    if let Some(input) = tokens.input {
+        let uncached = input
+            .saturating_sub(tokens.cached_read.unwrap_or(0))
+            .saturating_sub(tokens.cache_write.unwrap_or(0));
+        fields += 1;
+        len += INPUT + decimal_len_u64(uncached);
+    }
+    if let Some(write) = tokens.cache_write {
+        fields += 1;
+        len += CACHE_WRITE + decimal_len_u64(write);
+    }
+    if let Some(read) = tokens.cached_read {
+        fields += 1;
+        len += CACHE_READ + decimal_len_u64(read);
+    }
+    if let Some(output) = tokens.output {
+        fields += 1;
+        len += OUTPUT + decimal_len_u64(output);
+    }
+    len + fields.saturating_sub(1)
+}
+
 // ---------------------------------------------------------------------------
 // Source usage parsing
 // ---------------------------------------------------------------------------
@@ -6018,6 +6272,36 @@ mod tests {
 
     fn translate(from: Protocol, to: Protocol, wire: &str) -> (Vec<Vec<u8>>, bool, bool) {
         run(from, to, wire).unwrap()
+    }
+
+    #[test]
+    fn messages_usage_len_matches_the_serialized_usage() {
+        for tokens in [
+            Tokens::default(),
+            Tokens {
+                input: Some(100),
+                ..Tokens::default()
+            },
+            Tokens {
+                input: Some(100),
+                output: Some(50),
+                cached_read: Some(30),
+                cache_write: Some(20),
+                ..Tokens::default()
+            },
+            Tokens {
+                output: Some(u64::MAX),
+                cache_write: Some(u64::MAX),
+                ..Tokens::default()
+            },
+        ] {
+            let serialized = serde_json::to_vec(&messages_usage(tokens)).expect("usage JSON");
+            assert_eq!(
+                messages_usage_len(tokens),
+                serialized.len(),
+                "exact message_start usage length for {tokens:?}"
+            );
+        }
     }
 
     fn push_wire(
