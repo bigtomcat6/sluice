@@ -80,7 +80,7 @@ func TestFixtureNumericAndByteOracle(t *testing.T) {
 		t.Fatal("missing streaming precision fixture")
 	}
 
-	if got, ok := lookupRaw(nonstream.Request, "synthetic_integer"); !ok || got != "9007199254740993" {
+	if got, ok := lookupRaw(nonstream.Request, "seed"); !ok || got != "9007199254740993" {
 		t.Fatalf("request integer literal = %q present=%t, want exact 9007199254740993", got, ok)
 	}
 	if strings.Contains(string(nonstream.Request), "9.007199254740992e") {
