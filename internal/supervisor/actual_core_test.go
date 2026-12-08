@@ -1210,8 +1210,17 @@ func TestActualCoreManualRestartBindsExactBytesAndRefusesUnpairedReplacement(t *
 		t.Fatalf("replacement stopped actual A: %+v %v", facts, err)
 	}
 	id := lifecycle.OperationID("77112233445566778899001122334505")
-	replyAccepted(t, server.Handle(context.Background(), restartRequest(id, status.Revision, *status.Core.Identity, a.CandidateID)))
-	waitFor(t, 15*time.Second, func() bool {
+	admissionStarted := time.Now()
+	reply := server.Handle(context.Background(), restartRequest(id, status.Revision, *status.Core.Identity, a.CandidateID))
+	if reply.Error != nil {
+		t.Fatalf("accepted restart admission after %s = %+v; observation=%+v receipts=%+v",
+			time.Since(admissionStarted), reply.Error, opts.Host.LiveObservation(), server.currentJournal().RecentCommands)
+	}
+	replyAccepted(t, reply)
+	// The restart worker stops the real Core, re-verifies both frozen
+	// candidates and starts the successor. Bound it by the manager's own
+	// manual wait instead of a tighter wall-clock assumption under shard load.
+	waitFor(t, ManagerManualWait, func() bool {
 		for _, row := range server.currentJournal().RecentCommands {
 			if row.ID == id {
 				return row.State == lifecycle.CommandCompleted
@@ -1225,7 +1234,7 @@ func TestActualCoreManualRestartBindsExactBytesAndRefusesUnpairedReplacement(t *
 	}
 	stopID := lifecycle.OperationID("77112233445566778899001122334506")
 	replyAccepted(t, server.Handle(context.Background(), stopRequest(stopID, server.currentJournal().Revision, newFacts.Identity)))
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, ManagerManualWait, func() bool {
 		for _, row := range server.currentJournal().RecentCommands {
 			if row.ID == stopID {
 				return row.State == lifecycle.CommandCompleted
