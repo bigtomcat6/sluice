@@ -338,6 +338,26 @@ func TestUnknownRequestSameWireStripsOnlyUnknown(t *testing.T) {
 	}
 }
 
+// requireUnknownStripped pins the C4b boundary contract for a request whose
+// only defects are unknown siblings: strict decode succeeds, the exact paths
+// are reported value-free, and the single unknown_field loss is noted.
+func requireUnknownStripped(t *testing.T, from ID, body []byte, want ...string) {
+	t.Helper()
+	req, losses, paths, err := DecodeRequestDetailed(from, body, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("unknown siblings were refused: %v", err)
+	}
+	if req == nil {
+		t.Fatal("decode returned no request")
+	}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+	if !containsLoss(losses, LossUnknownField) {
+		t.Fatalf("losses = %v", losses)
+	}
+}
+
 func TestKnownWirePaysNoUnknownFieldCost(t *testing.T) {
 	body := []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`)
 	converted, err := ConvertRequest(OpenAIChat, OpenAIChat, body, RequestOptions{Model: "wire", Strict: true})

@@ -74,10 +74,7 @@ func TestMediaAudioVideoAdmission(t *testing.T) {
 			{"assistant audio", `{"model":"router","messages":[{"role":"assistant","content":[{"type":"input_audio","input_audio":{"data":"` + wav + `","format":"wav"}}]}]}`, CodeUnsupportedContent},
 			{"tool audio", `{"model":"router","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"f","arguments":""}}]},{"role":"tool","tool_call_id":"one","content":[{"type":"input_audio","input_audio":{"data":"` + wav + `","format":"wav"}}]}]}`, CodeUnsupportedContent},
 			{"output audio type", avRequestChatBody(`{"type":"audio","audio":{"data":"` + wav + `","format":"wav"}}`), CodeUnsupportedContent},
-			{"unknown part field", avRequestChatBody(`{"type":"input_audio","note":"x","input_audio":{"data":"` + wav + `","format":"wav"}}`), CodeUnsupportedContent},
 			{"audio URL field", avRequestChatBody(`{"type":"input_audio","input_audio":{"data":"` + wav + `","format":"wav","url":"https://audio.invalid/a.wav"}}`), CodeUnsupportedContent},
-			{"audio file ID", avRequestChatBody(`{"type":"input_audio","input_audio":{"id":"file-1","data":"` + wav + `","format":"wav"}}`), CodeUnsupportedContent},
-			{"audio file object", avRequestChatBody(`{"type":"input_audio","input_audio":{"file":{"file_id":"file-1"},"data":"` + wav + `","format":"wav"}}`), CodeUnsupportedContent},
 			{"null input audio", avRequestChatBody(`{"type":"input_audio","input_audio":null}`), CodeUnsupportedContent},
 			{"missing data", avRequestChatBody(`{"type":"input_audio","input_audio":{"format":"wav"}}`), CodeInvalidMessages},
 			{"null data", avRequestChatBody(`{"type":"input_audio","input_audio":{"data":null,"format":"wav"}}`), CodeUnsupportedContent},
@@ -93,6 +90,31 @@ func TestMediaAudioVideoAdmission(t *testing.T) {
 				}
 				wantSelectedCode(t, err, tc.code)
 			})
+		}
+	})
+
+	t.Run("chat audio strips unknown siblings before selection", func(t *testing.T) {
+		for _, part := range []string{
+			`{"type":"input_audio","note":"x","input_audio":{"data":"` + wav + `","format":"wav"}}`,
+			`{"type":"input_audio","input_audio":{"id":"file-1","data":"` + wav + `","format":"wav"}}`,
+			`{"type":"input_audio","input_audio":{"file":{"file_id":"file-1"},"data":"` + wav + `","format":"wav"}}`,
+		} {
+			req, err := ValidateRequest([]byte(avRequestChatBody(part)))
+			if err != nil {
+				t.Fatalf("unknown audio sibling blocked admission: %v", err)
+			}
+			body, err := ValidateSelectedRequest(req, chatTarget)
+			if err != nil {
+				t.Fatalf("unknown audio sibling blocked selection: %v", err)
+			}
+			for _, gone := range []string{`"note"`, `"id"`, `"file"`, "file-1"} {
+				if bytes.Contains(body, []byte(gone)) {
+					t.Fatalf("unknown audio sibling %s reached the target: %s", gone, body)
+				}
+			}
+			if !bytes.Contains(body, []byte(wav)) || !bytes.Contains(body, []byte(`"format":"wav"`)) {
+				t.Fatalf("known audio data lost beside a stripped sibling: %s", body)
+			}
 		}
 	})
 

@@ -159,6 +159,11 @@ func TestC4bResponsesFileIDRefusalBesideAlternateSource(t *testing.T) {
 			if budgetErr == nil && selectedErr == nil {
 				t.Fatal("file_id beside an alternate Responses source was accepted")
 			}
+			if budgetErr != nil {
+				wantSelectedCode(t, budgetErr, CodeUnsupportedContent)
+			} else {
+				wantSelectedCode(t, selectedErr, CodeUnsupportedContent)
+			}
 			if _, _, err := protocol.DecodeRequest(protocol.OpenAIResponses, []byte(body), protocol.RequestOptions{Strict: true}); err == nil {
 				t.Fatal("Responses decoder accepted file_id beside an alternate source")
 			}

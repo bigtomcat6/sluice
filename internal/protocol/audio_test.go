@@ -165,24 +165,22 @@ func TestMediaNativeAudio(t *testing.T) {
 			`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
 			`{"role":"tool","tool_call_id":"c","content":[`
 		cases := map[string]string{
-			"system":              `{"model":"m","messages":[{"role":"system","content":[` + validPart + `]}]}`,
-			"developer":           `{"model":"m","messages":[{"role":"developer","content":[` + validPart + `]}]}`,
-			"assistant":           `{"model":"m","messages":[{"role":"assistant","content":[` + validPart + `]}]}`,
-			"tool result":         toolPrefix + validPart + `]}]}`,
-			"missing source":      `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio"}]}]}`,
-			"null source":         `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":null}]}]}`,
-			"null data":           `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":null,"format":"wav"}}]}]}`,
-			"null format":         `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":null}}]}]}`,
-			"number data":         `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":1,"format":"wav"}}]}]}`,
-			"empty data":          `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"","format":"wav"}}]}]}`,
-			"empty format":        `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":""}}]}]}`,
-			"unknown part field":  `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","id":"a","input_audio":{"data":"` + testWAVBase64 + `","format":"wav"}}]}]}`,
-			"unknown audio field": `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"wav","duration":1}}]}]}`,
-			"unknown format":      `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"ogg"}}]}]}`,
-			"bad base64":          `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"!!!!","format":"wav"}}]}]}`,
-			"data url":            `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,` + testWAVBase64 + `","format":"wav"}}]}]}`,
-			"magic mismatch":      `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"mp3"}}]}]}`,
-			"audio part type":     `{"model":"m","messages":[{"role":"user","content":[{"type":"audio","audio":{"data":"` + testMP3Base64 + `","format":"mp3"}}]}]}`,
+			"system":          `{"model":"m","messages":[{"role":"system","content":[` + validPart + `]}]}`,
+			"developer":       `{"model":"m","messages":[{"role":"developer","content":[` + validPart + `]}]}`,
+			"assistant":       `{"model":"m","messages":[{"role":"assistant","content":[` + validPart + `]}]}`,
+			"tool result":     toolPrefix + validPart + `]}]}`,
+			"missing source":  `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio"}]}]}`,
+			"null source":     `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":null}]}]}`,
+			"null data":       `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":null,"format":"wav"}}]}]}`,
+			"null format":     `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":null}}]}]}`,
+			"number data":     `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":1,"format":"wav"}}]}]}`,
+			"empty data":      `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"","format":"wav"}}]}]}`,
+			"empty format":    `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":""}}]}]}`,
+			"unknown format":  `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"ogg"}}]}]}`,
+			"bad base64":      `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"!!!!","format":"wav"}}]}]}`,
+			"data url":        `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,` + testWAVBase64 + `","format":"wav"}}]}]}`,
+			"magic mismatch":  `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"mp3"}}]}]}`,
+			"audio part type": `{"model":"m","messages":[{"role":"user","content":[{"type":"audio","audio":{"data":"` + testMP3Base64 + `","format":"mp3"}}]}]}`,
 		}
 		for name, body := range cases {
 			t.Run(name, func(t *testing.T) {
@@ -196,6 +194,20 @@ func TestMediaNativeAudio(t *testing.T) {
 				if _, err := InspectRequestMedia(OpenAIChat, []byte(body)); err == nil {
 					t.Fatal("inspector accepted invalid Chat audio")
 				}
+			})
+		}
+
+		// Unknown part/audio siblings are stripped and reported at the
+		// boundary; the known audio payload still decodes.
+		for name, tc := range map[string]struct {
+			body string
+			path string
+		}{
+			"unknown part field":  {`{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","id":"a","input_audio":{"data":"` + testWAVBase64 + `","format":"wav"}}]}]}`, "/messages/0/content/0/id"},
+			"unknown audio field": {`{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + testWAVBase64 + `","format":"wav","duration":1}}]}]}`, "/messages/0/content/0/input_audio/duration"},
+		} {
+			t.Run("stripped "+name, func(t *testing.T) {
+				requireUnknownStripped(t, OpenAIChat, []byte(tc.body), tc.path)
 			})
 		}
 	})

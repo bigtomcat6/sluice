@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -98,11 +99,9 @@ func TestMediaDocumentAdmission(t *testing.T) {
 			{"tool file", `{"model":"router","messages":[` +
 				`{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"f","arguments":""}}]},` +
 				`{"role":"tool","tool_call_id":"one","content":[{"type":"file","file":{"file_data":"` + dataURL + `"}}]}]}`, CodeUnsupportedContent},
-			{"file id", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]}`, CodeUnsupportedContent},
-			{"file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"https://example.test/r.pdf"}}]}]}`, CodeUnsupportedContent},
-			{"unknown file field", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"` + dataURL + `","detail":"high"}}]}]}`, CodeUnsupportedContent},
+			{"file id", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]}`, ""},
+			{"file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"https://example.test/r.pdf"}}]}]}`, ""},
 			{"null filename", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"` + dataURL + `","filename":null}}]}]}`, CodeUnsupportedContent},
-			{"unknown part field", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","note":"x","file":{"file_data":"` + dataURL + `"}}]}]}`, CodeUnsupportedContent},
 			{"non-PDF data URL", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:image/png;base64,` + encoded + `"}}]}]}`, CodeUnsupportedContent},
 			{"non-PDF office data URL", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,` + encoded + `"}}]}]}`, CodeUnsupportedContent},
 			{"PDF signature mismatch", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,AA=="}}]}]}`, CodeInvalidMessages},
@@ -117,7 +116,11 @@ func TestMediaDocumentAdmission(t *testing.T) {
 				if err == nil || req.Body != nil {
 					t.Fatalf("unsupported document shape admitted: %+v", req)
 				}
-				wantSelectedCode(t, err, tc.code)
+				// Known-but-unsupported file sources keep the refusal; the exact
+				// classification belongs to the production media owner.
+				if tc.code != "" {
+					wantSelectedCode(t, err, tc.code)
+				}
 			})
 		}
 	})
@@ -181,20 +184,43 @@ func TestMediaDocumentAdmission(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown document siblings are stripped", func(t *testing.T) {
+		for _, part := range []string{
+			`{"type":"file","file":{"file_data":"` + dataURL + `","detail":"high"}}`,
+			`{"type":"file","note":"x","file":{"file_data":"` + dataURL + `"}}`,
+		} {
+			req, err := ValidateRequest([]byte(userFile(part)))
+			if err != nil {
+				t.Fatalf("unknown document sibling blocked admission: %v", err)
+			}
+			body, err := ValidateSelectedRequest(req, chatTarget)
+			if err != nil {
+				t.Fatalf("unknown document sibling blocked selection: %v", err)
+			}
+			if bytes.Contains(body, []byte(`"detail"`)) || bytes.Contains(body, []byte(`"note"`)) {
+				t.Fatalf("unknown document sibling reached the target: %s", body)
+			}
+			if parts := documentAdmissionContent(t, body); len(parts) != 3 || parts[1].File.FileData != dataURL {
+				t.Fatalf("known document data lost beside a stripped sibling: %+v", parts)
+			}
+		}
+	})
+
 	t.Run("effective document body keeps the request budget", func(t *testing.T) {
 		// A small injected bound exercises the same boundary without allocating
 		// a production-sized body. Overlay assembly reserves a covering bound of
 		// the admitted body plus one MiB of slack, so half the cap is the largest
-		// body whose envelope still fits.
+		// body whose envelope still fits. `user` is a known Chat member, so it
+		// survives C4b's unknown-member strip and still pads the selected body.
 		const cap = int64(4 << 20)
 		limits := requestbudget.Limits{HardCap: cap}
 		base := userFile(`{"type":"file","file":{"file_data":"` + dataURL + `","filename":"report.pdf"}}`)
-		base = strings.Replace(base, `{"model":"router",`, `{"model":"router","pad":"",`, 1)
+		base = strings.Replace(base, `{"model":"router",`, `{"model":"router","user":"",`, 1)
 		pad := int(cap/2) - len(base)
 		if pad < 0 {
 			t.Fatal("document fixture exceeds the injected budget before padding")
 		}
-		body := strings.Replace(base, `"pad":""`, `"pad":"`+strings.Repeat("a", pad)+`"`, 1)
+		body := strings.Replace(base, `"user":""`, `"user":"`+strings.Repeat("a", pad)+`"`, 1)
 		if len(body) != int(cap/2) {
 			t.Fatalf("document fixture is %d bytes", len(body))
 		}
@@ -217,7 +243,7 @@ func TestMediaDocumentAdmission(t *testing.T) {
 		// measured over-cap result.
 		grown := boundary
 		grown.ModelBody = map[string]json.RawMessage{
-			"pad": json.RawMessage(`"` + strings.Repeat("a", int(cap/2)) + `"`),
+			"user": json.RawMessage(`"` + strings.Repeat("a", int(cap/2)) + `"`),
 		}
 		if out, err := ValidateSelectedRequest(req, grown); err == nil || out != nil {
 			t.Fatalf("overlay grew the document body past the budget: %d", len(out))

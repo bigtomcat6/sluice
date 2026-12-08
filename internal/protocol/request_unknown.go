@@ -188,7 +188,11 @@ func decodedStringValue(raw json.RawMessage) (string, bool) {
 }
 
 var chatRequestMembers = []string{
-	"model", "stream", "stream_options", "n", "messages", "tools", "tool_choice",
+	// `functions` is the legacy Chat declaration the raw source policy still
+	// recognizes: the snapshot's tools preflight must see it, and the source
+	// codec owns its typed refusal. Stripping it here would hide the
+	// declaration before admission and change the complete-path result.
+	"model", "stream", "stream_options", "n", "messages", "tools", "functions", "tool_choice",
 	"parallel_tool_calls", "max_tokens", "max_completion_tokens",
 	"temperature", "top_p", "presence_penalty", "frequency_penalty", "top_k",
 	"seed", "stop", "response_format", "reasoning_effort", "verbosity",
@@ -317,7 +321,12 @@ func discoverChatContent(u *requestUnknownFields, parent string, raw json.RawMes
 		case "image_url":
 			stripSiblingMembers(u, base, item, []string{"type", "image_url"}, nil)
 			if image, ok := decodedObjectValue(item["image_url"]); ok {
-				stripSiblingMembers(u, base+"/image_url", image, []string{"url", "detail"}, nil)
+				// A Messages-style `cache_control` on the Chat image source is
+				// an explicit refused wire value, not an anonymous unknown
+				// sibling: keep it so the media inspector refuses the source
+				// before history or dispatch. Other nested guards (for example
+				// a provider-private field) are still stripped and reported.
+				stripSiblingMembers(u, base+"/image_url", image, []string{"url", "detail"}, []string{"cache_control"})
 			}
 		case "file":
 			stripSiblingMembers(u, base, item, []string{"type", "file"}, nil)
@@ -628,6 +637,15 @@ func discoverMessagesUnknown(u *requestUnknownFields, top object) {
 	if raw, ok := top.get("context_management"); ok {
 		if context, ok := decodedObjectValue(raw); ok {
 			stripSiblingMembers(u, "/context_management", context, []string{"edits"}, nil)
+		}
+	}
+	if raw, ok := top.get("metadata"); ok {
+		// Messages metadata is protocol-owned and names only `user_id`, which
+		// keeps its validation and safety-identifier mapping. Other siblings
+		// are dropped and reported as `/metadata/<name>` without a value.
+		// Chat and Responses metadata stay opaque and untraversed.
+		if metadata, ok := decodedObjectValue(raw); ok {
+			stripSiblingMembers(u, "/metadata", metadata, []string{"user_id"}, nil)
 		}
 	}
 }

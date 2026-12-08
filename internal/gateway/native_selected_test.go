@@ -50,7 +50,7 @@ func TestSelectedNativeChatRawCompatibility(t *testing.T) {
 		`{"role":"tool","tool_call_id":"two","content":"2"},` +
 		`{"role":"tool","tool_call_id":"three","content":"3"}]`
 	raw := `{"model":"router","temperature":{"any":[1]},"reasoning_effort":null,` +
-		`"big":9007199254740993,"precise":1.2300e+45,"messages":` + history + `}`
+		`"metadata":{"big":9007199254740993,"precise":1.2300e+45},"messages":` + history + `}`
 	req := selectedChatRequest(t, raw)
 	body, err := ValidateSelectedRequest(req, configured.Route{API: "openai-compatible", UpstreamModel: "wire", Limit: configured.Limit{Output: 393216}})
 	if err != nil {
@@ -61,8 +61,8 @@ func TestSelectedNativeChatRawCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(top["model"]) != `"wire"` || string(top["temperature"]) != `{"any":[1]}` ||
-		string(top["reasoning_effort"]) != "null" || string(top["big"]) != "9007199254740993" ||
-		string(top["precise"]) != "1.2300e+45" {
+		string(top["reasoning_effort"]) != "null" ||
+		string(top["metadata"]) != `{"big":9007199254740993,"precise":1.2300e+45}` {
 		t.Fatalf("Chat raw values changed: %s", body)
 	}
 	for _, arguments := range []string{`"arguments":""`, `"arguments":"not json {"`, `"arguments":"{"`} {
@@ -392,10 +392,12 @@ func TestSelectedNativeExactness(t *testing.T) {
 	}
 
 	unknownNested := selectedChatRequest(t, `{"model":"router","vendor":{"nested":true},"messages":[{"role":"user","content":"x"}]}`)
-	if _, err := ValidateSelectedRequest(unknownNested, messagesTarget); err == nil {
-		t.Fatal("unknown nested field converted")
-	} else {
-		wantSelectedCode(t, err, CodeUnsupportedFeature)
+	converted, err := ValidateSelectedRequest(unknownNested, messagesTarget)
+	if err != nil {
+		t.Fatalf("unknown nested field was not stripped before conversion: %v", err)
+	}
+	if bytes.Contains(converted, []byte(`"vendor"`)) || bytes.Contains(converted, []byte(`"nested"`)) {
+		t.Fatalf("unknown nested field reached the converted target: %s", converted)
 	}
 
 	badArgs := selectedChatRequest(t, `{"model":"router","messages":[`+
@@ -481,11 +483,17 @@ func TestSelectedMistralChatConfiguredMetadataAfterConversion(t *testing.T) {
 		})
 	}
 
-	// Only the router's configured member is moved past the source decoder. A
-	// client-supplied metadata field remains an unsupported Anthropic field.
+	// Only the router's configured member is moved past the source decoder. The
+	// client-supplied Anthropic metadata has no supported source consumer:
+	// production strips it, so conversion succeeds but it cannot appear on the
+	// outgoing Chat metadata.
 	clientMetadata := nativeRequest(t, configured.RequestContext{Protocol: protocol.AnthropicMessages},
 		`{"model":"build","max_tokens":10,"metadata":{"configured":true},"messages":[{"role":"user","content":"hi"}]}`)
-	if _, err := ValidateSelectedRequest(clientMetadata, base()); err == nil {
-		t.Fatal("client Anthropic metadata bypassed the source decoder")
+	selected, err := ValidateSelectedRequest(clientMetadata, base())
+	if err != nil {
+		t.Fatalf("client Anthropic metadata blocked conversion: %v", err)
+	}
+	if metadata, ok := selectedBodyTop(t, selected)["metadata"]; ok && bytes.Contains(metadata, []byte(`"configured"`)) {
+		t.Fatalf("client Anthropic metadata bypassed the source decoder: %s", metadata)
 	}
 }

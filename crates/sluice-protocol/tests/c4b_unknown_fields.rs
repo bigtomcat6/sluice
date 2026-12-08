@@ -523,7 +523,7 @@ fn context_management_siblings_are_stripped_from_the_replayed_object() {
 }
 
 #[test]
-fn opaque_argument_schema_and_metadata_payloads_are_not_inspected() {
+fn opaque_payloads_stay_raw_and_messages_metadata_reports_siblings() {
     let chat = r#"{"model":"wire","messages":[
         {"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{\"x_unknown\":1}"}}]},
         {"role":"tool","tool_call_id":"c","content":"ok"}
@@ -531,7 +531,7 @@ fn opaque_argument_schema_and_metadata_payloads_are_not_inspected() {
     let ir = decode(Protocol::OpenAiChat, chat);
     assert!(
         ir.unknown_fields().is_empty(),
-        "opaque values and free-form metadata are not protocol-owned"
+        "opaque values and opaque Chat metadata are not protocol-owned"
     );
     let converted = convert(Protocol::OpenAiChat, Protocol::OpenAiResponses, chat);
     assert_eq!(
@@ -550,12 +550,23 @@ fn opaque_argument_schema_and_metadata_payloads_are_not_inspected() {
     );
     assert_eq!(value["metadata"]["x_unknown"], 1);
 
-    let messages = r#"{"model":"wire","max_tokens":8,"metadata":{"user_id":"u1","x_free":1},"messages":[
+    // Messages metadata is protocol-owned: it names only `user_id`. Unknown
+    // siblings are accepted, dropped and reported without a value.
+    let messages = r#"{"model":"wire","max_tokens":8,"metadata":{"user_id":"u1","configured":{"x_secret":"SECRET_VALUE"},"x_free":1},"messages":[
         {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"lookup","input":{"x_unknown":1}}]},
         {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]}
     ]}"#;
+    assert_unknown_parity(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        messages,
+        &["/metadata/configured", "/metadata/x_free"],
+    );
     let ir = decode(Protocol::AnthropicMessages, messages);
-    assert!(ir.unknown_fields().is_empty());
+    assert_eq!(ir.safety_identifier.as_deref(), Some("u1"));
+    for path in paths(&ir) {
+        assert!(!path.contains("SECRET_VALUE"), "values never enter paths");
+    }
     let converted = convert(Protocol::AnthropicMessages, Protocol::OpenAiChat, messages);
     let value: Value = serde_json::from_slice(&converted.body).unwrap();
     let arguments = value["messages"][0]["tool_calls"][0]["function"]["arguments"]
@@ -566,6 +577,7 @@ fn opaque_argument_schema_and_metadata_payloads_are_not_inspected() {
         serde_json::json!({"x_unknown": 1})
     );
     assert_eq!(value["safety_identifier"], "u1");
+    assert!(value.get("metadata").is_none(), "siblings are not emitted");
 }
 
 #[test]
@@ -635,6 +647,11 @@ fn clean_requests_keep_the_direct_lane_and_no_unknown_loss() {
             Protocol::AnthropicMessages,
             Protocol::OpenAiChat,
             r#"{"model":"wire","max_tokens":8,"messages":[{"role":"user","content":"q"}]}"#,
+        ),
+        (
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            r#"{"model":"wire","max_tokens":8,"metadata":{"user_id":"u1"},"messages":[{"role":"user","content":"q"}]}"#,
         ),
     ] {
         let (snapshot, stream) = snapshot(source, body);

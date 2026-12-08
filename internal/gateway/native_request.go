@@ -87,6 +87,11 @@ func validateNativeRequestWithin(rc configured.RequestContext, raw []byte, limit
 	if err != nil {
 		return ValidatedRequest{}, configuredError(err)
 	}
+	// Refuse origin/routing controls before unknown-member sanitation can
+	// remove them from a same-wire body.
+	if err := rejectRoutingOverrides(top); err != nil {
+		return ValidatedRequest{}, err
+	}
 	if id == protocol.Gemini {
 		if _, exists := top["model"]; exists {
 			return ValidatedRequest{}, errf(CodeUnsupportedParam, "Gemini selects the model by request path")

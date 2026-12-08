@@ -129,15 +129,19 @@ bytes, tokens or values.
 The protocol-owned objects are the top-level request object, message or input
 item objects, content parts/blocks and their source objects, tool declarations,
 tool calls/results, `tool_choice`, text/response-format objects, reasoning
-option/item objects, and system/result content envelopes. These are exactly
-the objects whose generic extra-member checks used to refuse an unknown name.
-Chat message paths are collected from the caller's array before tool-result
-images are moved into the synthetic user message, so a pointer still names the
-original message and content-part positions.
+option/item objects, and system/result content envelopes. Messages `metadata`
+is protocol-owned and names only `user_id`: a known value keeps its validation
+and safety-identifier mapping, while an unknown sibling is dropped and reported
+as `/metadata/<name>`. Chat and Responses `metadata`, and Responses
+`client_metadata`, stay opaque and free-form. Chat message paths are collected
+from the caller's array before tool-result images are moved into the synthetic
+user message, so a pointer still names the original message and content-part
+positions.
 Opaque values are not inspected or rewritten: tool argument strings, tool
-schema and property names, free-form `metadata`/`client_metadata`, Messages
-`context_management.edits` members, retained document/format schema values and
-existing `prompt_cache_options` handling keep their prior behavior.
+schema and property names, Chat/Responses free-form `metadata` and
+`client_metadata`, Messages `context_management.edits` members, retained
+document/format schema values and existing `prompt_cache_options` handling keep
+their prior behavior.
 
 The details are available without changing `decode_request`'s signature:
 `RequestIr::unknown_fields()` returns the sorted paths. A successful

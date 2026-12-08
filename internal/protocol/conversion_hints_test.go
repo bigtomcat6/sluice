@@ -219,12 +219,6 @@ func TestUnsupportedFieldIsNamed(t *testing.T) {
 			wantField:  "tools",
 			wantDetail: "tools",
 		},
-		{
-			name:       "unknown field is not echoed",
-			body:       `{"model":"m1","input":"hi","private-extension":true}`,
-			wantField:  "",
-			wantDetail: "unknown field",
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

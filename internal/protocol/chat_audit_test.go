@@ -43,18 +43,12 @@ func TestChatCodecAuditedSemantics(t *testing.T) {
 		}
 	}
 	for name, body := range map[string]string{
-		"n":                 `{"model":"m","messages":[{"role":"user","content":"x"}],"n":2}`,
-		"image_role":        `{"model":"m","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]}]}`,
-		"nested":            `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","private-extension":true}]}]}`,
-		"message_extension": `{"model":"m","messages":[{"role":"user","content":"x","private-extension":true}]}`,
-		"tool_extension":    `{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","private-extension":true}}]}`,
-		"builtin":           `{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"web_search"}]}`,
-		"stream_options":    `{"model":"m","messages":[{"role":"user","content":"x"}],"stream_options":{"unknown":true}}`,
-		"format":            `{"model":"m","messages":[{"role":"user","content":"x"}],"response_format":{"type":"text","unknown":true}}`,
-		"choice":            `{"model":"m","messages":[{"role":"user","content":"x"}],"tool_choice":{"type":"function","function":{"name":"f","unknown":true}}}`,
-		"orphan":            `{"model":"m","messages":[{"role":"tool","tool_call_id":"missing","content":"x"}]}`,
-		"duplicate":         `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
-		"null_control":      `{"model":"m","messages":[{"role":"user","content":"x"}],"parallel_tool_calls":null}`,
+		"n":            `{"model":"m","messages":[{"role":"user","content":"x"}],"n":2}`,
+		"image_role":   `{"model":"m","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]}]}`,
+		"builtin":      `{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"web_search"}]}`,
+		"orphan":       `{"model":"m","messages":[{"role":"tool","tool_call_id":"missing","content":"x"}]}`,
+		"duplicate":    `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+		"null_control": `{"model":"m","messages":[{"role":"user","content":"x"}],"parallel_tool_calls":null}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, _, err := DecodeRequest(OpenAIChat, []byte(body), RequestOptions{}); err == nil {
@@ -62,6 +56,27 @@ func TestChatCodecAuditedSemantics(t *testing.T) {
 			}
 			if _, err := ConvertRequest(OpenAIChat, OpenAIChat, []byte(body), RequestOptions{}); err == nil {
 				t.Fatal("same-protocol bypass")
+			}
+		})
+	}
+
+	// Unknown siblings on known Chat objects are removed at the request
+	// boundary and reported once; they no longer block decode or conversion.
+	for name, tc := range map[string]struct {
+		body string
+		path string
+	}{
+		"nested":            {`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","private-extension":true}]}]}`, "/messages/0/content/0/private-extension"},
+		"message_extension": {`{"model":"m","messages":[{"role":"user","content":"x","private-extension":true}]}`, "/messages/0/private-extension"},
+		"tool_extension":    {`{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","private-extension":true}}]}`, "/tools/0/function/private-extension"},
+		"stream_options":    {`{"model":"m","messages":[{"role":"user","content":"x"}],"stream_options":{"unknown":true}}`, "/stream_options/unknown"},
+		"format":            {`{"model":"m","messages":[{"role":"user","content":"x"}],"response_format":{"type":"text","unknown":true}}`, "/response_format/unknown"},
+		"choice":            {`{"model":"m","messages":[{"role":"user","content":"x"}],"tool_choice":{"type":"function","function":{"name":"f","unknown":true}}}`, "/tool_choice/function/unknown"},
+	} {
+		t.Run("stripped_"+name, func(t *testing.T) {
+			requireUnknownStripped(t, OpenAIChat, []byte(tc.body), tc.path)
+			if _, err := ConvertRequest(OpenAIChat, OpenAIChat, []byte(tc.body), RequestOptions{Strict: true}); err != nil {
+				t.Fatalf("same-protocol convert: %v", err)
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -92,30 +93,31 @@ func TestSelectedNativeRequiredThinkingRegressions(t *testing.T) {
 }
 
 // TestSelectedNativeForcedThinkingKeepsStrictSiblings pins the boundary: a
-// forced level replaces only the governed thinking control. An unknown member
-// of the same object still fails the source protocol's ordinary strict decode
-// and must not be misreported as a target thinking refusal.
+// forced level replaces only the governed thinking control. C4b strips an
+// unknown member of that object before the strict source decode, so the known
+// control survives without being misreported as a target thinking refusal.
 func TestSelectedNativeForcedThinkingKeepsStrictSiblings(t *testing.T) {
 	cases := []struct {
-		name    string
-		context configured.RequestContext
-		body    string
+		name     string
+		context  configured.RequestContext
+		body     string
+		stripped bool
 	}{
 		{"responses reasoning sibling",
 			configured.RequestContext{Protocol: protocol.OpenAIResponses},
-			`{"model":"build","input":"x","reasoning":{"effort":"low","unknown":true}}`},
+			`{"model":"build","input":"x","reasoning":{"effort":"low","unknown":true}}`, true},
 		{"chat reasoning sibling",
 			configured.RequestContext{Protocol: protocol.OpenAIChat},
-			`{"model":"build","messages":[{"role":"user","content":"x"}],"reasoning":{"effort":"low","unknown":true}}`},
+			`{"model":"build","messages":[{"role":"user","content":"x"}],"reasoning":{"effort":"low","unknown":true}}`, false},
 		{"messages thinking sibling",
 			configured.RequestContext{Protocol: protocol.AnthropicMessages},
-			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":4096,"unknown":true}}`},
+			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":4096,"unknown":true}}`, true},
 		{"messages output_config sibling",
 			configured.RequestContext{Protocol: protocol.AnthropicMessages},
-			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"low","unknown":true}}`},
+			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"low","unknown":true}}`, true},
 		{"gemini thinking sibling",
 			configured.RequestContext{Protocol: protocol.Gemini, EndpointID: "build"},
-			`{"contents":[{"role":"user","parts":[{"text":"x"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":4096,"unknown":true}}}`},
+			`{"contents":[{"role":"user","parts":[{"text":"x"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":4096,"unknown":true}}}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +126,22 @@ func TestSelectedNativeForcedThinkingKeepsStrictSiblings(t *testing.T) {
 			// first failure; the official Responses target now refuses this
 			// cross-protocol shape before that decode.
 			selected, err := ValidateSelectedRequestResult(request, matrixTargetRoute(protocol.AnthropicMessages, "high"))
+			if tc.stripped {
+				if err != nil {
+					t.Fatalf("unknown sibling was not stripped: %v", err)
+				}
+				if bytes.Contains(selected.Body, []byte(`"unknown"`)) {
+					t.Fatalf("unknown sibling reached the target: %s", selected.Body)
+				}
+				if !bytes.Contains(selected.Body, []byte(`"effort":"high"`)) {
+					t.Fatalf("forced level lost beside the stripped sibling: %s", selected.Body)
+				}
+				var refusal *upstream.ThinkingUnsupportedError
+				if errors.As(err, &refusal) {
+					t.Fatalf("strict sibling misreported as target thinking refusal: %v", err)
+				}
+				return
+			}
 			if err == nil || selected.Body != nil {
 				t.Fatalf("unrelated sibling admitted: body=%s err=%v", selected.Body, err)
 			}

@@ -247,9 +247,6 @@ func TestMediaChatImageRejections(t *testing.T) {
 		"audio_type":        `{"model":"m","messages":[{"role":"user","content":[{"type":"audio","audio":{"data":"SUQz","format":"mp3"}}]}]}`,
 		"file":              `{"model":"m","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"f"}}]}]}`,
 		"type_image":        `{"model":"m","messages":[{"role":"user","content":[{"type":"image","image_url":{"url":"https://example.invalid/a.png"}}]}]}`,
-		"part_unknown":      `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"},"cache_control":{}}]}]}`,
-		"part_id":           `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","id":"img_1","image_url":{"url":"https://example.invalid/a.png"}}]}]}`,
-		"url_unknown":       `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png","private":true}}]}]}`,
 		"file_id_source":    `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"file_id":"file-1"}}]}]}`,
 		"data_url_heic":     `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"data:image/heic;base64,AAAA"}}]}]}`,
 		"missing_image_url": `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`,
@@ -285,6 +282,24 @@ func TestMediaChatImageRejections(t *testing.T) {
 			}
 			if _, err := ConvertRequest(OpenAIChat, OpenAIChat, []byte(body), RequestOptions{}); err == nil {
 				t.Fatal("same-protocol bypass accepted")
+			}
+		})
+	}
+
+	// Unknown siblings on a known Chat image part are stripped and reported,
+	// not refused; the known URL source still decodes.
+	for name, tc := range map[string]struct {
+		body string
+		path string
+	}{
+		"part_unknown": {`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"},"cache_control":{}}]}]}`, "/messages/0/content/0/cache_control"},
+		"part_id":      {`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","id":"img_1","image_url":{"url":"https://example.invalid/a.png"}}]}]}`, "/messages/0/content/0/id"},
+		"url_unknown":  {`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png","private":true}}]}]}`, "/messages/0/content/0/image_url/private"},
+	} {
+		t.Run("stripped_"+name, func(t *testing.T) {
+			requireUnknownStripped(t, OpenAIChat, []byte(tc.body), tc.path)
+			if _, err := ConvertRequest(OpenAIChat, OpenAIChat, []byte(tc.body), RequestOptions{Strict: true}); err != nil {
+				t.Fatalf("same-protocol convert: %v", err)
 			}
 		})
 	}

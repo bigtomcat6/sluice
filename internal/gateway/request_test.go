@@ -243,8 +243,11 @@ func TestHotSelectedEffectiveValidation(t *testing.T) {
 }
 
 func TestHotSelectedOwnsFrozenBody(t *testing.T) {
-	history := `[ { "role" : "assistant", "content" : "<>&\u4e2d", "extra" : 9007199254740993 } ]`
-	raw := []byte(`{"model":"router","messages":` + history + `,"stream":true,"vendor":"{env:NOT_RESOLVED}"}`)
+	// Every member here is known to the Chat boundary: C4b strips unknown
+	// siblings before assembly, so the raw history and unresolved literal must
+	// stay exact through the known `reasoning_details` and `user` members.
+	history := `[ { "role" : "assistant", "content" : "<>&\u4e2d", "reasoning_details" : {"n":9007199254740993} } ]`
+	raw := []byte(`{"model":"router","messages":` + history + `,"stream":true,"user":"{env:NOT_RESOLVED}"}`)
 	req, err := ValidateRequest(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +257,7 @@ func TestHotSelectedOwnsFrozenBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"literal":"{file:/not-resolved}","messages":` + history + `,"model":"a","stream":true,"stream_options":{"include_usage":true},"vendor":"{env:NOT_RESOLVED}"}`
+	want := `{"literal":"{file:/not-resolved}","messages":` + history + `,"model":"a","stream":true,"stream_options":{"include_usage":true},"user":"{env:NOT_RESOLVED}"}`
 	if string(body) != want || !bytes.Equal(raw, req.Body) {
 		t.Fatal("frozen body changed raw values/history or input")
 	}
@@ -267,26 +270,28 @@ func TestHotSelectedOwnsFrozenBody(t *testing.T) {
 }
 
 // Case-folded decoding would let an unknown alias change validation or the turn
-// while the preserved standard role still describes a different history.
+// while the preserved standard role still describes a different history. C4b
+// strips the alias siblings before selection, so `want` pins the sanitized
+// message bytes: exact members and values survive, aliases never do.
 func TestHotExactMessageFields(t *testing.T) {
-	for _, tc := range []struct{ name, history, turn, code string }{
-		{"reported orphan", `{"role":"tool","Role":"user","tool_call_id":"orphan","content":"x"}`, "", CodeInvalidToolHistory},
-		{"orphan reverse order", `{"Role":"user","role":"tool","tool_call_id":"orphan","content":"x"}`, "", CodeInvalidToolHistory},
-		{"invalid role", `{"role":"secret-sentinel","Role":"user","content":"x"}`, "", CodeInvalidMessages},
-		{"missing role", `{"Role":"user","content":"x"}`, "", CodeInvalidMessages},
-		{"user authoritative", `{ "role":"user", "Role":"assistant", "content":"<>&\u4e2d" }`, "new_turn", ""},
-		{"user reverse order", `{ "Role":"assistant", "role":"user", "content":"x" }`, "new_turn", ""},
-		{"assistant authoritative", `{ "role":"assistant", "Role":"user", "content":"x" }`, "continuation", ""},
-		{"assistant reverse order", `{ "Role":"user", "role":"assistant", "content":"x" }`, "continuation", ""},
-		{"alias arbitrary value", `{ "role":"system", "Role":{"unknown":9007199254740993}, "content":"x" }`, "new_turn", ""},
-		{"invalid content", `{"role":"user","content":{},"Content":"x"}`, "", CodeInvalidMessages},
-		{"missing content", `{"role":"user","Content":"x"}`, "", CodeInvalidMessages},
-		{"exact content extra", `{ "role":"user", "content":"x", "Content":{} }`, "new_turn", ""},
-		{"hidden legacy call", `{"role":"user","content":"x","function_call":{},"Function_Call":null}`, "", CodeUnsupportedFeature},
-		{"hidden tool calls", `{"role":"user","content":"x","tool_calls":[],"Tool_Calls":null}`, "", CodeInvalidToolHistory},
-		{"hidden tool id", hotCalls + `,{"role":"tool","tool_call_id":"orphan","Tool_Call_ID":"two","content":"x"},{"role":"tool","tool_call_id":"one","content":"x"}`, "", CodeInvalidToolHistory},
-		{"tool authoritative", hotCalls + `,{"role":"tool","Role":"user","tool_call_id":"two","Tool_Call_ID":{},"content":"x"},{"role":"tool","Role":"user","tool_call_id":"one","content":"x"}`, "continuation", ""},
-		{"missing exact reasoning", `{"role":"assistant","Reasoning_Content":"x"}`, "", CodeInvalidMessages},
+	for _, tc := range []struct{ name, history, want, turn, code string }{
+		{"reported orphan", `{"role":"tool","Role":"user","tool_call_id":"orphan","content":"x"}`, "", "", CodeInvalidToolHistory},
+		{"orphan reverse order", `{"Role":"user","role":"tool","tool_call_id":"orphan","content":"x"}`, "", "", CodeInvalidToolHistory},
+		{"invalid role", `{"role":"secret-sentinel","Role":"user","content":"x"}`, "", "", CodeInvalidMessages},
+		{"missing role", `{"Role":"user","content":"x"}`, "", "", CodeInvalidMessages},
+		{"user authoritative", `{ "role":"user", "Role":"assistant", "content":"<>&\u4e2d" }`, `[{"role":"user","content":"<>&\u4e2d"}]`, "new_turn", ""},
+		{"user reverse order", `{ "Role":"assistant", "role":"user", "content":"x" }`, `[{"role":"user","content":"x"}]`, "new_turn", ""},
+		{"assistant authoritative", `{ "role":"assistant", "Role":"user", "content":"x" }`, `[{"role":"assistant","content":"x"}]`, "continuation", ""},
+		{"assistant reverse order", `{ "Role":"user", "role":"assistant", "content":"x" }`, `[{"role":"assistant","content":"x"}]`, "continuation", ""},
+		{"alias arbitrary value", `{ "role":"system", "Role":{"unknown":9007199254740993}, "content":"x" }`, `[{"role":"system","content":"x"}]`, "new_turn", ""},
+		{"invalid content", `{"role":"user","content":{},"Content":"x"}`, "", "", CodeInvalidMessages},
+		{"missing content", `{"role":"user","Content":"x"}`, "", "", CodeInvalidMessages},
+		{"exact content extra", `{ "role":"user", "content":"x", "Content":{} }`, `[{"role":"user","content":"x"}]`, "new_turn", ""},
+		{"hidden legacy call", `{"role":"user","content":"x","function_call":{},"Function_Call":null}`, "", "", CodeUnsupportedFeature},
+		{"hidden tool calls", `{"role":"user","content":"x","tool_calls":[],"Tool_Calls":null}`, "", "", CodeInvalidToolHistory},
+		{"hidden tool id", hotCalls + `,{"role":"tool","tool_call_id":"orphan","Tool_Call_ID":"two","content":"x"},{"role":"tool","tool_call_id":"one","content":"x"}`, "", "", CodeInvalidToolHistory},
+		{"tool authoritative", hotCalls + `,{"role":"tool","Role":"user","tool_call_id":"two","Tool_Call_ID":{},"content":"x"},{"role":"tool","Role":"user","tool_call_id":"one","content":"x"}`, `[{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"f","arguments":"not JSON {"}},{"id":"two","type":"function","function":{"name":"g","arguments":""}}]},{"role":"tool","tool_call_id":"two","content":"x"},{"role":"tool","tool_call_id":"one","content":"x"}]`, "continuation", ""},
+		{"missing exact reasoning", `{"role":"assistant","Reasoning_Content":"x"}`, "", "", CodeInvalidMessages},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			history := `[ ` + tc.history + ` ]`
@@ -304,8 +309,8 @@ func TestHotExactMessageFields(t *testing.T) {
 			}
 			body, err := ValidateSelectedRequest(req, configured.Route{UpstreamModel: "a", ReasoningField: "reasoning"})
 			var top map[string]json.RawMessage
-			if err != nil || json.Unmarshal(body, &top) != nil || string(top["messages"]) != history {
-				t.Fatalf("unknown aliases or history bytes lost: %s err=%v", body, err)
+			if err != nil || json.Unmarshal(body, &top) != nil || string(top["messages"]) != tc.want {
+				t.Fatalf("known history bytes lost or alias retained: %s want=%s err=%v", body, tc.want, err)
 			}
 		})
 	}

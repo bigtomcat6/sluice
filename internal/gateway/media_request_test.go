@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,8 +114,6 @@ func TestMediaGatewayAudit(t *testing.T) {
 		}{
 			{"system image", `{"model":"router","messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `"}}]}]}`, CodeUnsupportedContent},
 			{"assistant image", `{"model":"router","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `"}}]}]}`, CodeUnsupportedContent},
-			{"unknown image part field", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","note":"x","image_url":{"url":"` + signedURL + `"}}]}]}`, CodeUnsupportedContent},
-			{"file id in image source", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","file_id":"file-1"}}]}]}`, CodeUnsupportedContent},
 			{"nested image url object", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":{"url":"` + signedURL + `"}}}]}]}`, CodeInvalidMessages},
 			{"non-string image url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":1}}]}]}`, CodeInvalidMessages},
 			{"null image detail", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":null}}]}]}`, CodeUnsupportedContent},
@@ -125,7 +124,7 @@ func TestMediaGatewayAudit(t *testing.T) {
 			{"encoded openai file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://api.openai.com/v1/%66iles/file-abc/content"}}]}]}`, CodeUnsupportedContent},
 			{"encoded anthropic file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://api.anthropic.com/v1/%66iles/file-abc/content"}}]}]}`, CodeUnsupportedContent},
 			{"encoded gemini file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://generativelanguage.googleapis.com/v1beta/%66iles/abc"}}]}]}`, CodeUnsupportedContent},
-			{"file id part", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]}`, CodeUnsupportedContent},
+			{"file id part", `{"model":"router","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]}`, ""},
 			{"audio part with unsupported field", `{"model":"router","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav","url":"https://audio.invalid/a.wav"}}]}]}`, CodeUnsupportedContent},
 			{"audio part outside user", `{"model":"router","messages":[{"role":"assistant","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}`, CodeUnsupportedContent},
 			{"missing image source", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`, CodeInvalidMessages},
@@ -136,8 +135,32 @@ func TestMediaGatewayAudit(t *testing.T) {
 				if err == nil || req.Body != nil {
 					t.Fatalf("unsupported image shape admitted: %+v", req)
 				}
-				wantSelectedCode(t, err, tc.code)
+				if tc.code != "" {
+					wantSelectedCode(t, err, tc.code)
+				}
 			})
+		}
+	})
+
+	t.Run("chat image strips unknown siblings before selection", func(t *testing.T) {
+		for _, content := range []string{
+			`{"type":"image_url","note":"x","image_url":{"url":"` + signedURL + `"}}`,
+			`{"type":"image_url","image_url":{"url":"` + signedURL + `","file_id":"file-1"}}`,
+		} {
+			req, err := ValidateRequest([]byte(`{"model":"router","messages":[{"role":"user","content":[` + content + `]}]}`))
+			if err != nil {
+				t.Fatalf("unknown image sibling blocked admission: %v", err)
+			}
+			body, err := ValidateSelectedRequest(req, chatTarget)
+			if err != nil {
+				t.Fatalf("unknown image sibling blocked selection: %v", err)
+			}
+			if bytes.Contains(body, []byte(`"note"`)) || bytes.Contains(body, []byte("file-1")) {
+				t.Fatalf("unknown image sibling reached the target: %s", body)
+			}
+			if !bytes.Contains(body, []byte(signedURL)) {
+				t.Fatalf("known image URL lost beside a stripped sibling: %s", body)
+			}
 		}
 	})
 
@@ -241,18 +264,34 @@ func TestMediaGatewayAudit(t *testing.T) {
 
 		for _, tc := range []struct {
 			name, messages string
+			ok             bool
 		}{
-			{"assistant overlay image", `[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `"}}]}]`},
-			{"file overlay part", `[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]`},
-			{"unknown overlay image field", `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","file_id":"file-1"}}]}]`},
-			{"empty overlay image detail", `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":""}}]}]`},
+			{"assistant overlay image", `[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `"}}]}]`, false},
+			{"file overlay part", `[{"role":"user","content":[{"type":"file","file":{"file_id":"file-1"}}]}]`, false},
+			{"unknown overlay image field", `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","file_id":"file-1"}}]}]`, true},
+			{"empty overlay image detail", `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":""}}]}]`, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				route := chatTarget
 				route.ProviderBody = map[string]json.RawMessage{"messages": json.RawMessage(tc.messages)}
-				body, err := ValidateSelectedRequest(plain, route)
-				if err == nil || body != nil {
-					t.Fatalf("overlay introduced unsupported media: %s", body)
+				selected, err := ValidateSelectedRequestResult(plain, route)
+				if tc.ok {
+					if err != nil {
+						t.Fatalf("trusted overlay member blocked selection: %v", err)
+					}
+					// Provider/config overlays are trusted target input: the unknown
+					// sibling is forwarded as assembled, not treated as an inbound
+					// unknown member and not counted in the source losses.
+					if !bytes.Contains(selected.Body, []byte(signedURL)) || !bytes.Contains(selected.Body, []byte("file-1")) {
+						t.Fatalf("overlay image source changed: %s", selected.Body)
+					}
+					if slices.Contains(selected.Lossy, protocol.LossUnknownField) {
+						t.Fatalf("trusted overlay member was counted as inbound unknown: %v", selected.Lossy)
+					}
+					return
+				}
+				if err == nil || selected.Body != nil {
+					t.Fatalf("overlay introduced unsupported media: %s", selected.Body)
 				}
 				wantSelectedCode(t, err, CodeUnsupportedContent)
 			})

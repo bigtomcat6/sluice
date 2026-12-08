@@ -4374,8 +4374,9 @@ fn decode_messages(
     let safety_explicit = snapshot.raw_field("safety_identifier").is_some();
     ir.safety_identifier = optional_text(snapshot, "safety_identifier")?;
     if let Some(raw) = json_field(snapshot, "metadata")? {
-        // Anthropic metadata is free-form; only `user_id` has a shared
-        // meaning. Do not inspect or strip its other members.
+        // Anthropic metadata is protocol-owned and names only `user_id`.
+        // Unknown siblings are accepted, dropped and reported without a value;
+        // OpenAI metadata stays opaque and free-form.
         let metadata = as_object(&raw, "metadata")?;
         if let Some(raw_user) = member(metadata, "user_id") {
             let user_id = as_str(raw_user, "metadata user_id")?;
@@ -4388,6 +4389,9 @@ fn decode_messages(
                 ir.safety_identifier = Some(user_id.to_string());
             }
         }
+        unknown.push_key("metadata");
+        unknown.strip(metadata, &["user_id"]);
+        unknown.pop();
     }
 
     if let Some(raw) = json_field(snapshot, "system")? {
@@ -16740,7 +16744,9 @@ mod tests {
         let ir = decode_value(responses, Protocol::OpenAiResponses, false).expect("generic name");
         assert_eq!(ir.unknown_fields(), &[unknown_field("/logprobs")]);
 
-        // Free-form metadata is not protocol-owned and is not reported.
+        // Messages metadata is protocol-owned: it names only `user_id`, so an
+        // unknown sibling is reported by path without its value. Chat metadata
+        // stays opaque and is never reported.
         let messages = json!({
             "model": "build",
             "max_tokens": 8,
@@ -16748,7 +16754,15 @@ mod tests {
             "metadata": {"trace": "x"}
         });
         let ir =
-            decode_value(messages, Protocol::AnthropicMessages, false).expect("free-form metadata");
+            decode_value(messages, Protocol::AnthropicMessages, false).expect("metadata sibling");
+        assert_eq!(ir.unknown_fields(), &[unknown_field("/metadata/trace")]);
+
+        let chat = json!({
+            "model": "build",
+            "messages": [{"role": "user", "content": "Q"}],
+            "metadata": {"trace": "x"}
+        });
+        let ir = decode_value(chat, Protocol::OpenAiChat, false).expect("opaque metadata");
         assert!(ir.unknown_fields().is_empty());
 
         for body in [

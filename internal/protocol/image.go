@@ -480,8 +480,6 @@ func inspectChatContent(raw json.RawMessage, user bool) (MediaSummary, error) {
 }
 
 func inspectChatImagePart(item object) error {
-	// Unknown siblings were already removed by the request boundary. The
-	// media inspector only needs the known source members.
 	rawSource, ok := item.get("image_url")
 	if !ok {
 		return invalidf("image content part source is required")
@@ -489,6 +487,10 @@ func inspectChatImagePart(item object) error {
 	source, err := decodeObject(rawSource, "image_url")
 	if err != nil {
 		return err
+	}
+	// The request boundary retains this wrong-wire field for explicit refusal.
+	if _, present := source["cache_control"]; present {
+		return unsupportedf("image source contains an unsupported field")
 	}
 	ref, err := source.requiredStr("url", "image URL")
 	if err != nil {

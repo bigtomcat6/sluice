@@ -390,7 +390,6 @@ func TestResponsesC4AdditionalToolsAndHints(t *testing.T) {
 		"additional role":     `{"model":"m1","input":[{"type":"additional_tools","role":"user","tools":[]},{"role":"user","content":"q"}]}`,
 		"additional no tools": `{"model":"m1","input":[{"type":"additional_tools","role":"developer"},{"role":"user","content":"q"}]}`,
 		"additional tool bag": `{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":{}},{"role":"user","content":"q"}]}`,
-		"additional extra":    `{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":[],"private":true},{"role":"user","content":"q"}]}`,
 		"reasoning context":   `{"model":"m1","reasoning":{"context":"sometimes"},"input":"q"}`,
 		"reasoning number":    `{"model":"m1","reasoning":{"context":7},"input":"q"}`,
 		"user id":             `{"model":"m1","input":[{"type":"message","role":"user","id":7,"content":"q"}]}`,
@@ -403,6 +402,12 @@ func TestResponsesC4AdditionalToolsAndHints(t *testing.T) {
 			}
 		})
 	}
+
+	// An extra sibling on a known additional_tools item is stripped and
+	// reported; the declaration still decodes.
+	requireUnknownStripped(t, OpenAIResponses,
+		[]byte(`{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":[],"private":true},{"role":"user","content":"q"}]}`),
+		"/input/0/private")
 }
 
 // TestMessagesC4HintsDecodeAndPreserveContext pins the accepted Messages tool

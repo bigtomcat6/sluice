@@ -69,10 +69,8 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 	if err != nil {
 		return ValidatedRequest{}, configuredError(err)
 	}
-	for _, key := range []string{"provider", "models", "route", "transforms", "plugins", "base_url", "api_key"} {
-		if _, exists := top[key]; exists {
-			return ValidatedRequest{}, &Error{Code: CodeUnsupportedParam, Detail: "routing override is not allowed", reason: reasonRoutingOverride}
-		}
+	if err := rejectRoutingOverrides(top); err != nil {
+		return ValidatedRequest{}, err
 	}
 	// A Chat web-search control is a server tool loop, not a conversation
 	// option. The gateway refuses it by its fixed field name instead of
@@ -137,6 +135,24 @@ func validateChatRequest(raw []byte, limits requestbudget.Limits) (ValidatedRequ
 		turn = "new_turn"
 	}
 	return ValidatedRequest{Model: model, Stream: stream, Body: append(json.RawMessage(nil), normalized...), TurnKind: turn, Limits: limits, snapshot: snapshot, audit: snapshot.NewAuditCache()}, nil
+}
+
+// routingOverrideFields are client controls that could select an origin,
+// provider or route. They are refused at admission, before unknown-member
+// sanitation can drop them from a same-wire body.
+var routingOverrideFields = []string{
+	"provider", "models", "route", "transforms", "plugins", "base_url", "api_key",
+}
+
+// rejectRoutingOverrides refuses the fixed routing-override member set. The
+// detail is package-owned text; no client key or value is echoed.
+func rejectRoutingOverrides(top map[string]json.RawMessage) error {
+	for _, key := range routingOverrideFields {
+		if _, exists := top[key]; exists {
+			return &Error{Code: CodeUnsupportedParam, Detail: "routing override is not allowed", reason: reasonRoutingOverride}
+		}
+	}
+	return nil
 }
 
 // SelectedRequest is one effective target body together with the thinking send

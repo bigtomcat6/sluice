@@ -133,7 +133,9 @@ func TestAliasOnlyAssistantHistoryRefusedBeforeRouting(t *testing.T) {
 }
 
 func TestUnknownExtensionsAndRawNumbersPreserved(t *testing.T) {
-	raw := strings.TrimSuffix(validBody, "}") + `,"vendor":{"n":9007199254740993,"x":1.2300e+45},"temperature":0.10}`
+	// `metadata` is a known opaque map, so C4b's unknown-member strip keeps
+	// these exact numeric literals for preparation.
+	raw := strings.TrimSuffix(validBody, "}") + `,"metadata":{"n":9007199254740993,"x":1.2300e+45},"temperature":0.10}`
 	req, err := ValidateRequest([]byte(raw))
 	if err != nil || string(req.Body) != raw {
 		t.Fatal("raw body changed", err)
