@@ -4790,6 +4790,8 @@ struct ResponsesTool {
     /// Restored namespace metadata for a flattened namespace tool.
     namespace: Option<String>,
     args: String,
+    /// True when this Chat function call exposed a Responses custom tool.
+    custom: bool,
 }
 
 impl ResponsesEncoder {
@@ -5508,41 +5510,66 @@ impl ResponsesEncoder {
                 };
                 // A native Responses namespace arrived ahead of this start and
                 // wins over the attempt map. Otherwise a selected-attempt map
-                // restores the namespace and original name together; an
+                // restores the namespace/original name or the custom kind; an
                 // ordinary or unknown name moves through unchanged.
                 let pending_namespace = self.pending_tool_namespaces.remove(&index);
                 let native_namespace = pending_namespace.is_some();
-                let restored = if pending_namespace.is_none() {
+                let custom = if pending_namespace.is_none() {
+                    self.tool_names.restore_custom(&name)
+                } else {
+                    None
+                };
+                let restored = if pending_namespace.is_none() && custom.is_none() {
                     self.tool_names
                         .restore(&name)
                         .map(|(namespace, name)| (namespace.to_string(), name.to_string()))
                 } else {
                     None
                 };
-                let (namespace, restored_name) = match (pending_namespace, restored) {
-                    (Some(namespace), _) => (Some(namespace), name),
-                    (None, Some((namespace, restored))) => (Some(namespace), restored),
-                    (None, None) => (None, name),
+                let (namespace, restored_name, custom) = match (pending_namespace, custom, restored)
+                {
+                    (Some(namespace), _, _) => (Some(namespace), name, false),
+                    (None, Some((namespace, name)), _) => (
+                        (!namespace.is_empty()).then(|| namespace.to_string()),
+                        name.to_string(),
+                        true,
+                    ),
+                    (None, None, Some((namespace, restored))) => (Some(namespace), restored, false),
+                    (None, None, None) => (None, name, false),
                 };
                 let namespace_charge = if native_namespace {
                     0
                 } else {
                     namespace.as_ref().map_or(0, String::len)
                 };
+                let item_id = if custom {
+                    format!("ctc_{}", self.generated)
+                } else {
+                    item_id
+                };
                 self.retained
                     .reserve(call_id.len() + restored_name.len() + namespace_charge)?;
                 let output_index = self.allocate_output(&item_id)?;
+                let item_type = if custom {
+                    "custom_tool_call"
+                } else {
+                    "function_call"
+                };
                 let mut item = json!({
                     "output_index": output_index,
                     "item": {
-                        "type": "function_call",
+                        "type": item_type,
                         "id": item_id,
                         "call_id": call_id,
                         "name": &restored_name,
-                        "arguments": "",
                         "status": "in_progress",
                     },
                 });
+                if custom {
+                    item["item"]["input"] = Value::String(String::new());
+                } else {
+                    item["item"]["arguments"] = Value::String(String::new());
+                }
                 if let Some(namespace) = &namespace {
                     item["item"]["namespace"] = Value::String(namespace.clone());
                 }
@@ -5553,6 +5580,7 @@ impl ResponsesEncoder {
                     name: restored_name,
                     namespace,
                     args: String::new(),
+                    custom,
                 };
                 self.tools.insert(index, tool);
                 self.tool_order.push_back(index);
@@ -5570,6 +5598,11 @@ impl ResponsesEncoder {
                     AdapterError::new("tool arguments target an unknown openai-responses tool")
                 })?;
                 tool.args.push_str(&text);
+                if tool.custom {
+                    // The Chat wrapper is decoded at completion, so one custom
+                    // input delta and done frame are emitted with the item.
+                    return Ok(Encoded::default());
+                }
                 let item_id = tool.item_id.clone();
                 let output_index = tool.output_index;
                 Ok(Encoded::new(
@@ -5648,7 +5681,46 @@ impl ResponsesEncoder {
         Ok(())
     }
 
-    fn close_tool(&mut self, tool: ResponsesTool) -> Encoded {
+    fn close_tool(&mut self, tool: ResponsesTool) -> Result<Encoded, AdapterError> {
+        if tool.custom {
+            let input = Self::custom_tool_input(&tool.args)?;
+            let output_index = tool.output_index;
+            let item_id = tool.item_id.clone();
+            let mut frames = vec![
+                self.event(
+                    "response.custom_tool_call_input.delta",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "delta": input,
+                    }),
+                ),
+                self.event(
+                    "response.custom_tool_call_input.done",
+                    json!({
+                        "item_id": tool.item_id,
+                        "output_index": output_index,
+                        "input": input,
+                    }),
+                ),
+            ];
+            let mut item = json!({
+                "type": "custom_tool_call",
+                "status": "completed",
+                "id": tool.item_id,
+                "call_id": tool.call_id,
+                "name": tool.name,
+                "input": input,
+            });
+            if let Some(namespace) = tool.namespace {
+                item["namespace"] = Value::String(namespace);
+            }
+            self.outputs[output_index] = Some(item);
+            if let Some(done) = self.stage_done(output_index, true, false) {
+                frames.extend(done.frames);
+            }
+            return Ok(Encoded::new(frames, true));
+        }
         let mut item = json!({
             "type": "function_call",
             "status": "completed",
@@ -5660,7 +5732,21 @@ impl ResponsesEncoder {
             item["namespace"] = Value::String(namespace);
         }
         item["arguments"] = Value::String(tool.args);
-        self.begin_close(tool.output_index, item, ResponsesCloseKind::Tool, 1, true)
+        Ok(self.begin_close(tool.output_index, item, ResponsesCloseKind::Tool, 1, true))
+    }
+
+    /// Decode the fixed Chat wrapper a Responses custom tool exposes. Invalid JSON
+    /// and a missing or non-string input follow the ordinary malformed tool
+    /// argument failure.
+    fn custom_tool_input(args: &str) -> Result<String, AdapterError> {
+        let value: Value = serde_json::from_str(args)
+            .map_err(|_| AdapterError::new("custom tool call arguments must be one JSON object"))?;
+        value
+            .as_object()
+            .and_then(|object| object.get("input"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| AdapterError::new("custom tool call input must be a string"))
     }
 
     fn finish(&mut self) -> Result<Encoded, AdapterError> {
@@ -5721,7 +5807,7 @@ impl ResponsesEncoder {
         }
         while let Some(index) = self.tool_order.pop_front() {
             if let Some(tool) = self.tools.remove(&index) {
-                return Ok(self.close_tool(tool));
+                return self.close_tool(tool);
             }
         }
         if let Some(step) = self.drain_ready_done() {

@@ -1,12 +1,14 @@
 package protocol
 
-// ToolName is one reversible flattening of a namespaced Responses function.
-// Alias is the flat target spelling; Namespace and Name are the original pair
-// the client must see again.
+// ToolName is one reversible flattening of a namespaced Responses function or
+// a Responses custom tool. Alias is the flat target spelling; Namespace and
+// Name are the original pair the client must see again. Custom marks a custom
+// tool, whose response item is `custom_tool_call` rather than a function call.
 type ToolName struct {
 	Alias     string
 	Namespace string
 	Name      string
+	Custom    bool
 }
 
 // ToolNameMap is one immutable attempt-local alias table. A nil map is empty;
@@ -50,6 +52,20 @@ func (m *ToolNameMap) Restore(alias string) (namespace, name string, ok bool) {
 	}
 	for _, entry := range m.entries {
 		if entry.Alias == alias {
+			return entry.Namespace, entry.Name, true
+		}
+	}
+	return "", "", false
+}
+
+// RestoreCustom returns the original namespace and custom name for one flat
+// alias only when that alias names a Responses custom tool.
+func (m *ToolNameMap) RestoreCustom(alias string) (namespace, name string, ok bool) {
+	if m == nil || alias == "" {
+		return "", "", false
+	}
+	for _, entry := range m.entries {
+		if entry.Alias == alias && entry.Custom {
 			return entry.Namespace, entry.Name, true
 		}
 	}

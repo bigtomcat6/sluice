@@ -129,10 +129,12 @@ uint32_t sluice_conversation_request_v1(
     SluiceConversationOutput *out);
 
 /* Additive conversation request operation that also returns the exact
- * namespace-tool alias table and exact request-loss counts the conversion
- * built. The v1 struct and symbol above stay byte-compatible and unchanged.
- * `names_count` is the exact entry count; `names`/`names_len` own the fixed
- * little-endian table documented by SLUICE_TOOL_NAMES_MAX_BYTES. The trailing
+ * namespace/custom-tool alias table and exact request-loss counts the
+ * conversion built. The v1 struct and symbol above stay byte-compatible and
+ * unchanged. `names_count` is the exact entry count; `names`/`names_len` own
+ * the fixed little-endian table documented by SLUICE_TOOL_NAMES_MAX_BYTES.
+ * The high bit of each alias length is the custom-tool flag; a custom-free
+ * table keeps the legacy byte layout. The trailing
  * `*_losses` fields are exact occurrence counts; zero means absent. Every
  * non-null pair is freed once with sluice_ffi_buffer_free. An empty table has
  * count 0 and a null pair.

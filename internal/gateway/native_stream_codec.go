@@ -159,7 +159,11 @@ type toolNameRestoreEncoder struct {
 
 func (e toolNameRestoreEncoder) Encode(event protocol.Event) ([]byte, error) {
 	if event.Kind == protocol.EventToolStart && event.Namespace == "" {
-		if namespace, name, ok := e.names.Restore(event.Name); ok {
+		if namespace, name, ok := e.names.RestoreCustom(event.Name); ok {
+			event.Name = name
+			event.Namespace = namespace
+			event.Custom = true
+		} else if namespace, name, ok := e.names.Restore(event.Name); ok {
 			event.Name = name
 			event.Namespace = namespace
 		}

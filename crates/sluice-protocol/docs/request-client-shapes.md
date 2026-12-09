@@ -43,6 +43,7 @@ release, wrapper option or model-specific capability.
 | `codex/function-tools-metadata` | Responses | Chat and Messages accept function tools, `tool_choice:"auto"`, reasoning effort, prompt cache key, client metadata, `include`, text verbosity, store and output tokens. `client_metadata`, `include` and `reasoning.summary` are dropped where the target has no member. |
 | `codex/text-json-schema` | Responses | Flat `text.format` with `type`, `name`, `schema` and `strict` maps to Chat nested `response_format` and Messages `output_config.format`; the emitted flat shape is accepted again as a source. |
 | `codex/namespace-tool` | Responses | A namespace wrapper with function children and a namespaced history call flattens to one reversible `namespace__name` alias on Chat and Messages. |
+| `codex/namespace-custom-child` | Responses | A namespace wrapper with a custom child becomes one Chat function named by the reversible `namespace__name` alias, with the fixed `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}` schema and the original description. An actual `text` or `grammar`/`lark` format is dropped and counted as one hint; Messages still refuses the target. |
 | `codex/compaction-input-item` | Responses | A foreign `compaction` input item is dropped from both other conversation histories and counted once. |
 | `openai-node/chat-tools-metadata` | Chat | Responses and Messages accept metadata, named `tool_choice`, parallel calls, `response_format:"text"`, reasoning effort, verbosity, prompt cache key, safety identifier, user, service tier and store. |
 | `openai-node/json-schema` | Chat | Responses accepts the flattened `text.format` JSON schema; Messages accepts the Anthropic `output_config.format` schema spelling. |
@@ -76,7 +77,9 @@ The C2 categories are:
 
 Every accepted fixture that exercises a counted drop pins the exact category
 count as well as the wire body, so a missing observation cannot hide behind
-canonical/view equality. Counts are occurrences, never bytes or tokens. The
+canonical/view equality. Counts are occurrences, never bytes or tokens. A
+Responses custom tool's `text` or `grammar` format is one `HintField`
+occurrence when present; the custom declaration itself is not a loss. The
 typed prompt-cache categories are separate from the legacy `hint_field` count,
 so a whole dropped prompt-cache field is not double-counted as a hint. A Chat
 target that keeps the field but omits individual members records the omitted
@@ -216,7 +219,7 @@ Result: six tests passed, zero failed, zero ignored
 `every_required_client_group_is_represented`).
 
 Each accepted fixture pins its lane in the test. Every accepted target
-conversion is direct except the five target conversions below; those stay on the
+conversion is direct except the six target conversions below; those stay on the
 canonical fallback because the borrowed compact path does not cover the shape,
 and the fallback must equal the owned bytes and counts.
 
@@ -224,6 +227,7 @@ and the fallback must equal the owned bytes and counts.
 | --- | --- | --- |
 | `codex/text-json-schema` (Responses) | Chat, Messages | The compact Responses reader accepts only `text.format` `type:"text"` or `"json_object"`; the flat JSON-schema spelling (`name`/`schema`/`strict` beside `type`) has no borrowed reader or writer. |
 | `codex/namespace-tool` (Responses) | Chat, Messages | Namespace flattening is canonical-only: the compact reader rejects a `namespace` tool wrapper, because the reversible `namespace__name` alias map has one authority. |
+| `codex/namespace-custom-child` (Responses) | Chat | Custom-tool schema construction, the fixed input wrapper and the format hint count are canonical-only; the borrowed reader falls back so the reversible alias map and custom kind have one authority. |
 | `openai-node/json-schema` (Chat) | Messages | The compact Chat -> Messages writer rejects every non-text `response_format`; it has no JSON-schema spelling for `output_config.format`. |
 
 Messages-source C2 shapes, and the Responses-source `codex/compaction-input-item`
@@ -244,7 +248,6 @@ which may differ for an already-admitted body.
 
 | Fixture | Field shape | Pinned admission outcome |
 | --- | --- | --- |
-| `codex/namespace-custom-child` | namespace wrapper with a `custom` child | field-shaped `tools`; custom tools have no canonical conversation spelling |
 | `codex/input-item-reference` | input item `item_reference` | field-shaped `item_reference` on invalid admission; server-state reference |
 | `codex/top-level-item-reference` | top-level `item_reference` | field-shaped `item_reference` on invalid admission; server-state reference |
 | `openai-node/web-search-options` | top-level `web_search_options` | field-shaped `web_search_options`; semantic tool has no conversion |
@@ -278,9 +281,9 @@ Not covered or not claimed here:
 - only the documented `output_config.format` JSON-schema shape is covered:
   `type:"json_schema"` plus `schema`; Chat/Responses names and strict flags are
   omitted rather than reinterpreted on the Anthropic wire;
-- namespace flattening covers function children and history `function_call`
-  items; custom namespace children are refused, and no official namespace input
-  item exists;
+- namespace flattening covers function children, custom children and history
+  calls; a custom child's grammar or text format is a counted hint drop, and
+  the custom item kind is restored only on a Responses target;
 - `item_reference` and `web_search_options` remain refusals;
 - shapes outside the borrowed validators still use the canonical fallback and
   may materialize a target `Value`: escaped image references, Responses

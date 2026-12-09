@@ -799,6 +799,7 @@ fn direct_responses_uses_the_original_error_for_mixed_invalid_input() {
         sluice_protocol::cross_request::ToolResultPart {
             call_id: "call_0".into(),
             name: "f".into(),
+            custom: false,
             content: vec![RequestPart::Text {
                 text: "x".into(),
                 phase: None,
@@ -868,6 +869,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
                         args: None,
                         args_text: r#"{"path":"a"}"#.into(),
                         signature: String::new(),
+                        custom: false,
                     }),
                 ],
             },
@@ -876,6 +878,7 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
                 parts: vec![RequestPart::ToolResult(ToolResultPart {
                     call_id: "call_1".into(),
                     name: "read_file".into(),
+                    custom: false,
                     content: vec![RequestPart::Text {
                         text: "file".into(),
                         phase: None,
@@ -891,6 +894,8 @@ fn direct_responses_matches_the_value_encoder_for_a_rich_transcript() {
             description: "read".into(),
             parameters: serde_json::json!({"type":"object"}),
             strict: Some(true),
+            custom: false,
+            custom_format: false,
         }],
         tool_choice: Some(RequestToolChoice::Tool("read_file".into())),
         parallel_tool_calls: Some(true),

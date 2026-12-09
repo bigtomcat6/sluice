@@ -945,7 +945,7 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
 }
 
 /// Decode, adjust, restore and encode one conversation request and return the
-/// exact attempt-local namespace-tool alias table. This symbol is additive; the
+/// exact attempt-local namespace/custom-tool alias table. This symbol is additive; the
 /// v1 layout and symbol above stay unchanged and are still the ordinary call.
 ///
 /// # Safety

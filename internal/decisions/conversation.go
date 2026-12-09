@@ -184,7 +184,7 @@ type ConversationResult struct {
 	// the zero value when the conversion had no fixed loss.
 	LossCounts ConversationLossCounts
 	// ToolNames is the immutable alias map this exact conversion produced. Nil
-	// for every request without namespaced Responses tools.
+	// for every request without namespaced or custom Responses tools.
 	ToolNames *protocol.ToolNameMap
 	owned     conversationOwned
 }

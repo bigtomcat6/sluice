@@ -669,6 +669,9 @@ func (geminiCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 	if len(req.Tools) > 0 {
 		var decls []any
 		for _, t := range req.Tools {
+			if t.Custom {
+				return nil, unsupportedf("Responses custom tools cannot be represented in Gemini")
+			}
 			decl := obj().set("name", t.Name)
 			if t.Description != "" {
 				decl.set("description", t.Description)
@@ -792,6 +795,9 @@ func geminiParts(m Message, l *losses, allowMedia bool) ([]any, error) {
 			}
 			parts = append(parts, part)
 		case PartToolCall:
+			if p.Custom {
+				return nil, unsupportedf("Responses custom tool calls cannot be represented in Gemini")
+			}
 			args, err := objectArgs(p)
 			if err != nil {
 				return nil, err
@@ -1083,6 +1089,9 @@ func geminiResponseParts(parts []Part, l *losses) ([]any, error) {
 			}
 			out = append(out, part)
 		case PartToolCall:
+			if p.Custom {
+				return nil, unsupportedf("Responses custom tool calls cannot be represented in Gemini")
+			}
 			args, err := objectArgs(p)
 			if err != nil {
 				return nil, err

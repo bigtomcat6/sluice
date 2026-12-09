@@ -997,6 +997,7 @@ type responsesTool struct {
 	outputIndex          int
 	args                 strings.Builder
 	open                 bool
+	custom               bool
 }
 
 // responsesStreamEncoder writes typed Responses events and rebuilds the whole
@@ -1153,11 +1154,19 @@ func (e *responsesStreamEncoder) encode(ev Event) error {
 			return err
 		}
 		t := &responsesTool{itemID: newID("fc_"), callID: toolCallID(ev.ID), name: ev.Name, namespace: ev.Namespace, outputIndex: len(e.output), open: true}
+		if ev.Custom {
+			t.itemID = newID("ctc_")
+			t.custom = true
+		}
 		e.tools[ev.Index] = t
 		e.toolOrd = append(e.toolOrd, ev.Index)
 		e.output = append(e.output, nil)
 		return e.emit("response.output_item.added", func(o *ordered) {
-			o.set("output_index", t.outputIndex).set("item", responsesCallItem(t.itemID, t.callID, t.name, t.namespace, "", "in_progress"))
+			item := responsesCallItem(t.itemID, t.callID, t.name, t.namespace, "", "in_progress")
+			if t.custom {
+				item = responsesCustomItem(t.itemID, t.callID, t.name, t.namespace, "", "in_progress")
+			}
+			o.set("output_index", t.outputIndex).set("item", item)
 		})
 	case EventToolArgs:
 		t, ok := e.tools[ev.Index]
@@ -1168,6 +1177,12 @@ func (e *responsesStreamEncoder) encode(ev Event) error {
 			return err
 		}
 		t.args.WriteString(ev.Text)
+		if t.custom {
+			// A custom tool's Chat arguments are the fixed `{"input": ...}`
+			// wrapper. The wrapper is decoded only when the call completes, so
+			// one custom input delta and done frame are emitted then.
+			return nil
+		}
 		return e.emit("response.function_call_arguments.delta", func(o *ordered) {
 			o.set("item_id", t.itemID).set("output_index", t.outputIndex).set("delta", ev.Text)
 		})
@@ -1243,7 +1258,7 @@ func (e *responsesStreamEncoder) openItem(kind string, ev Event) error {
 	if err := e.closeItem(); err != nil {
 		return err
 	}
-	if err := e.closeTools(); err != nil {
+	if err := e.closeToolsBeforeItem(); err != nil {
 		return err
 	}
 	if err := e.hold(responsesRetainedItemCost + len(sourceID)); err != nil {
@@ -1335,13 +1350,50 @@ func (e *responsesStreamEncoder) closeItem() error {
 }
 
 func (e *responsesStreamEncoder) closeTools() error {
+	return e.closeToolsInternal(false)
+}
+
+// closeToolsBeforeItem preserves an open custom tool across an interleaved
+// text or reasoning item. Its Chat wrapper is only complete at the source
+// terminal, while an ordinary function call keeps the historical close-at-next-
+// item behavior.
+func (e *responsesStreamEncoder) closeToolsBeforeItem() error {
+	return e.closeToolsInternal(true)
+}
+
+// customCallTerminalError marks a failed custom input close, not a generic
+// failure while assembling terminal frames.
+type customCallTerminalError struct{ error }
+
+func (e *customCallTerminalError) Unwrap() error { return e.error }
+
+func (e *responsesStreamEncoder) closeToolsInternal(keepCustom bool) error {
 	for _, index := range e.toolOrd {
 		t := e.tools[index]
-		if !t.open {
+		if !t.open || (keepCustom && t.custom) {
 			continue
 		}
 		t.open = false
 		args := t.args.String()
+		if t.custom {
+			input, err := responsesCustomInput(args)
+			if err != nil {
+				return &customCallTerminalError{err}
+			}
+			if err := e.emit("response.custom_tool_call_input.delta", func(o *ordered) {
+				o.set("item_id", t.itemID).set("output_index", t.outputIndex).set("delta", input)
+			}); err != nil {
+				return &customCallTerminalError{err}
+			}
+			if err := e.emit("response.custom_tool_call_input.done", func(o *ordered) {
+				o.set("item_id", t.itemID).set("output_index", t.outputIndex).set("input", input)
+			}); err != nil {
+				return &customCallTerminalError{err}
+			}
+			item := responsesCustomItem(t.itemID, t.callID, t.name, t.namespace, input, "completed")
+			e.output[t.outputIndex] = item
+			continue
+		}
 		if err := e.emit("response.function_call_arguments.done", func(o *ordered) {
 			o.set("item_id", t.itemID).set("output_index", t.outputIndex).set("arguments", args)
 		}); err != nil {
@@ -1369,6 +1421,36 @@ func (e *responsesStreamEncoder) addDone(item *ordered, sourceID string) error {
 		return err
 	}
 	return e.emitDone(false)
+}
+
+// responsesCustomItem spells one Responses custom tool call. The free-form
+// input is a plain string, not the Chat `{"input": ...}` wrapper.
+func responsesCustomItem(itemID, callID, name, namespace, input, status string) *ordered {
+	item := obj().set("type", "custom_tool_call").set("id", itemID).set("call_id", callID).
+		set("name", name)
+	if namespace != "" {
+		item.set("namespace", namespace)
+	}
+	return item.set("input", input).set("status", status)
+}
+
+// responsesCustomInput decodes the fixed Chat function arguments that expose a
+// Responses custom tool. Invalid JSON and a missing or non-string input follow
+// the ordinary streamed tool-argument failure.
+func responsesCustomInput(args string) (string, error) {
+	object, err := toolArgs(args)
+	if err != nil {
+		return "", errorf(CodeStreamProtocol, "streamed tool arguments are not one JSON object")
+	}
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal(object, &wrapper); err != nil {
+		return "", errorf(CodeStreamProtocol, "streamed tool arguments are not one JSON object")
+	}
+	input, err := decodeString(wrapper["input"], "custom tool input")
+	if err != nil {
+		return "", errorf(CodeStreamProtocol, "custom tool input must be a string")
+	}
+	return input, nil
 }
 
 // Release done items in slot order. Native messages can receive phase changes

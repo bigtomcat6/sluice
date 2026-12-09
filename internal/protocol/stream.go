@@ -42,6 +42,10 @@ type Event struct {
 	// Namespace is the Responses namespace paired with Name on a function call.
 	// It is empty for ordinary flat function tools.
 	Namespace string
+	// Custom marks a tool call that names a Responses custom tool. A Responses
+	// target emits `custom_tool_call` and its input events; other targets keep
+	// the ordinary function spelling.
+	Custom    bool
 	Model     string
 	Signature string
 	Origin    ID
@@ -213,7 +217,9 @@ func (d *Decoder) frames(rawFrames []frame) ([]Frame, error) {
 type Encoder struct {
 	enc    streamEncoder
 	failed bool
-	id     ID
+	// Only a typed custom input close failure can emit an error after End.
+	failAfterEnd bool
+	id           ID
 }
 
 // NewEncoder prepares an encoder for protocol id.
@@ -252,6 +258,12 @@ func (e *Encoder) End() ([]byte, error) {
 	}
 	if err := e.enc.end(); err != nil {
 		e.failed = true
+		var customErr *customCallTerminalError
+		if errors.As(err, &customErr) {
+			// Discard the failed terminal prefix before an error frame can follow.
+			_ = e.enc.take()
+			e.failAfterEnd = true
+		}
 		return nil, err
 	}
 	return e.enc.take(), nil
@@ -259,10 +271,11 @@ func (e *Encoder) End() ([]byte, error) {
 
 // Fail writes the target protocol's in-stream error frame.
 func (e *Encoder) Fail(info ErrorInfo) []byte {
-	if e.failed {
+	if e.failed && !e.failAfterEnd {
 		return nil
 	}
 	e.failed = true
+	e.failAfterEnd = false
 	e.enc.fail(info)
 	return e.enc.take()
 }

@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Reversible flattening of namespaced function tools.
+//! Reversible flattening of namespaced function tools and Responses custom
+//! tools.
 //!
 //! A Responses request may declare a namespace tool whose nested functions are
 //! addressed by a separate `namespace` member on a function call or choice.
 //! Chat and Messages have one flat function name, so those functions are
-//! exposed under a deterministic alias. The map below is the only authority for
-//! the reverse direction: a response path must restore the exact source pair
+//! exposed under a deterministic alias. A Responses custom tool also has one
+//! Chat function declaration; its flat name is the original custom tool name,
+//! and a response must spell the call back as `custom_tool_call` rather than a
+//! function call. The map below is the only authority for the reverse
+//! direction: a response path must restore the exact source pair and kind
 //! before it returns a call to the client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// A namespace-qualified function name, as declared by a Responses namespace
-/// tool or carried on a replayed function call.
+/// A namespace-qualified function or custom name, as declared by a Responses
+/// namespace tool, custom tool or carried on a replayed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolName {
     pub namespace: String,
     pub name: String,
+    /// True for a Responses custom tool. A custom namespace child keeps its
+    /// namespace and the original child name; a top-level custom tool has an
+    /// empty namespace.
+    pub custom: bool,
 }
 
 impl ToolName {
@@ -23,6 +31,15 @@ impl ToolName {
         Self {
             namespace: namespace.into(),
             name: name.into(),
+            custom: false,
+        }
+    }
+
+    pub fn custom(namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+            custom: true,
         }
     }
 }
@@ -38,13 +55,32 @@ pub struct ToolNameMap {
     by_alias: BTreeMap<String, (String, String)>,
     /// Original `(namespace, name)` pair to its alias.
     by_name: BTreeMap<String, BTreeMap<String, String>>,
+    /// Aliases that name a Responses custom tool rather than a function.
+    custom: BTreeSet<String>,
 }
 
 impl ToolNameMap {
     /// Add one namespaced function. Returns `false` and leaves the map
     /// unchanged when the alias or the original pair already exists.
     pub fn insert(&mut self, alias: String, namespace: String, name: String) -> bool {
-        if alias.is_empty() || namespace.is_empty() || name.is_empty() {
+        self.insert_entry(alias, namespace, name, false)
+    }
+
+    /// Add one Responses custom tool. A top-level custom tool has an empty
+    /// namespace; a namespace custom child keeps its namespace. Returns
+    /// `false` and leaves the map unchanged on a duplicate.
+    pub fn insert_custom(&mut self, alias: String, namespace: String, name: String) -> bool {
+        self.insert_entry(alias, namespace, name, true)
+    }
+
+    fn insert_entry(
+        &mut self,
+        alias: String,
+        namespace: String,
+        name: String,
+        custom: bool,
+    ) -> bool {
+        if alias.is_empty() || name.is_empty() || (!custom && namespace.is_empty()) {
             return false;
         }
         if self.by_alias.contains_key(&alias) {
@@ -56,7 +92,10 @@ impl ToolNameMap {
             self.by_name
                 .entry(namespace)
                 .or_default()
-                .insert(name, alias);
+                .insert(name, alias.clone());
+            if custom {
+                self.custom.insert(alias);
+            }
             return true;
         };
         if names.contains_key(&name) {
@@ -67,18 +106,33 @@ impl ToolNameMap {
         self.by_name
             .entry(namespace)
             .or_default()
-            .insert(name, alias);
+            .insert(name, alias.clone());
+        if custom {
+            self.custom.insert(alias);
+        }
         true
     }
 
-    /// Restore one alias to its original namespace and function name.
+    /// Restore one alias to its original namespace and function or custom
+    /// name. Custom and function entries share the same flat alias authority;
+    /// [`Self::is_custom`] distinguishes the response item kind.
     pub fn restore(&self, alias: &str) -> Option<(&str, &str)> {
         self.by_alias
             .get(alias)
             .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
     }
 
-    /// The alias for one original namespace and function name.
+    /// Whether one alias names a Responses custom tool.
+    pub fn is_custom(&self, alias: &str) -> bool {
+        self.custom.contains(alias)
+    }
+
+    /// Restore one alias only when it names a Responses custom tool.
+    pub fn restore_custom(&self, alias: &str) -> Option<(&str, &str)> {
+        self.is_custom(alias).then(|| self.restore(alias)).flatten()
+    }
+
+    /// The alias for one original namespace and function or custom name.
     pub fn alias(&self, namespace: &str, name: &str) -> Option<&str> {
         self.by_name
             .get(namespace)

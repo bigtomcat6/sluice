@@ -21,9 +21,11 @@
 //! `client_metadata`/multi-summary history) always builds a view; it simply
 //! falls back to the canonical source form when no borrowed target writer
 //! covers it. Canonical source refusals such as Messages `cache_control`,
-//! `metadata.user_id`, a mid-message system turn, or Responses
-//! namespace/custom/compaction/item references remain refusals and are never
-//! widened or stripped.
+//! `metadata.user_id`, a mid-message system turn, or Responses compaction and
+//! item references remain refusals and are never widened or stripped.
+//! Responses namespace and custom declarations, including their history, are
+//! canonical-accepted shapes; this view falls back for them so the alias map
+//! and custom kind have one authority.
 
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -105,8 +107,8 @@ pub struct PublicRequestOutcome {
     pub dropped_hints: bool,
     /// Every completed request-loss observation.
     pub losses: RequestLosses,
-    /// Reversible namespace aliases used by this conversion. Empty for every
-    /// request that did not declare namespace tools.
+    /// Reversible namespace/custom-tool aliases used by this conversion. Empty
+    /// for every request that declared neither.
     pub tool_names: crate::tool_names::ToolNameMap,
     /// Value-free source unknown-member paths stripped by the conversion.
     /// Sorted and deduplicated RFC 6901 pointers.
