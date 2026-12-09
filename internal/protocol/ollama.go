@@ -392,6 +392,9 @@ func (ollamaCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, err
 	out := obj().set("model", req.Model).set("messages", messages)
 	if len(req.Tools) > 0 {
 		for _, t := range req.Tools {
+			if t.Custom {
+				return nil, unsupportedf("Responses custom tools cannot be represented in Ollama")
+			}
 			if t.Strict != nil && *t.Strict {
 				if err := l.add(LossToolStrict); err != nil {
 					return nil, err
@@ -506,6 +509,9 @@ func ollamaAssistantMessage(messages []any, parts []Part, response bool, l *loss
 				thinking = append(thinking, Part{Kind: PartText, Text: p.Text})
 			}
 		case PartToolCall:
+			if p.Custom {
+				return nil, unsupportedf("Responses custom tool calls cannot be represented in Ollama")
+			}
 			args, err := objectArgs(p)
 			if err != nil {
 				return nil, err

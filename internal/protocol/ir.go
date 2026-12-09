@@ -72,6 +72,10 @@ type Part struct {
 	// (Chat) supplied. Chat encoders emit it byte for byte, including empty
 	// and non-object strings; cross-protocol encoders use Args instead.
 	ArgsText string
+	// Custom marks a Responses custom tool call or result. A Chat target keeps the
+	// `{"input": ...}` function envelope; a target without the agreed custom
+	// spelling refuses it.
+	Custom bool
 
 	// Tool result: CallID names the call it answers, Name the tool when the
 	// source said it, Content its text and image parts.
@@ -112,6 +116,10 @@ type Tool struct {
 	// package never resolves $ref or fetches referenced resources.
 	Parameters json.RawMessage
 	Strict     *bool
+	// Custom marks a Responses custom tool declared as a Chat function. Only
+	// the Chat target has the agreed function declaration; other targets
+	// refuse the source rather than treating the custom input as a plain schema.
+	Custom bool
 }
 
 // Tool choice modes.

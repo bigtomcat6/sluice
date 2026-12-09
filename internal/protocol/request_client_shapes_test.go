@@ -239,12 +239,28 @@ func TestResponsesNamespaceAndCompactionShapes(t *testing.T) {
 		t.Fatalf("foreign compaction ciphertext reached Chat: %s", chat.Body)
 	}
 
-	if _, _, err := DecodeRequest(OpenAIResponses,
-		[]byte(`{"model":"m1","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_ns","tools":[{"type":"custom","name":"synthetic_custom"}]}]}`),
-		RequestOptions{Strict: true}); err == nil {
-		t.Fatal("namespace custom child was accepted")
-	} else if conversion, ok := err.(*Error); !ok || !conversion.UnsupportedField || conversion.Field != "tools" {
-		t.Fatalf("namespace custom child refusal = %v", err)
+	customBody := []byte(`{"model":"m1","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_ns","tools":[{"type":"custom","name":"synthetic_custom","description":"Synthetic custom tool.","format":{"type":"grammar","syntax":"lark","definition":"start: /[a-z]+/"}}]}]}`)
+	customReq, customLosses, err := DecodeRequest(OpenAIResponses, customBody, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("namespace custom child refused: %v", err)
+	}
+	if len(customReq.Tools) != 1 || customReq.Tools[0].Name != "synthetic_ns__synthetic_custom" || !customReq.Tools[0].Custom {
+		t.Fatalf("namespace custom tools = %+v", customReq.Tools)
+	}
+	if !containsLoss(customLosses, LossHintField) {
+		t.Fatalf("custom format loss = %v", customLosses)
+	}
+	customChat, err := ConvertRequest(OpenAIResponses, OpenAIChat, customBody, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+	if err != nil {
+		t.Fatalf("Chat target refused namespace custom tool: %v", err)
+	}
+	if !bytes.Contains(customChat.Body, []byte(`"name":"synthetic_ns__synthetic_custom"`)) ||
+		!bytes.Contains(customChat.Body, []byte(`"input":{"type":"string"}`)) ||
+		bytes.Contains(customChat.Body, []byte(`"format"`)) {
+		t.Fatalf("namespace custom -> Chat = %s", customChat.Body)
+	}
+	if _, err := ConvertRequest(OpenAIResponses, AnthropicMessages, customBody, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+		t.Fatal("Messages target accepted a Responses custom tool")
 	}
 
 	emitted, err := ConvertRequest(OpenAIChat, OpenAIResponses,

@@ -58,7 +58,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	reader := &reportingReader{r: r.thinkingBodyReader(), onRead: r.onUpstreamBytes}
 	buffer := make([]byte, StreamCopyBufferBytes)
 	terminal := false
-	var buffered nativeBufferedOutput
+	var buffered, deferredCustomArgs nativeBufferedOutput
 	// Non-data frames cannot commit a response by themselves. Keep their
 	// original bytes with the next data frame. Hold the terminal and trailing
 	// non-data frames until the decoder confirms clean EOF.
@@ -171,7 +171,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 					// source event and the window cannot be certified.
 					r.answer.rejectShape()
 				}
-				if err := r.writeNativeStreamEvents(encoder, restored, &buffered); err != nil {
+				if err := r.writeNativeStreamEvents(encoder, restored, &buffered, &deferredCustomArgs); err != nil {
 					return err
 				}
 			}
@@ -324,7 +324,7 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 	if err != nil {
 		return r.nativeRestoreFailure(encoder)
 	}
-	if err := r.writeNativeStreamEvents(encoder, tail, &buffered); err != nil {
+	if err := r.writeNativeStreamEvents(encoder, tail, &buffered, &deferredCustomArgs); err != nil {
 		return r.nativeProcessFailure(encoder, err)
 	}
 
@@ -336,6 +336,8 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 		}
 	}
 	if len(end) > 0 {
+		buffered.hold(deferredCustomArgs.counts)
+		buffered.semantic = buffered.semantic || deferredCustomArgs.semantic
 		if err := r.sendNativeThinkingFrame(end, false, false, &buffered); err != nil {
 			return r.nativeProcessFailure(encoder, err)
 		}
@@ -380,7 +382,7 @@ func (b *nativeBufferedOutput) hold(counts map[string]uint64) {
 // writeNativeStreamEvents encodes one restored event and writes every complete
 // client frame it produced. Semantic timing, business output and restored counts
 // are recorded only after the write and flush succeeded.
-func (r *relayRun) writeNativeStreamEvents(encoder nativeStreamEncoder, outputs []nativeRestoredEvent, buffered *nativeBufferedOutput) error {
+func (r *relayRun) writeNativeStreamEvents(encoder nativeStreamEncoder, outputs []nativeRestoredEvent, buffered, deferredCustomArgs *nativeBufferedOutput) error {
 	for _, output := range outputs {
 		if r.streamInterrupted() {
 			return errNativeInterrupted
@@ -392,7 +394,12 @@ func (r *relayRun) writeNativeStreamEvents(encoder nativeStreamEncoder, outputs 
 		}
 		if len(out) == 0 {
 			semantic := nativeStreamEventSemantic(event)
-			if nativeStreamEventBuffered(r.clientID, event) {
+			if r.clientID == protocol.OpenAIResponses && event.Kind == protocol.EventToolArgs {
+				// Ordinary function args always emit a delta. A custom wrapper
+				// emits only at End, not with intervening text or reasoning.
+				deferredCustomArgs.semantic = deferredCustomArgs.semantic || semantic
+				deferredCustomArgs.hold(output.Restored)
+			} else if nativeStreamEventBuffered(r.clientID, event) {
 				buffered.semantic = buffered.semantic || semantic
 				buffered.answerText = buffered.answerText || nativeStreamEventAnswerText(event)
 				if nativeStreamEventAnswerText(event) {

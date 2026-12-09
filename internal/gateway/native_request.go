@@ -401,6 +401,7 @@ func nativeIsString(raw json.RawMessage) bool {
 
 type nativeOpenCall struct {
 	id, name string
+	custom   bool
 }
 
 type nativeToolCalls struct {
@@ -410,7 +411,7 @@ type nativeToolCalls struct {
 
 func (c *nativeToolCalls) pending() int { return len(c.open) }
 
-func (c *nativeToolCalls) add(id, name string, requireID bool) error {
+func (c *nativeToolCalls) add(id, name string, requireID, custom bool) error {
 	if name == "" {
 		return errf(CodeInvalidToolHistory, "tool call requires a name")
 	}
@@ -426,11 +427,11 @@ func (c *nativeToolCalls) add(id, name string, requireID bool) error {
 		}
 		c.seen[id] = true
 	}
-	c.open = append(c.open, nativeOpenCall{id: id, name: name})
+	c.open = append(c.open, nativeOpenCall{id: id, name: name, custom: custom})
 	return nil
 }
 
-func (c *nativeToolCalls) answer(id, name string, requireID, requireName bool) error {
+func (c *nativeToolCalls) answer(id, name string, requireID, requireName, custom bool) error {
 	if requireID && id == "" {
 		return errf(CodeInvalidToolHistory, "tool result requires a tool call id")
 	}
@@ -451,7 +452,7 @@ func (c *nativeToolCalls) answer(id, name string, requireID, requireName bool) e
 		if found < 0 {
 			return errf(CodeInvalidToolHistory, "tool result matches no outstanding tool call")
 		}
-		if name != "" && c.open[found].name != name {
+		if c.open[found].custom != custom || name != "" && c.open[found].name != name {
 			return errf(CodeInvalidToolHistory, "tool result conflicts with its tool call")
 		}
 	} else {
@@ -558,7 +559,7 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			// Unknown siblings are stripped by the request boundary; admission
 			// only retains the declaration facts it needs.
 			lastNew = false
-		case "function_call":
+		case "function_call", "custom_tool_call":
 			id, err := nativeRequiredString(item, "call_id", "function call id")
 			if err != nil {
 				return "", err
@@ -567,16 +568,16 @@ func responsesTurn(top map[string]json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if err := calls.add(id, name, true); err != nil {
+			if err := calls.add(id, name, true, kind == "custom_tool_call"); err != nil {
 				return "", err
 			}
 			lastNew = false
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			id, err := nativeRequiredString(item, "call_id", "function call id")
 			if err != nil {
 				return "", err
 			}
-			if err := calls.answer(id, "", true, false); err != nil {
+			if err := calls.answer(id, "", true, false, kind == "custom_tool_call_output"); err != nil {
 				return "", err
 			}
 			lastNew = false
@@ -733,7 +734,7 @@ func messagesAssistantContent(raw json.RawMessage, calls *nativeToolCalls) error
 		if err != nil {
 			return err
 		}
-		if err := calls.add(id, name, true); err != nil {
+		if err := calls.add(id, name, true, false); err != nil {
 			return err
 		}
 	}
@@ -776,7 +777,7 @@ func messagesUserContent(message map[string]json.RawMessage, calls *nativeToolCa
 		if err != nil {
 			return false, false, err
 		}
-		if err := calls.answer(id, "", true, false); err != nil {
+		if err := calls.answer(id, "", true, false, false); err != nil {
 			return false, false, err
 		}
 	}
@@ -841,7 +842,7 @@ func geminiTurn(top map[string]json.RawMessage) (string, error) {
 					if err != nil {
 						return "", err
 					}
-					if err := calls.add(id, name, false); err != nil {
+					if err := calls.add(id, name, false, false); err != nil {
 						return "", err
 					}
 					hasInput = true
@@ -860,7 +861,7 @@ func geminiTurn(top map[string]json.RawMessage) (string, error) {
 					if err != nil {
 						return "", err
 					}
-					if err := calls.answer(id, name, false, true); err != nil {
+					if err := calls.answer(id, name, false, true, false); err != nil {
 						return "", err
 					}
 					sawResult = true
@@ -948,7 +949,7 @@ func ollamaTurn(top map[string]json.RawMessage) (string, error) {
 					if err != nil {
 						return "", err
 					}
-					if err := calls.add(id, name, false); err != nil {
+					if err := calls.add(id, name, false, false); err != nil {
 						return "", err
 					}
 				}
@@ -963,7 +964,7 @@ func ollamaTurn(top map[string]json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if err := calls.answer(id, name, false, false); err != nil {
+			if err := calls.answer(id, name, false, false, false); err != nil {
 				return "", err
 			}
 		default:

@@ -229,3 +229,46 @@ func TestConversationRequestReturnsExactLossCounts(t *testing.T) {
 		t.Fatalf("plain losses = %+v/%v", plain.LossCounts, plain.Losses)
 	}
 }
+
+// TestConversationCustomToolKindSurvivesTheAliasTable covers CX1's type
+// metadata on the FFI boundary: a Responses custom tool is recorded as custom,
+// so the non-stream response encoder can return custom_tool_call instead of a
+// function_call. The format is a counted hint loss, not a value.
+func TestConversationCustomToolKindSurvivesTheAliasTable(t *testing.T) {
+	body := []byte(`{"model":"build","input":"Synthetic question.","tools":[{"type":"custom","name":"synthetic_custom","description":"Synthetic custom tool.","format":{"type":"grammar","syntax":"lark","definition":"start: /[a-z]+/"}}]}`)
+	result, err := ConvertRequest(protocol.OpenAIResponses, protocol.OpenAIChat, body, conversationOptions(1<<20), nil)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	defer result.Release()
+	if result.ToolNames == nil || result.ToolNames.Len() != 1 {
+		t.Fatalf("tool names = %#v, want one entry", result.ToolNames)
+	}
+	entries := result.ToolNames.Entries()
+	if entries[0].Alias != "synthetic_custom" || entries[0].Namespace != "" ||
+		entries[0].Name != "synthetic_custom" || !entries[0].Custom {
+		t.Fatalf("custom tool entry = %+v", entries[0])
+	}
+	if result.LossCounts.HintField != 1 || result.LossCounts.Total() != 1 {
+		t.Fatalf("custom format losses = %+v", result.LossCounts)
+	}
+	if !strings.Contains(string(result.Body), `"name":"synthetic_custom"`) ||
+		!strings.Contains(string(result.Body), `"required":["input"]`) {
+		t.Fatalf("converted custom tool = %s", result.Body)
+	}
+
+	chat := []byte(`{"id":"chatcmpl_1","object":"chat.completion","created":1,"model":"wire","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_custom","type":"function","function":{"name":"synthetic_custom","arguments":"{\"input\":\"free form\"}"}}]},"finish_reason":"tool_calls"}]}`)
+	events, err := DecodeResponseEvents(protocol.OpenAIChat, chat)
+	if err != nil {
+		t.Fatalf("decode chat response: %v", err)
+	}
+	encoded, err := EncodeResponseEventsWithToolNames(protocol.OpenAIResponses, events, result.ToolNames)
+	if err != nil {
+		t.Fatalf("encode responses: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"type":"custom_tool_call"`) ||
+		!strings.Contains(string(encoded), `"input":"free form"`) ||
+		strings.Contains(string(encoded), `"type":"function_call"`) {
+		t.Fatalf("encoded custom response = %s", encoded)
+	}
+}

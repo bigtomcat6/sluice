@@ -857,17 +857,50 @@ fn fixtures() -> Vec<Fixture> {
                 ),
             ],
         ),
-        // A namespace may only carry function children. Codex custom tools
-        // have no canonical conversation spelling, so the source is refused
-        // rather than flattened into a lossy function.
-        refused(
+        // A namespace may carry function and custom children. A custom child
+        // becomes one Chat function whose only argument is the free-form input
+        // string; its grammar format is a source-only control and is counted
+        // as one dropped hint. Messages has no agreed custom spelling and keeps
+        // refusing the target.
+        accepted(
             "codex/namespace-custom-child",
             Group::Codex,
             Protocol::OpenAiResponses,
-            r#"{"model":"wire","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_namespace","tools":[{"type":"custom","name":"synthetic_custom","description":"Synthetic custom tool."}]}]}"#,
-            AdapterConversion::UnsupportedField,
-            Some("tools"),
-            false,
+            r#"{"model":"wire","input":"Synthetic question.","tools":[{"type":"namespace","name":"synthetic_namespace","tools":[{"type":"custom","name":"synthetic_custom","description":"Synthetic custom tool.","format":{"type":"grammar","syntax":"lark","definition":"start: /[a-z]+/"}}]}]}"#,
+            SourceExpectation {
+                max_tokens: None,
+                tools: vec!["synthetic_namespace__synthetic_custom"],
+                ..SourceExpectation::default()
+            },
+            vec![
+                accepted_fallback_with_losses(
+                    Protocol::OpenAiChat,
+                    vec![
+                        probe("tools.0.type", json!("function")),
+                        probe(
+                            "tools.0.function.name",
+                            json!("synthetic_namespace__synthetic_custom"),
+                        ),
+                        probe(
+                            "tools.0.function.description",
+                            json!("Synthetic custom tool."),
+                        ),
+                        probe(
+                            "tools.0.function.parameters",
+                            json!({
+                                "type": "object",
+                                "properties": {"input": {"type": "string"}},
+                                "required": ["input"],
+                            }),
+                        ),
+                    ],
+                    RequestLossCounts {
+                        hint_field: 1,
+                        ..RequestLossCounts::default()
+                    },
+                ),
+                unsupported_target(Protocol::AnthropicMessages),
+            ],
         ),
         refused(
             "codex/input-item-reference",

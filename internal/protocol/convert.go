@@ -608,6 +608,9 @@ func assignToolCallIDs(messages []Message) error {
 				if found < 0 {
 					return errorf(CodeInvalidToolCallID, "tool result matches no earlier tool call")
 				}
+				if p.Custom != open[found].Custom {
+					return unsupportedFieldf("input", "tool result kind does not match its tool call")
+				}
 				if p.Name == "" {
 					p.Name = names[p.CallID]
 				} else if p.Name != names[p.CallID] {

@@ -215,7 +215,7 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 		return invalidf("input must contain a conversation turn")
 	}
 	if raw, ok := f.take("tools"); ok {
-		tools, err := decodeResponsesTools(raw)
+		tools, err := decodeResponsesTools(raw, l)
 		if err != nil {
 			return err
 		}
@@ -430,11 +430,13 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 	case "message":
 		return decodeResponsesMessage(item, req, l)
 	case "additional_tools":
-		return decodeResponsesAdditionalTools(item, req)
+		return decodeResponsesAdditionalTools(item, req, l)
 	case "function_call":
 		return decodeResponsesCallItem(item, req)
-	case "function_call_output":
-		return decodeResponsesCallOutput(item, req)
+	case "custom_tool_call":
+		return decodeResponsesCustomCallItem(item, req)
+	case "function_call_output", "custom_tool_call_output":
+		return decodeResponsesCallOutput(item, req, kind == "custom_tool_call_output")
 	case "reasoning":
 		part, err := decodeResponsesReasoningItem(item)
 		if err != nil {
@@ -465,7 +467,7 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 // position has no target spelling; a caller that converts records that loss.
 // Same-protocol Responses keeps the raw body, so this decode only supplies the
 // tools-presence preflight and a foreign-target conversion.
-func decodeResponsesAdditionalTools(item object, req *Request) error {
+func decodeResponsesAdditionalTools(item object, req *Request, l *losses) error {
 	if len(restOf(item, "type", "role", "tools", "id")) > 0 {
 		return unsupportedf("additional_tools item contains an unsupported field")
 	}
@@ -485,7 +487,7 @@ func decodeResponsesAdditionalTools(item object, req *Request) error {
 	if !ok {
 		return invalidf("additional_tools tools is required")
 	}
-	tools, err := decodeResponsesTools(raw)
+	tools, err := decodeResponsesTools(raw, l)
 	if err != nil {
 		return err
 	}
@@ -850,6 +852,42 @@ func decodeResponsesCallItem(item object, req *Request) error {
 	return nil
 }
 
+// decodeResponsesCustomCallItem replays one custom tool call as the Chat
+// function call whose single argument member is the original free-form input.
+func decodeResponsesCustomCallItem(item object, req *Request) error {
+	if len(restOf(item, "type", "id", "call_id", "name", "namespace", "input", "status")) > 0 {
+		return unsupportedf("custom tool call contains an unsupported field")
+	}
+	callID, err := item.requiredStr("call_id", "custom_tool_call call_id")
+	if err != nil {
+		return err
+	}
+	name, err := item.requiredStr("name", "custom_tool_call name")
+	if err != nil {
+		return err
+	}
+	if namespace, err := item.str("namespace", "custom_tool_call namespace"); err != nil {
+		return err
+	} else if namespace != "" {
+		name, err = flattenNamespaceToolName(namespace, name)
+		if err != nil {
+			return err
+		}
+	}
+	input, err := item.requiredStr("input", "custom_tool_call input")
+	if err != nil {
+		return err
+	}
+	wrapped, err := json.Marshal(map[string]string{"input": input})
+	if err != nil {
+		return invalidf("custom tool input cannot be represented")
+	}
+	part := responsesCallPart(callID, name, string(wrapped))
+	part.Custom = true
+	req.Messages = appendAssistantParts(req.Messages, part)
+	return nil
+}
+
 // decodeResponsesMessagePhase reads the assistant message phase. has reports an
 // explicit null as well as a string, so absence and null stay distinct on the
 // replay path.
@@ -952,7 +990,7 @@ func responsesCallPart(callID, name, argText string) Part {
 	return part
 }
 
-func decodeResponsesCallOutput(item object, req *Request) error {
+func decodeResponsesCallOutput(item object, req *Request, custom bool) error {
 	if len(restOf(item, "type", "id", "call_id", "output", "status")) > 0 {
 		return unsupportedf("function call output contains an unsupported field")
 	}
@@ -968,7 +1006,7 @@ func decodeResponsesCallOutput(item object, req *Request) error {
 	if err != nil {
 		return err
 	}
-	part := Part{Kind: PartToolResult, CallID: callID, Content: content}
+	part := Part{Kind: PartToolResult, CallID: callID, Content: content, Custom: custom}
 	if n := len(req.Messages); n > 0 && endsWithToolResult(req.Messages[n-1]) {
 		req.Messages[n-1].Parts = append(req.Messages[n-1].Parts, part)
 	} else {
@@ -1042,7 +1080,7 @@ func decodeResponsesReasoningText(item object, key string) (string, bool, error)
 	return textOf(text, "\n\n"), true, nil
 }
 
-func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
+func decodeResponsesTools(raw json.RawMessage, l *losses) ([]Tool, error) {
 	items, err := decodeArray(raw, "tools")
 	if err != nil {
 		return nil, err
@@ -1064,8 +1102,14 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 				return nil, err
 			}
 			tools = append(tools, tool)
+		case "custom":
+			tool, err := decodeResponsesCustomTool(item, l)
+			if err != nil {
+				return nil, err
+			}
+			tools = append(tools, tool)
 		case "namespace":
-			namespaceTools, err := decodeResponsesNamespaceTools(item)
+			namespaceTools, err := decodeResponsesNamespaceTools(item, l)
 			if err != nil {
 				return nil, err
 			}
@@ -1074,10 +1118,73 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 			if strings.HasPrefix(kind, "web_search") {
 				return nil, unsupportedFieldf("tools", "web search tools cannot be converted")
 			}
-			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
+			return nil, unsupportedFieldf("tools", "only client function, custom and namespace tools can be converted")
 		}
 	}
 	return tools, nil
+}
+
+// customToolSchema is the one Chat function declaration a Responses custom
+// tool exposes. The free-form input travels as a single string member.
+var customToolSchema = json.RawMessage(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`)
+
+// decodeResponsesCustomTool maps one Responses custom tool to the Chat
+// function spelling. The original description is kept verbatim; an actual
+// grammar/text format is a source-only control, dropped and counted once.
+func decodeResponsesCustomTool(item object, l *losses) (Tool, error) {
+	if len(restOf(item, "type", "name", "description", "format")) > 0 {
+		return Tool{}, unsupportedFieldf("tools", "custom tool contains an unsupported field")
+	}
+	name, err := item.requiredStr("name", "custom tool name")
+	if err != nil {
+		return Tool{}, err
+	}
+	if name == "" {
+		return Tool{}, invalidf("custom tool name must not be empty")
+	}
+	description, err := item.str("description", "custom tool description")
+	if err != nil {
+		return Tool{}, err
+	}
+	if raw, ok := item.get("format"); ok {
+		format, err := decodeObject(raw, "custom tool format")
+		if err != nil {
+			return Tool{}, err
+		}
+		kind, err := format.requiredStr("type", "custom tool format type")
+		if err != nil {
+			return Tool{}, err
+		}
+		switch kind {
+		case "text":
+			if len(restOf(format, "type")) > 0 {
+				return Tool{}, unsupportedFieldf("tools", "custom tool format contains an unsupported field")
+			}
+		case "grammar":
+			if len(restOf(format, "type", "syntax", "definition")) > 0 {
+				return Tool{}, unsupportedFieldf("tools", "custom tool format contains an unsupported field")
+			}
+			syntax, err := format.requiredStr("syntax", "custom tool grammar syntax")
+			if err != nil {
+				return Tool{}, err
+			}
+			if syntax != "lark" && syntax != "regex" {
+				return Tool{}, unsupportedFieldf("tools", "custom tool grammar syntax is not supported")
+			}
+			if _, err := format.requiredStr("definition", "custom tool grammar definition"); err != nil {
+				return Tool{}, err
+			}
+		default:
+			return Tool{}, invalidf("custom tool format type is not recognized")
+		}
+		l.note(LossHintField)
+	}
+	return Tool{
+		Name:        name,
+		Description: description,
+		Parameters:  append(json.RawMessage(nil), customToolSchema...),
+		Custom:      true,
+	}, nil
 }
 
 // decodeResponsesNamespaceTools flattens one namespace tool into the flat
@@ -1085,9 +1192,9 @@ func decodeResponsesTools(raw json.RawMessage) ([]Tool, error) {
 // `namespace__name` alias matches the converter's reversible namespace map, so
 // a tools-presence audit cannot reject a real namespaced tool before the Rust
 // request operation decides the target spelling.
-func decodeResponsesNamespaceTools(item object) ([]Tool, error) {
+func decodeResponsesNamespaceTools(item object, l *losses) ([]Tool, error) {
 	if len(restOf(item, "type", "name", "description", "tools")) > 0 {
-		return nil, unsupportedf("namespace tool contains an unsupported field")
+		return nil, unsupportedFieldf("tools", "namespace tool contains an unsupported field")
 	}
 	namespace, err := item.requiredStr("name", "namespace name")
 	if err != nil {
@@ -1117,11 +1224,24 @@ func decodeResponsesNamespaceTools(item object) ([]Tool, error) {
 		if err != nil {
 			return nil, err
 		}
+		if kind == "custom" {
+			tool, err := decodeResponsesCustomTool(entry, l)
+			if err != nil {
+				return nil, err
+			}
+			alias, err := flattenNamespaceToolName(namespace, tool.Name)
+			if err != nil {
+				return nil, err
+			}
+			tool.Name = alias
+			tools = append(tools, tool)
+			continue
+		}
 		if kind != "function" {
 			if strings.HasPrefix(kind, "web_search") {
 				return nil, unsupportedFieldf("tools", "web search tools cannot be converted")
 			}
-			return nil, unsupportedFieldf("tools", "only client function tools can be converted")
+			return nil, unsupportedFieldf("tools", "only namespace function and custom tools can be flattened")
 		}
 		name, err := entry.requiredStr("name", "tool name")
 		if err != nil {
@@ -1241,6 +1361,11 @@ func (responsesCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 	}
 	out.set("input", input)
 	if len(req.Tools) > 0 {
+		for _, t := range req.Tools {
+			if t.Custom {
+				return nil, unsupportedf("Responses custom tools cannot be re-emitted on a Responses target")
+			}
+		}
 		out.set("tools", openAITools(req.Tools, false))
 	}
 	if req.ToolChoice != nil {
@@ -1810,6 +1935,14 @@ func (responsesCodec) encodeResponse(resp *Response, l *losses) ([]byte, error) 
 			}
 		case PartToolCall:
 			flush()
+			if p.Custom {
+				input, err := responsesCustomInput(responsesArgumentText(p))
+				if err != nil {
+					return nil, err
+				}
+				output = append(output, responsesCustomItem(newID("ctc_"), toolCallID(p.ID), p.Name, p.Namespace, input, "completed"))
+				continue
+			}
 			output = append(output, responsesCallItem(newID("fc_"), toolCallID(p.ID), p.Name, p.Namespace, responsesArgumentText(p), "completed"))
 		default:
 			return nil, unsupportedf("response content cannot be represented")

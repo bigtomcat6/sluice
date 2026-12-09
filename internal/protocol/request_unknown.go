@@ -460,7 +460,10 @@ func discoverResponsesItem(u *requestUnknownFields, parent string, raw json.RawM
 		stripSiblingMembers(u, parent, item,
 			[]string{"type", "id", "call_id", "name", "namespace", "arguments", "status"},
 			[]string{"async", "caller"})
-	case "function_call_output":
+	case "custom_tool_call":
+		stripSiblingMembers(u, parent, item,
+			[]string{"type", "id", "call_id", "name", "namespace", "input", "status"}, nil)
+	case "function_call_output", "custom_tool_call_output":
 		stripSiblingMembers(u, parent, item,
 			[]string{"type", "id", "call_id", "output", "status"}, nil)
 		discoverResponsesContent(u, parent+"/output", item["output"], false)
@@ -552,6 +555,8 @@ func discoverResponsesTool(u *requestUnknownFields, parent string, raw json.RawM
 	case "function":
 		stripSiblingMembers(u, parent, tool,
 			[]string{"type", "name", "description", "parameters", "strict"}, nil)
+	case "custom":
+		discoverResponsesCustomTool(u, parent, tool)
 	case "namespace":
 		stripSiblingMembers(u, parent, tool,
 			[]string{"type", "name", "description", "tools"}, nil)
@@ -561,13 +566,32 @@ func discoverResponsesTool(u *requestUnknownFields, parent string, raw json.RawM
 				if !ok {
 					continue
 				}
-				if entryKind, _ := decodedStringValue(entry["type"]); entryKind != "function" {
-					continue
+				entryParent := pointerIndex(parent+"/tools", i)
+				switch entryKind, _ := decodedStringValue(entry["type"]); entryKind {
+				case "function":
+					stripSiblingMembers(u, entryParent, entry,
+						[]string{"type", "name", "description", "parameters", "strict"}, nil)
+				case "custom":
+					discoverResponsesCustomTool(u, entryParent, entry)
 				}
-				stripSiblingMembers(u, pointerIndex(parent+"/tools", i), entry,
-					[]string{"type", "name", "description", "parameters", "strict"}, nil)
 			}
 		}
+	}
+}
+
+func discoverResponsesCustomTool(u *requestUnknownFields, parent string, tool object) {
+	stripSiblingMembers(u, parent, tool,
+		[]string{"type", "name", "description", "format"}, nil)
+	format, ok := decodedObjectValue(tool["format"])
+	if !ok {
+		return
+	}
+	switch kind, _ := decodedStringValue(format["type"]); kind {
+	case "text":
+		stripSiblingMembers(u, parent+"/format", format, []string{"type"}, nil)
+	case "grammar":
+		stripSiblingMembers(u, parent+"/format", format,
+			[]string{"type", "syntax", "definition"}, nil)
 	}
 }
 

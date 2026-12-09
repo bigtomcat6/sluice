@@ -245,6 +245,10 @@ pub struct ToolCallPart {
     pub args_text: String,
     /// A Gemini `thoughtSignature` attached to this function-call part.
     pub signature: String,
+    /// True when this is a Responses custom tool call. A Chat target still
+    /// receives a function tool call; a Messages or other target refuses it
+    /// because only Chat has the agreed custom-tool function spelling.
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +257,8 @@ pub struct ToolResultPart {
     pub name: String,
     pub content: Vec<RequestPart>,
     pub is_error: bool,
+    /// A Responses custom result must answer a custom tool call.
+    pub custom: bool,
     /// The source spelled its content as an array rather than a string. Only a
     /// Chat source records this, because a same-protocol Chat replay preserves
     /// the array form (including a synthesized tool-image note).
@@ -265,6 +271,13 @@ pub struct RequestTool {
     pub description: String,
     pub parameters: Value,
     pub strict: Option<bool>,
+    /// True when this Chat function declaration exposes a Responses custom
+    /// tool. A Chat target accepts it; every other target refuses the source
+    /// rather than presenting the custom input as an ordinary JSON schema.
+    pub custom: bool,
+    /// True when the source custom tool carried a grammar/text format. The
+    /// format is not representable on Chat and is counted once as a hint.
+    pub custom_format: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,7 +506,7 @@ pub struct RequestIr {
     /// The only Responses `include` member this codec accepts.
     pub include_encrypted: bool,
     /// The reversible flattening map built while decoding Responses namespace
-    /// tools. Empty for every request without namespaced functions.
+    /// and custom tools. Empty for every request without either.
     pub tool_names: crate::tool_names::ToolNameMap,
     /// Sorted, deduplicated RFC 6901 paths of protocol-owned members dropped
     /// because this codec did not know them. Values are never retained.
@@ -963,6 +976,11 @@ fn encode_responses_plain<'a>(
     numbers: &'a RequestNumbers,
 ) -> Result<LimitedOutput<'a>, AdapterError> {
     refuse_foreign_signatures(ir, Protocol::OpenAiResponses)?;
+    if ir.tools.iter().any(|tool| tool.custom) {
+        return Err(AdapterError::unsupported(
+            "Responses custom tools cannot be re-emitted on a Responses target",
+        ));
+    }
     if ir
         .system
         .iter()
@@ -2575,6 +2593,7 @@ fn decode_chat_message(
                 name,
                 content,
                 is_error: false,
+                custom: false,
                 content_is_array,
             });
             append_tool_result(ir, part);
@@ -2837,6 +2856,7 @@ fn decode_chat_messages_fast(raw: &str) -> Option<(Vec<RequestPart>, Vec<Request
                         args: None,
                         args_text: call.function.arguments.unwrap_or_default(),
                         signature: String::new(),
+                        custom: false,
                     }));
                 }
                 if !parts.is_empty() {
@@ -2866,6 +2886,7 @@ fn decode_chat_messages_fast(raw: &str) -> Option<(Vec<RequestPart>, Vec<Request
                         name,
                         content,
                         is_error: false,
+                        custom: false,
                         content_is_array: false,
                     }),
                 );
@@ -3026,6 +3047,7 @@ fn decode_chat_tool_call(
         args: None,
         args_text: arguments,
         signature: String::new(),
+        custom: false,
     })
 }
 
@@ -3081,6 +3103,8 @@ fn decode_tool_definition(
         description,
         parameters,
         strict,
+        custom: false,
+        custom_format: false,
     })
 }
 
@@ -3212,7 +3236,7 @@ fn decode_responses(
     // Tools are decoded first because namespace declarations own the
     // reversible alias map that function-call history and tool choice use.
     if let Some(raw) = json_field(snapshot, "tools")? {
-        let (tools, tool_names) = decode_responses_tools(&raw, unknown)?;
+        let (tools, tool_names) = decode_responses_tools(&raw, losses, unknown)?;
         ir.tools = tools;
         ir.tool_names = tool_names;
     }
@@ -3304,6 +3328,7 @@ fn decode_responses(
                         &mut ir.tools,
                         &mut names,
                         &mut ir.tool_names,
+                        losses,
                         unknown,
                     )?;
                     unknown.pop();
@@ -3458,7 +3483,10 @@ fn decode_responses_item(
     match kind.as_str() {
         "message" => decode_responses_message(&mut item, ir, unknown),
         "function_call" => decode_responses_call(&item, ir, tool_names, unknown),
-        "function_call_output" => decode_responses_call_output(&mut item, ir, unknown),
+        "custom_tool_call" => decode_responses_custom_call(&item, ir, tool_names, unknown),
+        "function_call_output" | "custom_tool_call_output" => {
+            decode_responses_call_output(&mut item, ir, unknown, kind == "custom_tool_call_output")
+        }
         "reasoning" => {
             let part = decode_responses_reasoning_item(&item, unknown)?;
             append_assistant_part(ir, part);
@@ -3952,6 +3980,62 @@ fn decode_responses_call(
             args: arguments.is_empty().then(|| json!({})),
             args_text: arguments,
             signature: String::new(),
+            custom: false,
+        }),
+    );
+    Ok(())
+}
+
+fn decode_responses_custom_call(
+    item: &Map<String, Value>,
+    ir: &mut RequestIr,
+    tool_names: &crate::tool_names::ToolNameMap,
+    unknown: &mut UnknownFields,
+) -> Result<(), AdapterError> {
+    unknown.strip_refused(
+        item,
+        &[
+            "type",
+            "id",
+            "call_id",
+            "name",
+            "namespace",
+            "input",
+            "status",
+        ],
+        &[],
+        "custom tool call",
+    )?;
+    let call_id = required_str(item, "call_id", "custom_tool_call call_id")?;
+    let name = required_str(item, "name", "custom_tool_call name")?;
+    let namespace = optional_str(item, "namespace", "custom_tool_call namespace")?;
+    let name = if namespace.is_empty() {
+        name
+    } else {
+        tool_names
+            .alias(&namespace, &name)
+            .ok_or_else(|| {
+                AdapterError::unsupported_field(
+                    "input",
+                    "namespaced custom tool call names an undeclared tool",
+                )
+            })?
+            .to_string()
+    };
+    let input = required_str(item, "input", "custom_tool_call input")?;
+    // A Chat function call carries one JSON argument object. The original
+    // free-form string is preserved as its single `input` member.
+    let args_text = serde_json::to_string(&json!({ "input": input }))
+        .map_err(|_| AdapterError::invalid("custom tool input cannot be represented"))?;
+    append_assistant_part(
+        ir,
+        RequestPart::ToolCall(ToolCallPart {
+            id: call_id,
+            name,
+            args: None,
+            args_text,
+            signature: String::new(),
+            custom: true,
         }),
     );
     Ok(())
@@ -3961,6 +4045,7 @@ fn decode_responses_call_output(
     item: &mut Map<String, Value>,
     ir: &mut RequestIr,
     unknown: &mut UnknownFields,
+    custom: bool,
 ) -> Result<(), AdapterError> {
     unknown.strip(item, &["type", "id", "call_id", "output", "status"]);
     let call_id = required_str(item, "call_id", "function_call_output call_id")?;
@@ -3976,6 +4061,7 @@ fn decode_responses_call_output(
         name: String::new(),
         content,
         is_error: false,
+        custom,
         content_is_array: false,
     });
     append_tool_result(ir, part);
@@ -4106,6 +4192,7 @@ fn decode_responses_reasoning_text(
 
 fn decode_responses_tools(
     raw: &Value,
+    losses: &mut RequestLosses,
     unknown: &mut UnknownFields,
 ) -> Result<(Vec<RequestTool>, crate::tool_names::ToolNameMap), AdapterError> {
     let tools = as_array(raw, "tools")?;
@@ -4115,7 +4202,14 @@ fn decode_responses_tools(
     unknown.push_key("tools");
     for (index, raw_tool) in tools.iter().enumerate() {
         unknown.push_index(index);
-        decode_responses_tool(raw_tool, &mut out, &mut names, &mut tool_names, unknown)?;
+        decode_responses_tool(
+            raw_tool,
+            &mut out,
+            &mut names,
+            &mut tool_names,
+            losses,
+            unknown,
+        )?;
         unknown.pop();
     }
     unknown.pop();
@@ -4127,6 +4221,7 @@ fn decode_responses_tool(
     out: &mut Vec<RequestTool>,
     names: &mut std::collections::BTreeSet<String>,
     tool_names: &mut crate::tool_names::ToolNameMap,
+    losses: &mut RequestLosses,
     unknown: &mut UnknownFields,
 ) -> Result<(), AdapterError> {
     let tool = as_object(raw_tool, "tool")?;
@@ -4149,6 +4244,25 @@ fn decode_responses_tool(
             }
             out.push(decoded);
         }
+        "custom" => {
+            let decoded = decode_responses_custom_tool(tool, losses, unknown)?;
+            if !names.insert(decoded.name.clone()) {
+                return Err(AdapterError::unsupported_field(
+                    "tools",
+                    "duplicate tool names cannot be represented",
+                ));
+            }
+            // The custom alias is the original flat name; the namespace is
+            // empty because there is no namespace wrapper.
+            if !tool_names.insert_custom(decoded.name.clone(), String::new(), decoded.name.clone())
+            {
+                return Err(AdapterError::unsupported_field(
+                    "tools",
+                    "custom tool name cannot be represented",
+                ));
+            }
+            out.push(decoded);
+        }
         "namespace" => {
             unknown.strip(tool, &["type", "name", "description", "tools"]);
             let namespace = required_str(tool, "name", "namespace name")?;
@@ -4166,25 +4280,35 @@ fn decode_responses_tool(
                 unknown.push_index(index);
                 let nested = as_object(raw_nested, "namespace function")?;
                 let nested_kind = required_str(nested, "type", "namespace function type")?;
-                if nested_kind != "function" {
-                    return Err(AdapterError::unsupported_field(
-                        "tools",
-                        "only namespace function tools can be flattened",
-                    ));
-                }
-                unknown.strip(
-                    nested,
-                    &["type", "name", "description", "parameters", "strict"],
-                );
-                let mut decoded = decode_tool_definition(nested, "parameters")?;
+                let mut decoded = match nested_kind.as_str() {
+                    "function" => {
+                        unknown.strip(
+                            nested,
+                            &["type", "name", "description", "parameters", "strict"],
+                        );
+                        decode_tool_definition(nested, "parameters")?
+                    }
+                    "custom" => decode_responses_custom_tool(nested, losses, unknown)?,
+                    _ => {
+                        return Err(AdapterError::unsupported_field(
+                            "tools",
+                            "only namespace function and custom tools can be flattened",
+                        ))
+                    }
+                };
                 let alias = crate::tool_names::flatten_tool_name(&namespace, &decoded.name)
                     .ok_or_else(|| {
                         AdapterError::unsupported_field(
                             "tools",
-                            "namespace function name cannot be represented in a flat tool name",
+                            "namespace tool name cannot be represented in a flat tool name",
                         )
                     })?;
-                if !tool_names.insert(alias.clone(), namespace.clone(), decoded.name.clone()) {
+                let inserted = if decoded.custom {
+                    tool_names.insert_custom(alias.clone(), namespace.clone(), decoded.name.clone())
+                } else {
+                    tool_names.insert(alias.clone(), namespace.clone(), decoded.name.clone())
+                };
+                if !inserted {
                     return Err(AdapterError::unsupported_field(
                         "tools",
                         "namespace functions collapse to duplicate or ambiguous tool names",
@@ -4205,11 +4329,61 @@ fn decode_responses_tool(
         _ => {
             return Err(AdapterError::unsupported_field(
                 "tools",
-                "only client function tools and namespace function tools can be converted",
+                "only client function, custom and namespace tools can be converted",
             ))
         }
     }
     Ok(())
+}
+
+/// Decode one Responses custom tool declaration into the Chat function spelling.
+/// The free-form input schema is fixed; the original grammar/text format is a
+/// source-only control, so an actual format member is dropped and counted once.
+fn decode_responses_custom_tool(
+    tool: &Map<String, Value>,
+    losses: &mut RequestLosses,
+    unknown: &mut UnknownFields,
+) -> Result<RequestTool, AdapterError> {
+    unknown.strip(tool, &["type", "name", "description", "format"]);
+    let name = required_str(tool, "name", "custom tool name")?;
+    if name.is_empty() {
+        return Err(AdapterError::invalid("custom tool name must not be empty"));
+    }
+    let description = optional_str(tool, "description", "custom tool description")?;
+    let has_format = member(tool, "format").is_some();
+    if let Some(raw_format) = member(tool, "format") {
+        let format = as_object(raw_format, "custom tool format")?;
+        unknown.push_key("format");
+        let kind = required_str(format, "type", "custom tool format type")?;
+        match kind.as_str() {
+            "text" => unknown.strip(format, &["type"]),
+            "grammar" => {
+                unknown.strip(format, &["type", "syntax", "definition"]);
+                let syntax = required_str(format, "syntax", "custom tool grammar syntax")?;
+                if !matches!(syntax.as_str(), "lark" | "regex") {
+                    return Err(AdapterError::unsupported(
+                        "custom tool grammar syntax is not supported",
+                    ));
+                }
+                required_str(format, "definition", "custom tool grammar definition")?;
+            }
+            _ => {
+                return Err(AdapterError::invalid(
+                    "custom tool format type is not recognized",
+                ))
+            }
+        }
+        unknown.pop();
+        losses.add(RequestLoss::HintField, 1);
+    }
+    Ok(RequestTool {
+        name,
+        description,
+        parameters: custom_tool_schema(),
+        strict: None,
+        custom: true,
+        custom_format: has_format,
+    })
 }
 
 /// Merge one mid-conversation `additional_tools` declaration into the request
@@ -4222,6 +4396,7 @@ fn decode_responses_additional_tools(
     tools: &mut Vec<RequestTool>,
     names: &mut std::collections::BTreeSet<String>,
     tool_names: &mut crate::tool_names::ToolNameMap,
+    losses: &mut RequestLosses,
     unknown: &mut UnknownFields,
 ) -> Result<bool, AdapterError> {
     let object = as_object(item, "additional_tools item")?;
@@ -4245,7 +4420,7 @@ fn decode_responses_additional_tools(
         .enumerate()
     {
         unknown.push_index(index);
-        decode_responses_tool(raw_tool, tools, names, tool_names, unknown)?;
+        decode_responses_tool(raw_tool, tools, names, tool_names, losses, unknown)?;
         unknown.pop();
     }
     unknown.pop();
@@ -4598,6 +4773,7 @@ fn decode_messages_block(
                 args: Some(input),
                 args_text: String::new(),
                 signature: String::new(),
+                custom: false,
             }))
         }
         "tool_result" => {
@@ -4629,6 +4805,7 @@ fn decode_messages_block(
                 name: String::new(),
                 content,
                 is_error,
+                custom: false,
                 content_is_array: false,
             }))
         }
@@ -5175,6 +5352,7 @@ fn decode_gemini_parts(
                 args,
                 args_text: String::new(),
                 signature,
+                custom: false,
             }));
             continue;
         }
@@ -5198,6 +5376,7 @@ fn decode_gemini_parts(
                 name,
                 content: vec![RequestPart::text(text)],
                 is_error,
+                custom: false,
                 content_is_array: false,
             }));
             continue;
@@ -5521,6 +5700,8 @@ fn decode_gemini_tools(raw: &Value) -> Result<Vec<RequestTool>, AdapterError> {
                 description,
                 parameters,
                 strict: None,
+                custom: false,
+                custom_format: false,
             });
         }
     }
@@ -5722,6 +5903,11 @@ fn encode_gemini(ir: &RequestIr, numbers: &RequestNumbers) -> Result<Value, Adap
                     // with a recorded loss.
                 }
                 RequestPart::ToolCall(call) => {
+                    if call.custom {
+                        return Err(AdapterError::unsupported(
+                            "Responses custom tool calls cannot be represented in Gemini",
+                        ));
+                    }
                     let mut function = Map::new();
                     if !call.id.is_empty() {
                         function.insert("id".into(), Value::String(call.id.clone()));
@@ -5812,6 +5998,11 @@ fn encode_gemini(ir: &RequestIr, numbers: &RequestNumbers) -> Result<Value, Adap
     if !ir.tools.is_empty() {
         let mut declarations = Vec::new();
         for tool in &ir.tools {
+            if tool.custom {
+                return Err(AdapterError::unsupported(
+                    "Responses custom tools cannot be represented in Gemini",
+                ));
+            }
             if tool.strict == Some(true) {
                 return Err(AdapterError::unsupported(
                     "tool strict has no exact Gemini spelling",
@@ -6130,6 +6321,7 @@ fn decode_ollama_message(
                         args,
                         args_text,
                         signature: String::new(),
+                        custom: false,
                     }));
                 }
             }
@@ -6156,6 +6348,7 @@ fn decode_ollama_message(
                     name,
                     content: vec![RequestPart::text(content)],
                     is_error: false,
+                    custom: false,
                     content_is_array: false,
                 }),
             );
@@ -6305,6 +6498,11 @@ fn encode_ollama(
                             }
                         }
                         RequestPart::ToolCall(call) => {
+                            if call.custom {
+                                return Err(AdapterError::unsupported(
+                                    "Responses custom tool calls cannot be represented in Ollama",
+                                ));
+                            }
                             calls.push(json!({
                                 "id": call.id,
                                 "function": {
@@ -6349,6 +6547,11 @@ fn encode_ollama(
         },
     );
     if !ir.tools.is_empty() {
+        if ir.tools.iter().any(|tool| tool.custom) {
+            return Err(AdapterError::unsupported(
+                "Responses custom tools cannot be represented in Ollama",
+            ));
+        }
         if ir.tools.iter().any(|tool| tool.strict == Some(true)) {
             return Err(AdapterError::unsupported(
                 "tool strict has no exact Ollama spelling",
@@ -6991,6 +7194,11 @@ fn encode_responses(
     options: &EncodeOptions<'_>,
     numbers: &RequestNumbers,
 ) -> Result<Value, AdapterError> {
+    if ir.tools.iter().any(|tool| tool.custom) {
+        return Err(AdapterError::unsupported(
+            "Responses custom tools cannot be re-emitted on a Responses target",
+        ));
+    }
     let mut input = Vec::new();
     for message in &ir.messages {
         match message.role {
@@ -7510,6 +7718,11 @@ fn encode_messages(
     if !ir.tools.is_empty() {
         let mut tools = Vec::new();
         for tool in &ir.tools {
+            if tool.custom {
+                return Err(AdapterError::unsupported(
+                    "Responses custom tools cannot be represented in Messages",
+                ));
+            }
             let mut item = Map::new();
             item.insert("name".into(), Value::String(tool.name.clone()));
             if !tool.description.is_empty() {
@@ -7725,6 +7938,11 @@ fn messages_blocks(
                 .unsupported_media());
             }
             RequestPart::ToolCall(call) => {
+                if call.custom {
+                    return Err(AdapterError::unsupported(
+                        "Responses custom tool calls cannot be represented in Messages",
+                    ));
+                }
                 let args = object_args(call, numbers)?;
                 blocks.push(json!({
                     "type": "tool_use",
@@ -7880,7 +8098,7 @@ fn anthropic_tool_id(id: &str) -> String {
 
 fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterError> {
     let mut next_id = 0usize;
-    let mut names = std::collections::BTreeMap::<String, String>::new();
+    let mut calls = std::collections::BTreeMap::<String, (String, bool)>::new();
     let mut open = Vec::<String>::new();
     for message in messages {
         for part in &mut message.parts {
@@ -7889,7 +8107,10 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                     if call.id.is_empty() {
                         call.id = format!("call_{next_id}");
                     }
-                    if names.insert(call.id.clone(), call.name.clone()).is_some() {
+                    if calls
+                        .insert(call.id.clone(), (call.name.clone(), call.custom))
+                        .is_some()
+                    {
                         return Err(AdapterError::invalid_tool_call_id(
                             "tool call ID is duplicated",
                         ));
@@ -7906,7 +8127,9 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                         }
                         let found = open
                             .iter()
-                            .position(|id| names.get(id).is_some_and(|name| name == &result.name))
+                            .position(|id| {
+                                calls.get(id).is_some_and(|(name, _)| name == &result.name)
+                            })
                             .ok_or_else(|| {
                                 AdapterError::invalid_tool_call_id(
                                     "tool result matches no earlier tool call",
@@ -7923,14 +8146,20 @@ fn assign_tool_call_ids(messages: &mut [RequestMessage]) -> Result<(), AdapterEr
                                 "tool result matches no earlier tool call",
                             )
                         })?;
-                    let call_name = names.get(&result.call_id).cloned().ok_or_else(|| {
+                    let (call_name, custom) = calls.get(&result.call_id).ok_or_else(|| {
                         AdapterError::invalid_tool_call_id(
                             "tool result matches no earlier tool call",
                         )
                     })?;
+                    if result.custom != *custom {
+                        return Err(AdapterError::unsupported_field(
+                            "input",
+                            "tool result kind does not match its tool call",
+                        ));
+                    }
                     if result.name.is_empty() {
-                        result.name = call_name;
-                    } else if result.name != call_name {
+                        result.name.clone_from(call_name);
+                    } else if &result.name != call_name {
                         return Err(AdapterError::invalid_tool_call_id(
                             "tool result conflicts with its tool call",
                         ));
@@ -8058,6 +8287,17 @@ fn optional_member_number(
 
 fn empty_schema() -> Value {
     json!({"type": "object", "properties": {}})
+}
+
+/// The one Chat function schema a Responses custom tool exposes. The free-form
+/// input travels as a single string member; the original grammar/text format is
+/// a source-only control and is counted as a hint when dropped.
+fn custom_tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"input": {"type": "string"}},
+        "required": ["input"],
+    })
 }
 
 fn schema_name(format: &RequestFormat) -> String {
@@ -8841,8 +9081,8 @@ pub struct ConvertedRequest {
     pub body: Vec<u8>,
     pub dropped_hints: bool,
     pub losses: RequestLosses,
-    /// Reversible namespace aliases used by this conversion. Empty for every
-    /// request that did not declare namespace tools.
+    /// Reversible namespace/custom-tool aliases used by this conversion. Empty
+    /// for every request that declared neither.
     pub tool_names: crate::tool_names::ToolNameMap,
     /// Value-free paths of unknown source members stripped by the decoder.
     /// Sorted and deduplicated RFC 6901 pointers.
@@ -9371,6 +9611,11 @@ fn hint_loss_count(target: Protocol, ir: &RequestIr) -> usize {
         }
         Protocol::OpenAiResponses => {}
     }
+    count += ir
+        .tools
+        .iter()
+        .filter(|tool| tool.custom && tool.custom_format)
+        .count();
     count
 }
 

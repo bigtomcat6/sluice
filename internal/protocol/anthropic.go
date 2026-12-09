@@ -817,6 +817,9 @@ func (anthropicCodec) encodeRequest(req *Request, ctx *requestContext) ([]byte, 
 	if len(req.Tools) > 0 {
 		var tools []any
 		for _, t := range req.Tools {
+			if t.Custom {
+				return nil, unsupportedf("Responses custom tools cannot be represented in Messages")
+			}
 			tool := obj().set("name", t.Name)
 			if t.Description != "" {
 				tool.set("description", t.Description)
@@ -975,6 +978,9 @@ func anthropicBlocks(m Message, l *losses) ([]any, error) {
 			}
 			blocks = append(blocks, block)
 		case PartToolCall:
+			if p.Custom {
+				return nil, unsupportedf("Responses custom tool calls cannot be represented in Messages")
+			}
 			args, err := objectArgs(p)
 			if err != nil {
 				return nil, err

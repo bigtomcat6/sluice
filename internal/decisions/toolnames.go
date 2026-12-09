@@ -13,13 +13,18 @@ import (
 // event envelope.
 //
 // Layout: one uint32 entry count, then for each entry a uint32 length and its
-// UTF-8 bytes for alias, namespace and original name. The count is explicit so
-// no caller infers it from trailing bytes.
+// UTF-8 bytes for alias, namespace and original name. The high bit of the alias
+// length is the custom-tool flag (0 = function, 1 = Responses custom tool); the
+// remaining bits are the alias byte length. Every other length word keeps the
+// high bit clear. A custom-free table is byte-identical to the legacy format
+// because it carries no extra word. A custom top-level tool has an empty
+// namespace; a namespace custom child carries its namespace.
 const (
 	// ToolNamesMaxBytes bounds the complete alias table.
 	ToolNamesMaxBytes = 1 << 20
 	// ToolNamesMaxEntries is the exact entry-count ceiling.
 	ToolNamesMaxEntries = 65536
+	toolNamesCustomFlag = uint32(1 << 31)
 )
 
 // ErrInvalidToolNames reports a malformed or duplicate alias table. It is a
@@ -36,33 +41,52 @@ func decodeToolNameBlob(raw []byte) (*protocol.ToolNameMap, error) {
 	}
 	entries := make([]protocol.ToolName, 0, count)
 	cursor := 4
-	readString := func() (string, bool) {
+	readLength := func() (uint32, bool) {
 		if cursor+4 > len(raw) {
-			return "", false
+			return 0, false
 		}
-		length := int(binary.LittleEndian.Uint32(raw[cursor:]))
+		length := binary.LittleEndian.Uint32(raw[cursor:])
 		cursor += 4
-		if length < 0 || cursor+length > len(raw) {
+		return length, true
+	}
+	readString := func(length uint32) (string, bool) {
+		if length&toolNamesCustomFlag != 0 || int64(cursor)+int64(length) > int64(len(raw)) {
 			return "", false
 		}
-		value := string(raw[cursor : cursor+length])
-		cursor += length
+		value := string(raw[cursor : cursor+int(length)])
+		cursor += int(length)
 		return value, true
 	}
 	for i := 0; i < count; i++ {
-		alias, ok := readString()
+		aliasLength, ok := readLength()
 		if !ok {
 			return nil, ErrInvalidToolNames
 		}
-		namespace, ok := readString()
+		custom := aliasLength&toolNamesCustomFlag != 0
+		alias, ok := readString(aliasLength &^ toolNamesCustomFlag)
 		if !ok {
 			return nil, ErrInvalidToolNames
 		}
-		name, ok := readString()
+		namespaceLength, ok := readLength()
 		if !ok {
 			return nil, ErrInvalidToolNames
 		}
-		entries = append(entries, protocol.ToolName{Alias: alias, Namespace: namespace, Name: name})
+		namespace, ok := readString(namespaceLength)
+		if !ok {
+			return nil, ErrInvalidToolNames
+		}
+		nameLength, ok := readLength()
+		if !ok {
+			return nil, ErrInvalidToolNames
+		}
+		name, ok := readString(nameLength)
+		if !ok {
+			return nil, ErrInvalidToolNames
+		}
+		if !custom && namespace == "" {
+			return nil, ErrInvalidToolNames
+		}
+		entries = append(entries, protocol.ToolName{Alias: alias, Namespace: namespace, Name: name, Custom: custom})
 	}
 	if cursor != len(raw) {
 		return nil, ErrInvalidToolNames
@@ -77,16 +101,31 @@ func encodeToolNameBlob(names *protocol.ToolNameMap) ([]byte, error) {
 	}
 	raw := make([]byte, 4, 4+len(entries)*24)
 	binary.LittleEndian.PutUint32(raw, uint32(len(entries)))
-	appendString := func(value string) {
+	appendString := func(value string) error {
+		if len(value) > int(toolNamesCustomFlag-1) {
+			return ErrInvalidToolNames
+		}
 		var length [4]byte
 		binary.LittleEndian.PutUint32(length[:], uint32(len(value)))
 		raw = append(raw, length[:]...)
 		raw = append(raw, value...)
+		return nil
 	}
 	for _, entry := range entries {
-		appendString(entry.Alias)
-		appendString(entry.Namespace)
-		appendString(entry.Name)
+		aliasLength := uint32(len(entry.Alias))
+		if entry.Custom {
+			aliasLength |= toolNamesCustomFlag
+		}
+		var length [4]byte
+		binary.LittleEndian.PutUint32(length[:], aliasLength)
+		raw = append(raw, length[:]...)
+		raw = append(raw, entry.Alias...)
+		if err := appendString(entry.Namespace); err != nil {
+			return nil, err
+		}
+		if err := appendString(entry.Name); err != nil {
+			return nil, err
+		}
 		if len(raw) > ToolNamesMaxBytes {
 			return nil, ErrInvalidToolNames
 		}

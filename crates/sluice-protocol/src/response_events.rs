@@ -398,6 +398,22 @@ fn valid_json_object(text: &str) -> bool {
     text.trim_start().starts_with('{') && validate_response_json(text).is_ok()
 }
 
+/// Decode the fixed Chat function envelope a Responses custom tool exposes.
+/// The Chat wire always carries one object with a string `input`; missing,
+/// non-string or non-object arguments are the ordinary malformed tool-argument
+/// failure rather than a fallback to a plain function call.
+fn custom_tool_input(arguments: &ResponseArguments) -> Result<String, ResponseEventError> {
+    let object = arguments.object_json()?;
+    let value: serde_json::Value = serde_json::from_str(object)
+        .map_err(|_| malformed("custom tool call input must be one JSON object"))?;
+    let input = value
+        .as_object()
+        .and_then(|object| object.get("input"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| malformed("custom tool call input must be a string"))?;
+    Ok(input.to_string())
+}
+
 /// Compare already validated JSON without altering string or number tokens.
 fn significant_json_bytes(text: &str) -> impl Iterator<Item = u8> + '_ {
     let mut in_string = false;
@@ -3418,6 +3434,32 @@ fn encode_responses(
                     out.push(b',')?;
                 }
                 first_output = false;
+                // A Chat function call that exposed a request custom tool is
+                // returned as the original custom item. The Chat arguments are
+                // the fixed `{"input": "..."}` wrapper; any other shape follows
+                // the ordinary malformed-tool-argument failure.
+                let custom = if part.namespace.is_none() {
+                    tool_names.restore_custom(&part.name)
+                } else {
+                    None
+                };
+                if let Some((namespace, name)) = custom {
+                    let input = custom_tool_input(&part.arguments)?;
+                    out.extend(br#"{"type":"custom_tool_call","id":"#)?;
+                    generated.write(&mut out, "ctc_")?;
+                    out.extend(br#","call_id":"#)?;
+                    ids.write(&part.id, &mut out)?;
+                    out.extend(br#","name":"#)?;
+                    out.push_string(name)?;
+                    if !namespace.is_empty() {
+                        out.extend(br#","namespace":"#)?;
+                        out.push_string(namespace)?;
+                    }
+                    out.extend(br#","input":"#)?;
+                    out.push_string(&input)?;
+                    out.extend(br#","status":"completed"}"#)?;
+                    continue;
+                }
                 out.extend(br#"{"type":"function_call","id":"#)?;
                 generated.write(&mut out, "fc_")?;
                 out.extend(br#","call_id":"#)?;
