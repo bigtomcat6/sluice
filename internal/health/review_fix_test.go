@@ -8,56 +8,25 @@ import (
 	"sluice/internal/upstream"
 )
 
-// An older success dispatched before a corroborated newer ordinary 400 must not
-// clear the cooldown when it finishes later.
-func TestOlderSuccessCannotClearCorroboratedNewerOrdinary400(t *testing.T) {
+// An older success dispatched before a newer plain 400/422 must not clear the
+// immediate C60 cooldown when it finishes later.
+func TestOlderSuccessCannotClearNewerPlainRejection(t *testing.T) {
 	start := time.Unix(950000, 0)
 	h, now := trackerAt(start)
 	h.ReplaceProviders(map[string]string{"p": "cfg"})
 	id := h.Identity("cfg", "p", "m", "k")
 
 	olderSuccess := h.Begin(id)
-	c := h.Begin(id).Finish(ordinary400Result("one"))
-	if c == nil {
-		t.Fatal("ordinary 400 emitted no corroboration evidence")
+	c := h.Begin(id).Finish(plainRejectionResult(http.StatusBadRequest))
+	if c == nil || !c.Apply() {
+		t.Fatal("plain rejection corroboration did not apply")
 	}
-	if !c.Apply() {
-		t.Fatal("corroboration did not apply")
-	}
-	if got := retryDuration(t, h.State(id), *now); got != 30*time.Second {
-		t.Fatalf("corroborated 400 = %s, want 30s", got)
-	}
-	finishCandidateSuccess(olderSuccess, upstream.FailureTemporary)
-	if got := retryDuration(t, h.State(id), *now); got != 30*time.Second {
-		t.Fatalf("older success wiped the corroborated cooldown: %s", got)
-	}
-}
-
-// A failure that immediate settlement already penalized must not emit
-// corroboration evidence. The reported sequence is 400 completions at ordinals
-// 1, 2 and 4 tripping the batch, a later ordinal-3 failure, then stale evidence
-// for ordinal 4 re-penalizing on a different-endpoint success.
-func TestPenalizedBatchFailureEmitsNoCorroboration(t *testing.T) {
-	start := time.Unix(960000, 0)
-	h, now := trackerAt(start)
-	h.ReplaceProviders(map[string]string{"p": "cfg"})
-	id := h.Identity("cfg", "p", "m", "k")
-
-	t1 := h.Begin(id)
-	t2 := h.Begin(id)
-	t3 := h.Begin(id)
-	t4 := h.Begin(id)
-	t1.Finish(ordinary400Result("a"))
-	t2.Finish(ordinary400Result("b"))
-	c4 := t4.Finish(ordinary400Result("c"))
-	t3.Finish(Result{Status: http.StatusServiceUnavailable, Failure: testFailure(upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30)})
-	if c4 != nil {
-		t.Fatalf("penalized batch failure retained corroboration evidence")
-	}
-	// The batch used the base rung; the ordinal-3 failure advances once and the
-	// higher ordinal-4 penalty marker is not lost to the lower ordinal.
 	if got := retryDuration(t, h.State(id), *now); got != time.Minute {
-		t.Fatalf("batch plus ordinal-3 failure = %s, want 1m", got)
+		t.Fatalf("plain rejection = %s, want 1m", got)
+	}
+	finishCandidateSuccess(olderSuccess, upstream.FailureRequest)
+	if got := retryDuration(t, h.State(id), *now); got != time.Minute {
+		t.Fatalf("older success wiped the plain rejection cooldown: %s", got)
 	}
 }
 
@@ -83,36 +52,6 @@ func TestCorroborationDoesNotSurviveEntryRecreation(t *testing.T) {
 	}
 	if c.Apply() {
 		t.Fatal("stale corroboration applied to a recreated entry lifetime")
-	}
-}
-
-// A partial recovery newer than a plain 503 but older than a surviving
-// ordinary-400 batch keeps the batch rung and deadline, so a later failure
-// advances instead of restarting at the base tier and never shortens it.
-func TestPartialRecoveryPreservesBatchRungAndDeadline(t *testing.T) {
-	start := time.Unix(980000, 0)
-	h, now := trackerAt(start)
-	h.ReplaceProviders(map[string]string{"p": "cfg"})
-	id := h.Identity("cfg", "p", "m", "k")
-
-	finishFailure(h.Begin(id), upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30, "")
-	success := h.Begin(id)
-	h.Begin(id).Finish(ordinary400Result("a"))
-	h.Begin(id).Finish(ordinary400Result("b"))
-	h.Begin(id).Finish(ordinary400Result("c"))
-	state := h.State(id)
-	if state.State != "cooling" || state.RetryAt == nil {
-		t.Fatalf("batch did not cool: %+v", state)
-	}
-	batchUntil := *state.RetryAt
-	finishCandidateSuccess(success, upstream.FailureTemporary)
-	state = h.State(id)
-	if state.State != "cooling" || state.RetryAt == nil || *state.RetryAt != batchUntil {
-		t.Fatalf("partial recovery lost the batch deadline: %+v, want %s", state, batchUntil)
-	}
-	finishFailure(h.Begin(id), upstream.FailureTemporary, upstream.ScopeCandidate, upstream.PenaltyT30, "")
-	if got := retryDuration(t, h.State(id), *now); got != 2*time.Minute {
-		t.Fatalf("post-partial failure = %s, want next rung 2m", got)
 	}
 }
 
@@ -197,7 +136,10 @@ func TestCorroboratableMatrix(t *testing.T) {
 		scope  upstream.FailureScope
 		want   bool
 	}{
-		{"ordinary_request_400", http.StatusBadRequest, upstream.FailureTemporary, upstream.ScopeCandidate, true},
+		{"temporary_400", http.StatusBadRequest, upstream.FailureTemporary, upstream.ScopeCandidate, true},
+		{"plain_request_400", http.StatusBadRequest, upstream.FailureRequest, upstream.ScopeCandidate, true},
+		{"plain_request_422", http.StatusUnprocessableEntity, upstream.FailureRequest, upstream.ScopeCandidate, true},
+		{"plain_request_413", http.StatusRequestEntityTooLarge, upstream.FailureRequest, upstream.ScopeCandidate, false},
 		{"plain_408", http.StatusRequestTimeout, upstream.FailureTemporary, upstream.ScopeCandidate, true},
 		{"plain_503", http.StatusServiceUnavailable, upstream.FailureTemporary, upstream.ScopeCandidate, true},
 		{"unknown_404", http.StatusNotFound, upstream.FailureUnknown404, upstream.ScopeCandidate, true},

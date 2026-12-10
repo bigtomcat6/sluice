@@ -10,12 +10,11 @@ import (
 	"time"
 
 	"sluice/internal/routepolicy"
-	"sluice/internal/upstream"
 )
 
 // ordinary400Body is the plain request-shaped 400 used by the production
-// incident. The classifier has no finite class for it, so task C must treat it
-// as an ordinary 400 without changing the upstream matrix.
+// incident. The classifier has no finite body class for it, so the Go status
+// policy treats it as an ordinary request rejection.
 const ordinary400Body = `{"error":"SYNTHETIC_ORDINARY_400"}`
 
 func TestOrdinary400SwitchesToNextCandidate(t *testing.T) {
@@ -54,65 +53,12 @@ func TestOrdinary400SwitchesToNextCandidate(t *testing.T) {
 		t.Fatalf("ordinary 400 attempts = %+v", row.Attempts)
 	}
 	// The successful alternate proves the rejection was endpoint-specific, so
-	// the rejected endpoint starts its T30 base tier immediately.
+	// the rejected endpoint earns its C60 tier through corroboration.
 	if state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET"); state != "cooling" {
 		t.Fatalf("success alternate did not corroborate the ordinary 400: %s", state)
 	}
 	if state, _ := finalHealthState(t, d, "b", "large", "KEY_b"); state == "cooling" {
 		t.Fatalf("successful alternate was cooled: %s", state)
-	}
-}
-
-func TestOrdinary400SwitchesOnlyOnce(t *testing.T) {
-	var mu sync.Mutex
-	hosts := map[string]int{}
-	d, st := attemptDispatcher(t, 3, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		hosts[r.URL.Host]++
-		mu.Unlock()
-		switch r.URL.Host {
-		case "127.0.0.1:12345", "b.invalid":
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		default:
-			t.Fatalf("ordinary 400 switched a second time to %s", r.URL.Host)
-			return nil, nil
-		}
-	}))
-	w, err := failoverDispatch(d, context.Background(), false)
-	if err == nil || w.Code != http.StatusBadRequest {
-		t.Fatalf("second ordinary 400: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	// The terminal is the second real rejection, not the first one: the body
-	// keeps B's provider prefix and existing request-rejected template, under
-	// the existing client code rather than a task-C-specific enum.
-	if !strings.Contains(w.Body.String(), `"code":"upstream_rejected"`) ||
-		!strings.Contains(w.Body.String(), "[b] 上游拒绝了该请求") || strings.Contains(w.Body.String(), "[fake]") {
-		t.Fatalf("second ordinary 400 body = %s", w.Body.String())
-	}
-	if got := w.Header().Get("Retry-After"); got != "" {
-		t.Fatalf("second ordinary 400 inherited Retry-After %q", got)
-	}
-	mu.Lock()
-	got := map[string]int{}
-	for host, count := range hosts {
-		got[host] = count
-	}
-	mu.Unlock()
-	if got["127.0.0.1:12345"] != 1 || got["b.invalid"] != 1 || len(got) != 2 {
-		t.Fatalf("ordinary 400 sends = %v", got)
-	}
-	waitCompletionIdle(t, d.queue)
-	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 1))
-	if readErr != nil || row.Request.AttemptCount != 2 || len(row.Attempts) != 2 {
-		t.Fatalf("ordinary 400 once metadata: %+v attempts=%+v err=%v", row.Request, row.Attempts, readErr)
-	}
-	if row.Attempts[1].Provider != "b" || row.Attempts[1].UpstreamStatus == nil || *row.Attempts[1].UpstreamStatus != http.StatusBadRequest {
-		t.Fatalf("terminal attempt = %+v", row.Attempts[1])
-	}
-	// The switch reuses the existing attempt vocabulary; a plain 400 introduces
-	// no new reason or client code.
-	if row.Attempts[1].Reason != "retryable_http" || row.Attempts[1].ErrorCode == nil || *row.Attempts[1].ErrorCode != "upstream_rejected" {
-		t.Fatalf("terminal attempt vocabulary = %+v", row.Attempts[1])
 	}
 }
 
@@ -133,7 +79,7 @@ func TestOrdinary400CommandCodeInsufficientCreditsStaysTerminal(t *testing.T) {
 		return hotResponse(http.StatusOK, hotOK), nil
 	}))
 	// The verified Command Code denial is 400-shaped but never an ordinary 400:
-	// it must neither switch to the backup nor feed the batched T30 health rule.
+	// it must neither switch to the backup nor feed candidate health.
 	for i := 1; i <= 3; i++ {
 		w, err := failoverDispatchSession(d, context.Background(), false, fmt.Sprintf("command-code-denial-%d", i))
 		if err == nil || w.Code != http.StatusBadRequest {
@@ -199,152 +145,6 @@ func TestOrdinary400EndsOverDeferredShort429(t *testing.T) {
 	}
 }
 
-func TestOrdinary400PrefersDifferentHostnameIgnoringSchemeAndPort(t *testing.T) {
-	var mu sync.Mutex
-	var hosts []string
-	d, st := thinkingLegacyDispatcher(t, 3, []thinkingTarget{
-		{id: "a", baseURL: "https://localhost:8443/v1", upstream: "vendor/a"},
-		{id: "b", baseURL: "http://localhost/v1", upstream: "vendor/b"},
-		{id: "c", baseURL: "https://other.invalid/v1", upstream: "vendor/c"},
-	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		hosts = append(hosts, r.URL.Host)
-		mu.Unlock()
-		if r.URL.Host == "localhost:8443" {
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		}
-		return hotResponse(http.StatusOK, hotOK), nil
-	}))
-	w, err := failoverDispatch(d, context.Background(), false)
-	if err != nil || w.Code != http.StatusOK {
-		t.Fatalf("different hostname: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	mu.Lock()
-	got := append([]string(nil), hosts...)
-	mu.Unlock()
-	if len(got) != 2 || got[0] != "localhost:8443" || got[1] != "other.invalid" {
-		t.Fatalf("different hostname sends = %v", got)
-	}
-	waitCompletionIdle(t, d.queue)
-	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 1))
-	if readErr != nil || row.Request.AttemptCount != 2 || len(row.Attempts) != 2 ||
-		row.Attempts[0].Provider != "a" || row.Attempts[1].Provider != "c" {
-		t.Fatalf("different hostname metadata: %+v attempts=%+v err=%v", row.Request, row.Attempts, readErr)
-	}
-}
-
-func TestOrdinary400PreferenceSkipsCoolingForeignCandidate(t *testing.T) {
-	var mu sync.Mutex
-	var hosts []string
-	d, st := thinkingLegacyDispatcher(t, 3, []thinkingTarget{
-		{id: "a", baseURL: "https://a.invalid/v1", upstream: "vendor/a"},
-		{id: "b", baseURL: "https://b.invalid/v1", upstream: "vendor/b"},
-		{id: "c", baseURL: "https://a.invalid/v2", upstream: "vendor/c"},
-		{id: "d", baseURL: "https://c.invalid/v1", upstream: "vendor/d"},
-	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		hosts = append(hosts, r.URL.Host)
-		mu.Unlock()
-		if r.URL.Host == "a.invalid" && strings.HasPrefix(r.URL.Path, "/v1/") {
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		}
-		return hotResponse(http.StatusOK, hotOK), nil
-	}))
-	// The first foreign candidate is cooling. The preference must look past it
-	// to the next different-host candidate instead of proposing a candidate the
-	// existing health gate will skip.
-	coolingProvider(t, d, "b", "large", "KEY_b", "60")
-	w, err := failoverDispatch(d, context.Background(), false)
-	if err != nil || w.Code != http.StatusOK {
-		t.Fatalf("cooling foreign candidate: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	mu.Lock()
-	got := append([]string(nil), hosts...)
-	mu.Unlock()
-	if len(got) != 2 || got[0] != "a.invalid" || got[1] != "c.invalid" {
-		t.Fatalf("cooling foreign sends = %v", got)
-	}
-	waitCompletionIdle(t, d.queue)
-	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 1))
-	if readErr != nil || row.Request.AttemptCount != 2 || len(row.Attempts) != 2 ||
-		row.Attempts[0].Provider != "a" || row.Attempts[1].Provider != "d" {
-		t.Fatalf("cooling foreign metadata: %+v attempts=%+v err=%v", row.Request, row.Attempts, readErr)
-	}
-}
-
-func TestOrdinary400PreferenceKeepsUntouchedOrderAfterPromotedFailure(t *testing.T) {
-	var mu sync.Mutex
-	var hosts []string
-	d, _ := thinkingLegacyDispatcher(t, 4, []thinkingTarget{
-		{id: "a", baseURL: "https://a.invalid/a-v1", upstream: "vendor/a"},
-		{id: "b", baseURL: "https://a.invalid:8443/v1", upstream: "vendor/b"},
-		{id: "c", baseURL: "https://a.invalid:8444/v1", upstream: "vendor/c"},
-		{id: "d", baseURL: "https://b.invalid/v1", upstream: "vendor/d"},
-	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		hosts = append(hosts, r.URL.Host)
-		mu.Unlock()
-		if r.URL.Host == "a.invalid" && strings.HasPrefix(r.URL.Path, "/a-v1/") {
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		}
-		return hotResponse(http.StatusServiceUnavailable, `{"error":"SYNTHETIC_503"}`), nil
-	}))
-	w, err := failoverDispatch(d, context.Background(), false)
-	if err == nil || w.Code != http.StatusBadGateway {
-		t.Fatalf("promoted failure terminal: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	mu.Lock()
-	got := append([]string(nil), hosts...)
-	mu.Unlock()
-	// D is the only different hostname, so it is promoted. After it fails with
-	// a retryable 503, the untouched candidates keep their frozen order B then C.
-	want := []string{"a.invalid", "b.invalid", "a.invalid:8443", "a.invalid:8444"}
-	if len(got) != len(want) {
-		t.Fatalf("promoted failure sends = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("promoted failure sends = %v, want %v", got, want)
-		}
-	}
-}
-
-// A request that ultimately fails never corroborates its own ordinary 400, so
-// the original three-distinct-session gate still decides when that candidate
-// cools.
-func TestOrdinary400FinalFailureStillRequiresThreeSessions(t *testing.T) {
-	clock := &policyClock{at: time.Unix(300000, 0)}
-	var mu sync.Mutex
-	fakeCalls := 0
-	d, _ := attemptDispatcherWithProviders(t, 1, nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		fakeCalls++
-		return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-	}), func(s *seams) { s.now = clock.now })
-
-	for i := 1; i <= 3; i++ {
-		w, err := failoverDispatchSession(d, context.Background(), false, fmt.Sprintf("ordinary-400-final-%d", i))
-		if err == nil || w.Code != http.StatusBadRequest {
-			t.Fatalf("session %d: status=%d err=%v body=%s", i, w.Code, err, w.Body.String())
-		}
-		waitCompletionIdle(t, d.queue)
-		state, _ := finalHealthState(t, d, "fake", "large", "C1_FAKE_SECRET")
-		if i < 3 && state == "cooling" {
-			t.Fatalf("a failed ordinary 400 cooled after %d session(s): %s", i, state)
-		}
-		if i == 3 && state != "cooling" {
-			t.Fatalf("three failed ordinary 400 sessions did not cool: %s", state)
-		}
-	}
-	mu.Lock()
-	got := fakeCalls
-	mu.Unlock()
-	if got != 3 {
-		t.Fatalf("fake sends = %d, want 3", got)
-	}
-}
-
 func TestOrdinary400SkipsCoolingCandidateThenSwitches(t *testing.T) {
 	var mu sync.Mutex
 	var hosts []string
@@ -388,15 +188,26 @@ func TestOrdinary400SkipsCoolingCandidateThenSwitches(t *testing.T) {
 	}
 }
 
-func TestOrdinary400ContextOverflowStaysTerminal(t *testing.T) {
-	calls := 0
-	d, _ := attemptDispatcher(t, 2, roundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls++
+// A genuine structured context rejection is no longer a fallback veto. It uses
+// the frozen candidates in order and keeps the sanitized context mapping.
+func TestContextOverflow400UsesFrozenCandidates(t *testing.T) {
+	var mu sync.Mutex
+	var hosts []string
+	d, _ := attemptDispatcher(t, 2, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		hosts = append(hosts, r.URL.Host)
+		mu.Unlock()
 		return hotResponse(http.StatusBadRequest, `{"error":{"code":"context_length_exceeded","message":"SYNTHETIC_CONTEXT_PRIVATE"}}`), nil
 	}))
 	w, err := failoverDispatch(d, context.Background(), false)
-	if err == nil || w.Code != http.StatusBadRequest || calls != 1 {
-		t.Fatalf("context 400: status=%d calls=%d err=%v body=%s", w.Code, calls, err, w.Body.String())
+	if err == nil || w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"context_length_exceeded"`) {
+		t.Fatalf("context 400: status=%d err=%v body=%s", w.Code, err, w.Body.String())
+	}
+	mu.Lock()
+	got := append([]string(nil), hosts...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "127.0.0.1:12345" || got[1] != "b.invalid" {
+		t.Fatalf("context 400 sends = %v", got)
 	}
 }
 
@@ -439,40 +250,6 @@ func TestOrdinary400UnadmittedUnknownFieldStaysTerminal(t *testing.T) {
 	}
 }
 
-func TestOrdinary400PrefersDifferentUpstreamOrigin(t *testing.T) {
-	var mu sync.Mutex
-	var paths []string
-	d, st := thinkingLegacyDispatcher(t, 3, []thinkingTarget{
-		{id: "a", baseURL: "https://same.invalid/v1", upstream: "vendor/a"},
-		{id: "b", baseURL: "https://same.invalid/v2", upstream: "vendor/b"},
-		{id: "c", baseURL: "https://other.invalid/v1", upstream: "vendor/c"},
-	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		paths = append(paths, r.URL.Host+r.URL.Path)
-		mu.Unlock()
-		if r.URL.Host == "same.invalid" && strings.HasPrefix(r.URL.Path, "/v1/") {
-			return hotResponse(http.StatusBadRequest, ordinary400Body), nil
-		}
-		return hotResponse(http.StatusOK, hotOK), nil
-	}))
-	w, err := failoverDispatch(d, context.Background(), false)
-	if err != nil || w.Code != http.StatusOK {
-		t.Fatalf("different origin: status=%d err=%v body=%s", w.Code, err, w.Body.String())
-	}
-	mu.Lock()
-	got := append([]string(nil), paths...)
-	mu.Unlock()
-	if len(got) != 2 || !strings.HasPrefix(got[0], "same.invalid/v1/") || !strings.HasPrefix(got[1], "other.invalid/v1/") {
-		t.Fatalf("different origin sends = %v", got)
-	}
-	waitCompletionIdle(t, d.queue)
-	row, readErr := st.ReadHistoryDetail(context.Background(), fmt.Sprintf("%032x", 1))
-	if readErr != nil || row.Request.AttemptCount != 2 || len(row.Attempts) != 2 ||
-		row.Attempts[0].Provider != "a" || row.Attempts[1].Provider != "c" {
-		t.Fatalf("different origin metadata: %+v attempts=%+v err=%v", row.Request, row.Attempts, readErr)
-	}
-}
-
 func TestOrdinary400SwitchesOnTargetGroup(t *testing.T) {
 	groups := []routepolicy.Group{{ID: "pool", Name: "Pool", Kind: routepolicy.KindAllocation, Mode: "sequential",
 		Members: []routepolicy.Card{{Provider: "a"}, {Provider: "b"}, {Provider: "c"}}}}
@@ -498,38 +275,5 @@ func TestOrdinary400SwitchesOnTargetGroup(t *testing.T) {
 	}
 	if detail.Attempts[0].Provider != "a" || detail.Attempts[1].Provider != "b" {
 		t.Fatalf("target group attempts = %+v", detail.Attempts)
-	}
-}
-
-func TestOrdinary400PredicateMatrix(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		status       int
-		failure      upstream.Failure
-		observation  upstream.FailureObservation
-		learned      bool
-		imageRefusal bool
-		want         bool
-	}{
-		{name: "bare_status", status: http.StatusBadRequest, want: true},
-		{name: "request_class", status: http.StatusBadRequest, failure: upstream.Failure{Class: upstream.FailureRequest}, want: true},
-		{name: "unprocessable_status", status: http.StatusUnprocessableEntity, failure: upstream.Failure{Class: upstream.FailureRequest}},
-		{name: "context_class", status: http.StatusBadRequest, failure: upstream.Failure{Class: upstream.FailureContext}},
-		{name: "content_class", status: http.StatusBadRequest, failure: upstream.Failure{Class: upstream.FailureContent}},
-		{name: "context_flag", status: http.StatusBadRequest, observation: upstream.FailureObservation{ContextOverflow: true}},
-		{name: "image_veto", status: http.StatusBadRequest, observation: upstream.FailureObservation{ImageRefusalVeto: true}},
-		{name: "command_code_insufficient_credits", status: http.StatusBadRequest,
-			observation: upstream.FailureObservation{InsufficientCredits: true}},
-		{name: "learned_unknown_field", status: http.StatusBadRequest, learned: true},
-		{name: "unlearned_unknown_field", status: http.StatusBadRequest,
-			observation: upstream.FailureObservation{UnknownField: upstream.UnknownFieldSignal{Field: upstream.UnknownFieldStore}}},
-		{name: "classified_image_refusal", status: http.StatusBadRequest, imageRefusal: true},
-		{name: "already_fallback_eligible_class", status: http.StatusBadRequest, failure: upstream.Failure{Class: upstream.FailureTemporary}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ordinary400(tc.status, tc.failure, tc.observation, tc.learned, tc.imageRefusal); got != tc.want {
-				t.Fatalf("ordinary400 = %t, want %t", got, tc.want)
-			}
-		})
 	}
 }

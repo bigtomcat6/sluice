@@ -156,6 +156,19 @@ func canFallback(failure upstream.Failure, gate *gateway.CommitGate, ctxErr erro
 	return failure.CanFallback && ctxErr == nil && gate != nil && gate.CanSwitch()
 }
 
+// withholdFallback keeps one complete rejection terminal and health-neutral
+// without discarding its finite class for the client template. It is used for
+// the request-local and account signals whose existing policy outranks the
+// ordinary candidate fallback: an admitted or unadmitted unknown field, an
+// image refusal, and a first unretried sealed-history mismatch.
+func withholdFallback(failure *upstream.Failure) {
+	if failure == nil {
+		return
+	}
+	failure.CanFallback = false
+	failure.Scope, failure.Penalty = upstream.ScopeNone, upstream.PenaltyNone
+}
+
 // provisionalClient reports the client protocols whose SSE stream can enter a
 // provisional response. Gemini and Ollama keep their existing first-frame path.
 func provisionalClient(id protocol.ID) bool {
@@ -198,66 +211,15 @@ func (w *beforeSemanticWatch) stop() {
 	<-w.exited
 }
 
-// ordinary400 reports one complete request-shaped HTTP 400 that the ordinary
-// failover path may move once. It is deliberately independent of
-// Failure.CanFallback: a request-class failure is a veto in the finite matrix.
-// Known context, image-refusal, image-veto and unknown-field evidence is
-// excluded; a bare status with no finite class is the production ordinary 400.
-// The verified Command Code insufficient-credits denial is also excluded: it
-// stays a quota-observation terminal and never becomes fallback or T30 health.
-func ordinary400(status int, failure upstream.Failure, observation upstream.FailureObservation, learned, imageRefusal bool) bool {
-	if status != http.StatusBadRequest || learned || imageRefusal || observation.ContextOverflow ||
-		observation.ImageRefusalVeto || observation.InsufficientCredits || !observation.UnknownField.IsZero() {
-		return false
-	}
-	return failure.Class == upstream.FailureRequest || failure.Class == upstream.FailureNone
-}
-
 // upstreamHost returns the lower-case hostname of an already validated base
 // URL, ignoring the scheme and port. An unparseable or empty hostname returns
-// an empty string, which the preference treats as no evidence.
+// an empty string, which callers treat as no evidence.
 func upstreamHost(base string) string {
 	u, err := url.Parse(base)
 	if err != nil {
 		return ""
 	}
 	return strings.ToLower(u.Hostname())
-}
-
-// preferDifferentHost moves the first remaining frozen candidate whose
-// upstream hostname differs from the rejected target to the next position. A
-// candidate this request already sent, or one the read-only health gate proves
-// cooling, is skipped so an existing send gate does not undo the preference.
-// Only the chosen candidate moves: the relative order of every untouched
-// candidate stays intact, so a later promoted failure resumes the frozen order.
-// This is a preference for the one ordinary-400 switch, not a filter.
-func (d *Dispatcher) preferDifferentHost(providers []configured.Upstream, index int, sel *session.RequestSelection, rejected configured.Route) configured.Upstream {
-	host := upstreamHost(rejected.BaseURL)
-	if sel == nil || host == "" || index < 0 || index >= len(providers) {
-		return configured.Upstream{}
-	}
-	if d.health != nil {
-		d.syncHealthConfig()
-	}
-	for i := index; i < len(providers); i++ {
-		target := providers[i]
-		p, ok := sel.FrozenProvider(target.Provider)
-		if !ok || upstreamHost(p.BaseURL) == host || sel.TargetStarted(target) {
-			continue
-		}
-		if d.health != nil {
-			if cooling := d.health.CoolingReadOnly(providerHealthConfig(p), p.ID, target.Model); cooling != nil {
-				continue
-			}
-		}
-		if i != index {
-			candidate := target
-			copy(providers[index+1:i+1], providers[index:i])
-			providers[index] = candidate
-		}
-		return target
-	}
-	return configured.Upstream{}
 }
 
 func (d *Dispatcher) isDraining() bool { return d.draining != nil && d.draining() }
@@ -503,7 +465,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	var last *store.AttemptOutcome
 	var lastResult gateway.RelayResult
 	var lastRealProvider, last503Hint string
-	// corroborations retains this request's candidate ordinary 400/404/5xx
+	// corroborations retains this request's candidate ordinary 400/422 or 404/5xx
 	// rejections with their dispatch ordinal and configuration generation. It is
 	// applied only if a later attempt succeeds on a different endpoint.
 	var corroborations []*health.Corroboration
@@ -511,12 +473,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	// ordinary upstream failure. ordinaryResult keeps the most recent ordinary
 	// real rejection so a later image refusal cannot mask its 503/429.
 	var lastWasImage bool
-	// lastWasOrdinary400 marks the last real send's plain request-shaped 400. It
-	// outranks a deferred short-429 resend: once the one 400 switch has no
-	// eligible alternate, the client keeps the real 400 terminal.
-	var lastWasOrdinary400 bool
-	// ordinary400Switched is the one 400 switch this logical request may use.
-	var ordinary400Switched bool
+	// lastWasClientRejection marks the last real send's ordinary 400/422. It
+	// outranks a deferred short-429 resend: once the frozen candidates are
+	// exhausted, the client keeps the last real request rejection.
+	var lastWasClientRejection bool
 	// provisionalSwitches counts provisional-period moves (maximum two).
 	provisionalSwitches := 0
 	var ordinaryResult *gateway.RelayResult
@@ -870,7 +830,6 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 	groupBlocked := map[configured.Upstream]error{}
 	groupRejected := map[configured.Upstream]bool{}
 	var waitWinner configured.Upstream
-	var preferred400Target configured.Upstream
 	fullThisPass := []configured.Upstream{}
 	var rateEarliest *time.Time
 	var deadline time.Time
@@ -1370,11 +1329,11 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 						return e
 					}
 				}
-				if lastWasOrdinary400 {
-					// The one plain-400 switch had no eligible alternate. The
-					// real 400 terminal wins over any earlier deferred short
-					// 429; the existing short-429 lifecycle elsewhere keeps
-					// its own behavior.
+				if lastWasClientRejection {
+					// The frozen candidates are exhausted on a real 400/422.
+					// That last request rejection wins over any earlier deferred
+					// short 429; the existing short-429 lifecycle elsewhere
+					// keeps its own behavior.
 					return finishLastReal()
 				}
 				if handled, e := tryShort429Retry(); e != nil {
@@ -1511,11 +1470,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 		}
 		group := instanceGroups[target]
 		groupGrant := fromWait
-		preferHost := target == preferred400Target
-		if preferHost {
-			preferred400Target = configured.Upstream{}
-		}
-		if group.Key != "" && !selectedGroups[group.Key] && !bypassHealth && !stickyCacheOnly && !retrying && !fromWait && !preferHost && groupBlocked[target] == nil && d.runtime.Capacity() != nil {
+		if group.Key != "" && !selectedGroups[group.Key] && !bypassHealth && !stickyCacheOnly && !retrying && !fromWait && groupBlocked[target] == nil && d.runtime.Capacity() != nil {
 			var members []configured.Upstream
 			for _, member := range providers[index-1:] {
 				if instanceGroups[member].Key != group.Key {
@@ -2643,7 +2598,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			}
 			if gate.CanSwitch() && canSend() && nextCandidate() && !d.isDraining() && root.Err() == nil {
 				lastResult, lastRealProvider = result, lease.Route.ProviderID
-				lastWasImage, lastWasOrdinary400 = false, false
+				lastWasImage, lastWasClientRejection = false, false
 				d.logProvisionalSwitch(sel, lease.Route.ProviderID, result.ErrorCode)
 				if err := advanceAfterProvisionalFailure(lease.Route.ProviderID); err != nil {
 					return local(503, "config_changed")
@@ -2679,7 +2634,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					result.Diagnostic = gateway.DiagnosticTLS
 				}
 			}
-			d.finishHealth(ctx, ticket, result, "", "", false)
+			d.finishHealth(ctx, ticket, result, "")
 			ticket.Release()
 			cancel(nil)
 			// A transport/read failure is inconclusive for the account's quota;
@@ -2765,6 +2720,10 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				}
 			}
 			imageRefusal := refusalClass != gateway.ImageRefusalNone
+			// An exact structured request-body-size rejection is terminal and
+			// health-neutral. It is deliberately narrower than ImageRefusalVeto:
+			// content, context and quota vetoes are not body size.
+			bodyTooLarge := observation.RequestBodyTooLarge
 			// The client boundary uses the default relay's single-value read so
 			// a real 429 keeps exactly the same original header. Passive health
 			// keeps its existing at-most-one-value input and its own cooldown.
@@ -2809,6 +2768,41 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				result.Failure = upstream.Failure{}
 				result.NoteFailureSignals(upstream.FailureObservation{})
 			}
+			// The existing request-local and account signals keep their
+			// terminal policy. They may still carry a finite class for the
+			// client template, but they never switch or feed passive health.
+			if imageRefusal || bodyTooLarge || !observation.UnknownField.IsZero() || invalidContent && !invalidHandled {
+				withholdFallback(&result.Failure)
+			}
+			if observation.InsufficientCredits {
+				// The verified vendor denial remains a quota observation with
+				// no finite class; quota_freeze_dispatch owns its terminal.
+				result.Failure = upstream.Failure{}
+			}
+			// The ordinary candidate policy moves every complete,
+			// fallback-eligible rejection below. Request, context and content are
+			// the request-shaped classes whose fixed managed target stays
+			// terminal. The request-local vetoes above already cleared
+			// CanFallback.
+			requestRejection := (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+				(result.Failure.Class == upstream.FailureRequest ||
+					result.Failure.Class == upstream.FailureContext ||
+					result.Failure.Class == upstream.FailureContent) &&
+				result.Failure.CanFallback
+			clientRejection := requestRejection && !sel.ManagedFixed()
+			failoverTerminal := sel.AttemptLimit() > 1 || sel.UnlimitedAttempts()
+			// The ordinary 400/422 status mapping is independent of the finite
+			// class: every fallback-eligible 422 that ends a failover-enabled
+			// sequence reports 400, while the class still owns the final code,
+			// message and health. The request-local no-fallback mappings above,
+			// a single send and a fixed managed target keep their own terminals.
+			eligible422 := resp.StatusCode == http.StatusUnprocessableEntity &&
+				result.Failure.CanFallback && !bodyTooLarge && !sel.ManagedFixed()
+			if eligible422 && failoverTerminal {
+				// The audited upstream status stays 422. The decision adapter's
+				// code and message are untouched.
+				result.DownstreamStatus = http.StatusBadRequest
+			}
 			// An abort winner may have set the gate before publishing its cause.
 			// Join it before accounting for health; a still open gate stays
 			// watched through the Header acquisition below.
@@ -2833,13 +2827,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				// Chat upstream template is not a System One error message.
 				result.ClientMessage = gateway.ClientErrorMessage(lease.Route.ProviderID, template, redact)
 			}
-			// Task C opens exactly the ordinary request-shaped 400. The finite
-			// context, image-refusal, decision-safety and learned unknown-field
-			// vetoes stay terminal. A fixed managed target never changes its
-			// behavior.
-			plain400 := !sel.ManagedFixed() && readErr == nil && !decisionSafety && (!invalidContent || invalidHandled) &&
-				ordinary400(resp.StatusCode, result.Failure, observation, learned, imageRefusal)
-			if learned || imageRefusal || decisionSafety || invalidContent && !invalidHandled {
+			if learned || imageRefusal || bodyTooLarge || decisionSafety || invalidContent && !invalidHandled {
 				// Count the real send, but report no upstream outcome to passive
 				// health. An image refusal, a documented safety block or a
 				// first unretried sealed-history mismatch is not account or
@@ -2851,7 +2839,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 					// An incomplete body is a neutral exit for health only.
 					healthResult.ErrorCode = gateway.CodeUpstreamReadFailed
 				}
-				if corroboration := d.finishHealth(ctx, ticket, healthResult, ra, sel.SessionHMAC, plain400); corroboration != nil {
+				if corroboration := d.finishHealth(ctx, ticket, healthResult, ra); corroboration != nil {
 					corroborations = append(corroborations, corroboration)
 				}
 				ticket.Release()
@@ -2891,7 +2879,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			lastResult = result
 			lastRealProvider = lease.Route.ProviderID
 			lastWasImage = imageRefusal
-			lastWasOrdinary400 = plain400
+			lastWasClientRejection = clientRejection
 			if imageRefusal {
 				imageRefusalProvider = target.Provider
 				imageRefusalClass = refusalClass
@@ -2928,16 +2916,14 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			// A failed task-E cooling probe must not reach this branch: its
 			// terminal is never followed by A/C/F. This baseline has no probe
 			// state; when E lands, its request-local guard precedes this rule.
-			plain400Retry := plain400 && !ordinary400Switched && !carryRequest.Replaying() &&
-				gate.CanSwitch() && attemptCtx.Err() == nil && root.Err() == nil && canSend()
-			if plain400Retry {
-				ordinary400Switched = true
-			}
 			// A replay may now move to a different frozen target: a candidate that is
 			// not the sealed issuer sends the request without that history. The
-			// one ordinary-400 and image-refusal resends keep their existing
-			// carry guard.
-			retryable := imageRetry || plain400Retry || !learned && canSend() && readErr == nil && canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety
+			// image-refusal resend keeps its existing carry guard; ordinary
+			// 400/422 uses the shared complete-uncommitted fallback rule, except
+			// that a fixed managed target keeps its terminal behavior.
+			retryable := imageRetry || !learned && canSend() && readErr == nil &&
+				canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety &&
+				!(requestRejection && sel.ManagedFixed())
 			var localCode string
 			if !retryable && attemptCtx.Err() == nil {
 				switch {
@@ -3087,10 +3073,6 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				cursorDriven, cursorStepKey, cursorStepCause = true, frozenKey, "http_rejection"
 				providers = nil
 				index = 0
-			} else if plain400Retry {
-				// Prefer a different upstream host for this one 400 switch. The
-				// frozen cursor path keeps its own legal order and is untouched.
-				preferred400Target = d.preferDifferentHost(providers, index, sel, lease.Route)
 			}
 			continue
 		}
@@ -3109,7 +3091,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			result.ChatShape = nil
 			relayErr = session.ErrStalledAfterSwitch
 		}
-		d.finishHealth(ctx, ticket, result, ra, "", false)
+		d.finishHealth(ctx, ticket, result, ra)
 		ticket.Release()
 		cancel(nil)
 		// A complete upstream quota rejection (a 402-classified relay terminal or
@@ -3184,7 +3166,7 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				provisionalSwitches++
 			}
 			lastResult, lastRealProvider = result, lease.Route.ProviderID
-			lastWasImage, lastWasOrdinary400 = false, false
+			lastWasImage, lastWasClientRejection = false, false
 			d.logProvisionalSwitch(sel, lease.Route.ProviderID, result.ErrorCode)
 			if err := advanceAfterProvisionalFailure(lease.Route.ProviderID); err != nil {
 				return local(503, "config_changed")

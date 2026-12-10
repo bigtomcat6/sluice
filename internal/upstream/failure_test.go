@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -119,6 +120,10 @@ func failureAssert(t *testing.T, got, want Failure) {
 	}
 }
 
+// plainRejection is the ordinary unclassified 400/422 status policy: a request
+// semantic class with the candidate-scoped C60 tier and fallback eligibility.
+var plainRejection = Failure{Class: FailureRequest, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true}
+
 func failureObservationIsZero(observation FailureObservation) bool {
 	return observation.Failure == (Failure{}) && observation.RawUsage == nil && !observation.ContextOverflow && !observation.RateLimitSignal
 }
@@ -206,8 +211,8 @@ func TestFailureStatusMatrix(t *testing.T) {
 		{"explicit 504", 504, unknownBody, Failure{Class: FailureTemporary, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyT30, CanFallback: true}},
 		{"explicit 529", 529, unknownBody, Failure{Class: FailureTemporary, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyT30, CanFallback: true}},
 		{"explicit 599", 599, unknownBody, Failure{Class: FailureTemporary, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyT30, CanFallback: true}},
-		{"unknown 400", 400, unknownBody, Failure{}},
-		{"unknown 422", 422, unknownBody, Failure{}},
+		{"unknown 400", 400, unknownBody, Failure{Class: FailureRequest, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true}},
+		{"unknown 422", 422, unknownBody, Failure{Class: FailureRequest, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true}},
 		{"unknown 409", 409, unknownBody, Failure{}},
 		{"unknown 499", 499, unknownBody, Failure{}},
 		{"unknown 300", 300, unknownBody, Failure{}},
@@ -244,32 +249,32 @@ func TestFailureSemanticPriorityAndScope(t *testing.T) {
 		{
 			name: "request vetoes quota on 402", kind: EnvelopeHTTP, status: 402,
 			body: `{"error":{"code":"test_request","type":"test_quota"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "request vetoes temporary on 503", kind: EnvelopeHTTP, status: 503,
 			body: `{"error":{"code":"test_request","type":"test_quota"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "content vetoes credential on 402", kind: EnvelopeHTTP, status: 402,
 			body: `{"error":{"code":"test_content","type":"test_credential"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "content vetoes credential on 503", kind: EnvelopeHTTP, status: 503,
 			body: `{"error":{"code":"test_content","type":"test_credential"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "structured context vetoes quota on 402", kind: EnvelopeHTTP, status: 402,
 			body: `{"error":{"code":"context_length_exceeded","type":"test_quota"}}`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 		{
 			name: "structured context vetoes temporary on 503", kind: EnvelopeHTTP, status: 503,
 			body: `{"error":{"code":"context_length_exceeded","type":"test_quota"}}`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 		{
 			name: "candidate quota on 400", kind: EnvelopeHTTP, status: 400,
@@ -364,22 +369,22 @@ func TestFailureSemanticPriorityAndScope(t *testing.T) {
 		{
 			name: "plain request on 402", kind: EnvelopeHTTP, status: 402,
 			body: `{"error":{"code":"test_request"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "plain request on 503", kind: EnvelopeHTTP, status: 503,
 			body: `{"error":{"code":"test_request"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "content rejection on 403", kind: EnvelopeHTTP, status: 403,
 			body: `{"error":{"code":"test_content"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "content rejection on 503", kind: EnvelopeHTTP, status: 503,
 			body: `{"error":{"code":"test_content"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule},
+			want: Failure{Class: FailureContent, Evidence: EvidenceVendorRule, CanFallback: true},
 		},
 		{
 			name: "HTTP 200 SSE error code 503", kind: EnvelopeSSE, status: 200,
@@ -476,8 +481,8 @@ func TestFailureUntrustedBodyAndVendorIsolation(t *testing.T) {
 		})
 	}
 
-	if got := failureRead(t, 400, `{"choices":[{"message":{"content":"test_quota"}}]}`, classifier).Failure; got != (Failure{}) {
-		t.Fatalf("normal choices content at 400 = %+v, want zero", got)
+	if got := failureRead(t, 400, `{"choices":[{"message":{"content":"test_quota"}}]}`, classifier).Failure; got != (Failure{Class: FailureRequest, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true}) {
+		t.Fatalf("normal choices content at 400 = %+v, want the ordinary status policy", got)
 	}
 
 	sameNameOtherVendor := failureFakeVendorSpec()
@@ -703,23 +708,23 @@ func TestReadHTTPFailureLegacyContextMapping(t *testing.T) {
 		{"413 explicit body size is not context", 413, `{"error":{"code":"request_too_large","message":"unrelated"}}`, false, Failure{}},
 		{"413 structured context", 413, `{"error":{"code":"context_length_exceeded"}}`, true, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol}},
 		{"413 documented phrase", 413, `{"error":{"message":"maximum context length"}}`, true, Failure{}},
-		{"422 structured code", 422, `{"error":{"code":"context_length_exceeded","message":"unrelated"}}`, true, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol}},
-		{"400 structured code", 400, `{"error":{"code":"context_length_exceeded","message":"unrelated"}}`, true, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol}},
-		{"400 documented phrase", 400, `{"error":{"message":"MAXIMUM CONTEXT LENGTH"}}`, true, Failure{}},
-		{"422 documented phrase", 422, `{"error":{"message":"prompt is too long"}}`, true, Failure{}},
-		{"400 unrelated", 400, `{"error":{"message":"unrelated"}}`, false, Failure{}},
-		{"400 phrase outside error message", 400, `{"error":{"message":"ok"},"note":"maximum context length"}`, false, Failure{}},
-		{"400 prompt echo", 400, `{"messages":[{"role":"user","content":"maximum context length"}]}`, false, Failure{}},
-		{"400 null error with prompt echo", 400, `{"error":null,"prompt":"maximum context length"}`, false, Failure{}},
-		{"400 null root", 400, `null`, false, Failure{}},
-		{"400 string root uses old decode-error branch", 400, `"maximum context length"`, true, Failure{}},
-		{"422 array root uses old decode-error branch", 422, `["prompt is too long"]`, true, Failure{}},
-		{"400 string error uses its own text", 400, `{"error":"maximum context length","prompt":"unrelated"}`, true, Failure{}},
-		{"400 string error does not scan other fields", 400, `{"error":"opaque","prompt":"maximum context length"}`, false, Failure{}},
-		{"422 non-string message does not scan other fields", 422, `{"error":{"message":7},"prompt":"prompt is too long"}`, false, Failure{}},
-		{"400 non-JSON phrase", 400, `maximum context length`, true, Failure{}},
-		{"400 HTML phrase", 400, `<html>maximum context length</html>`, true, Failure{}},
-		{"422 malformed JSON phrase", 422, `{"error":{"message":"prompt is too long"`, true, Failure{}},
+		{"422 structured code", 422, `{"error":{"code":"context_length_exceeded","message":"unrelated"}}`, true, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true}},
+		{"400 structured code", 400, `{"error":{"code":"context_length_exceeded","message":"unrelated"}}`, true, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true}},
+		{"400 documented phrase", 400, `{"error":{"message":"MAXIMUM CONTEXT LENGTH"}}`, true, plainRejection},
+		{"422 documented phrase", 422, `{"error":{"message":"prompt is too long"}}`, true, plainRejection},
+		{"400 unrelated", 400, `{"error":{"message":"unrelated"}}`, false, plainRejection},
+		{"400 phrase outside error message", 400, `{"error":{"message":"ok"},"note":"maximum context length"}`, false, plainRejection},
+		{"400 prompt echo", 400, `{"messages":[{"role":"user","content":"maximum context length"}]}`, false, plainRejection},
+		{"400 null error with prompt echo", 400, `{"error":null,"prompt":"maximum context length"}`, false, plainRejection},
+		{"400 null root", 400, `null`, false, plainRejection},
+		{"400 string root uses old decode-error branch", 400, `"maximum context length"`, true, plainRejection},
+		{"422 array root uses old decode-error branch", 422, `["prompt is too long"]`, true, plainRejection},
+		{"400 string error uses its own text", 400, `{"error":"maximum context length","prompt":"unrelated"}`, true, plainRejection},
+		{"400 string error does not scan other fields", 400, `{"error":"opaque","prompt":"maximum context length"}`, false, plainRejection},
+		{"422 non-string message does not scan other fields", 422, `{"error":{"message":7},"prompt":"prompt is too long"}`, false, plainRejection},
+		{"400 non-JSON phrase", 400, `maximum context length`, true, plainRejection},
+		{"400 HTML phrase", 400, `<html>maximum context length</html>`, true, plainRejection},
+		{"422 malformed JSON phrase", 422, `{"error":{"message":"prompt is too long"`, true, plainRejection},
 		{"413 explicit body size with context prose", 413, `{"error":{"code":"request_too_large","message":"Request body too large: too many tokens in uploaded payload"}}`, false, Failure{}},
 		{"413 body-size type with context prose", 413, `{"error":{"type":"request_too_large","message":"too many tokens"}}`, false, Failure{}},
 		{"413 body-size prose without code", 413, `{"error":{"message":"Request body too large: too many tokens in uploaded payload"}}`, false, Failure{}},
@@ -729,7 +734,7 @@ func TestReadHTTPFailureLegacyContextMapping(t *testing.T) {
 		{"404 phrase is not legacy context", 404, `{"error":{"message":"maximum context length"}}`, false, Failure{Class: FailureUnknown404, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true}},
 		{"429 phrase is not legacy context", 429, `{"error":{"message":"maximum context length"}}`, false, Failure{Class: FailureRateLimit, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyR, CanFallback: true}},
 		{"503 phrase is not legacy context", 503, `{"error":{"message":"maximum context length"}}`, false, Failure{Class: FailureTemporary, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyT30, CanFallback: true}},
-		{"402 structured context is classified but not mapped", 402, `{"error":{"code":"context_length_exceeded"}}`, false, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol}},
+		{"402 structured context is classified but not mapped", 402, `{"error":{"code":"context_length_exceeded"}}`, false, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observation := failureRead(t, tc.status, tc.body, FailureClassifier{})
@@ -757,7 +762,13 @@ func TestReadHTTPFailureStrictRejectionDoesNotScanPrompt(t *testing.T) {
 				if got.ContextOverflow {
 					t.Fatalf("ContextOverflow = true, want no mapping from rejected strict evidence")
 				}
-				failureAssert(t, got.Failure, Failure{})
+				want := Failure{}
+				if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+					// A rejected strict body establishes no semantic class, so
+					// the status alone is the ordinary 400/422 policy.
+					want = plainRejection
+				}
+				failureAssert(t, got.Failure, want)
 				if got.RawUsage != nil {
 					t.Fatalf("strict rejection retained usage: %s", got.RawUsage)
 				}
@@ -768,6 +779,7 @@ func TestReadHTTPFailureStrictRejectionDoesNotScanPrompt(t *testing.T) {
 
 func TestFailureRecoveryEvidenceCoverage(t *testing.T) {
 	ordinary := failureTestMask(
+		FailureRequest,
 		FailureTemporary,
 		FailureRateLimit,
 		FailureUnknown401,
@@ -918,7 +930,7 @@ func TestProductionFailureRulesDoNotInferGlobalScope(t *testing.T) {
 				{403, `{"error":{"type":"account_deactivated"}}`, Failure{Class: FailureUnknown403, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60, CanFallback: true, Ambiguous403: true}},
 				{429, `{"error":{"code":"insufficient_quota"}}`, Failure{Class: FailureRateLimit, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyR, CanFallback: true}},
 				{503, `{"error":{"code":"invalid_api_key"}}`, Failure{Class: FailureTemporary, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyT30, CanFallback: true}},
-				{402, `{"error":{"code":"context_length_exceeded"}}`, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol}},
+				{402, `{"error":{"code":"context_length_exceeded"}}`, Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true}},
 			} {
 				got := failureRead(t, tc.status, tc.body, classifier).Failure
 				failureAssert(t, got, tc.want)
@@ -935,6 +947,7 @@ func TestProductionFailureRulesDoNotInferGlobalScope(t *testing.T) {
 				}
 			}
 			if got := classifier.SuccessEvidence([]byte(`{"auth":"recovered","recovered_pool":"standard","recovered_model":"m1"}`)); got != (RecoveryEvidence{Candidate: failureTestMask(
+				FailureRequest,
 				FailureTemporary,
 				FailureRateLimit,
 				FailureUnknown401,

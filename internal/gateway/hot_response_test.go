@@ -42,9 +42,9 @@ func TestHotUpstreamStatus(t *testing.T) {
 		{401, 401, "upstream_auth_failed", upstream.FailureUnknown401, "上游返回 HTTP 401，具体原因未确认"},
 		{403, 403, "upstream_auth_failed", upstream.FailureUnknown403, "上游返回 HTTP 403，具体原因未确认"},
 		{429, 429, "upstream_rate_limited", upstream.FailureRateLimit, "上游触发速率限制，请稍后重试"},
-		{400, 400, "upstream_rejected", upstream.FailureNone, "上游拒绝了该请求，请检查请求内容"},
+		{400, 400, "upstream_rejected", upstream.FailureRequest, "上游拒绝了该请求，请检查请求内容"},
 		{404, 404, "upstream_rejected", upstream.FailureUnknown404, "上游所请求资源不可用，请检查模型或端点配置"},
-		{422, 422, "upstream_rejected", upstream.FailureNone, "上游拒绝了该请求，请检查请求内容"},
+		{422, 422, "upstream_rejected", upstream.FailureRequest, "上游拒绝了该请求，请检查请求内容"},
 		{499, 499, "upstream_rejected", upstream.FailureNone, "上游拒绝了该请求，请检查请求内容"},
 		{500, 502, "upstream_unavailable", upstream.FailureTemporary, "上游暂时不可用，请稍后重试"},
 		{503, 502, "upstream_unavailable", upstream.FailureTemporary, "上游暂时不可用，请稍后重试"},
@@ -108,7 +108,7 @@ func TestHotErrorMessages(t *testing.T) {
 	}{
 		{
 			name: "400 rejected", body: `{"error":{"message":"` + sentinel + ` ` + key + `","extra":"not returned"},"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
-			upstream: 400, wantStatus: 400, code: CodeUpstreamRejected, class: upstream.FailureNone,
+			upstream: 400, wantStatus: 400, code: CodeUpstreamRejected, class: upstream.FailureRequest,
 			message: "上游拒绝了该请求，请检查请求内容", usage: `"total_tokens":5`,
 		},
 		{
@@ -148,12 +148,12 @@ func TestHotErrorMessages(t *testing.T) {
 		},
 		{
 			name: "400 legacy phrase", body: `{"error":{"message":"maximum context length ` + sentinel + `"}}`,
-			upstream: 400, wantStatus: 400, code: CodeContextLengthExceeded, class: upstream.FailureNone,
+			upstream: 400, wantStatus: 400, code: CodeContextLengthExceeded, class: upstream.FailureRequest,
 			message: "上游上下文长度超过限制，请缩短输入后重试",
 		},
 		{
 			name: "plain text", body: "plain rejection " + sentinel,
-			upstream: 400, wantStatus: 400, code: CodeUpstreamRejected, class: upstream.FailureNone,
+			upstream: 400, wantStatus: 400, code: CodeUpstreamRejected, class: upstream.FailureRequest,
 			message: "上游拒绝了该请求，请检查请求内容",
 		},
 	} {

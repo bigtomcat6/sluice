@@ -101,10 +101,13 @@ uint32_t sluice_decision_translate_error(
  * SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE is payload-only: it proves the
  * exact request-shaped denial triple in one owning object, while the caller
  * keeps its official-provider, actual-status and veto/quota gates.
+ * SLUICE_FAILURE_FLAG_REQUEST_BODY_TOO_LARGE is the exact structured
+ * request-body-size marker, separate from the broader image-refusal veto; the
+ * caller keeps it terminal and health-neutral.
  * Evidence id 3 is the native-protocol source; the Go wrapper maps it onto the
  * existing Go value 4.
  */
-#define SLUICE_FAILURE_EVIDENCE_FORMAT_VERSION 2u
+#define SLUICE_FAILURE_EVIDENCE_FORMAT_VERSION 3u
 #define SLUICE_FAILURE_EVIDENCE_MAX_UNIT_BYTES (64u * 1024u)
 
 #define SLUICE_FAILURE_ORIGIN_HTTP_RESPONSE 0u
@@ -126,6 +129,7 @@ uint32_t sluice_decision_translate_error(
 #define SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE 256u
 #define SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX 512u
 #define SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE 1024u
+#define SLUICE_FAILURE_FLAG_REQUEST_BODY_TOO_LARGE 2048u
 
 #define SLUICE_FAILURE_CLASS_NONE 0u
 #define SLUICE_FAILURE_CLASS_REQUEST 1u

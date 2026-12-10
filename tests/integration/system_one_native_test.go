@@ -970,41 +970,42 @@ func TestSystemOneCoreSafety(t *testing.T) {
 			})
 		}
 
-		// A complete ordinary 400 takes task C's one switch to the next
-		// candidate; 422 stays a request veto with no next candidate.
+		// A complete ordinary 400/422 advances through the frozen attempt
+		// budget; the ordinary 422 keeps the request-rejection client mapping.
 		for _, tc := range []struct {
-			status    int
-			wantSends int
-			providers []string
+			status     int
+			wantStatus int
+			wantSends  int
+			providers  []string
 		}{
-			{http.StatusBadRequest, 2, []string{"p1", "p2"}},
-			{http.StatusUnprocessableEntity, 1, []string{"p1"}},
+			{http.StatusBadRequest, http.StatusBadRequest, 2, []string{"p1", "p2"}},
+			{http.StatusUnprocessableEntity, http.StatusBadRequest, 2, []string{"p1", "p2"}},
 		} {
 			tc := tc
-			t.Run(fmt.Sprintf("veto_%d", tc.status), func(t *testing.T) {
+			t.Run(fmt.Sprintf("ordinary_%d", tc.status), func(t *testing.T) {
 				f := newRoute(t, 2)
 				f.Upstream.SetReply(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(tc.status)
-					_, _ = w.Write([]byte(`{"error":{"message":"synthetic veto"}}`))
+					_, _ = w.Write([]byte(`{"error":{"message":"synthetic ordinary rejection"}}`))
 				})
 				status, _, raw := f.systemOneNativeSend(t, systemOneQuestions(systemOneNativeSecret))
-				if status != tc.status {
-					t.Fatalf("veto=%d client status=%d body=%s", tc.status, status, raw)
+				if status != tc.wantStatus {
+					t.Fatalf("ordinary=%d client status=%d want=%d body=%s", tc.status, status, tc.wantStatus, raw)
 				}
 				if got := len(f.Upstream.Sends()); got != tc.wantSends {
-					t.Fatalf("veto=%d sends=%d want=%d", tc.status, got, tc.wantSends)
+					t.Fatalf("ordinary=%d sends=%d want=%d", tc.status, got, tc.wantSends)
 				}
 				got := obsWaitDetail(t, f, tc.wantSends)
 				if len(got.detail.Attempts) != tc.wantSends || got.item.EffectiveProvider != nil ||
 					got.item.AttemptCount != int64(tc.wantSends) {
-					t.Fatalf("veto=%d facts=%+v attempts=%+v", tc.status, got.item, got.detail.Attempts)
+					t.Fatalf("ordinary=%d facts=%+v attempts=%+v", tc.status, got.item, got.detail.Attempts)
 				}
 				for i, provider := range tc.providers {
 					attempt := got.detail.Attempts[i]
 					if attempt.Provider != provider || attempt.UpstreamStatus == nil ||
 						*attempt.UpstreamStatus != int64(tc.status) {
-						t.Fatalf("veto=%d attempt[%d]=%+v", tc.status, i, attempt)
+						t.Fatalf("ordinary=%d attempt[%d]=%+v", tc.status, i, attempt)
 					}
 				}
 			})

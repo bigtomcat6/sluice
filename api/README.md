@@ -720,7 +720,8 @@ snapshot, configuration GET, database or the frozen v2 TUI.
   numeric 1–4 budget, or `-1` to use every distinct frozen candidate. Only a
   complete uncommitted HTTP rejection whose finite classification is
   fallback-eligible passes the existing semantic/safety gates and moves to the next
-  candidate, while ordinary 400/422 and request/content/context vetoes never move.
+  candidate. Ordinary and structured 400/422 rejections
+  move; unknown-field and payload-size/oversize rejections do not.
   Cancellation, transport/read failure, a committed response and an HTTP 200
   envelope/stream failure never dispatch again. Cooling or recovery-busy
   candidates are skipped without counting; when every candidate is skipped,

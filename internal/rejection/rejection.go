@@ -67,6 +67,7 @@ func projectedEvidence(projection decisions.FailureProjection) upstream.Projecte
 		RateLimitSignal:          projection.RateLimitSignal,
 		QuotaSignal:              projection.QuotaSignal,
 		ImageRefusalVeto:         projection.ImageRefusalVeto,
+		RequestBodyTooLarge:      projection.RequestBodyTooLarge,
 		InsufficientCreditsShape: projection.InsufficientCreditsShape,
 		UnknownField: upstream.UnknownFieldSignal{
 			Field:        upstream.UnknownField(projection.UnknownField),

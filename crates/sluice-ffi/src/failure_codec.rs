@@ -22,7 +22,8 @@ use sluice_protocol::{FailureOrigin, Protocol};
 /// Format version checked by startup independently of the decision ABI.
 ///
 /// Version 2 adds the payload-only insufficient-credits denial-shape flag.
-pub const FAILURE_EVIDENCE_FORMAT_VERSION: u32 = 2;
+/// Version 3 adds the exact request-body-size flag.
+pub const FAILURE_EVIDENCE_FORMAT_VERSION: u32 = 3;
 
 /// Complete error-unit bound. This is the same exact 64 KiB reader bound the
 /// existing Go failure path uses: exactly this many bytes are accepted.
@@ -56,6 +57,7 @@ pub const FLAG_INVALID_ENCRYPTED_CONTENT: u32 = 1 << 7;
 pub const FLAG_CHAT_STATUS_CANDIDATE: u32 = 1 << 8;
 pub const FLAG_UNKNOWN_MESSAGE_INDEX: u32 = 1 << 9;
 pub const FLAG_INSUFFICIENT_CREDITS_SHAPE: u32 = 1 << 10;
+pub const FLAG_REQUEST_BODY_TOO_LARGE: u32 = 1 << 11;
 
 pub const FLAG_MASK: u32 = FLAG_AMBIGUOUS_403
     | FLAG_DECLARED
@@ -67,7 +69,8 @@ pub const FLAG_MASK: u32 = FLAG_AMBIGUOUS_403
     | FLAG_INVALID_ENCRYPTED_CONTENT
     | FLAG_CHAT_STATUS_CANDIDATE
     | FLAG_UNKNOWN_MESSAGE_INDEX
-    | FLAG_INSUFFICIENT_CREDITS_SHAPE;
+    | FLAG_INSUFFICIENT_CREDITS_SHAPE
+    | FLAG_REQUEST_BODY_TOO_LARGE;
 
 /// One projection ready for the fixed C struct. Optional strings are owned by
 /// the caller of this helper.
@@ -124,6 +127,9 @@ pub fn project(
     }
     if evidence.image_refusal_veto {
         flags |= FLAG_IMAGE_REFUSAL_VETO;
+    }
+    if evidence.request_body_too_large {
+        flags |= FLAG_REQUEST_BODY_TOO_LARGE;
     }
     if evidence.invalid_encrypted_content {
         flags |= FLAG_INVALID_ENCRYPTED_CONTENT;

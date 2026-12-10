@@ -518,7 +518,7 @@ func TestMediaDispatchPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("content_veto_does_not_add_fallback", func(t *testing.T) {
+	t.Run("content_rejection_advances", func(t *testing.T) {
 		rec := mediaAppTransport()
 		rec.SetReply(func(*http.Request) (*http.Response, error) {
 			return hotResponse(http.StatusBadRequest, `{"error":{"code":"content_policy_violation","message":"`+mediaAppTextSentinel+`"}}`), nil
@@ -531,13 +531,13 @@ func TestMediaDispatchPolicy(t *testing.T) {
 		})
 		w, err := mediaAppDispatch(t, d, body, false)
 		if err == nil || w.Code != http.StatusBadRequest {
-			t.Fatalf("content veto: status=%d err=%v", w.Code, err)
+			t.Fatalf("content rejection: status=%d err=%v", w.Code, err)
 		}
-		if sent := rec.Bodies(); len(sent) != 1 {
-			t.Fatalf("content veto caused %d sends", len(sent))
+		if sent := rec.Bodies(); len(sent) != 2 {
+			t.Fatalf("content rejection caused %d sends, want the whole attempt budget", len(sent))
 		}
 		if strings.Contains(w.Body.String(), mediaAppTextSentinel) {
-			t.Fatalf("content veto leaked upstream text: %s", w.Body.String())
+			t.Fatalf("content rejection leaked upstream text: %s", w.Body.String())
 		}
 	})
 

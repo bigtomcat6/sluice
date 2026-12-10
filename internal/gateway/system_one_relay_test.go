@@ -533,16 +533,16 @@ func TestSystemOneRelayFailureBoundaries(t *testing.T) {
 			wantRetry    string
 		}{
 			{
-				name: "bad request never falls back", status: http.StatusBadRequest,
+				name: "bad request is fallback eligible", status: http.StatusBadRequest,
 				body:     `{"error":{"code":"context_length_exceeded","message":"` + sentinel + `"}}`,
 				wantCode: CodeUpstreamRejected, wantStatus: http.StatusBadRequest,
-				wantClass: upstream.FailureNone, wantFallback: false,
+				wantClass: upstream.FailureRequest, wantFallback: true,
 			},
 			{
-				name: "unprocessable never falls back", status: http.StatusUnprocessableEntity,
+				name: "unprocessable is fallback eligible", status: http.StatusUnprocessableEntity,
 				body:     `{"error":{"type":"invalid_request_error","message":"` + sentinel + `"}}`,
 				wantCode: CodeUpstreamRejected, wantStatus: http.StatusUnprocessableEntity,
-				wantClass: upstream.FailureNone, wantFallback: false,
+				wantClass: upstream.FailureRequest, wantFallback: true,
 			},
 			{
 				name: "complete rate limit keeps fallback", status: http.StatusTooManyRequests,

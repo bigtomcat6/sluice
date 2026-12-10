@@ -185,15 +185,15 @@ All paths and commands below are relative to the checkout being edited.
   model. After durable attempt metadata,
   only a complete uncommitted HTTP rejection whose finite classification is
   fallback-eligible moves to the next candidate: the capability v3 matrix is
-  400, 401, 402, 403, 404, 408, 422, 429 plus 500–599. Ordinary 422 and
-  request/content/context vetoes never move. As the one exception, a complete
-  uncommitted ordinary 400 (a plain request-shaped 400, including a bare status
-  with no finite class) may move once per request to the next candidate,
-  preferably one with a different upstream origin, and consumes one attempt.
-  Ordinary 400s from at least three distinct sessions within 60 seconds cool
-  that candidate with the temporary T30 tier; one or two do not. A complete
-  uncommitted 400/422
-  unknown-field rejection is never fallback-eligible, and an accepted exact
+  400, 401, 402, 403, 404, 408, 422, 429 plus 500–599. An unclassified
+  ordinary 400/422 takes the request class and the candidate-scoped C60
+  penalty; every fallback-eligible structured rejection also moves, and each
+  move consumes one attempt. A fallback-eligible 422 that ends a
+  failover-enabled sequence is reported as 400 while its finite class keeps the
+  final code and message; a single-send (`attempts=1`) request keeps the
+  protocol's 422 mapping, matching the shared conformance fixtures and the
+  Rust error surface. A complete uncommitted 400/422 unknown-field rejection is never
+  fallback-eligible, and an accepted exact
   allowlisted field/location actually carried by the sent request overrides an
   otherwise fallback-eligible native classification: the request keeps the
   original status, one counted send and no cooldown, skip row or switch. It may

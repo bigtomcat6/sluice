@@ -276,15 +276,15 @@ func TestFailurePolicyHTTPMatrix(t *testing.T) {
 		{"temporary_529", 529, `{"error":"RAW_SECRET"}`, 2, 1},
 		{"temporary_599", 599, `{"error":"RAW_SECRET"}`, 2, 1},
 		{"ordinary_400", 400, `{"error":"RAW_SECRET"}`, 2, 1},
-		{"ordinary_422", 422, `{"error":"RAW_SECRET"}`, 1, 1},
+		{"ordinary_422", 422, `{"error":"RAW_SECRET"}`, 2, 1},
 		{"broken_json_400", 400, `{"error":`, 2, 1},
-		{"context_400", 400, contextBody, 1, 1},
-		{"content_policy_400", 400, `{"error":{"code":"content_policy_violation","message":"RAW_SECRET"}}`, 1, 1},
+		{"context_400", 400, contextBody, 2, 1},
+		{"content_policy_400", 400, `{"error":{"code":"content_policy_violation","message":"RAW_SECRET"}}`, 2, 1},
 		{"unknown_field_400", 400, `{"error":{"type":"extra_forbidden","loc":["body","store"]}}`, 1, 1},
 		{"broken_json_402", 402, `{"error":`, 2, 1},
 		{"broken_json_500", 500, `{"error":`, 2, 1},
-		{"context_402", 402, contextBody, 1, 1},
-		{"context_503", 503, contextBody, 1, 1},
+		{"context_402", 402, contextBody, 2, 1},
+		{"context_503", 503, contextBody, 2, 1},
 	} {
 		for _, enabled := range []bool{true, false} {
 			want := tc.defaultOnly
@@ -828,7 +828,7 @@ func TestFinishHealthLocalExitsDoNotPenalizeOrClear(t *testing.T) {
 		{"local_prepare", gateway.RelayResult{CommitState: gateway.CommitNo, DownstreamStatus: http.StatusInternalServerError, TerminalState: gateway.TerminalFailed, ErrorCode: "internal_error", Failure: failure}},
 	} {
 		ticket := d.health.Begin(id)
-		finishHealth(ticket, tc.result, "300", "", "", false)
+		finishHealth(ticket, tc.result, "300", "")
 		state := d.health.State(id)
 		if state.State != "cooling" || state.RetryAt == nil || *state.RetryAt != until {
 			t.Fatalf("%s changed a neutral exit's penalty: %+v, want until %s", tc.name, state, until)

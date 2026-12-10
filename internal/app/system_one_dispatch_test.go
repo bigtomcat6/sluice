@@ -182,13 +182,14 @@ func TestSystemOneAttemptPolicy(t *testing.T) {
 
 	for _, tc := range []struct {
 		status     int
+		wantStatus int
 		wantSends  int
 		nameSuffix string
 	}{
-		// A plain request-shaped 400 takes task C's one ordinary switch; 422
-		// keeps the existing terminal contract.
-		{http.StatusBadRequest, 2, "ordinary_400_switches_once"},
-		{http.StatusUnprocessableEntity, 1, "status_only_no_retry_422"},
+		// A complete ordinary 400/422 advances through the existing attempt
+		// budget; 422 keeps the ordinary request-rejection client mapping.
+		{http.StatusBadRequest, http.StatusBadRequest, 2, "ordinary_400_advances"},
+		{http.StatusUnprocessableEntity, http.StatusBadRequest, 2, "ordinary_422_advances_and_maps_400"},
 	} {
 		t.Run(tc.nameSuffix, func(t *testing.T) {
 			var calls atomic.Int64
@@ -197,8 +198,8 @@ func TestSystemOneAttemptPolicy(t *testing.T) {
 			d, _, db := newSystemOneDispatchHarness(t, statusRoundTrip(t, tc.status, &calls, &seen, &mu), providers,
 				[]configured.EndpointSpec{systemOneDispatchEndpoint("build", []string{"a", "b"}, []routepolicy.Card{{Provider: "a"}, {Provider: "b"}}, 2)}, routepolicy.Policy{})
 			w, err := systemOneDispatch(d, nil)
-			if err == nil || w.Code != tc.status {
-				t.Fatalf("status=%d want=%d err=%v", w.Code, tc.status, err)
+			if err == nil || w.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d err=%v", w.Code, tc.wantStatus, err)
 			}
 			if got := int(calls.Load()); got != tc.wantSends {
 				t.Fatalf("status %d used %d sends, want %d", tc.status, got, tc.wantSends)

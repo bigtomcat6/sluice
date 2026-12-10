@@ -346,6 +346,11 @@ pub struct ErrorUnitEvidence {
     /// Evidence that an explicit rejection wins over an image-capability phrase.
     /// The caller applies the existing veto; this field is only its input.
     pub image_refusal_veto: bool,
+    /// The exact structured request-body-size marker (`request_too_large` and
+    /// its finite synonyms). It is separate from `image_refusal_veto`: the
+    /// caller keeps this narrow signal terminal and health-neutral without
+    /// treating content, context or quota vetoes as body size.
+    pub request_body_too_large: bool,
     /// The exact provider-independent request-shaped insufficient-credit denial
     /// shape. It is true only when one owning object, the top level or its
     /// recognized nested `error` object, carries all of `BAD_REQUEST`,
@@ -421,6 +426,7 @@ impl fmt::Debug for ErrorUnitEvidence {
             .field("rate_limit_signal", &self.rate_limit_signal)
             .field("quota_signal", &self.quota_signal)
             .field("image_refusal_veto", &self.image_refusal_veto)
+            .field("request_body_too_large", &self.request_body_too_large)
             .field(
                 "insufficient_credits_shape",
                 &self.insufficient_credits_shape,
@@ -511,6 +517,8 @@ pub fn project_error_unit(unit: ErrorUnit<'_>) -> Result<ErrorUnitEvidence, Erro
         .is_some_and(|top| quota_429_signal(unit.status, top, envelope) && !is_veto_class(class));
     let image_refusal_veto = unit.origin == FailureOrigin::HttpResponse
         && top.is_some_and(|top| image_refusal_veto(top, envelope, class));
+    let request_body_too_large = unit.origin == FailureOrigin::HttpResponse
+        && top.is_some_and(|top| request_body_size_signal(top, envelope));
     let insufficient_credits_shape = unit.origin == FailureOrigin::HttpResponse
         && top.is_some_and(|top| insufficient_credits_shape(top, envelope));
     let unknown_field = match (unit.origin, top) {
@@ -538,6 +546,7 @@ pub fn project_error_unit(unit: ErrorUnit<'_>) -> Result<ErrorUnitEvidence, Erro
         rate_limit_signal,
         quota_signal,
         image_refusal_veto,
+        request_body_too_large,
         insufficient_credits_shape,
         unknown_field,
         invalid_encrypted_content,
@@ -2856,6 +2865,8 @@ mod tests {
             r#"{"error":{"type":"request_too_large"}}"#,
         );
         assert!(body_size.image_refusal_veto);
+        assert!(body_size.request_body_too_large);
+        assert!(!content.request_body_too_large);
 
         let unrelated = http(
             Protocol::OpenAiChat,
@@ -2863,6 +2874,7 @@ mod tests {
             r#"{"error":{"message":"unrelated synthetic"}}"#,
         );
         assert!(!unrelated.image_refusal_veto);
+        assert!(!unrelated.request_body_too_large);
     }
 
     #[test]

@@ -82,8 +82,9 @@ migration documentation, not an installation or release claim.
   are skipped without consuming an attempt (at most 16 recorded skips per
   request). When every candidate is skipped, `attempts>=2` returns 503 with
   Retry-After, while `attempts=1` sends once to the start point without the
-  health gate. Ordinary 400/422, trusted request/content/context vetoes,
-  transport/read failures, cancellation, committed responses and HTTP 200
+  health gate. Ordinary and structured 400/422
+  rejections move; unknown-field and payload-size/oversize rejections do not.
+  Cancellation, transport/read failures, committed responses and HTTP 200
   envelope/stream failures never move.
 
 ### New and changed control endpoints

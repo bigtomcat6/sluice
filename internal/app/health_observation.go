@@ -130,7 +130,7 @@ func localHealthExit(result gateway.RelayResult) bool {
 	return false
 }
 
-func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter, clientDigest, sessionDigest string, ordinary400 bool) *health.Corroboration {
+func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter, clientDigest string) *health.Corroboration {
 	if ticket == nil {
 		return nil
 	}
@@ -145,17 +145,6 @@ func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter,
 	failure, recovery, business := result.Failure, result.Recovery, result.BusinessSuccess
 	if local {
 		failure, recovery, business = upstream.Failure{}, upstream.RecoveryEvidence{}, false
-	}
-	// A complete plain 400 is a candidate-scoped T30 only after three distinct
-	// sessions report it inside 60 seconds. Keep the real client failure and
-	// diagnostic facts: the converted value exists only for the health batch.
-	if ordinary400 && !local {
-		failure = upstream.Failure{
-			Class:    upstream.FailureTemporary,
-			Evidence: upstream.EvidenceHTTPStatus,
-			Scope:    upstream.ScopeCandidate,
-			Penalty:  upstream.PenaltyT30,
-		}
 	}
 	// A provisional stream failure is one temporary upstream fault with the
 	// fixed T30 tier even though its relay error code is a local read/stream
@@ -179,24 +168,18 @@ func finishHealth(ticket *health.Ticket, result gateway.RelayResult, retryAfter,
 		Cancelled:       result.TerminalState == gateway.TerminalCancelled,
 		Local:           local,
 		ClientDigest:    clientDigest,
-		Ordinary400:     ordinary400 && !local,
-		SessionDigest:   sessionDigest,
 	})
 }
 
-func (d *Dispatcher) finishHealth(ctx context.Context, ticket *health.Ticket, result gateway.RelayResult, retryAfter, sessionValue string, ordinary400 bool) *health.Corroboration {
+func (d *Dispatcher) finishHealth(ctx context.Context, ticket *health.Ticket, result gateway.RelayResult, retryAfter string) *health.Corroboration {
 	d.syncHealthConfig()
 	clientDigest := ""
-	sessionDigest := ""
 	if d.health != nil {
 		// The tracker HMACs the already-validated inbound User-Agent. The raw
 		// value never leaves this call and is never projected or persisted.
 		clientDigest = d.health.ClientDigest(outbound.ClientUserAgent(ctx))
-		if ordinary400 && sessionValue != "" {
-			sessionDigest = d.health.SessionDigest(sessionValue)
-		}
 	}
-	return finishHealth(ticket, result, retryAfter, clientDigest, sessionDigest, ordinary400)
+	return finishHealth(ticket, result, retryAfter, clientDigest)
 }
 
 // beginStrictClientEvidence captures the exact active generation without
