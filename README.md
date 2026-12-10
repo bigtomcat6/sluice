@@ -138,8 +138,9 @@ HEIC/AVIF、assistant/system/tool-result 或响应输出中的媒体继续拒绝
 
 路由仍使用现有 public model 映射、冻结候选和 `attempts`。本版不探测模型视觉
 能力，也不宣称模型实际看见图片；首候选不能表达媒体时本地失败，不会为了后续
-视觉候选自动跳候选或新增 fallback。上游 content veto 和普通 HTTP 失败保持既有
-分类与尝试上限。P2 原生文档和 P3 音频/视频的试用范围见下两节。
+视觉候选自动跳候选或新增 fallback。上游 content veto 和普通 HTTP 失败的分类与
+尝试策略沿用现有 failover 规则，本版不为媒体新增例外。P2 原生文档和 P3 音频/
+视频的试用范围见下两节。
 
 ### 文档输入（P2 试用范围）
 
@@ -791,8 +792,9 @@ at most once. Cooling or recovery-busy providers are skipped without consuming
 an attempt; one request records at most 16 skips. A complete, bounded,
 uncommitted HTTP rejection may move to the next candidate only when its
 finite classification is fallback-eligible: the fallback matrix is 400,
-401, 402, 403, 404, 408, 422, 429 plus 500–599, while ordinary 400/422 and
-trusted request/content/context vetoes never move. Cancellation, transport/read
+401, 402, 403, 404, 408, 422, 429 plus 500–599. Ordinary and structured
+400/422 rejections move; unknown-field and payload-size/oversize rejections do
+not. Cancellation, transport/read
 failures, committed responses and HTTP 200 envelope/stream failures never move.
 When every candidate is skipped, a route with at least two candidates
 (including `attempts=-1`) returns 503 with Retry-After; `attempts=1` sends once
@@ -1518,9 +1520,10 @@ only possible fallback after semantic and safety gates, never unconditional
 retries.
 
 Only a complete bounded non-2xx rejection before downstream commitment can enter
-that matrix. Ordinary 400/422 and trusted request/content/context vetoes never
-replay. Cooling or recovery-busy candidates are skipped without probing or
-counting; one request records at most 16 skips. No transport/read/SSE-protocol/
+that matrix. Ordinary and structured 400/422 rejections may move; unknown-field
+and payload-size/oversize rejections do not. Cooling or
+recovery-busy candidates are skipped without probing or counting; one request
+records at most 16 skips. No transport/read/SSE-protocol/
 cancellation/HTTP200-envelope/configuration/store-error path falls back. If every
 candidate is skipped, `attempts>=2` returns 503 with Retry-After, while
 `attempts=1` sends once to the start point without the health gate. Preparation

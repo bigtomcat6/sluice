@@ -56,43 +56,6 @@ func penaltyDuration(penalty upstream.Penalty, raw string, now time.Time) time.D
 	}
 }
 
-// noteOrdinary400 retains one plain request-shaped 400 per distinct inbound
-// session inside the recent window. It reports whether at least three distinct
-// sessions are retained, which is the only condition that cools a candidate.
-// Same-session repeats refresh their instant instead of counting again, and the
-// count depends only on completion instants: an intervening success does not
-// erase the episode.
-func noteOrdinary400(e *entry, now time.Time, digest string, sequence uint64) bool {
-	if e == nil || digest == "" {
-		return false
-	}
-	keep := e.ordinary400[:0]
-	for _, ev := range e.ordinary400 {
-		if now.Sub(ev.at) <= recentWindow {
-			keep = append(keep, ev)
-		}
-	}
-	e.ordinary400 = keep
-	for i := range e.ordinary400 {
-		if e.ordinary400[i].digest != digest {
-			continue
-		}
-		e.ordinary400[i].at, e.ordinary400[i].sequence = now, sequence
-		return len(e.ordinary400) >= 3
-	}
-	if len(e.ordinary400) >= maxOrdinary400Sessions {
-		oldest := 0
-		for i := range e.ordinary400 {
-			if e.ordinary400[i].at.Before(e.ordinary400[oldest].at) {
-				oldest = i
-			}
-		}
-		e.ordinary400 = append(e.ordinary400[:oldest], e.ordinary400[oldest+1:]...)
-	}
-	e.ordinary400 = append(e.ordinary400, ordinary400Evidence{digest: digest, at: now, sequence: sequence})
-	return len(e.ordinary400) >= 3
-}
-
 // t30Ladder and c60Ladder are the fixed escalation steps. The first applied
 // cooling uses index 0; each later failure in the same class before a covering
 // success advances one step and stays capped at the last entry. R, A300, quota
@@ -104,14 +67,17 @@ var (
 
 // ladderSteps reports the escalation table for one candidate failure class. It
 // deliberately excludes FailureQuota even though it can carry C60, every
-// credential-scoped tier and the Retry-After rate limit.
+// credential-scoped tier and the Retry-After rate limit. FailureRequest is the
+// bare/unclassified 400/422 candidate penalty; structured request/context/
+// content classes never carry a penalty and therefore never reach a ladder.
 func ladderSteps(class upstream.FailureClass, penalty upstream.Penalty) []time.Duration {
 	if class == upstream.FailureTemporary && penalty == upstream.PenaltyT30 {
 		return t30Ladder[:]
 	}
 	switch class {
-	case upstream.FailureUnknown401, upstream.FailureUnknown402, upstream.FailureUnknown403,
-		upstream.FailureUnknown404, upstream.FailureModel, upstream.FailureCapability:
+	case upstream.FailureRequest, upstream.FailureUnknown401, upstream.FailureUnknown402,
+		upstream.FailureUnknown403, upstream.FailureUnknown404, upstream.FailureModel,
+		upstream.FailureCapability:
 		if penalty == upstream.PenaltyC60 {
 			return c60Ladder[:]
 		}
@@ -119,38 +85,13 @@ func ladderSteps(class upstream.FailureClass, penalty upstream.Penalty) []time.D
 	return nil
 }
 
-// Both Temporary paths advance the shared ladder from the highest surviving rung.
+// A class with a surviving recovery marker advances one shared rung; a fresh
+// episode starts at the base tier.
 func (s *classState) nextLadderTier(stepCount int) int {
-	if s.recovery || !s.ordinary400Until.IsZero() {
-		return min(max(s.tier, s.ordinary400Tier)+1, stepCount-1)
+	if s.recovery {
+		return min(s.tier+1, stepCount-1)
 	}
 	return 0
-}
-
-// applyOrdinary400Penalty applies the T30 batch cooldown using the shared
-// Temporary ladder rung, and reports that it penalized this finish. The
-// threshold is wall-clock batch evidence, not a dispatch-ordered terminal, so
-// it bypasses the per-class sequence fence: a newer failure must not suppress a
-// batch whose third distinct session finishes later. A covering success must
-// also reach the newest contributing dispatch to clear this batch's cooldown.
-func applyOrdinary400Penalty(e *entry, now time.Time) bool {
-	if e == nil {
-		return false
-	}
-	class := e.classes[upstream.FailureTemporary]
-	if class == nil {
-		class = &classState{}
-		e.classes[upstream.FailureTemporary] = class
-	}
-	for _, ev := range e.ordinary400 {
-		class.ordinary400RecoveryFloor = max(class.ordinary400RecoveryFloor, ev.sequence)
-	}
-	class.ordinary400Tier = class.nextLadderTier(len(t30Ladder))
-	// A bypass probe during an active batch must never shorten the deadline.
-	if until := now.Add(t30Ladder[class.ordinary400Tier]); until.After(class.ordinary400Until) {
-		class.ordinary400Until = until
-	}
-	return true
 }
 
 // applyFailure counts ambiguous client 403s in completion order, but a
@@ -159,7 +100,7 @@ func applyOrdinary400Penalty(e *entry, now time.Time) bool {
 // corroboration evidence only for failures that immediate settlement left
 // neutral.
 func applyFailure(e *entry, sequence uint64, now time.Time, r Result, client403 bool) bool {
-	if e == nil || sequence == 0 || r.Failure.Class < upstream.FailureUnknown401 || r.Failure.Class > upstream.FailureQuota {
+	if e == nil || sequence == 0 || r.Failure.Class < upstream.FailureRequest || r.Failure.Class > upstream.FailureQuota {
 		return false
 	}
 	class := e.classes[r.Failure.Class]
@@ -370,7 +311,7 @@ func applyRecovery(e *entry, mask upstream.ClassMask, sequence uint64) {
 	if e == nil || mask == 0 || sequence == 0 {
 		return
 	}
-	for class := upstream.FailureUnknown401; class <= upstream.FailureQuota; class++ {
+	for class := upstream.FailureRequest; class <= upstream.FailureQuota; class++ {
 		if mask&(1<<uint(class)) == 0 {
 			continue
 		}
@@ -381,7 +322,8 @@ func applyRecovery(e *entry, mask upstream.ClassMask, sequence uint64) {
 		}
 		if !e.credential {
 			switch class {
-			case upstream.FailureTemporary, upstream.FailureUnknown404, upstream.FailureModel, upstream.FailureCapability:
+			case upstream.FailureRequest, upstream.FailureTemporary, upstream.FailureUnknown404,
+				upstream.FailureModel, upstream.FailureCapability:
 				applyCandidateLadderRecovery(state, sequence)
 				continue
 			}
@@ -411,7 +353,7 @@ func applyCandidateLadderRecovery(state *classState, sequence uint64) {
 		return
 	}
 	// A newer terminal can survive this success without keeping older proof or
-	// an older penalty alive. The batch has its own dispatch watermark.
+	// an older penalty alive.
 	state.recoveryFence = sequence
 	state.fence = max(state.fence, sequence)
 	state.terminals = slices.DeleteFunc(state.terminals, func(terminal terminalEvidence) bool {
@@ -419,9 +361,6 @@ func applyCandidateLadderRecovery(state *classState, sequence uint64) {
 	})
 	if sequence >= state.lastPenaltySeq {
 		state.until, state.recovery, state.tier, state.lastPenaltySeq = time.Time{}, false, 0, 0
-	}
-	if sequence >= state.ordinary400RecoveryFloor {
-		state.ordinary400Until, state.ordinary400RecoveryFloor, state.ordinary400Tier = time.Time{}, 0, 0
 	}
 }
 
@@ -444,9 +383,6 @@ func entryUntil(e *entry, now time.Time) (time.Time, bool) {
 		if now.Before(class.until) && class.until.After(until) {
 			until = class.until
 		}
-		if now.Before(class.ordinary400Until) && class.ordinary400Until.After(until) {
-			until = class.ordinary400Until
-		}
 	}
 	return until, !until.IsZero()
 }
@@ -456,7 +392,7 @@ func hasRecovery(e *entry) bool {
 		return false
 	}
 	for _, class := range e.classes {
-		if class.recovery || !class.ordinary400Until.IsZero() {
+		if class.recovery {
 			return true
 		}
 	}

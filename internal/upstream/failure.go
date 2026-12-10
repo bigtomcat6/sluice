@@ -90,9 +90,11 @@ const (
 	maxFailureObservationBytes = 64 << 10
 
 	// A final verified business success covers ordinary candidate availability,
-	// including rate limits, unknown statuses and model/capability failures.
+	// including rate limits, unknown statuses, model/capability failures and the
+	// unclassified 400/422 request rejection that carries a candidate penalty.
 	// Credential rate limits and quota still require explicit scoped proof.
-	ordinaryCandidateRecovery ClassMask = 1<<uint(FailureTemporary) |
+	ordinaryCandidateRecovery ClassMask = 1<<uint(FailureRequest) |
+		1<<uint(FailureTemporary) |
 		1<<uint(FailureRateLimit) |
 		1<<uint(FailureUnknown401) |
 		1<<uint(FailureUnknown402) |
@@ -163,6 +165,12 @@ type FailureObservation struct {
 	// ImageRefusalVeto lets an explicit rejection win over a coincidental
 	// image-capability phrase without changing ordinary failure classification.
 	ImageRefusalVeto bool
+	// RequestBodyTooLarge is the exact structured request-body-size marker
+	// (request_too_large and its finite synonyms). It is deliberately separate
+	// from ImageRefusalVeto: it is terminal and health-neutral without making
+	// content, context or quota vetoes terminal. The ordinary failure
+	// classification and client mapping stay unchanged.
+	RequestBodyTooLarge bool
 	// UnknownField is the single exact allowlisted field and finite location
 	// this complete 400/422 unit proves was rejected as unknown. It is
 	// memory-only evidence for a later in-memory decision, never a value or
@@ -271,14 +279,24 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier, p
 			EnvelopeHTTP,
 			status,
 		)
+		quotaSignal := evidence.QuotaSignal && !isVetoClass(failure.Class)
+		insufficientCredits := classifier.AcceptsProjectedInsufficientCredits(status, failure, evidence.InsufficientCreditsShape)
+		// Request-local and vendor-denial evidence owns its terminal policy.
+		// Keeping the status-derived request class here would grant the
+		// generic 400/422 candidate penalty that these signals deliberately
+		// suppress.
+		if insufficientCredits || !evidence.UnknownField.IsZero() && statusRequestFailure(failure, status) {
+			failure = Failure{}
+		}
 		return FailureObservation{
 			Failure:                 failure,
 			RawUsage:                cloneRawMessage(evidence.RawUsage),
 			ContextOverflow:         evidence.ContextOverflow,
 			RateLimitSignal:         evidence.RateLimitSignal,
-			QuotaSignal:             evidence.QuotaSignal && !isVetoClass(failure.Class),
-			InsufficientCredits:     classifier.AcceptsProjectedInsufficientCredits(status, failure, evidence.InsufficientCreditsShape),
+			QuotaSignal:             quotaSignal,
+			InsufficientCredits:     insufficientCredits,
 			ImageRefusalVeto:        evidence.ImageRefusalVeto,
+			RequestBodyTooLarge:     evidence.RequestBodyTooLarge,
 			UnknownField:            evidence.UnknownField,
 			InvalidEncryptedContent: evidence.InvalidEncryptedContent,
 		}, evidence.UpstreamMessage, nil
@@ -301,18 +319,38 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier, p
 	code, explicitBodySize := legacyContextEvidence(top, envelope, envelopeOK)
 	upstreamMessage, _ := upstreamErrorMessage(top)
 	failure := classifier.classify(EnvelopeHTTP, status, top, envelope, envelopeOK)
+	contextOverflow := classifier.contextOverflow(status, failure, code, upstreamMessage, explicitBodySize)
+	quotaSignal := quota429Signal(status, top, envelope, envelopeOK) && !isVetoClass(failure.Class)
+	imageRefusalVeto := imageRefusalVeto(top, envelope, failure.Class)
+	unknownField := unknownFieldSignal(status, top)
+	insufficientCredits := classifier.commandCode &&
+		commandCodeInsufficientCredits(status, failure, top, envelope, envelopeOK)
+	// Request-local and vendor-denial evidence owns its terminal policy.
+	// Keeping the status-derived request class here would grant the generic
+	// 400/422 candidate penalty that these signals deliberately suppress.
+	if insufficientCredits || !unknownField.IsZero() && statusRequestFailure(failure, status) {
+		failure = Failure{}
+	}
 	return FailureObservation{
 		Failure:                 failure,
 		RawUsage:                cloneRawMessage(top["usage"]),
-		ContextOverflow:         classifier.contextOverflow(status, failure, code, upstreamMessage, explicitBodySize),
+		ContextOverflow:         contextOverflow,
 		RateLimitSignal:         rateLimit429Signal(status, top, envelope, envelopeOK),
-		QuotaSignal:             quota429Signal(status, top, envelope, envelopeOK) && !isVetoClass(failure.Class),
-		ImageRefusalVeto:        imageRefusalVeto(top, envelope, failure.Class),
-		UnknownField:            unknownFieldSignal(status, top),
+		QuotaSignal:             quotaSignal,
+		ImageRefusalVeto:        imageRefusalVeto,
+		RequestBodyTooLarge:     explicitBodySize,
+		UnknownField:            unknownField,
 		InvalidEncryptedContent: invalidEncryptedContent(status, top, envelope, envelopeOK),
-		InsufficientCredits: classifier.commandCode &&
-			commandCodeInsufficientCredits(status, failure, top, envelope, envelopeOK),
+		InsufficientCredits:     insufficientCredits,
 	}, upstreamMessage, nil
+}
+
+// statusRequestFailure reports the bare status policy for an ordinary 400/422.
+// A structured class keeps its own evidence and is never suppressed by a
+// request-local signal.
+func statusRequestFailure(failure Failure, status int) bool {
+	return (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+		failure.Class == FailureRequest && failure.Evidence == EvidenceHTTPStatus
 }
 
 // invalidEncryptedContent reports the exact OpenAI 400 error code for a sealed
@@ -441,9 +479,11 @@ func isCommandCodeUpstream(base string) bool {
 // exactly the vendor message, request type and code in the owned error object.
 // The public report shows both the top-level and nested `error` shapes, so
 // either one owned object may carry the triple; any other status, code, shape or
-// prose proves nothing. A context/content veto is never overridden.
+// prose proves nothing. A context/content/quota veto is never overridden; an
+// ordinary request class is exactly the shape this denial has.
 func commandCodeInsufficientCredits(status int, failure Failure, top, envelope map[string]json.RawMessage, envelopeOK bool) bool {
-	if status != http.StatusBadRequest || isVetoClass(failure.Class) || failure.Class == FailureQuota {
+	if status != http.StatusBadRequest || failure.Class == FailureContext ||
+		failure.Class == FailureContent || failure.Class == FailureQuota {
 		return false
 	}
 	objects := []map[string]json.RawMessage{top}
@@ -772,7 +812,16 @@ func normalizeFailure(failure Failure) Failure {
 	case FailureNone:
 		failure.Evidence = EvidenceNone
 		failure.Scope, failure.Penalty = ScopeNone, PenaltyNone
-	case FailureRequest, FailureContext, FailureContent:
+	case FailureRequest:
+		// A request class established only by the HTTP status is the bare
+		// 400/422 ordinary rejection: candidate-scoped C60. A structured
+		// request/vendor rule keeps no health penalty.
+		if failure.Evidence == EvidenceHTTPStatus {
+			failure.Scope, failure.Penalty = ScopeCandidate, PenaltyC60
+		} else {
+			failure.Scope, failure.Penalty = ScopeNone, PenaltyNone
+		}
+	case FailureContext, FailureContent:
 		failure.Scope, failure.Penalty = ScopeNone, PenaltyNone
 	case FailureUnknown401, FailureUnknown402, FailureUnknown403, FailureUnknown404:
 		failure.Scope, failure.Penalty = ScopeCandidate, PenaltyC60
@@ -800,6 +849,13 @@ func normalizeFailure(failure Failure) Failure {
 
 func statusFailure(status int) Failure {
 	switch status {
+	case 400, 422:
+		// A bare or unclassified 400/422 is an ordinary request-shaped
+		// rejection. It keeps the request semantic class and client message,
+		// but takes the candidate-scoped C60 tier and fallback eligibility of
+		// an unknown 404. A structured request/context/content class keeps its
+		// no-penalty policy in normalizeFailure.
+		return Failure{Class: FailureRequest, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60}
 	case 401:
 		return Failure{Class: FailureUnknown401, Evidence: EvidenceHTTPStatus, Scope: ScopeCandidate, Penalty: PenaltyC60}
 	case 402:
@@ -831,16 +887,13 @@ func finalizeFailure(failure Failure, kind ErrorEnvelopeKind, status int) Failur
 	return failure
 }
 
+// fallbackEligible admits every finite class. Request, context and content
+// rejections are request-shaped, not endpoint illness: they may move without a
+// health penalty (normalizeFailure keeps their scope and penalty empty). Only
+// an unknown field vetoes a complete 400/422 rejection, and that veto is applied
+// by the dispatch owner.
 func fallbackEligible(class FailureClass) bool {
-	if class == FailureNone || class > FailureQuota {
-		return false
-	}
-	switch class {
-	case FailureRequest, FailureContext, FailureContent:
-		return false
-	default:
-		return true
-	}
+	return class != FailureNone && class <= FailureQuota
 }
 
 func isVetoClass(class FailureClass) bool {

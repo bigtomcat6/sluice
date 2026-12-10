@@ -125,13 +125,13 @@ func testProtocolFallbackStatusClasses(t *testing.T) {
 		status   int
 		fallback bool
 	}{
-		// A plain request-shaped 400 takes task C's one ordinary switch.
+		// A complete ordinary 400/422 advances under the frozen attempt policy.
 		{http.StatusBadRequest, true},
 		{http.StatusUnauthorized, true},
 		{http.StatusPaymentRequired, true},
 		{http.StatusForbidden, true},
 		{http.StatusNotFound, true},
-		{http.StatusUnprocessableEntity, false},
+		{http.StatusUnprocessableEntity, true},
 		{http.StatusRequestTimeout, true},
 	}
 	for _, step := range steps {
@@ -299,8 +299,8 @@ func testProtocolFallbackNativeAuthScope(t *testing.T) {
 func testProtocolFallbackVetoes(t *testing.T) {
 	f := newProtocolCore(t, protocol.OpenAIChat, protocol.OpenAIResponses)
 	protocolLifecycleRoute(t, f, 2, "target", "backup")
-	// A plain request-class 400 is no longer a veto; status_classes covers its
-	// one ordinary switch. The finite content and context vetoes stay terminal.
+	// Structured content and context rejections advance like the ordinary 400
+	// status policy; the backup accepts the converted request.
 	cases := []struct {
 		name string
 		body []byte
@@ -318,16 +318,19 @@ func testProtocolFallbackVetoes(t *testing.T) {
 			protocolLifecycleJSONReply(http.StatusOK, protocolUpstreamResponseText(protocol.OpenAIResponses, false, false, "veto backup"))(w, r)
 		})
 		status, _, raw := f.SendClient(t, protocol.OpenAIChat, false, "T25-VETO-"+tc.name, protocolLifecycleRequest(protocol.OpenAIChat, protocolRouteID, "user", false))
-		if status != http.StatusBadRequest || bytes.Contains(raw, []byte("T25_VETO_")) {
-			t.Fatalf("%s veto status=%d body=%s", tc.name, status, raw)
+		if status != http.StatusOK || bytes.Contains(raw, []byte("T25_VETO_")) {
+			t.Fatalf("%s rejection status=%d body=%s", tc.name, status, raw)
 		}
-		if got := len(f.Upstream.Sends()); got != i+1 {
-			t.Fatalf("%s veto sends=%d want=%d", tc.name, got, i+1)
+		if got := len(f.Upstream.Sends()); got != 2*(i+1) {
+			t.Fatalf("%s rejection sends=%d want=%d", tc.name, got, 2*(i+1))
 		}
 		item, detail := protocolFallbackLatestForEndpoint(t, f, protocolRouteID, i+1)
-		if item.AttemptCount != 1 || len(detail.Attempts) != 1 || detail.Attempts[0].Provider != "target" ||
-			detail.Attempts[0].UpstreamStatus == nil || *detail.Attempts[0].UpstreamStatus != http.StatusBadRequest {
-			t.Fatalf("%s veto projection=%+v attempts=%+v", tc.name, item, detail.Attempts)
+		if item.AttemptCount != 2 || len(detail.Attempts) != 2 ||
+			detail.Attempts[0].Provider != "target" ||
+			detail.Attempts[0].UpstreamStatus == nil || *detail.Attempts[0].UpstreamStatus != http.StatusBadRequest ||
+			detail.Attempts[1].Provider != "backup" || detail.Attempts[1].Status != "completed" ||
+			item.EffectiveProvider == nil || *item.EffectiveProvider != "backup" {
+			t.Fatalf("%s rejection projection=%+v attempts=%+v", tc.name, item, detail.Attempts)
 		}
 	}
 }

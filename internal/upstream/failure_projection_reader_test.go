@@ -58,6 +58,7 @@ func projectedEvidenceForTest(projection decisions.FailureProjection) ProjectedF
 		RateLimitSignal:          projection.RateLimitSignal,
 		QuotaSignal:              projection.QuotaSignal,
 		ImageRefusalVeto:         projection.ImageRefusalVeto,
+		RequestBodyTooLarge:      projection.RequestBodyTooLarge,
 		InsufficientCreditsShape: projection.InsufficientCreditsShape,
 		UnknownField: UnknownFieldSignal{
 			Field:        UnknownField(projection.UnknownField),
@@ -141,6 +142,42 @@ func TestReadHTTPFailureMessageProjectedPreservesFiniteEvidence(t *testing.T) {
 			)
 			if wantErr != nil || gotErr != nil {
 				t.Fatalf("errors want=%v got=%v", wantErr, gotErr)
+			}
+			assertProjectedObservationMatches(t, want, got, wantMessage, gotMessage)
+		})
+	}
+}
+
+// The exact structured body-size marker travels through both bounded readers as
+// its own fact. It stays true for the finite marker vocabulary and false for a
+// content veto, context prose and an unrelated rejection, so the dispatcher can
+// keep only body size terminal.
+func TestProjectedRequestBodyTooLargeStaysSeparateFromImageVeto(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		id     protocol.ID
+		status int
+		body   string
+		want   bool
+	}{
+		{name: "chat code", id: protocol.OpenAIChat, status: 400, body: `{"error":{"code":"request_too_large","message":"synthetic"}}`, want: true},
+		{name: "chat type", id: protocol.OpenAIChat, status: 413, body: `{"error":{"type":"payload_too_large","message":"synthetic"}}`, want: true},
+		{name: "responses 422", id: protocol.OpenAIResponses, status: 422, body: `{"error":{"code":"request_too_large","message":"synthetic"}}`, want: true},
+		{name: "content stays separate", id: protocol.OpenAIChat, status: 400, body: `{"error":{"code":"content_policy_violation","message":"synthetic"}}`, want: false},
+		{name: "context prose stays separate", id: protocol.OpenAIChat, status: 400, body: `{"error":{"message":"maximum context length synthetic"}}`, want: false},
+		{name: "plain rejection", id: protocol.OpenAIChat, status: 400, body: `{"error":{"message":"synthetic"}}`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			classifier := classifierForProtocol(t, tc.id)
+			want, wantMessage, wantErr := ReadHTTPFailureMessage(strings.NewReader(tc.body), tc.status, classifier)
+			got, gotMessage, gotErr := ReadHTTPFailureMessageProjected(
+				strings.NewReader(tc.body), tc.status, classifier, decisionProjector(tc.id, tc.status),
+			)
+			if wantErr != nil || gotErr != nil {
+				t.Fatalf("errors want=%v got=%v", wantErr, gotErr)
+			}
+			if want.RequestBodyTooLarge != tc.want || got.RequestBodyTooLarge != tc.want {
+				t.Fatalf("body-size want=%t go=%t projected=%t observation=%+v", tc.want, want.RequestBodyTooLarge, got.RequestBodyTooLarge, got)
 			}
 			assertProjectedObservationMatches(t, want, got, wantMessage, gotMessage)
 		})
@@ -284,7 +321,7 @@ func TestAcceptsProjectedInsufficientCreditsGates(t *testing.T) {
 		{name: "official but no shape", classifier: official, status: 400, shape: false, want: false},
 		{name: "official wrong status", classifier: official, status: 429, shape: true, want: false},
 		{name: "official context veto", classifier: official, status: 400, failure: Failure{Class: FailureContext}, shape: true, want: false},
-		{name: "official request veto", classifier: official, status: 400, failure: Failure{Class: FailureRequest}, shape: true, want: false},
+		{name: "official request veto", classifier: official, status: 400, failure: Failure{Class: FailureRequest}, shape: true, want: true},
 		{name: "official content veto", classifier: official, status: 400, failure: Failure{Class: FailureContent}, shape: true, want: false},
 		{name: "official quota", classifier: official, status: 400, failure: Failure{Class: FailureQuota}, shape: true, want: false},
 		{name: "official temporary is allowed", classifier: official, status: 400, failure: Failure{Class: FailureTemporary}, shape: true, want: true},

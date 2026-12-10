@@ -23,6 +23,7 @@ type ProjectedFailureEvidence struct {
 	RateLimitSignal          bool
 	QuotaSignal              bool
 	ImageRefusalVeto         bool
+	RequestBodyTooLarge      bool
 	InsufficientCreditsShape bool
 	UnknownField             UnknownFieldSignal
 	InvalidEncryptedContent  bool

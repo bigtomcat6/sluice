@@ -14,8 +14,16 @@ import "net/http"
 // establishes nothing, so an incomplete bridge result can never be rendered as
 // vendor evidence.
 func ApplyProjectedFailure(class FailureClass, evidence FailureEvidence, ambiguous403 bool, kind ErrorEnvelopeKind, status int) Failure {
-	if class == FailureNone || class > FailureQuota ||
-		evidence == EvidenceNone || evidence > EvidenceNativeProtocol {
+	if class == FailureNone {
+		// The projection owns payload evidence only. A complete bare 400/422
+		// HTTP rejection has no class or evidence there, so the same Go status
+		// policy that the raw reader applies must still decide it.
+		if kind == EnvelopeHTTP && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+			return finalizeFailure(statusFailure(status), kind, status)
+		}
+		return Failure{}
+	}
+	if class > FailureQuota || evidence == EvidenceNone || evidence > EvidenceNativeProtocol {
 		return Failure{}
 	}
 	failure := normalizeFailure(Failure{
@@ -30,11 +38,13 @@ func ApplyProjectedFailure(class FailureClass, evidence FailureEvidence, ambiguo
 // actual-400 and veto/quota gates to the payload-only denial shape projected by
 // an independent reader. The projection proves only the exact code, type and
 // message in one owning object; provider identity, the actual status and the
-// finite class remain here and are never sent to the projection.
+// finite class remain here and are never sent to the projection. An ordinary
+// request class is the denial's own shape; context/content/quota still win.
 func (c FailureClassifier) AcceptsProjectedInsufficientCredits(status int, failure Failure, shape bool) bool {
 	return shape &&
 		c.commandCode &&
 		status == http.StatusBadRequest &&
-		!isVetoClass(failure.Class) &&
+		failure.Class != FailureContext &&
+		failure.Class != FailureContent &&
 		failure.Class != FailureQuota
 }

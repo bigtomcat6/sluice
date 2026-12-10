@@ -1347,9 +1347,11 @@ func (r *relayRun) failUpstreamStatus() (RelayResult, error) {
 		// because the structured code is what clients match. The audited
 		// upstream status stays the actual rejection status.
 		status, code, retryAfter = ContextOverflowDownstreamStatus(r.resp.StatusCode), CodeContextLengthExceeded, ""
-		if messageFailure.Class == upstream.FailureNone {
+		if messageFailure.Class == upstream.FailureNone ||
+			messageFailure.Class == upstream.FailureRequest && messageFailure.Evidence == upstream.EvidenceHTTPStatus {
 			// Phrase matching keeps its existing client mapping without
-			// becoming classification evidence in RelayResult.Failure.
+			// becoming classification evidence in RelayResult.Failure. The
+			// ordinary status policy may have supplied only the request class.
 			messageFailure.Class = upstream.FailureContext
 		}
 	}

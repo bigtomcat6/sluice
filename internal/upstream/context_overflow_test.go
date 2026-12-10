@@ -66,17 +66,17 @@ func TestContextOverflowClientMappingEvidence(t *testing.T) {
 		{
 			name: "chat 422 structured context maps", api: "openai-compatible", status: 422,
 			body: `{"error":{"code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 		{
 			name: "chat 402 structured context is not remapped", api: "openai-compatible", status: 402,
 			body: `{"error":{"code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: false, classified: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: false, classified: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 		{
 			name: "responses 400 structured context maps", api: "openai-responses", status: 400,
 			body: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol},
+			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses 413 structured context maps", api: "openai-responses", status: 413,
@@ -86,7 +86,7 @@ func TestContextOverflowClientMappingEvidence(t *testing.T) {
 		{
 			name: "responses 422 structured context maps", api: "openai-responses", status: 422,
 			body: `{"error":{"code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol},
+			want: true, classified: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses 413 unrelated is not context", api: "openai-responses", status: 413,

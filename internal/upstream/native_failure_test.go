@@ -75,27 +75,27 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "responses context veto", api: "openai-responses", status: 400,
 			body: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses content veto", api: "openai-responses", status: 400,
 			body: `{"error":{"code":"content_policy_violation","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureContent, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses content type veto beats generic code", api: "openai-responses", status: 400,
 			body: `{"error":{"code":"server_error","type":"content_policy_violation","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureContent, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureContent, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses context type veto beats generic code", api: "openai-responses", status: 400,
 			body: `{"error":{"code":"server_error","type":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses invalid type discriminator voids body", api: "openai-responses", status: 400,
 			body: `{"error":{"type":[],"code":"invalid_api_key","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "responses invalid code discriminator keeps status fallback", api: "openai-responses", status: 401,
@@ -105,12 +105,12 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "responses invalid top-level type voids body", api: "openai-responses", status: 400,
 			body: `{"type":[],"error":{"code":"content_policy_violation","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "responses request veto", api: "openai-responses", status: 400,
 			body: `{"error":{"type":"invalid_request_error","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "responses known model", api: "openai-responses", status: 404,
@@ -135,12 +135,12 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "responses unknown code and type", api: "openai-responses", status: 400,
 			body: `{"error":{"code":"` + secret + `","type":"unknown_vendor_field","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "responses bare unknown 422", api: "openai-responses", status: 422,
 			body: `{"error":{"message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "messages known authentication stays candidate", api: "anthropic-messages", status: 401,
@@ -165,7 +165,7 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "messages request veto", api: "anthropic-messages", status: 400,
 			body: `{"type":"error","error":{"type":"invalid_request_error","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "messages request too large veto", api: "anthropic-messages", status: 413,
@@ -210,17 +210,17 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "gemini invalid argument veto", api: "gemini", status: 400,
 			body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "gemini failed precondition is not capability", api: "gemini", status: 400,
 			body: `{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "gemini failed precondition unknown 422", api: "gemini", status: 422,
 			body: `{"error":{"code":422,"status":"FAILED_PRECONDITION","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "gemini known internal", api: "gemini", status: 500,
@@ -245,12 +245,12 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "gemini request veto beats five hundred status", api: "gemini", status: 500,
 			body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol},
+			want: Failure{Class: FailureRequest, Evidence: EvidenceNativeProtocol, CanFallback: true},
 		},
 		{
 			name: "gemini unknown status string", api: "gemini", status: 400,
 			body: `{"error":{"code":400,"status":"` + secret + `","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "ollama plain error is status only", api: "ollama", status: 401,
@@ -265,7 +265,7 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "ollama ordinary bad request", api: "ollama", status: 400,
 			body: `{"error":"` + secret + `"}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "responses classifier does not trust messages body", api: "openai-responses", status: 401,
@@ -295,7 +295,7 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 		{
 			name: "chat keeps structured context", api: "openai-compatible", status: 400,
 			body: `{"error":{"code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -384,6 +384,7 @@ func TestNativeFailureFiniteEvidence(t *testing.T) {
 	}
 
 	ordinary := failureTestMask(
+		FailureRequest,
 		FailureTemporary,
 		FailureRateLimit,
 		FailureUnknown401,
@@ -486,7 +487,7 @@ func TestNativeFailureCompleteBodyBarrier(t *testing.T) {
 		{
 			name: "chat context requires complete body", api: "openai-compatible", status: 400,
 			head: `{"error":{"code":"context_length_exceeded"},"pad":"`,
-			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol},
+			want: Failure{Class: FailureContext, Evidence: EvidenceChatProtocol, CanFallback: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,12 +548,12 @@ func TestSystemOneHTTPStatusOnlyFailure(t *testing.T) {
 		{
 			name: "bad request keeps chat context out", status: 400,
 			body: `{"error":{"type":"error","code":"context_length_exceeded","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "unprocessable keeps other native vocabularies out", status: 422,
 			body: `{"error":{"code":"invalid_api_key","status":"RESOURCE_EXHAUSTED","type":"rate_limit_error","message":"` + secret + `"}}`,
-			want: Failure{},
+			want: plainRejection,
 		},
 		{
 			name: "unauthorized is status only", status: 401,

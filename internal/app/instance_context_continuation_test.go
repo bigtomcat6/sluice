@@ -18,9 +18,10 @@ import (
 )
 
 // A continuation that waits for capacity and then grows past every instance's
-// declared context in its final prepared body must still reach one frozen
-// candidate. The decoded-content estimate is advisory; only a real upstream
-// rejection may produce the client's context_length_exceeded.
+// declared context in its final prepared body must still reach the frozen
+// candidates. The decoded-content estimate is advisory; a real upstream
+// rejection then advances to the next candidate under the ordinary 400/422
+// policy.
 //
 // Regression guard for the pre-#149 shape, which treated that estimate as a
 // hard veto in prepareInstanceCandidate and then ended the request locally from
@@ -29,10 +30,10 @@ import (
 // dispatch_started=false: the client could not tell it apart from a real
 // upstream rejection, so it kept retrying the same oversized turn.
 //
-// The client mapping matters: OpenCode classifies 4xx provider errors by
-// scanning error.code, so 400/413 plus "context_length_exceeded" is
-// context-overflow and triggers compaction (packages/ai/src/provider-error.ts
-// and utils/provider-codes.ts).
+// The client mapping still matters for a terminal rejection: OpenCode
+// classifies 4xx provider errors by scanning error.code, so 400/413 plus
+// "context_length_exceeded" is context-overflow and triggers compaction
+// (packages/ai/src/provider-error.ts and utils/provider-codes.ts).
 func TestInstanceContinuationPostWaitContextGrowthStillSends(t *testing.T) {
 	const sessionID = "instance-context-continuation"
 	const marker = "CONTEXT_GROWTH_MARKER"
@@ -102,17 +103,8 @@ func TestInstanceContinuationPostWaitContextGrowthStillSends(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("continuation dispatch did not resolve")
 	}
-	if err == nil || w.Code != http.StatusBadRequest {
+	if err != nil || w.Code != http.StatusOK {
 		t.Fatalf("continuation: status=%d sends=%d err=%v body=%s", w.Code, calls.Load(), err, w.Body.String())
-	}
-	var envelope struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil || envelope.Error.Code != gateway.CodeContextLengthExceeded {
-		t.Fatalf("context refusal code=%q body=%s", envelope.Error.Code, w.Body.String())
 	}
 	if strings.Contains(w.Body.String(), "UPSTREAM_CONTEXT_PRIVATE") {
 		t.Fatal("upstream rejection text escaped to the client")
@@ -125,7 +117,7 @@ func TestInstanceContinuationPostWaitContextGrowthStillSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detail.Request.AttemptCount != 1 || len(detail.Attempts) != 1 {
+	if detail.Request.AttemptCount != 2 || len(detail.Attempts) != 2 {
 		t.Fatalf("attempt metadata: count=%d rows=%d (status=%d body=%s)", detail.Request.AttemptCount, len(detail.Attempts), w.Code, w.Body.String())
 	}
 	if detail.Request.TurnKind != "continuation" {
@@ -137,11 +129,12 @@ func TestInstanceContinuationPostWaitContextGrowthStillSends(t *testing.T) {
 		attempt.DispatchStarted == nil || !*attempt.DispatchStarted {
 		t.Fatalf("attempt evidence: %+v", attempt)
 	}
-	if detail.Request.UpstreamStatus == nil || *detail.Request.UpstreamStatus != http.StatusBadRequest {
-		t.Fatalf("terminal upstream status: %v", detail.Request.UpstreamStatus)
+	alternate := detail.Attempts[1]
+	if alternate.Status != "completed" || alternate.Provider != "fake" || alternate.UpstreamStatus == nil || *alternate.UpstreamStatus != http.StatusOK {
+		t.Fatalf("alternate attempt evidence: %+v", alternate)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("sends=%d, want one per turn: the continuation must not be refused before its send", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("sends=%d, want the first turn plus the rejected and accepted continuation sends", calls.Load())
 	}
 
 	// A real upstream context rejection is not remembered as this session's
@@ -153,7 +146,7 @@ func TestInstanceContinuationPostWaitContextGrowthStillSends(t *testing.T) {
 	if err := d.DispatchRequest(nextCtx, next, configured.RequestContext{Resource: "chat"}, header, json.RawMessage(`{"model":"build","messages":[{"role":"user","content":"after rejection"},{"role":"assistant","content":"working"}]}`)); err != nil || next.Code != http.StatusOK {
 		t.Fatalf("later turn: status=%d err=%v body=%s", next.Code, err, next.Body.String())
 	}
-	if calls.Load() != 3 {
+	if calls.Load() != 4 {
 		t.Fatalf("sends=%d after later turn, want one real send per turn", calls.Load())
 	}
 	waitCompletionIdle(t, d.queue)

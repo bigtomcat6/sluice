@@ -16,8 +16,8 @@ import (
 
 // FailureEvidenceFormatVersion is the fixed failure-projection format this Go
 // wrapper and the Rust bridge agree on. It is independent of ABIVersion and of
-// every other codec format.
-const FailureEvidenceFormatVersion uint32 = 2
+// every other codec format. Version 3 adds the exact request-body-size flag.
+const FailureEvidenceFormatVersion uint32 = 3
 
 // FailureEvidenceMaxUnitBytes is the exact complete error-unit bound. One more
 // byte is rejected; a shorter unit is still allowed to be malformed, which the
@@ -162,6 +162,7 @@ type FailureProjection struct {
 	RateLimitSignal          bool
 	QuotaSignal              bool
 	ImageRefusalVeto         bool
+	RequestBodyTooLarge      bool
 	InsufficientCreditsShape bool
 	UnknownField             UnknownField
 	UnknownFieldLocation     UnknownFieldLocation
@@ -180,9 +181,9 @@ func (p FailureProjection) String() string {
 		usage = fmt.Sprintf("[redacted %d bytes]", len(p.RawUsage))
 	}
 	return fmt.Sprintf(
-		"failure projection class=%d evidence=%d ambiguous403=%t declared=%t provisional=%t context=%t rate=%t quota=%t imageVeto=%t insufficientCreditsShape=%t unknownField=%d unknownLocation=%d invalidEncryptedContent=%t message=%s usage=%s",
+		"failure projection class=%d evidence=%d ambiguous403=%t declared=%t provisional=%t context=%t rate=%t quota=%t imageVeto=%t bodyTooLarge=%t insufficientCreditsShape=%t unknownField=%d unknownLocation=%d invalidEncryptedContent=%t message=%s usage=%s",
 		p.Class, p.Evidence, p.Ambiguous403, p.Declared, p.Provisional,
-		p.ContextOverflow, p.RateLimitSignal, p.QuotaSignal, p.ImageRefusalVeto,
+		p.ContextOverflow, p.RateLimitSignal, p.QuotaSignal, p.ImageRefusalVeto, p.RequestBodyTooLarge,
 		p.InsufficientCreditsShape, p.UnknownField, p.UnknownFieldLocation,
 		p.InvalidEncryptedContent, message, usage,
 	)
@@ -260,6 +261,7 @@ const (
 	failureFlagChatStatusCandidate      uint32 = 1 << 8
 	failureFlagUnknownMessageIndex      uint32 = 1 << 9
 	failureFlagInsufficientCreditsShape uint32 = 1 << 10
+	failureFlagRequestBodyTooLarge      uint32 = 1 << 11
 	failureEvidenceNativeWireID                = 3
 	failureEvidenceFlagMask             uint32 = failureFlagAmbiguous403 |
 		failureFlagDeclared |
@@ -271,7 +273,8 @@ const (
 		failureFlagInvalidEncrypted |
 		failureFlagChatStatusCandidate |
 		failureFlagUnknownMessageIndex |
-		failureFlagInsufficientCreditsShape
+		failureFlagInsufficientCreditsShape |
+		failureFlagRequestBodyTooLarge
 )
 
 // Compile-time parity with both C headers. A mismatch makes the array index
@@ -292,6 +295,7 @@ var (
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_CHAT_STATUS_CANDIDATE)-failureFlagChatStatusCandidate]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_UNKNOWN_MESSAGE_INDEX)-failureFlagUnknownMessageIndex]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_INSUFFICIENT_CREDITS_SHAPE)-failureFlagInsufficientCreditsShape]
+	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_FLAG_REQUEST_BODY_TOO_LARGE)-failureFlagRequestBodyTooLarge]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_CLASS_QUOTA)-uint32(FailureClassQuota)]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_EVIDENCE_NATIVE_PROTOCOL)-failureEvidenceNativeWireID]
 	_ = [1]struct{}{}[uint32(C.SLUICE_FAILURE_UNKNOWN_FIELD_REASONING_DETAILS)-uint32(UnknownFieldReasoningDetails)]
@@ -361,6 +365,7 @@ func finishFailure(out *C.SluiceFailureOutput) (FailureProjection, error) {
 		RateLimitSignal:          flags&failureFlagRateLimitSignal != 0,
 		QuotaSignal:              flags&failureFlagQuotaSignal != 0,
 		ImageRefusalVeto:         flags&failureFlagImageRefusalVeto != 0,
+		RequestBodyTooLarge:      flags&failureFlagRequestBodyTooLarge != 0,
 		InsufficientCreditsShape: flags&failureFlagInsufficientCreditsShape != 0,
 		UnknownField:             UnknownField(out.unknown_field),
 		UnknownFieldLocation:     UnknownFieldLocation(out.unknown_location),

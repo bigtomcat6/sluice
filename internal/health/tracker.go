@@ -44,12 +44,6 @@ type Result struct {
 	// suppresses a failure. A blank User-Agent travels as one canonical wire
 	// value and is hashed like any other identity.
 	ClientDigest string
-	// Ordinary400 marks one complete plain request-shaped 400. It is counted by
-	// distinct inbound session within the recent window, and only three or more
-	// distinct sessions cool the candidate. SessionDigest is the private
-	// tracker-local digest of that session.
-	Ordinary400   bool
-	SessionDigest string
 }
 type Observation struct {
 	Model       string  `json:"model"`
@@ -93,7 +87,7 @@ type classState struct {
 	recovery         bool
 	fence            uint64
 	recoveredThrough uint64
-	// tier is the last applied dispatch-ordered rung, independent of the batch.
+	// tier is the last applied dispatch-ordered rung.
 	tier int
 	// lastPenaltySeq is the highest dispatch ordinal that applied the standard
 	// cooldown, either immediately or by corroboration.
@@ -101,10 +95,6 @@ type classState struct {
 	// recoveryFence rules out older corroboration without replacing a newer
 	// terminal observation (fence).
 	recoveryFence uint64
-	// Batched ordinary 400s share the Temporary ladder, but are cleared separately.
-	ordinary400Until         time.Time
-	ordinary400RecoveryFloor uint64 // Highest contributing dispatch ordinal.
-	ordinary400Tier          int
 }
 
 // clientEvidence keeps the newest verified business success and the newest
@@ -122,21 +112,10 @@ type clientEvidence struct {
 	pendingSeq   uint64
 }
 
-type ordinary400Evidence struct {
-	digest   string
-	at       time.Time
-	sequence uint64
-}
-
 // maxClientEvidence bounds the rolling client evidence on a scope. Two
 // distinct successes are enough to prove another client is healthy, and the
 // existing C60 threshold reads at most two retained rejection instants.
 const maxClientEvidence = 4
-
-// maxOrdinary400Sessions bounds the distinct sessions retained for batched
-// ordinary-400 cooling. Three distinct sessions are enough to cool, and one
-// extra slot keeps the boundary stable under eviction.
-const maxOrdinary400Sessions = 4
 
 type entry struct {
 	id             Identity
@@ -150,7 +129,6 @@ type entry struct {
 	buckets        []bucket
 	classes        map[upstream.FailureClass]*classState
 	clients        []clientEvidence
-	ordinary400    []ordinary400Evidence
 	owner          uint64
 	latestTerminal uint64
 	// retired marks a slot whose credential generation has been superseded. It
@@ -270,7 +248,7 @@ func (c *Corroboration) Apply() bool {
 	// Order only against relevant applied penalties and covering recoveries.
 	// A newer terminal observation that never penalized anything (for example a
 	// out-of-window 404) does not disprove this older evidence.
-	if c.sequence <= max(class.lastPenaltySeq, class.ordinary400RecoveryFloor) || c.sequence < class.recoveryFence {
+	if c.sequence <= class.lastPenaltySeq || c.sequence < class.recoveryFence {
 		return false
 	}
 	steps := ladderSteps(c.failure.Class, c.failure.Penalty)
@@ -337,16 +315,6 @@ func (t *Tracker) ClientDigest(userAgent string) string {
 	h := hmac.New(sha256.New, t.secret[:])
 	h.Write([]byte("modelrouter/health-client/v1\x00"))
 	h.Write([]byte(userAgent))
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
-// SessionDigest maps one admitted session identity to a private tracker-local
-// digest used only for batched ordinary-400 evidence. The raw session value
-// never leaves this tracker.
-func (t *Tracker) SessionDigest(session string) string {
-	h := hmac.New(sha256.New, t.secret[:])
-	h.Write([]byte("modelrouter/health-session/v1\x00"))
-	h.Write([]byte(session))
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
@@ -502,7 +470,6 @@ func retireEntry(e *entry) {
 	e.buckets = nil
 	e.classes = map[upstream.FailureClass]*classState{}
 	e.clients = nil
-	e.ordinary400 = nil
 }
 
 // dropRetiredEntry reclaims a retired slot once no ticket owns its mutex. The
@@ -868,8 +835,8 @@ func (ticket *Ticket) Endpoint() string {
 }
 
 // Finish applies this dispatch's terminal once. It returns retained candidate
-// rejection evidence only for a real ordinary 400/404/5xx that a later success
-// on a different endpoint could corroborate.
+// rejection evidence only for a real ordinary 400/422 or 404/5xx that a later
+// success on a different endpoint could corroborate.
 func (ticket *Ticket) Finish(r Result) *Corroboration {
 	if ticket == nil || ticket.tracker == nil {
 		return nil
@@ -919,13 +886,7 @@ func (ticket *Ticket) Finish(r Result) *Corroboration {
 		return nil
 	}
 	penalized := false
-	if r.Ordinary400 && r.Failure.Class != upstream.FailureNone && r.Failure.Penalty != upstream.PenaltyNone && r.Failure.Scope != upstream.ScopeNone {
-		// A plain 400 is candidate-scoped batch evidence, never a per-client
-		// suppression: only three distinct sessions inside the window cool it.
-		if noteOrdinary400(ticket.entry, now, r.SessionDigest, ticket.sequence) {
-			penalized = applyOrdinary400Penalty(ticket.entry, now)
-		}
-	} else if r.Failure.Class != upstream.FailureNone && r.Failure.Penalty != upstream.PenaltyNone && r.Failure.Scope != upstream.ScopeNone {
+	if r.Failure.Class != upstream.FailureNone && r.Failure.Penalty != upstream.PenaltyNone && r.Failure.Scope != upstream.ScopeNone {
 		var target *entry
 		switch r.Failure.Scope {
 		case upstream.ScopeCredential:
@@ -985,15 +946,19 @@ func (ticket *Ticket) Finish(r Result) *Corroboration {
 }
 
 // corroboratable reports the candidate rejection statuses that a later success
-// on a different endpoint may corroborate. Only a real ordinary 400, 404 or 5xx
-// qualifies; provisional stream faults, HTTP 200 envelopes and local exits do
-// not. A 404 keeps its finite classified class (for example a model-not-found
-// model failure) instead of being reclassified as an unknown 404.
+// on a different endpoint may corroborate. Only a real ordinary 400/422, 404 or
+// 5xx qualifies; provisional stream faults, HTTP 200 envelopes and local exits
+// do not. A 404 keeps its finite classified class (for example a model-not-found
+// model failure) instead of being reclassified as an unknown 404. Structured
+// request/context/content rejections carry no candidate scope and never reach
+// this gate.
 func corroboratable(r Result) bool {
 	if r.Cancelled || r.Local || r.BusinessSuccess || r.Failure.Scope != upstream.ScopeCandidate {
 		return false
 	}
 	switch r.Failure.Class {
+	case upstream.FailureRequest:
+		return r.Status == http.StatusBadRequest || r.Status == http.StatusUnprocessableEntity
 	case upstream.FailureTemporary:
 		return r.Status == http.StatusBadRequest || r.Status == http.StatusRequestTimeout ||
 			r.Status >= 500 && r.Status <= 599

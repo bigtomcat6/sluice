@@ -327,7 +327,7 @@ func TestC1FakeHTTPPipeline(t *testing.T) {
 		{"413", 413, `{"error":{"message":"C1_FAKE_SECRET too big"}}`, 413, "upstream_rejected"},
 		{"code", 422, `{"error":{"code":"context_length_exceeded","message":"C1_FAKE_SECRET too big"}}`, 400, "context_length_exceeded"},
 		{"text", 400, `{"error":{"message":"C1_FAKE_SECRET maximum context length is 500"}}`, 400, "context_length_exceeded"},
-		{"unrelated", 422, `{"error":{"message":"C1_FAKE_SECRET wrong input"}}`, 422, "upstream_rejected"},
+		{"unrelated", 422, `{"error":{"message":"C1_FAKE_SECRET wrong input"}}`, 400, "upstream_rejected"},
 		{"rate-limit", 429, `{"error":{"message":"Too many tokens, please wait"}}`, 429, "upstream_rate_limited"},
 		{"unavailable", 500, `{"error":{"message":"maximum context length"}}`, 502, "upstream_unavailable"},
 	} {

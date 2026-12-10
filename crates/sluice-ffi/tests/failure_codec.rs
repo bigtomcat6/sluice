@@ -4,8 +4,8 @@ use sluice_ffi::failure_codec::{
     EVENT_ERROR, EVENT_NONE, EVENT_RESPONSE_FAILED, FLAG_AMBIGUOUS_403, FLAG_CHAT_STATUS_CANDIDATE,
     FLAG_CONTEXT_OVERFLOW, FLAG_DECLARED, FLAG_IMAGE_REFUSAL_VETO, FLAG_INSUFFICIENT_CREDITS_SHAPE,
     FLAG_INVALID_ENCRYPTED_CONTENT, FLAG_PROVISIONAL, FLAG_QUOTA_SIGNAL, FLAG_RATE_LIMIT_SIGNAL,
-    FLAG_UNKNOWN_MESSAGE_INDEX, MAX_UNIT_BYTES, ORIGIN_HTTP_RESPONSE, ORIGIN_STREAM_FRAME,
-    ORIGIN_SUCCESS_BODY,
+    FLAG_REQUEST_BODY_TOO_LARGE, FLAG_UNKNOWN_MESSAGE_INDEX, MAX_UNIT_BYTES, ORIGIN_HTTP_RESPONSE,
+    ORIGIN_STREAM_FRAME, ORIGIN_SUCCESS_BODY,
 };
 use sluice_ffi::{
     sluice_failure_evidence_format_v1, sluice_failure_project_v1, sluice_ffi_buffer_free,
@@ -134,7 +134,7 @@ fn assert_class(projected: &Projected, class: u8, evidence: u8) {
 
 #[test]
 fn format_version_is_independent() {
-    assert_eq!(sluice_failure_evidence_format_v1(), 2);
+    assert_eq!(sluice_failure_evidence_format_v1(), 3);
 }
 
 #[test]
@@ -388,6 +388,17 @@ fn signal_flags_are_projected_without_class_changes() {
     assert_eq!(
         image.flags & FLAG_IMAGE_REFUSAL_VETO,
         FLAG_IMAGE_REFUSAL_VETO
+    );
+    assert_eq!(image.flags & FLAG_REQUEST_BODY_TOO_LARGE, 0);
+
+    let body_size = http(
+        b"openai-chat",
+        400,
+        r#"{"error":{"code":"request_too_large","message":"synthetic"}}"#,
+    );
+    assert_eq!(
+        body_size.flags & FLAG_REQUEST_BODY_TOO_LARGE,
+        FLAG_REQUEST_BODY_TOO_LARGE
     );
 
     let invalid = http(

@@ -50,9 +50,33 @@ func assertFailureEvidenceMatches(t *testing.T, got FailureProjection, want upst
 	}
 }
 
-func assertHTTPObservationMatches(t *testing.T, got FailureProjection, observation upstream.FailureObservation, message string) {
+func assertHTTPObservationMatches(t *testing.T, got FailureProjection, status int, observation upstream.FailureObservation, message string) {
 	t.Helper()
-	assertFailureEvidenceMatches(t, got, observation.Failure)
+	// The projection owns payload evidence only. Re-apply the production Go
+	// status policy so a bare 400/422 is compared after the same ordinary
+	// request classification the reader uses.
+	effective := upstream.ApplyProjectedFailure(
+		upstream.FailureClass(got.Class),
+		upstream.FailureEvidence(got.Evidence),
+		got.Ambiguous403,
+		upstream.EnvelopeHTTP,
+		status,
+	)
+	// A proven unknown field owns its terminal policy, so the reader drops the
+	// status-derived request class before the same observation is exposed.
+	if upstream.UnknownField(got.UnknownField) != upstream.UnknownFieldNone &&
+		effective.Class == upstream.FailureRequest && effective.Evidence == upstream.EvidenceHTTPStatus {
+		effective = upstream.Failure{}
+	}
+	if effective.Class != observation.Failure.Class {
+		t.Fatalf("class = %d, want %d (%+v)", effective.Class, observation.Failure.Class, observation.Failure)
+	}
+	if effective.Evidence != observation.Failure.Evidence {
+		t.Fatalf("evidence = %d, want %d (%+v)", effective.Evidence, observation.Failure.Evidence, observation.Failure)
+	}
+	if effective.Ambiguous403 != observation.Failure.Ambiguous403 {
+		t.Fatalf("ambiguous403 = %t, want %t (%+v)", effective.Ambiguous403, observation.Failure.Ambiguous403, observation.Failure)
+	}
 	if got.ContextOverflow != observation.ContextOverflow {
 		t.Fatalf("context overflow = %t, want %t", got.ContextOverflow, observation.ContextOverflow)
 	}
@@ -64,6 +88,9 @@ func assertHTTPObservationMatches(t *testing.T, got FailureProjection, observati
 	}
 	if got.ImageRefusalVeto != observation.ImageRefusalVeto {
 		t.Fatalf("image veto = %t, want %t", got.ImageRefusalVeto, observation.ImageRefusalVeto)
+	}
+	if got.RequestBodyTooLarge != observation.RequestBodyTooLarge {
+		t.Fatalf("request body too large = %t, want %t", got.RequestBodyTooLarge, observation.RequestBodyTooLarge)
 	}
 	if got.InvalidEncryptedContent != observation.InvalidEncryptedContent {
 		t.Fatalf("invalid encrypted content = %t, want %t", got.InvalidEncryptedContent, observation.InvalidEncryptedContent)
@@ -108,6 +135,7 @@ func TestFailureEvidenceHTTPMatchesExistingGoObservation(t *testing.T) {
 		{name: "chat context prose invalid utf8 json object", id: protocol.OpenAIChat, status: 413, body: "{\"error\":{\"message\":\"maximum context length \xff\"}}"},
 		{name: "chat context prose unpaired surrogate json object", id: protocol.OpenAIChat, status: 413, body: `{"error":{"message":"maximum context length \ud800"}}`},
 		{name: "chat body size wins prose", id: protocol.OpenAIChat, status: 413, body: `{"error":{"code":"request_too_large","message":"request body too large: too many tokens"}}`},
+		{name: "chat body size 400", id: protocol.OpenAIChat, status: 400, body: `{"error":{"code":"request_too_large","message":"` + synthetic + `"}}`},
 		{name: "responses rate", id: protocol.OpenAIResponses, status: 429, body: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"` + synthetic + `"}}`},
 		{name: "responses quota", id: protocol.OpenAIResponses, status: 402, body: `{"error":{"code":"insufficient_quota","message":"` + synthetic + `"}}`},
 		{name: "responses invalid code keeps status", id: protocol.OpenAIResponses, status: 401, body: `{"error":{"type":"authentication_error","code":[],"message":"` + synthetic + `"}}`},
@@ -146,7 +174,7 @@ func TestFailureEvidenceHTTPMatchesExistingGoObservation(t *testing.T) {
 				t.Fatalf("read Go failure: %v", err)
 			}
 			got := projectFailure(t, tc.id, FailureOriginHTTPResponse, tc.status, FailureEventNone, false, tc.body)
-			assertHTTPObservationMatches(t, got, observation, message)
+			assertHTTPObservationMatches(t, got, tc.status, observation, message)
 		})
 	}
 }
@@ -168,7 +196,7 @@ func TestFailureEvidenceHTTPStatusFallbackMatchesEveryProtocol(t *testing.T) {
 				t.Fatalf("%s %d: read Go failure: %v", id, status, err)
 			}
 			got := projectFailure(t, id, FailureOriginHTTPResponse, status, FailureEventNone, false, body)
-			assertHTTPObservationMatches(t, got, observation, message)
+			assertHTTPObservationMatches(t, got, status, observation, message)
 		}
 	}
 }
