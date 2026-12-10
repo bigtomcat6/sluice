@@ -271,9 +271,14 @@ quota code: the public report `CommandCodeAI/command-code#1081` shows HTTP 400
 with exactly `BAD_REQUEST`, `invalid_request_error` and the insufficient-credits
 message while the billing endpoints still report balances. That exact body is
 recognized only on the official `https://api.commandcode.ai/provider/v1`
-inference base. It never changes the ordinary Failure class, fallback
-eligibility, health penalty or client message and never enters the hard path;
-it is an eligible ambiguous failure only for the repeated low-quota tier. One
+inference base. It never changes the ordinary Failure class, health penalty or
+client message and never enters the hard path: the rejected candidate keeps a
+neutral failure and the client-visible terminal status, code and text stay
+unchanged. Before any downstream data frame the request may still move to the
+next ordinary frozen candidate within its attempt budget; a frozen account's
+remaining candidates are skipped by the account gate while other accounts and
+providers continue. The denial is an eligible ambiguous failure only for the
+repeated low-quota tier. One
 such denial creates a new consecutive-failure streak and can never confirm a
 fresh entry with the one-point allowance; the second consecutive eligible
 failure may confirm the same strictly-below two-point report. The same 400 with

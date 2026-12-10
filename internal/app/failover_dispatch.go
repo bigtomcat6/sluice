@@ -153,7 +153,22 @@ func (d *Dispatcher) flushUpstreamFailures(ctx context.Context) {
 }
 
 func canFallback(failure upstream.Failure, gate *gateway.CommitGate, ctxErr error) bool {
-	return failure.CanFallback && ctxErr == nil && gate != nil && gate.CanSwitch()
+	return failure.CanFallback && switchable(gate, ctxErr)
+}
+
+// switchable is the shared precondition for every move to the next candidate:
+// the request context is live and no downstream data frame has been committed.
+func switchable(gate *gateway.CommitGate, ctxErr error) bool {
+	return gate != nil && gate.CanSwitch() && ctxErr == nil
+}
+
+// insufficientCreditsSwitch admits the one verified official denial whose
+// Failure is deliberately neutral. It is account-scoped evidence, not endpoint
+// illness, so it may move one ordinary request to the next frozen candidate
+// without a health penalty; a fixed managed target and a committed downstream
+// frame keep their existing terminals.
+func insufficientCreditsSwitch(result gateway.RelayResult, managedFixed bool, gate *gateway.CommitGate, ctxErr error) bool {
+	return result.InsufficientCredits() && !managedFixed && switchable(gate, ctxErr)
 }
 
 // withholdFallback keeps one complete rejection terminal and health-neutral
@@ -2768,15 +2783,19 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 				result.Failure = upstream.Failure{}
 				result.NoteFailureSignals(upstream.FailureObservation{})
 			}
-			// The existing request-local and account signals keep their
-			// terminal policy. They may still carry a finite class for the
-			// client template, but they never switch or feed passive health.
-			if imageRefusal || bodyTooLarge || !observation.UnknownField.IsZero() || invalidContent && !invalidHandled {
+			// The existing request-local signals keep their terminal
+			// policy. They may still carry a finite class for the client
+			// template, but they never switch or feed passive health.
+			withheld := imageRefusal || bodyTooLarge || !observation.UnknownField.IsZero() || invalidContent && !invalidHandled
+			if withheld {
 				withholdFallback(&result.Failure)
 			}
 			if observation.InsufficientCredits {
 				// The verified vendor denial remains a quota observation with
-				// no finite class; quota_freeze_dispatch owns its terminal.
+				// no finite class: quota_freeze_dispatch owns the freeze, passive
+				// health keeps its neutral exit, and the gated dispatch predicate
+				// below may move to the next ordinary candidate before any
+				// downstream data frame.
 				result.Failure = upstream.Failure{}
 			}
 			// The ordinary candidate policy moves every complete,
@@ -2922,8 +2941,9 @@ func (d *Dispatcher) runFailover(ctx context.Context, w http.ResponseWriter, sel
 			// 400/422 uses the shared complete-uncommitted fallback rule, except
 			// that a fixed managed target keeps its terminal behavior.
 			retryable := imageRetry || !learned && canSend() && readErr == nil &&
-				canFallback(result.Failure, gate, attemptCtx.Err()) && !decisionSafety &&
-				!(requestRejection && sel.ManagedFixed())
+				(canFallback(result.Failure, gate, attemptCtx.Err()) ||
+					insufficientCreditsSwitch(result, sel.ManagedFixed(), gate, attemptCtx.Err())) &&
+				!withheld && !decisionSafety && !(requestRejection && sel.ManagedFixed())
 			var localCode string
 			if !retryable && attemptCtx.Err() == nil {
 				switch {

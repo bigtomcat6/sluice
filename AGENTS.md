@@ -188,7 +188,11 @@ All paths and commands below are relative to the checkout being edited.
   400, 401, 402, 403, 404, 408, 422, 429 plus 500–599. An unclassified
   ordinary 400/422 takes the request class and the candidate-scoped C60
   penalty; every fallback-eligible structured rejection also moves, and each
-  move consumes one attempt. A fallback-eligible 422 that ends a
+  move consumes one attempt. A complete, uncommitted verified official
+  Command Code insufficient-credits 400 also moves: it keeps a neutral
+  failure, no health penalty and its exact terminal status, code and text,
+  while a frozen account's remaining candidates stay skipped. A
+  fallback-eligible 422 that ends a
   failover-enabled sequence is reported as 400 while its finite class keeps the
   final code and message; a single-send (`attempts=1`) request keeps the
   protocol's 422 mapping, matching the shared conformance fixtures and the

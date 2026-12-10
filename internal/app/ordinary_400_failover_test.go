@@ -62,42 +62,6 @@ func TestOrdinary400SwitchesToNextCandidate(t *testing.T) {
 	}
 }
 
-func TestOrdinary400CommandCodeInsufficientCreditsStaysTerminal(t *testing.T) {
-	var mu sync.Mutex
-	fakeSends, backupSends := 0, 0
-	d, _ := thinkingLegacyDispatcher(t, 3, []thinkingTarget{
-		{id: "a", baseURL: "https://api.commandcode.ai/provider/v1", upstream: "vendor/a"},
-		{id: "b", baseURL: "https://b.invalid/v1", upstream: "vendor/b"},
-	}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if r.URL.Host == "api.commandcode.ai" {
-			fakeSends++
-			return hotResponse(http.StatusBadRequest, commandCodeDenialBody), nil
-		}
-		backupSends++
-		return hotResponse(http.StatusOK, hotOK), nil
-	}))
-	// The verified Command Code denial is 400-shaped but never an ordinary 400:
-	// it must neither switch to the backup nor feed candidate health.
-	for i := 1; i <= 3; i++ {
-		w, err := failoverDispatchSession(d, context.Background(), false, fmt.Sprintf("command-code-denial-%d", i))
-		if err == nil || w.Code != http.StatusBadRequest {
-			t.Fatalf("denial %d: status=%d err=%v body=%s", i, w.Code, err, w.Body.String())
-		}
-		mu.Lock()
-		gotFake, gotBackup := fakeSends, backupSends
-		mu.Unlock()
-		if gotFake != i || gotBackup != 0 {
-			t.Fatalf("denial %d sends fake=%d backup=%d", i, gotFake, gotBackup)
-		}
-		waitCompletionIdle(t, d.queue)
-		if state, _ := finalHealthState(t, d, "a", "large", "KEY_a"); state == "cooling" {
-			t.Fatalf("denial %d cooled the candidate after %d distinct session(s)", i, i)
-		}
-	}
-}
-
 func TestOrdinary400EndsOverDeferredShort429(t *testing.T) {
 	var mu sync.Mutex
 	var sends []string
