@@ -147,8 +147,9 @@ func relayErrf(code, format string, args ...any) *RelayError {
 
 // NoteFailureSignals attaches the account-gate-only markers of one complete
 // bounded error unit to a result the caller built outside this package's relay
-// path. They are memory-only evidence and never change Failure, fallback,
-// health or the client message.
+// path. They are memory-only evidence and never change Failure, health or the
+// client message; a verified vendor denial may separately gate one dispatcher
+// move to the next candidate.
 func (r *RelayResult) NoteFailureSignals(observation upstream.FailureObservation) {
 	if r == nil {
 		return
@@ -290,7 +291,8 @@ func (r RelayResult) QuotaEvidence() bool { return r.quotaEvidence }
 func (r RelayResult) QuotaSignal() bool { return r.quotaSignal }
 
 // InsufficientCredits reports the verified Command Code 400 denial on the
-// official upstream. It is memory-only and never a machine quota code.
+// official upstream. It is memory-only and never a machine quota code; the
+// dispatcher may use it to move one uncommitted request to the next candidate.
 func (r RelayResult) InsufficientCredits() bool { return r.insufficientCredits }
 
 // ProvisionalSwitchable reports evidence observed during a provisional stream

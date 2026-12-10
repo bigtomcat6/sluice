@@ -158,9 +158,12 @@ type FailureObservation struct {
 	QuotaSignal bool
 	// InsufficientCredits is the verified Command Code denial: a 400 from the
 	// official upstream with the exact vendor message and BAD_REQUEST code. It
-	// is not a machine quota code, so Failure stays an ordinary request
-	// rejection; only the ambiguous repeated low-quota path may consume it. It
-	// never applies to another provider, status, code or prose.
+	// is not a machine quota code, so it never becomes FailureQuota or
+	// QuotaSignal. The observation keeps a neutral Failure (no class, scope or
+	// health penalty); the account-wide gate uses it for the repeated
+	// low-quota path, and the dispatcher may move one uncommitted request to
+	// the next ordinary candidate. It never applies to another provider,
+	// status, code or prose.
 	InsufficientCredits bool
 	// ImageRefusalVeto lets an explicit rejection win over a coincidental
 	// image-capability phrase without changing ordinary failure classification.
@@ -281,10 +284,10 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier, p
 		)
 		quotaSignal := evidence.QuotaSignal && !isVetoClass(failure.Class)
 		insufficientCredits := classifier.AcceptsProjectedInsufficientCredits(status, failure, evidence.InsufficientCreditsShape)
-		// Request-local and vendor-denial evidence owns its terminal policy.
-		// Keeping the status-derived request class here would grant the
-		// generic 400/422 candidate penalty that these signals deliberately
-		// suppress.
+		// Request-local and vendor-denial evidence owns its local
+		// classification policy. Keeping the status-derived request class here
+		// would grant the generic 400/422 candidate penalty that these signals
+		// deliberately suppress; the dispatcher's gated move is separate.
 		if insufficientCredits || !evidence.UnknownField.IsZero() && statusRequestFailure(failure, status) {
 			failure = Failure{}
 		}
@@ -325,9 +328,10 @@ func readHTTPFailure(body io.Reader, status int, classifier FailureClassifier, p
 	unknownField := unknownFieldSignal(status, top)
 	insufficientCredits := classifier.commandCode &&
 		commandCodeInsufficientCredits(status, failure, top, envelope, envelopeOK)
-	// Request-local and vendor-denial evidence owns its terminal policy.
-	// Keeping the status-derived request class here would grant the generic
-	// 400/422 candidate penalty that these signals deliberately suppress.
+	// Request-local and vendor-denial evidence owns its local classification
+	// policy. Keeping the status-derived request class here would grant the
+	// generic 400/422 candidate penalty that these signals deliberately
+	// suppress; the dispatcher's gated move is separate.
 	if insufficientCredits || !unknownField.IsZero() && statusRequestFailure(failure, status) {
 		failure = Failure{}
 	}

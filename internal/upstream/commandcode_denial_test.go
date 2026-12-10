@@ -34,8 +34,9 @@ func TestCommandCodeInsufficientCreditsDenial(t *testing.T) {
 	classifier := newCommandCodeClassifier()
 
 	observation := failureRead(t, 400, commandCodeInsufficientCreditsBody, classifier)
-	// The verified body stays the ordinary unclassified 400: no quota class, no
-	// fallback, no health penalty beyond what an unknown 400 already carries.
+	// The verified body keeps a neutral Failure: no quota class, no
+	// class-level fallback and no health penalty. The dispatcher's own gated
+	// move is separate from this classification.
 	if observation.Failure.Class == FailureQuota || observation.Failure.Class == FailureRequest {
 		t.Fatalf("Command Code denial changed its classification: %+v", observation.Failure)
 	}
