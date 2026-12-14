@@ -96,6 +96,7 @@ var legacyResidueAllowedLiterals = map[string][]string{
 	"internal/platform/app_names.go":                        {legacyQuotedProduct, legacyAppDirName},
 	"internal/coreruntime/provenance_fixture.go":            {legacyGoCommand, legacyQuotedProduct},
 	"internal/coreruntime/provenance_fixture_names_test.go": {legacyGoCommand, legacyQuotedProduct, legacyAppDirName},
+	"internal/app/outbound_identity_wire_test.go":           {legacyEndpointDomain},
 	"internal/app/rename_migration_test.go":                 {legacyAppDirName},
 	"internal/privacy/repository.go":                        {legacyPrivacyDomain},
 	"internal/session/configured_identity_test.go":          {legacyEndpointDomain},
