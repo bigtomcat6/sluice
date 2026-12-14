@@ -3,6 +3,7 @@ package upstream
 import (
 	"bytes"
 	"encoding/json"
+	"sort"
 
 	"sluice/internal/configured"
 )
@@ -18,20 +19,27 @@ const (
 	mistralVibeSecondaryCall = "secondary_call"
 )
 
-// withVibeAttribution replaces or adds the top-level metadata object on a final
-// Mistral Chat body. The four values are written in Vibe's pydantic field order
-// rather than through a Go map, and every other member keeps its raw bytes.
-// A client that already identifies itself as Vibe by carrying call_source is
-// left completely untouched.
+// withVibeAttribution reserves the four direct metadata members on a final
+// Mistral Chat body: it removes any client or configured copy first, then adds
+// exactly the verified quartet. Unrelated metadata siblings keep their raw
+// bytes. The four values are written in Vibe's pydantic field order rather than
+// through a Go map.
 func withVibeAttribution(body json.RawMessage, limit int64) (json.RawMessage, bool, error) {
 	top, err := parseObject(body)
 	if err != nil {
 		return nil, false, err
 	}
-	if existing, ok := top["metadata"]; ok && metadataHasCallSource(existing) {
-		return body, false, nil
+	var siblings map[string]json.RawMessage
+	if existing, ok := top["metadata"]; ok && isJSONObject(existing) {
+		siblings, err = parseObject(existing)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, reserved := range vibeReservedMetadata {
+			delete(siblings, reserved)
+		}
 	}
-	top["metadata"] = vibeAttributionMetadata(vibeCallType(top["messages"]))
+	top["metadata"] = vibeAttributionMetadata(vibeCallType(top["messages"]), siblings)
 	out, err := finishChatBody(top, limit)
 	if err != nil {
 		return nil, false, err
@@ -39,16 +47,10 @@ func withVibeAttribution(body json.RawMessage, limit int64) (json.RawMessage, bo
 	return out, true, nil
 }
 
-// metadataHasCallSource reports whether the client's metadata is an object
-// that already carries a call_source member, which marks it as the Vibe client.
-func metadataHasCallSource(raw json.RawMessage) bool {
-	var metadata map[string]json.RawMessage
-	if json.Unmarshal(raw, &metadata) != nil {
-		return false
-	}
-	_, ok := metadata["call_source"]
-	return ok
-}
+// vibeReservedMetadata are the direct metadata members this exception owns.
+// Any incoming or configured copy is removed before the verified values are
+// written, so a client cannot choose or duplicate them.
+var vibeReservedMetadata = [...]string{"version", "call_type", "call_source", "host_kind"}
 
 // vibeCallType approximates Vibe's request_call_type from the final Chat body:
 // a user tail is the first main-call turn, while a tool result or assistant
@@ -67,8 +69,9 @@ func vibeCallType(rawMessages json.RawMessage) string {
 	return mistralVibeMainCall
 }
 
-// vibeAttributionMetadata emits Vibe's four members in its serialized order.
-func vibeAttributionMetadata(callType string) json.RawMessage {
+// vibeAttributionMetadata emits Vibe's four members in its serialized order,
+// followed by every unrelated sibling in deterministic key order.
+func vibeAttributionMetadata(callType string, siblings map[string]json.RawMessage) json.RawMessage {
 	var out bytes.Buffer
 	out.WriteString(`{"version":`)
 	out.Write(mustJSONString(mistralVibeVersion))
@@ -78,12 +81,24 @@ func vibeAttributionMetadata(callType string) json.RawMessage {
 	out.Write(mustJSONString(mistralVibeCallSource))
 	out.WriteString(`,"host_kind":`)
 	out.Write(mustJSONString(mistralVibeHostKind))
+	keys := make([]string, 0, len(siblings))
+	for key := range siblings {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		out.WriteByte(',')
+		out.Write(mustJSONString(key))
+		out.WriteByte(':')
+		out.Write(siblings[key])
+	}
 	out.WriteByte('}')
 	return out.Bytes()
 }
 
 // mistralMetadataOverridden reports whether any configured body layer owns the
-// top-level metadata field. Configuration wins and suppresses attribution.
+// top-level metadata field. It keeps target-only metadata out of a source
+// conversion; the attribution itself now reserves and rewrites those members.
 func mistralMetadataOverridden(route configured.Route) bool {
 	for _, overlay := range []map[string]json.RawMessage{route.ProviderBody, route.ModelBody, route.EndpointBody} {
 		if _, ok := overlay["metadata"]; ok {

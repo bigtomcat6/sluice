@@ -82,40 +82,35 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 			return PreparedRequest{}, err
 		}
 	}
-	vibeAttribution := false
-	if id == protocol.OpenAIChat && base == mistralChatBase {
+	mistralChat := id == protocol.OpenAIChat && base == mistralChatBase
+	if mistralChat {
 		assembled, err = normalizeMistralChat(assembled, limit, reserve)
 		if err != nil {
 			return PreparedRequest{}, err
 		}
-		if mistralkey.Kind(credential) == mistralkey.Chat && !mistralMetadataOverridden(route) {
-			assembled, vibeAttribution, err = withVibeAttribution(assembled, limit)
-			if err != nil {
-				return PreparedRequest{}, err
-			}
+	}
+	// The vendor wire is the final authority: no client identity hint may be
+	// reintroduced by a configured overlay or a converted body. This runs
+	// before attribution so the generated quartet keeps Vibe's exact byte order
+	// and cannot carry a client user_id.
+	assembled, err = stripVendorIdentity(assembled, limit)
+	if err != nil {
+		return PreparedRequest{}, err
+	}
+	vibeAttribution := false
+	if mistralChat && mistralkey.Kind(credential) == mistralkey.Chat {
+		assembled, vibeAttribution, err = withVibeAttribution(assembled, limit)
+		if err != nil {
+			return PreparedRequest{}, err
 		}
 	}
-	descriptor, ok := protocol.Lookup(id)
-	if !ok {
-		return PreparedRequest{}, errf(CodeInvalidTarget, "configured route is invalid")
-	}
-	header := make(http.Header)
-	header.Set("Content-Type", "application/json")
-	accept := "application/json"
-	if stream {
-		accept = descriptor.StreamContentType
-	}
-	header.Set("Accept", accept)
-	header.Set(descriptor.AuthHeader, descriptor.AuthPrefix+credential)
-	for name, value := range descriptor.FixedHeaders {
-		header.Set(name, value)
+	header, err := trustedInferenceHeaders(route, id, credential, stream, sessionHMAC)
+	if err != nil {
+		return PreparedRequest{}, err
 	}
 	reasoningField := ""
 	if id == protocol.OpenAIChat {
 		reasoningField = route.ReasoningField
-		if err := applyConfiguredHeaders(header, route.Headers, sessionHMAC); err != nil {
-			return PreparedRequest{}, err
-		}
 	}
 	path, err := nativeTargetPath(id, route.UpstreamModel, stream)
 	if err != nil {
@@ -133,6 +128,123 @@ func prepareNativeRequest(route configured.Route, assembled json.RawMessage, str
 		Body: append([]byte(nil), assembled...), ExpectedStream: stream,
 		ReasoningField: reasoningField, VibeAttribution: vibeAttribution,
 	}, nil
+}
+
+// TrustedInferenceHeaders rebuilds the final vendor header map for route. It is
+// the single allowlist for inference egress, exported so app dispatch and the
+// standalone doctor can enforce it after an injected preparation path. It never
+// copies an inbound header.
+func TrustedInferenceHeaders(route configured.Route, credential string, stream bool, sessionHMAC string) (http.Header, error) {
+	id, ok := configured.ProtocolForAPI(route.API)
+	if !ok {
+		return nil, errf(CodeInvalidTarget, "configured route is invalid")
+	}
+	return trustedInferenceHeaders(route, id, credential, stream, sessionHMAC)
+}
+
+// trustedInferenceHeaders builds the complete target header map. The protocol
+// descriptor owns media, authentication and fixed compatibility headers. The
+// selected OpenScale Chat preset owns the only preset compatibility option,
+// always with its fixed value; no route header map entry is copied. Native
+// protocols never inherit a template. Local credential, session, observation,
+// RPC/tenant and forwarding categories are never copied.
+func trustedInferenceHeaders(route configured.Route, id protocol.ID, credential string, stream bool, sessionHMAC string) (http.Header, error) {
+	descriptor, ok := protocol.Lookup(id)
+	if !ok {
+		return nil, errf(CodeInvalidTarget, "configured route is invalid")
+	}
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	accept := "application/json"
+	if stream {
+		accept = descriptor.StreamContentType
+	}
+	header.Set("Accept", accept)
+	header.Set(descriptor.AuthHeader, descriptor.AuthPrefix+credential)
+	for name, value := range descriptor.FixedHeaders {
+		header.Set(name, value)
+	}
+	if id == protocol.OpenAIChat {
+		if err := validateConfiguredHeaders(route.Headers, sessionHMAC); err != nil {
+			return nil, err
+		}
+		if route.TemplateID == openScaleTemplateID {
+			header.Set(openScaleWaitForSlotHeader, openScaleWaitForSlotValue)
+		}
+	}
+	return header, nil
+}
+
+// vendorIdentityFields are client identity hints with no trusted standalone
+// replacement scope. They are removed from every final vendor body.
+var vendorIdentityFields = []string{"prompt_cache_key", "safety_identifier", "user"}
+
+// vendorReservedMetadata are the direct metadata members owned by the narrow
+// Mistral Vibe exception plus the ordinary client user_id identity. No incoming
+// or configured body may supply them: a verified Vibe target writes the four
+// canonical values after this scrub, and every other target carries none.
+var vendorReservedMetadata = []string{"user_id", "version", "call_type", "call_source", "host_kind"}
+
+// stripVendorIdentity removes the client identity hints from one final vendor
+// body. Only direct members of an object metadata value are removed; sibling
+// members, nested lookalikes and a non-object metadata value stay untouched. A
+// body with nothing to remove keeps its exact bytes.
+func stripVendorIdentity(body json.RawMessage, limit int64) (json.RawMessage, error) {
+	top, err := parseObject(body)
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, field := range vendorIdentityFields {
+		if _, exists := top[field]; exists {
+			delete(top, field)
+			changed = true
+		}
+	}
+	if raw, exists := top["metadata"]; exists && isJSONObject(raw) {
+		metadata, err := parseObject(raw)
+		if err != nil {
+			return nil, err
+		}
+		metadataChanged := false
+		for _, field := range vendorReservedMetadata {
+			if _, exists := metadata[field]; exists {
+				delete(metadata, field)
+				metadataChanged = true
+			}
+		}
+		if metadataChanged {
+			top["metadata"] = marshalRawObject(metadata)
+			changed = true
+		}
+	}
+	if !changed {
+		return body, nil
+	}
+	out := marshalRawObject(top)
+	if limit <= 0 {
+		limit = jsonstrict.MaxBytes
+	}
+	if int64(len(out)) > limit {
+		return nil, errf(CodeTooLarge, "assembled body exceeds size limit")
+	}
+	return out, nil
+}
+
+// isJSONObject reports whether raw begins with an object delimiter. Syntax and
+// duplicate-key errors are left to parseObject and the strict body boundary.
+func isJSONObject(raw json.RawMessage) bool {
+	for _, c := range raw {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // ValidateNativeBody checks the final body's structure and that its native mode
@@ -217,20 +329,28 @@ func ValidateNativeBodyWithin(id protocol.ID, body json.RawMessage, stream bool,
 	return nil
 }
 
-// applyConfiguredHeaders keeps the existing Chat template contract: session
-// placeholders require the HMAC, router identity stays local, and User-Agent
-// belongs to the outbound transport. Native targets do not inherit templates.
-func applyConfiguredHeaders(header http.Header, configuredHeaders map[string]string, sessionHMAC string) error {
+// openScaleTemplateID is the frozen catalog preset that owns the
+// X-Wait-For-Slot Chat compatibility option. TemplateID is trusted catalog
+// provenance set when the account was created from the preset; a custom
+// account ID or a matching base URL cannot opt in.
+const openScaleTemplateID = "openscale"
+
+// The OpenScale preset documents this fixed opt-out. Reading the value from a
+// route header map would let any printable value override it.
+const (
+	openScaleWaitForSlotHeader = "X-Wait-For-Slot"
+	openScaleWaitForSlotValue  = "false"
+)
+
+// validateConfiguredHeaders checks the compiled route/template header map. No
+// map value is copied to the vendor wire: a value that depends on the inbound
+// session still requires a valid HMAC, so a missing session fails closed
+// instead of silently changing the target request.
+func validateConfiguredHeaders(configuredHeaders map[string]string, sessionHMAC string) error {
 	for _, value := range configuredHeaders {
-		if strings.Contains(value, "{session}") && !validConfiguredHeader(sessionHMAC, 256) {
+		if strings.Contains(strings.ToLower(value), "{session}") && !validConfiguredHeader(sessionHMAC, 256) {
 			return errf(CodeMissingSession, "session HMAC is required")
 		}
-	}
-	for name, value := range configuredHeaders {
-		if strings.EqualFold(name, "User-Agent") || strings.HasPrefix(strings.ToLower(name), "x-modelrouter-") {
-			continue
-		}
-		header.Set(name, strings.ReplaceAll(value, "{session}", sessionHMAC))
 	}
 	return nil
 }

@@ -94,7 +94,7 @@ func TestInstanceMistralVibeAttributionPrivacy(t *testing.T) {
 		settings.Rules = []privacy.Rule{{Kind: "CUSTOM", Regex: `^vibe_code$`}}
 		settings.Actions["CUSTOM"] = "mask"
 	})
-	raw := `{"model":"build","messages":[{"role":"user","content":"vibe_code"}],"max_tokens":100}`
+	raw := `{"model":"build","metadata":{"keep":true},"messages":[{"role":"user","content":"vibe_code"}],"max_tokens":100}`
 	w := httptest.NewRecorder()
 	err := d.DispatchRequest(context.Background(), w, configured.RequestContext{Resource: "chat"}, http.Header{"X-Session-Id": {"mistral-vibe-instance"}}, json.RawMessage(raw))
 	if err != nil || w.Code != http.StatusOK {
@@ -105,15 +105,12 @@ func TestInstanceMistralVibeAttributionPrivacy(t *testing.T) {
 		t.Fatalf("upstream sends=%d, want 1", len(bodies))
 	}
 	top, metadata := mistralBodyMetadata(t, bodies[0])
-	const want = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`
+	const want = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local","keep":true}`
 	if metadata != want {
 		t.Fatalf("metadata = %s, want %s", metadata, want)
 	}
 	if strings.Contains(string(top["messages"]), "vibe_code") {
 		t.Fatalf("instance client text with the generated literal was not masked: %s", top["messages"])
-	}
-	if !preparedVibeBody(bodies[0]) {
-		t.Fatal("instance body lost the Vibe metadata object")
 	}
 }
 
@@ -131,8 +128,9 @@ func TestInstanceMistralTranslatedConfiguredMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 		top, metadata := mistralBodyMetadata(t, string(raw))
-		if !strings.Contains(metadata, `"configured":true`) || !strings.Contains(metadata, `"call_source":"{{CUSTOM_`) || strings.Contains(metadata, `"host_kind"`) {
-			t.Fatalf("configured metadata was lost, unmasked, or replaced by attribution: %s", metadata)
+		const want = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local","configured":true}`
+		if metadata != want {
+			t.Fatalf("configured metadata = %s, want %s", metadata, want)
 		}
 		models = append(models, string(top["model"]))
 		if len(models) == 1 {
@@ -146,8 +144,4 @@ func TestInstanceMistralTranslatedConfiguredMetadata(t *testing.T) {
 	if len(models) != 2 || models[0] != `"vendor/large"` || models[1] != `"vendor/small"` {
 		t.Fatalf("expected two instance sends in plan order, got %v", models)
 	}
-}
-
-func preparedVibeBody(body string) bool {
-	return strings.Contains(body, `"metadata":{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local"}`)
 }

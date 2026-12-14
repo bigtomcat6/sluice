@@ -16409,6 +16409,21 @@ mod tests {
         }
     }
 
+    /// The conformance fixture describes the final vendor wire. Sluice's Go
+    /// preparation strips the standalone identity hints after conversion, so
+    /// codec fixture comparisons apply the same egress boundary.
+    fn strip_vendor_identity(mut value: Value) -> Value {
+        if let Some(object) = value.as_object_mut() {
+            for key in ["prompt_cache_key", "safety_identifier", "user"] {
+                object.remove(key);
+            }
+            if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("user_id");
+            }
+        }
+        value
+    }
+
     fn parse_snapshot(body: &Value, source: Protocol, _stream: bool) -> RequestSnapshot<'static> {
         // The fixtures are leaked in this test module so the snapshot can use
         // the borrowed RawValue form exactly as the production caller does.
@@ -16493,7 +16508,12 @@ mod tests {
             let encoded = encode_request(target, &ir, "wire-large", &BodyOverrides::default())
                 .unwrap_or_else(|error| panic!("{}: {error}", fixture["id"]));
             let actual: Value = serde_json::from_slice(&encoded).expect("encoded JSON");
-            assert_eq!(actual, fixture["expect"]["body"], "{}", fixture["id"]);
+            assert_eq!(
+                strip_vendor_identity(actual),
+                fixture["expect"]["body"],
+                "{}",
+                fixture["id"]
+            );
         }
     }
 
@@ -17213,7 +17233,7 @@ mod tests {
         let encoded = passthrough_responses(&snapshot, "wire-large", &BodyOverrides::default())
             .expect("a stateless Responses body passes through");
         let actual: Value = serde_json::from_slice(&encoded).expect("encoded JSON");
-        assert_eq!(actual, fixture["expect"]["body"]);
+        assert_eq!(strip_vendor_identity(actual), fixture["expect"]["body"]);
 
         let body = json!({"model": "build", "input": "Q"});
         let snapshot = parse_snapshot(&body, Protocol::OpenAiResponses, false);

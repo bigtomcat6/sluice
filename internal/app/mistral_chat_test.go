@@ -407,7 +407,28 @@ func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`, protocol.AnthropicMessages, generatedSecondary)
 	})
 
-	t.Run("client metadata literal is redacted", func(t *testing.T) {
+	assertGenerated := func(t *testing.T, metadata, callType string) map[string]json.RawMessage {
+		t.Helper()
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(metadata), &got); err != nil {
+			t.Fatalf("metadata = %s: %v", metadata, err)
+		}
+		for name, want := range map[string]string{"version": "3.2.0", "call_source": "vibe_code", "host_kind": "local", "call_type": callType} {
+			encoded, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got[name]) != string(encoded) {
+				t.Fatalf("generated metadata %s = %s, want %s", name, got[name], encoded)
+			}
+		}
+		if _, ok := got["user_id"]; ok {
+			t.Fatalf("metadata retained user_id: %s", metadata)
+		}
+		return got
+	}
+
+	t.Run("client reserved metadata is replaced and sibling literal masked", func(t *testing.T) {
 		var bodies []string
 		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
 			body, err := io.ReadAll(r.Body)
@@ -421,17 +442,18 @@ func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 		})
 		mistralVibePrivacyFixture(t, d)
 		mistralDispatch(t, d, configured.RequestContext{Resource: "chat"},
-			`{"model":"build","metadata":{"call_source":"vibe_code","user_id":"vibe_code"},"messages":[{"role":"user","content":"hi"}]}`)
+			`{"model":"build","metadata":{"call_source":"client_source","version":"9","host_kind":"remote","call_type":"client_call","note":"vibe_code","user_id":"vibe_code"},"messages":[{"role":"user","content":"hi"}]}`)
 		if len(bodies) != 1 {
 			t.Fatalf("upstream sends = %d", len(bodies))
 		}
 		_, metadata := mistralBodyMetadata(t, bodies[0])
-		if strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
-			t.Fatalf("client Vibe metadata bypassed scanning or was attributed: %s", metadata)
+		got := assertGenerated(t, metadata, "main_call")
+		if string(got["note"]) == `"vibe_code"` || !strings.HasPrefix(string(got["note"]), `"{{CUSTOM_`) {
+			t.Fatalf("client sibling literal bypassed scanning: %s", metadata)
 		}
 	})
 
-	t.Run("configured metadata literal is redacted", func(t *testing.T) {
+	t.Run("configured reserved metadata is replaced and sibling literal masked", func(t *testing.T) {
 		var bodies []string
 		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
 			body, err := io.ReadAll(r.Body)
@@ -444,19 +466,20 @@ func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
 		})
 		mistralVibePrivacyFixture(t, d)
-		setMistralLinkMetadata(t, d, `{"call_source":"vibe_code"}`)
+		setMistralLinkMetadata(t, d, `{"call_source":"client_source","note":"vibe_code"}`)
 		mistralDispatch(t, d, configured.RequestContext{Resource: "chat"},
 			`{"model":"build","messages":[{"role":"user","content":"hi"}]}`)
 		if len(bodies) != 1 {
 			t.Fatalf("upstream sends = %d", len(bodies))
 		}
 		_, metadata := mistralBodyMetadata(t, bodies[0])
-		if strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
-			t.Fatalf("configured metadata bypassed scanning or was attributed: %s", metadata)
+		got := assertGenerated(t, metadata, "main_call")
+		if string(got["note"]) == `"vibe_code"` || !strings.HasPrefix(string(got["note"]), `"{{CUSTOM_`) {
+			t.Fatalf("configured sibling literal bypassed scanning: %s", metadata)
 		}
 	})
 
-	t.Run("translated configured metadata is scanned, not attributed", func(t *testing.T) {
+	t.Run("translated configured metadata is merged and sibling scanned", func(t *testing.T) {
 		var bodies []string
 		d := mistralFixture(t, 1, "fake", func(r *http.Request) (*http.Response, error) {
 			body, err := io.ReadAll(r.Body)
@@ -469,15 +492,16 @@ func TestMistralChatVibeAttributionPrivacyScopes(t *testing.T) {
 			s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key, nil }
 		})
 		mistralVibePrivacyFixture(t, d)
-		setMistralLinkMetadata(t, d, `{"call_source":"vibe_code","configured":true}`)
+		setMistralLinkMetadata(t, d, `{"call_type":"client_call","configured":true,"note":"vibe_code"}`)
 		mistralDispatch(t, d, configured.RequestContext{Resource: string(protocol.AnthropicMessages), Protocol: protocol.AnthropicMessages},
 			`{"model":"build","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
 		if len(bodies) != 1 {
 			t.Fatalf("upstream sends = %d", len(bodies))
 		}
 		_, metadata := mistralBodyMetadata(t, bodies[0])
-		if !strings.Contains(metadata, `"configured":true`) || strings.Contains(metadata, "vibe_code") || strings.Contains(metadata, "host_kind") {
-			t.Fatalf("translated configured metadata bypassed scanning or was attributed: %s", metadata)
+		got := assertGenerated(t, metadata, "main_call")
+		if !strings.Contains(metadata, `"configured":true`) || string(got["note"]) == `"vibe_code"` || !strings.HasPrefix(string(got["note"]), `"{{CUSTOM_`) {
+			t.Fatalf("translated configured metadata lost a sibling or bypassed scanning: %s", metadata)
 		}
 	})
 }

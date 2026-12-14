@@ -32,8 +32,18 @@ func provider(t *testing.T, base string) configured.ProviderSpec {
 	t.Setenv("QUOTA_TEST_KEY", "synthetic-key")
 	return configured.ProviderSpec{ID: "account-one", BaseURL: base, Credential: credentials.Ref{Kind: credentials.KindEnv, Env: "QUOTA_TEST_KEY"}}
 }
-func serviceWith(f roundTripFunc) *Service {
-	s := newService(f)
+func serviceWith(f any) *Service {
+	var base http.RoundTripper
+	switch typed := f.(type) {
+	case http.RoundTripper:
+		base = typed
+	case func(*http.Request) (*http.Response, error):
+		base = roundTripFunc(typed)
+	case nil:
+	default:
+		panic("quota test transport is neither a RoundTripper nor a round-trip func")
+	}
+	s := newService(base)
 	// Spacing itself is asserted with an explicit gap and a simulated clock;
 	// other tests do not pay real waits for it.
 	s.gapMin, s.gapMax = 0, 0

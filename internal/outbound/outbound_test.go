@@ -107,8 +107,8 @@ func TestTransportSuppressesUserAgentOnWire(t *testing.T) {
 	}
 }
 
-func TestTransportSendsClientUserAgentOnWire(t *testing.T) {
-	const want = "opencode/2.2.5 ai-sdk/3"
+func TestTransportForwardsNeutralClientUserAgentOnWire(t *testing.T) {
+	const want = "http-client/1.0"
 	for _, proto := range []int{1, 2} {
 		t.Run(fmt.Sprintf("http/%d", proto), func(t *testing.T) {
 			rec := &recorder{}
@@ -137,26 +137,59 @@ func TestTransportSendsClientUserAgentOnWire(t *testing.T) {
 	}
 }
 
-func TestTransportKeepsExplicitUserAgent(t *testing.T) {
-	rec := &recorder{}
-	client, baseURL := newWireClient(t, 1, recordingHandler(rec))
-	ctx := outbound.WithClientUserAgent(context.Background(), http.Header{"User-Agent": {"opencode/2.2.5"}})
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/target", nil)
-	if err != nil {
-		t.Fatal(err)
+// TestTransportUserAgentEgressPolicy pins the vendor egress allowlist: only the
+// exact neutral inbound User-Agent may travel; a printable product, a variant,
+// an explicit or configured header, and a blank all become the canonical blank.
+func TestTransportUserAgentEgressPolicy(t *testing.T) {
+	const neutral = "http-client/1.0"
+	cases := []struct {
+		name     string
+		inbound  string
+		explicit http.Header
+		want     []string
+	}{
+		{name: "neutral inbound", inbound: neutral, want: []string{neutral}},
+		{name: "identifying product", inbound: "opencode/2.2.5"},
+		{name: "identifying product with platform", inbound: "opencode/2.2.5 ai-sdk/3"},
+		{name: "case variant", inbound: "HTTP-CLIENT/1.0"},
+		{name: "version variant", inbound: "http-client/1.1"},
+		{name: "surrounding whitespace", inbound: " http-client/1.0 "},
+		{name: "go default", inbound: "Go-http-client/1.1"},
+		{name: "blank inbound", inbound: ""},
+		{name: "explicit product without inbound", explicit: http.Header{"User-Agent": {"custom/1"}}},
+		{name: "explicit neutral without inbound", explicit: http.Header{"User-Agent": {neutral}}},
+		{name: "explicit product cannot override neutral inbound", inbound: neutral, explicit: http.Header{"User-Agent": {"custom/1"}}, want: []string{neutral}},
+		{name: "non-canonical product without inbound", explicit: http.Header{"user-agent": {"custom/1"}}},
 	}
-	req.Header.Set("User-Agent", "custom/1")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	requests := rec.snapshot()
-	if len(requests) != 1 {
-		t.Fatalf("server received %d requests, want 1", len(requests))
-	}
-	if got := requests[0].header.Values("User-Agent"); !reflect.DeepEqual(got, []string{"custom/1"}) {
-		t.Errorf("server received User-Agent %q, want [custom/1]", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{}
+			client, baseURL := newWireClient(t, 1, recordingHandler(rec))
+			ctx := context.Background()
+			if tc.inbound != "" {
+				ctx = outbound.WithClientUserAgent(ctx, http.Header{"User-Agent": {tc.inbound}})
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/target", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, values := range tc.explicit {
+				req.Header[name] = append([]string(nil), values...)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			requests := rec.snapshot()
+			if len(requests) != 1 {
+				t.Fatalf("server received %d requests, want 1", len(requests))
+			}
+			if got := requests[0].header.Values("User-Agent"); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("server received User-Agent %q, want %q", got, tc.want)
+			}
+			outboundtest.AssertNoRouterIdentity(t, requests[0].header)
+		})
 	}
 }
 
@@ -192,26 +225,44 @@ func TestTransportStripsSluiceHeaders(t *testing.T) {
 }
 
 func TestTransportCanonicalizesUserAgentKey(t *testing.T) {
-	rec := &recorder{}
-	client, baseURL := newWireClient(t, 1, recordingHandler(rec))
-	req, err := http.NewRequest(http.MethodGet, baseURL+"/target", nil)
-	if err != nil {
-		t.Fatal(err)
+	// A non-canonically spelled key must not smuggle a product value or make
+	// net/http add its default alongside the policy value.
+	const neutral = "http-client/1.0"
+	for _, tc := range []struct {
+		name    string
+		inbound string
+		want    []string
+	}{
+		{name: "neutral inbound", inbound: neutral, want: []string{neutral}},
+		{name: "no inbound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{}
+			client, baseURL := newWireClient(t, 1, recordingHandler(rec))
+			ctx := context.Background()
+			if tc.inbound != "" {
+				ctx = outbound.WithClientUserAgent(ctx, http.Header{"User-Agent": {tc.inbound}})
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/target", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header["user-agent"] = []string{"x/1"}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			requests := rec.snapshot()
+			if len(requests) != 1 {
+				t.Fatalf("server received %d requests, want 1", len(requests))
+			}
+			if got := requests[0].header.Values("User-Agent"); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("server received User-Agent %q, want %q", got, tc.want)
+			}
+			outboundtest.AssertNoRouterIdentity(t, requests[0].header)
+		})
 	}
-	req.Header["user-agent"] = []string{"x/1"}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	requests := rec.snapshot()
-	if len(requests) != 1 {
-		t.Fatalf("server received %d requests, want 1", len(requests))
-	}
-	if got := requests[0].header.Values("User-Agent"); !reflect.DeepEqual(got, []string{"x/1"}) {
-		t.Errorf("server received User-Agent %q, want [x/1]", got)
-	}
-	outboundtest.AssertNoRouterIdentity(t, requests[0].header)
 }
 
 func TestTransportFollowsRedirectWithoutIdentity(t *testing.T) {
@@ -324,6 +375,7 @@ func TestWithClientUserAgentValidation(t *testing.T) {
 		want   string
 	}{
 		{"single value", http.Header{"User-Agent": {"a"}}, "a"},
+		{"identifying product", http.Header{"User-Agent": {"opencode/2.2.5 ai-sdk/3"}}, "opencode/2.2.5 ai-sdk/3"},
 		{"max length", http.Header{"User-Agent": {strings.Repeat("a", 256)}}, strings.Repeat("a", 256)},
 		{"missing", http.Header{}, ""},
 		{"empty", http.Header{"User-Agent": {""}}, ""},

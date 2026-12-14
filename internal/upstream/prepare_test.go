@@ -19,7 +19,7 @@ func TestCredentialsRemainBoundToTheirTargets(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, err := PrepareRequest(r, body, "KEY_"+id, "synthetic-hmac")
-		if err != nil || p.URL != r.BaseURL+"/chat/completions" || p.Header.Get("Authorization") != "Bearer KEY_"+id || p.Header.Get("X-Session") != "synthetic-hmac" || !bytes.Contains(p.Body, []byte(`"model":"model-`+id+`"`)) {
+		if err != nil || p.URL != r.BaseURL+"/chat/completions" || p.Header.Get("Authorization") != "Bearer KEY_"+id || p.Header.Get("X-Session") != "" || !bytes.Contains(p.Body, []byte(`"model":"model-`+id+`"`)) {
 			t.Fatal("cross-target credential/body", err)
 		}
 	}

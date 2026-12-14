@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "request",
   "id": "request-cross-openai-responses-to-openai-chat-hints",
-  "description": "Captured opencode Responses shape: top-level reasoning_effort/verbosity, include and the shared hint fields convert to Chat; summary, include and client_metadata are dropped.",
+  "description": "Captured opencode Responses shape: top-level reasoning_effort/verbosity and independent metadata convert to Chat; summary, include and client_metadata are dropped, and the standalone identity hints are omitted at vendor egress.",
   "inbound": "openai-responses",
   "target": "openai-chat",
   "upstream_model": "wire-large",
@@ -50,9 +50,6 @@
       "max_tokens": 128,
       "reasoning_effort": "high",
       "verbosity": "low",
-      "prompt_cache_key": "synthetic-cache-key",
-      "safety_identifier": "synthetic-safety-id",
-      "user": "synthetic-user",
       "metadata": {
         "synthetic": "value"
       },

@@ -109,12 +109,8 @@ fn replay_request(case: &RequestCase, grants: &Grants) -> Vec<String> {
         }
     }
 
-    compare_body(
-        &case.expect_body,
-        &translated.body,
-        "upstream body",
-        &mut failures,
-    );
+    let body = json::strip_vendor_identity(&translated.body);
+    compare_body(&case.expect_body, &body, "upstream body", &mut failures);
     failures
 }
 

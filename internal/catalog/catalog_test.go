@@ -9,9 +9,9 @@ import (
 // TestCatalogFrozenProviders pins the frozen provider catalog against design
 // B §3.1 and the 2026-11-04 gateway evidence: exact IDs, display names, base
 // URLs, wire models, per-template declared limits, thinking wire styles, the
-// OpenCode Go session header, the common default reasoning field, and the
-// unverified markers. It also proves Builtins returns an independent deep copy
-// so callers cannot mutate the frozen constants.
+// common default reasoning field, and the unverified markers. It also proves
+// Builtins returns an independent deep copy so callers cannot mutate the frozen
+// constants.
 func TestCatalogFrozenProviders(t *testing.T) {
 	// The inline evidence comments in catalog.go remain the source for each row.
 	want := []struct {
@@ -66,8 +66,10 @@ func TestCatalogFrozenProviders(t *testing.T) {
 			t.Errorf("%s.Body = %v, want no production body parameters", g.ID, g.Body)
 		}
 		if w.id == "opencode-go" {
-			if len(g.Headers) != 1 || g.Headers["x-opencode-session"] != "{session}" {
-				t.Errorf("opencode-go.Headers = %v, want exactly x-opencode-session={session}", g.Headers)
+			// The frozen catalog no longer sends a vendor session identity.
+			// The internal endpoint-affinity HMAC never becomes a header.
+			if len(g.Headers) != 0 {
+				t.Errorf("opencode-go.Headers = %v, want none", g.Headers)
 			}
 		} else if w.id == "openscale" {
 			if len(g.Headers) != 1 || g.Headers["X-Wait-For-Slot"] != "false" {
@@ -84,15 +86,14 @@ func TestCatalogFrozenProviders(t *testing.T) {
 		t.Errorf("declared default limit = %+v, want 1000000/65536", min)
 	}
 
-	// Mutating a returned slice, header map and scalar must not leak into the
-	// frozen constants seen by the next caller.
+	// Mutating a returned slice and scalar must not leak into the frozen
+	// constants seen by the next caller.
 	mutated := Builtins()
 	mutated[0].Name = "mutated"
-	mutated[0].Headers["x-opencode-session"] = "mutated"
 	mutated[0].Limit.Context = 1
 	mutated[0].Verified = false
 	fresh := Builtins()
-	if fresh[0].Name != "OpenCode Go" || fresh[0].Headers["x-opencode-session"] != "{session}" ||
+	if fresh[0].Name != "OpenCode Go" ||
 		fresh[0].Limit != (configured.Limit{Context: 1_000_000, Output: 384_000}) || !fresh[0].Verified {
 		t.Fatalf("Builtins() constants were mutated through a returned copy: %+v", fresh[0])
 	}

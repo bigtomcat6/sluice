@@ -170,6 +170,7 @@ fn replay_request(case: &RequestCase) -> Vec<String> {
         }
     }
 
+    let encoded = json::strip_vendor_identity(&encoded);
     compare_json(&case.expect_body, &encoded, "upstream body", &mut failures);
     failures
 }

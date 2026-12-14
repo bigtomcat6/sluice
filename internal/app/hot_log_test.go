@@ -227,21 +227,21 @@ func TestHotLogRealRelayFrozenFactsAndAllPrivateSurfaces(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		for _, input := range []string{message, toolArgs, toolResult, userKey} {
+		for _, input := range []string{message, toolArgs, toolResult} {
 			if !bytes.Contains(body, []byte(input)) {
 				t.Error("sentinel never reached actual outbound wire", input)
 			}
 		}
-		if strings.Contains(string(body), key) || strings.Contains(string(body), keyB) || strings.Contains(string(body), fileKey) || strings.Contains(string(body), rawSession) {
-			t.Error("credential/raw session in outbound body")
+		if strings.Contains(string(body), key) || strings.Contains(string(body), keyB) || strings.Contains(string(body), fileKey) || strings.Contains(string(body), rawSession) || strings.Contains(string(body), userKey) {
+			t.Error("credential/raw session/client identity in outbound body")
 		}
 		switch calls.Add(1) {
 		case 1:
-			if r.URL.String() != urlA+"/chat/completions" || r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("X-Private") != privateHeader || !bytes.Contains(body, []byte(privateBody)) || !bytes.Contains(body, []byte(`"model":"model-a"`)) {
+			if r.URL.String() != urlA+"/chat/completions" || r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("X-Private") != "" || !bytes.Contains(body, []byte(privateBody)) || !bytes.Contains(body, []byte(`"model":"model-a"`)) {
 				t.Error("A's needed input not confined to selected provider")
 			}
-			if len(r.Header.Get("X-Session")) != 64 || strings.Contains(r.Header.Get("X-Session"), rawSession) {
-				t.Error("raw session not HMACed")
+			if r.Header.Get("X-Session") != "" {
+				t.Error("session identity reached the vendor")
 			}
 			close(entered)
 			<-release

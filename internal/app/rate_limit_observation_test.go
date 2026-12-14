@@ -137,7 +137,7 @@ func TestRateLimitDispatchFinalIdentity(t *testing.T) {
 		})
 	}
 
-	t.Run("template headers", func(t *testing.T) {
+	t.Run("configured template headers stay local", func(t *testing.T) {
 		templates := hotCatalog()
 		templates[0].BaseURL = "https://api.openai.com/v1"
 		templates[0].Headers = map[string]string{
@@ -156,22 +156,17 @@ func TestRateLimitDispatchFinalIdentity(t *testing.T) {
 		if _, err := rateLimitDispatch(t, d, "deepseek", false); err != nil {
 			t.Fatal(err)
 		}
-		if captured.Header.Get("Authorization") != "Bearer synthetic-key" || captured.Header.Get("OpenAI-Organization") != "org-final" || captured.Header.Get("OpenAI-Project") != "project-final" {
-			t.Fatalf("template identity headers not final: %v", captured.Header)
+		if captured.Header.Get("Authorization") != "Bearer synthetic-key" || captured.Header.Get("OpenAI-Organization") != "" || captured.Header.Get("OpenAI-Project") != "" {
+			t.Fatalf("unrecognized configured headers reached the vendor: %v", captured.Header)
 		}
 		if _, ok := store.Snapshot(target, captured, d.now().UTC()); !ok {
-			t.Fatal("template identity headers were not observable")
+			t.Fatal("final credential identity was not observable")
 		}
-		for name, mutate := range map[string]func(*http.Request){
-			"missing org":     func(req *http.Request) { req.Header.Del("OpenAI-Organization") },
-			"missing project": func(req *http.Request) { req.Header.Del("OpenAI-Project") },
-		} {
-			candidate := captured.Clone(context.Background())
-			candidate.Header = captured.Header.Clone()
-			mutate(candidate)
-			if _, ok := store.Snapshot(target, candidate, d.now().UTC()); ok {
-				t.Fatalf("%s shared the template observation", name)
-			}
+		candidate := captured.Clone(context.Background())
+		candidate.Header = captured.Header.Clone()
+		candidate.Header.Set("Authorization", "Bearer other-final-key")
+		if _, ok := store.Snapshot(target, candidate, d.now().UTC()); ok {
+			t.Fatal("different final credential shared the observation")
 		}
 	})
 

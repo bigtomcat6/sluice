@@ -223,12 +223,14 @@ func TestFreezeCapturesCredentialReferenceAndRoute(t *testing.T) {
 // genuine all-client 403 still cools.
 func TestStrictVerifiedCompletionSuppliesOrdinaryClientEvidence(t *testing.T) {
 	clock := &policyClock{at: time.Unix(250000, 0)}
-	var rejectAll atomic.Bool
+	// The vendor wire carries a blank User-Agent, so drive client B's 403s by
+	// test phase rather than by an inbound identity that must stay internal.
+	var rejectAll, rejectClientB atomic.Bool
 	d, _ := failoverDispatcher(t, true, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer C1_FAKE_SECRET" {
 			return hotResponse(http.StatusOK, hotOK), nil
 		}
-		if rejectAll.Load() || r.Header.Get("User-Agent") == client403AgentB {
+		if rejectAll.Load() || rejectClientB.Load() {
 			return hotResponse(http.StatusForbidden, `{}`), nil
 		}
 		return hotResponse(http.StatusOK, hotOK), nil
@@ -245,6 +247,7 @@ func TestStrictVerifiedCompletionSuppliesOrdinaryClientEvidence(t *testing.T) {
 
 	// Client B still gets a real 403 failure, and its 403s do not cool the
 	// shared target while A's verified success is live.
+	rejectClientB.Store(true)
 	for i := 0; i < 2; i++ {
 		w, err := client403Dispatch(d, client403AgentB)
 		if err != nil || w.Code != http.StatusOK {
@@ -259,6 +262,7 @@ func TestStrictVerifiedCompletionSuppliesOrdinaryClientEvidence(t *testing.T) {
 	// Once the peer evidence is stale, two genuine all-client rejections still
 	// cool, so the strict evidence never cleared or replaced the penalty path.
 	rejectAll.Store(true)
+	rejectClientB.Store(false)
 	clock.advance(61 * time.Second)
 	for i, agent := range []string{client403AgentB, client403AgentA} {
 		w, err := client403Dispatch(d, agent)
@@ -336,20 +340,31 @@ func TestStrictHeldSuccessCannotScoreReusedCredential(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var key atomic.Value
 	key.Store(original)
+	var rejectOrdinary atomic.Bool
 	d, _ := failoverDispatcher(t, false, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer "+key.Load().(string) {
 			return nil, errors.New("unexpected synthetic credential on wire")
 		}
-		switch r.Header.Get("User-Agent") {
-		case client403AgentA:
+		// The vendor wire carries one blank User-Agent now, so use the frozen
+		// prepared body to identify the held strict send.
+		var body []byte
+		if r.Body != nil {
+			var err error
+			body, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			_ = r.Body.Close()
+		}
+		if strings.Contains(string(body), "SYNTHETIC_STRICT_403") {
 			close(entered)
 			<-release
 			return hotResponse(http.StatusOK, hotOK), nil
-		case client403AgentB:
-			return hotResponse(http.StatusForbidden, `{}`), nil
-		default:
-			return hotResponse(http.StatusBadRequest, `{}`), nil
 		}
+		if rejectOrdinary.Load() {
+			return hotResponse(http.StatusForbidden, `{}`), nil
+		}
+		return hotResponse(http.StatusBadRequest, `{}`), nil
 	}), func(s *seams) {
 		s.now = clock.now
 		s.resolveCredential = func(context.Context, credentials.Ref) (string, error) { return key.Load().(string), nil }
@@ -381,6 +396,7 @@ func TestStrictHeldSuccessCannotScoreReusedCredential(t *testing.T) {
 	if !<-done {
 		t.Fatal("held strict request did not complete")
 	}
+	rejectOrdinary.Store(true)
 	for i := range 2 {
 		if w, _ := client403Dispatch(d, client403AgentB); w.Code != http.StatusForbidden {
 			t.Fatalf("ordinary rejection: status=%d body=%q", w.Code, w.Body.String())

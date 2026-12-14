@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "request",
   "id": "request-same-openai-responses-encrypted-replay",
-  "description": "A same-protocol Responses stream sends the full stateless reasoning and function history, including native request controls and encrypted reasoning.",
+  "description": "A same-protocol Responses stream sends the full stateless reasoning and function history, including native request controls and encrypted reasoning; the standalone prompt_cache_key identity hint is omitted at vendor egress.",
   "inbound": "openai-responses",
   "target": "openai-responses",
   "upstream_model": "wire-large",
@@ -40,7 +40,6 @@
       "stream": true,
       "reasoning": {"effort": "high", "summary": "auto"},
       "text": {"verbosity": "low"},
-      "prompt_cache_key": "synthetic_cache_key",
       "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
       "max_output_tokens": 128
     }

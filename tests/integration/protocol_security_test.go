@@ -36,7 +36,7 @@ import (
 const (
 	protocolSecuritySentinel  = "PROTOCOL_SECURITY_PRIVATE_SENTINEL"
 	protocolSecuritySession   = "PROTOCOL_SECURITY_SESSION"
-	protocolSecurityUserAgent = "security-client/1.0"
+	protocolSecurityUserAgent = "http-client/1.0"
 	protocolSecurityNative    = "security-native-sentinel"
 )
 

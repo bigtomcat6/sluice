@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "request",
   "id": "request-decision-same-openai-decisions-history-cache",
-  "description": "Preserve OpenAI native cache controls, typed JSON, ordered role and tool evidence, JSON-text arguments and call metadata.",
+  "description": "Preserve OpenAI native prompt_cache_options, typed JSON, ordered role and tool evidence, JSON-text arguments and call metadata; standalone prompt_cache_key and safety_identifier are omitted at vendor egress.",
   "inbound": "openai-decisions",
   "target": "openai-decisions",
   "upstream_model": "gpt-6-luna",
@@ -163,12 +163,10 @@
           "instructions": "Is a red rectangle visible?"
         }
       ],
-      "prompt_cache_key": "sample-cache",
       "prompt_cache_options": {
         "mode": "explicit",
         "ttl": "30m"
-      },
-      "safety_identifier": "sample-user"
+      }
     }
   }
 }

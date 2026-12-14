@@ -100,6 +100,11 @@ OpenAI hint fields are accepted instead of rejected. Chat `verbosity` maps to
 Responses `text.verbosity`, Chat `reasoning_effort` maps to Responses
 `reasoning.effort`, and `prompt_cache_key`, `safety_identifier`, `user`,
 `metadata`, `service_tier` and `store` keep the same name on both OpenAI wires.
+Acceptance and conversion are an ingress contract, not retention at vendor
+egress: the final vendor body drops `prompt_cache_key`, `safety_identifier`,
+`user` and a direct `metadata.user_id` on every protocol. Other direct
+`metadata` members, `service_tier` and an explicit boolean `store` keep their
+protocol-specific handling. See [outbound identity](docs/outbound-identity.md).
 Responses also accepts `include` with only `reasoning.encrypted_content`,
 `reasoning.summary`, and Codex's `client_metadata`. The captured opencode v2
 spelling that places `reasoning_effort`, `verbosity` or `textVerbosity` at the
@@ -230,9 +235,12 @@ background-task endpoints; generated response/item IDs are wire correlation
 only, not server-side history.
 
 Responses-to-Responses preserves the native request values, including
-`include: ["reasoning.encrypted_content"]`, `reasoning.summary`, `text.verbosity`,
-`prompt_cache_key` and full function-tool history. The wire model, configured
-overlays, privacy masking, thinking and output-limit policies still apply.
+`include: ["reasoning.encrypted_content"]`, `reasoning.summary`,
+`text.verbosity`, an explicit boolean `store` and full function-tool history.
+The wire model, configured overlays, privacy masking, thinking and output-limit
+policies still apply. `prompt_cache_key`, `safety_identifier`, `user` and direct
+`metadata.user_id` are accepted but removed from the final vendor body; see
+[outbound identity](docs/outbound-identity.md).
 Validated successful JSON and SSE retain the upstream bytes unless privacy
 restoration or removal of private `input_transformations` diagnostics requires a
 rewrite. Gateway keepalives and sanitized errors still apply. Clients can replay
@@ -567,6 +575,19 @@ fragment or edit a legacy V1 model, follow that OpenCode version's reload
 behavior; V2 normally reloads automatically, and a save/merge is not proof of
 load, runtime selection, or auth. The current V2 model editor is a separate,
 explicitly previewed flow described below.
+
+This private `router.json` has no provider `headers` member: strict parsing
+rejects a user-supplied `headers` map as an unknown field, so no user header map
+is stored there or forwarded to a vendor. The internal compiled
+route/template header representation is not user configuration; it is populated
+from the selected trusted preset. In this build the only nonempty builtin
+template header is OpenScale's fixed `X-Wait-For-Slot: false`, applied only when
+that preset is the selected OpenAI Chat target, and no custom provider can add
+or override a vendor header. Vendor requests carry only the resolved target
+authentication and the protocol/preset descriptor headers, plus that recognized
+preset compatibility option where selected. See
+[outbound identity](docs/outbound-identity.md).
+
 New TUI builds disable Bun's automatic bunfig loading at compile time and can start
 from the repository root with its bunfig.toml intact. The clean non-repository cwd
 workaround is historical and only needed for older compiled artifacts.
@@ -1486,6 +1507,8 @@ startup and requires a Core restart.
 ## Documentation
 
 - [Quickstart](docs/quickstart.md) — canonical CLI usage and exit codes.
+- [Outbound identity](docs/outbound-identity.md) — credential, header and body
+  identity at vendor egress.
 - [Release matrix](docs/release-matrix.md) — per-target native evidence.
 - [Release notes](docs/release-notes.md) — scope, invariants, limitations.
 

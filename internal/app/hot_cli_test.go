@@ -187,8 +187,8 @@ func TestHotDoctorOfflineAndLive(t *testing.T) {
 				if req.URL.Host == "a.example.invalid" {
 					model = "model-a"
 					key = "SECRET_SENTINEL_A"
-					if req.Header.Get("X-Session") != liveProbeSession || b["temperature"] != 0.5 {
-						t.Error("shared assembly/session not applied")
+					if req.Header.Get("X-Session") != "" || b["temperature"] != 0.5 {
+						t.Error("shared assembly not applied or session identity forwarded")
 					}
 				}
 				if req.Method != "POST" || req.URL.Path != "/v1/chat/completions" || b["model"] != model || b["max_tokens"] != float64(1) || b["stream"] != false || req.Header.Get("Authorization") != "Bearer "+key {
@@ -284,7 +284,7 @@ func TestHotDoctorEffectiveProbeBudget(t *testing.T) {
 					if err != nil || json.Unmarshal(raw, &body) != nil {
 						t.Fatal("invalid prepared body")
 					}
-					if string(body["max_tokens"]) != "1" || body["max_completion_tokens"] != nil || string(body["temperature"]) != "0.25" || string(body["model"]) != `"first"` || req.Header.Get("X-Session") != liveProbeSession || req.Header.Get("Authorization") != "Bearer KEY_SECRET_SENTINEL" {
+					if string(body["max_tokens"]) != "1" || body["max_completion_tokens"] != nil || string(body["temperature"]) != "0.25" || string(body["model"]) != `"first"` || req.Header.Get("X-Session") != "" || req.Header.Get("Authorization") != "Bearer KEY_SECRET_SENTINEL" {
 						t.Error("safe probe did not reuse effective body and headers")
 					}
 				}
