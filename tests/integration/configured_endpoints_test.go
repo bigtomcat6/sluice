@@ -256,15 +256,12 @@ func newConfiguredCoreFixture(t testing.TB, toml string) *configuredCoreFixture 
 				io.WriteString(w, override.body)
 				return
 			}
-			// The router may add the frozen catalog's own x-opencode-session
-			// HMAC header, but no raw client session header may be forwarded.
-			for _, h := range []string{"Cookie", "Proxy-Authorization", "X-Session-ID"} {
+			// No session identity reaches a vendor: neither the raw client
+			// header nor the internal HMAC or a catalog alias.
+			for _, h := range []string{"Cookie", "Proxy-Authorization", "X-Session-ID", "X-Opencode-Session", "X-Opencode-Session-ID"} {
 				if r.Header.Get(h) != "" {
 					t.Error("client/session header forwarded")
 				}
-			}
-			if got := r.Header.Get("X-Opencode-Session"); got == configuredSession || got == "hot-session" {
-				t.Error("raw client session value forwarded")
 			}
 			if body["tools"] != nil && !bytes.Contains(body["tools"], []byte("9007199254740993")) {
 				t.Error("tool schema lost exact integer")

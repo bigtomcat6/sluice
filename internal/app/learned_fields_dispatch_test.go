@@ -377,54 +377,33 @@ func TestLearnedEvidenceDoesNotAffectConcurrentRequests(t *testing.T) {
 	}
 }
 
-// prompt_cache_key is the only removable field: the next request to that target
-// is sent without it and succeeds, while every other member is byte-preserved.
-func TestLearnedPromptCacheKeyIsRemovedOnTheNextRequest(t *testing.T) {
+// The four standalone identity hints never reach a vendor, so no rejection can
+// teach or remove them. Only the direct metadata.user_id member is dropped.
+func TestVendorIdentityHintsNeverReachTheVendor(t *testing.T) {
 	upstreamFake := &learnedUpstream{}
-	upstreamFake.setReject("prompt_cache_key")
 	d, _ := learnedDispatcher(t, 1, upstreamFake,
 		thinkingTarget{id: "a", baseURL: "https://a.invalid/v1", upstream: "vendor/a"},
 	)
-	body := `{"model":"build","store":false,"prompt_cache_key":"synthetic-cache","messages":[{"role":"user","content":"synthetic"}]}`
-	if w := learnedDispatch(t, d, "learn-cache-key", body); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("first status=%d body=%s", w.Code, w.Body.String())
+	body := `{"model":"build","store":false,"prompt_cache_key":"synthetic-cache","safety_identifier":"synthetic-id","user":"synthetic-user","metadata":{"user_id":"synthetic-meta","keep":true},"messages":[{"role":"user","content":"synthetic"}]}`
+	w := learnedDispatch(t, d, "vendor-identity", body)
+	if w.Code != http.StatusOK || upstreamFake.count() != 1 {
+		t.Fatalf("status=%d sends=%d body=%s", w.Code, upstreamFake.count(), w.Body.String())
 	}
-	w := learnedDispatch(t, d, "learn-cache-key", body)
-	if w.Code != http.StatusOK {
-		t.Fatalf("second status=%d body=%s", w.Code, w.Body.String())
+	sent := upstreamFake.sent(0)
+	for _, field := range []string{"prompt_cache_key", "safety_identifier", "user"} {
+		if _, exists := sent[field]; exists {
+			t.Fatalf("%s reached the vendor: %v", field, sent)
+		}
 	}
-	if upstreamFake.count() != 2 {
-		t.Fatalf("sends=%d", upstreamFake.count())
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(sent["metadata"], &metadata); err != nil {
+		t.Fatalf("metadata = %s", sent["metadata"])
 	}
-	sent := upstreamFake.sent(1)
-	if _, exists := sent["prompt_cache_key"]; exists {
-		t.Fatalf("prompt_cache_key survived: %v", sent)
+	if _, exists := metadata["user_id"]; exists || string(metadata["keep"]) != "true" {
+		t.Fatalf("metadata = %v", metadata)
 	}
 	if string(sent["store"]) != "false" {
 		t.Fatalf("unrelated top-level member changed: %v", sent)
-	}
-}
-
-// safety_identifier is preserved entirely: its rejection is not learned and the
-// next request carries it unchanged.
-func TestLearnedSafetyIdentifierIsNeverLearnedOrRemoved(t *testing.T) {
-	upstreamFake := &learnedUpstream{}
-	upstreamFake.setReject("safety_identifier")
-	d, _ := learnedDispatcher(t, 1, upstreamFake,
-		thinkingTarget{id: "a", baseURL: "https://a.invalid/v1", upstream: "vendor/a"},
-	)
-	body := `{"model":"build","safety_identifier":"synthetic-id","messages":[{"role":"user","content":"synthetic"}]}`
-	if w := learnedDispatch(t, d, "learn-safety", body); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("first status=%d body=%s", w.Code, w.Body.String())
-	}
-	w := learnedDispatch(t, d, "learn-safety", body)
-	// Not learned, so the same target is attempted again and rejected again.
-	if w.Code != http.StatusUnprocessableEntity || upstreamFake.count() != 2 {
-		t.Fatalf("second status=%d sends=%d body=%s", w.Code, upstreamFake.count(), w.Body.String())
-	}
-	sent := upstreamFake.sent(1)
-	if string(sent["safety_identifier"]) != `"synthetic-id"` {
-		t.Fatalf("safety_identifier changed: %v", sent)
 	}
 }
 
@@ -504,25 +483,23 @@ func TestLearnedEvidenceRejectsInexactBodies(t *testing.T) {
 // upstream names it.
 func TestLearnedEvidenceRequiresTheFieldOnThatSentRequest(t *testing.T) {
 	upstreamFake := &learnedUpstream{}
-	upstreamFake.setReject("prompt_cache_key")
 	d, _ := learnedDispatcher(t, 1, upstreamFake,
 		thinkingTarget{id: "a", baseURL: "https://a.invalid/v1", upstream: "vendor/a"},
 	)
-	// prompt_cache_key is absent; the synthetic upstream still rejects it.
+	// store is absent; the synthetic upstream still rejects it.
 	body := `{"model":"build","messages":[{"role":"user","content":"x"}]}`
-	upstreamFake.setReject()
-	upstreamFake.status, upstreamFake.body = http.StatusBadRequest, `{"error":{"type":"extra_forbidden","loc":["body","prompt_cache_key"]}}`
+	upstreamFake.status, upstreamFake.body = http.StatusBadRequest, `{"error":{"type":"extra_forbidden","loc":["body","store"]}}`
 	if w := learnedDispatch(t, d, "learn-absent", body); w.Code != http.StatusBadRequest {
 		t.Fatalf("first status=%d body=%s", w.Code, w.Body.String())
 	}
 	upstreamFake.status, upstreamFake.body = 0, ""
-	w := learnedDispatch(t, d, "learn-absent", `{"model":"build","prompt_cache_key":"k","messages":[{"role":"user","content":"x"}]}`)
+	w := learnedDispatch(t, d, "learn-absent", `{"model":"build","store":false,"messages":[{"role":"user","content":"x"}]}`)
 	if w.Code != http.StatusOK || upstreamFake.count() != 2 {
 		t.Fatalf("absent-field evidence was applied: status=%d sends=%d body=%s", w.Code, upstreamFake.count(), w.Body.String())
 	}
 	// The later field is still sent: nothing was learned from the earlier unit.
-	if _, carried := upstreamFake.sent(1)["prompt_cache_key"]; !carried {
-		t.Fatalf("prompt_cache_key was removed by evidence from a request that never carried it: %v", upstreamFake.sent(1))
+	if _, carried := upstreamFake.sent(1)["store"]; !carried {
+		t.Fatalf("store was removed by evidence from a request that never carried it: %v", upstreamFake.sent(1))
 	}
 }
 

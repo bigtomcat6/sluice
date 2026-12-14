@@ -233,10 +233,15 @@ func (d *Dispatcher) prepareBody(ctx context.Context, route configured.Route, bo
 	if err != nil {
 		return prepared, err
 	}
+	// Rebuild the target header map at the common dispatch boundary. A seam, a
+	// converted body or a later retry cannot add a header that the trusted
+	// inference allowlist would not resolve itself.
+	header, err := upstream.TrustedInferenceHeaders(route, key, stream, sessionHMAC)
+	if err != nil {
+		return prepared, err
+	}
+	prepared.Header = header
 	if gateway.DecisionDangerZone(route, prepared.Body) {
-		if prepared.Header == nil {
-			prepared.Header = make(http.Header)
-		}
 		prepared.Header.Set("TypeSafe-Danger-Zone-Images", "true")
 	}
 	return prepared, nil

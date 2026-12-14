@@ -169,19 +169,22 @@ func TestMistralVibeAttributionReplacesClientMetadata(t *testing.T) {
 	}
 }
 
-func TestMistralVibeAttributionLeavesClientVibeMetadataUntouched(t *testing.T) {
+func TestMistralVibeAttributionReservesClientMetadata(t *testing.T) {
 	mistralkey.Remember(mistralVibeChatKey, mistralkey.Chat)
-	const metadata = `{ "call_source" : "vibe_code", "user_id":"u1", "version":"9" }`
-	body := `{"metadata":` + metadata + `,"messages":[{"role":"user","content":"hi"}]}`
+	const body = `{"metadata":{"call_source":"client_source","user_id":"u1","version":"9","host_kind":"remote","call_type":"client_call","keep":"keep"},"messages":[{"role":"user","content":"hi"}]}`
 	prepared, err := PrepareNativeRequest(mistralVibeRoute(), json.RawMessage(body), false, mistralVibeChatKey, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(prepared.Body) != body {
-		t.Fatalf("client Vibe metadata changed: %s", prepared.Body)
+	want := `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local","keep":"keep"}`
+	if got := string(topField(t, prepared.Body, "metadata")); got != want {
+		t.Fatalf("metadata = %s, want %s", got, want)
 	}
-	if prepared.VibeAttribution {
-		t.Fatal("a client-provided attribution must not be marked as generated")
+	if !prepared.VibeAttribution {
+		t.Fatal("the verified generated attribution was not marked")
+	}
+	if strings.Contains(string(prepared.Body), "client_source") || strings.Contains(string(prepared.Body), "client_call") || strings.Contains(string(prepared.Body), "user_id") {
+		t.Fatalf("client reserved member survived: %s", prepared.Body)
 	}
 }
 
@@ -196,6 +199,35 @@ func TestMistralVibeAttributionSkipsAPIAndUnknownKeys(t *testing.T) {
 			}
 			if string(prepared.Body) != body || prepared.VibeAttribution {
 				t.Fatalf("non-chat key changed the body: %s", prepared.Body)
+			}
+		})
+	}
+}
+
+func TestMistralReservedMetadataScrubbedWithoutVerifiedKey(t *testing.T) {
+	mistralkey.Remember(mistralVibeChatKey, mistralkey.Chat)
+	mistralkey.Remember(mistralVibeAPIKey, mistralkey.API)
+	const body = `{"metadata":{"version":"9","call_type":"client_call","call_source":"client_source","host_kind":"remote","user_id":"u1","keep":"keep"},"messages":[{"role":"user","content":"hi"}]}`
+	cases := []struct {
+		name  string
+		key   string
+		route configured.Route
+	}{
+		{"api key", mistralVibeAPIKey, mistralVibeRoute()},
+		{"unknown key", mistralVibeUnknownKey, mistralVibeRoute()},
+		{"non-mistral base", mistralVibeChatKey, configured.Route{API: "openai-compatible", BaseURL: "https://chat.example.invalid/v1", UpstreamModel: "wire"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, err := PrepareNativeRequest(tc.route, json.RawMessage(body), false, tc.key, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(topField(t, prepared.Body, "metadata")); got != `{"keep":"keep"}` {
+				t.Fatalf("metadata = %s, want only the unrelated sibling", got)
+			}
+			if prepared.VibeAttribution {
+				t.Fatal("an unverified target was marked as generated")
 			}
 		})
 	}
@@ -218,24 +250,37 @@ func TestMistralVibeAttributionSkipsNonMistralBases(t *testing.T) {
 	}
 }
 
-func TestMistralVibeAttributionConfiguredMetadataWins(t *testing.T) {
+func TestMistralVibeAttributionMergesConfiguredMetadata(t *testing.T) {
 	mistralkey.Remember(mistralVibeChatKey, mistralkey.Chat)
 	const body = `{"messages":[{"role":"user","content":"hi"}]}`
 	for _, tc := range []struct {
 		name  string
 		route configured.Route
 	}{
-		{"provider", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", ProviderBody: map[string]json.RawMessage{"metadata": json.RawMessage(`{"configured":true}`)}}},
-		{"model", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", ModelBody: map[string]json.RawMessage{"metadata": json.RawMessage(`null`)}}},
-		{"endpoint", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", EndpointBody: map[string]json.RawMessage{"metadata": json.RawMessage(`{}`)}}},
+		{"provider", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", UpstreamModel: "wire", ProviderBody: map[string]json.RawMessage{"metadata": json.RawMessage(`{"configured":true,"call_source":"client_source"}`)}}},
+		{"model", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", UpstreamModel: "wire", ModelBody: map[string]json.RawMessage{"metadata": json.RawMessage(`null`)}}},
+		{"endpoint", configured.Route{API: "openai-compatible", BaseURL: "https://api.mistral.ai/v1", UpstreamModel: "wire", EndpointBody: map[string]json.RawMessage{"metadata": json.RawMessage(`{}`)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := PrepareNativeRequest(tc.route, json.RawMessage(body), false, mistralVibeChatKey, "")
+			assembled, err := AssembleBody(tc.route, json.RawMessage(body))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(prepared.Body) != body || prepared.VibeAttribution {
-				t.Fatalf("configured metadata did not win: %s", prepared.Body)
+			prepared, err := PrepareRequest(tc.route, assembled, mistralVibeChatKey, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(topField(t, prepared.Body, "metadata"))
+			if tc.name == "provider" {
+				const want = `{"version":"3.2.0","call_type":"main_call","call_source":"vibe_code","host_kind":"local","configured":true}`
+				if got != want {
+					t.Fatalf("configured metadata = %s, want %s", got, want)
+				}
+			} else if got != mistralVibeMetadata("main_call") {
+				t.Fatalf("non-object configured metadata = %s", got)
+			}
+			if !prepared.VibeAttribution {
+				t.Fatal("verified attribution was not marked")
 			}
 		})
 	}

@@ -20,13 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 	"sluice/internal/app"
 	"sluice/internal/control"
 	"sluice/internal/platform"
-	"sluice/internal/session"
 	"sluice/internal/store"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const hotConfigTemplate = `schema_version = 3
@@ -285,18 +284,13 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 	if len(records) != len(providers) {
 		t.Fatalf("attempts %d want %d", len(records), len(providers))
 	}
-	wantHash, err := session.IdentifyEndpoint(http.Header{"X-Session-Id": {rawSession}}, "deepseek", []byte(t16HMACKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Per-template route/model/session facts come straight from the frozen
-	// catalog: only opencode-go carries the reserved session header.
+	// Per-template route/model facts come straight from the frozen catalog. No
+	// template carries a vendor session header: session identity stays internal.
 	type wantAttempt struct {
 		label, host, path, model string
-		session                  bool
 	}
 	wants := map[string]wantAttempt{
-		"a": {label: "chat.example.invalid", host: "opencode.ai", path: "/zen/go/v1/chat/completions", model: "deepseek-v4.1-flash", session: true},
+		"a": {label: "chat.example.invalid", host: "opencode.ai", path: "/zen/go/v1/chat/completions", model: "deepseek-v4.1-flash"},
 		"b": {label: "code.example.invalid", host: "api.commandcode.ai", path: "/provider/v1/chat/completions", model: "deepseek/deepseek-v4.1-flash"},
 		"c": {label: "review.example.invalid", host: "api.deepseek.com", path: "/chat/completions", model: "deepseek-flash"},
 	}
@@ -311,12 +305,8 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 		if r.host != want.label || u.Hostname() != want.host || r.path != want.path || r.model != want.model || r.key != key {
 			t.Fatalf("provider route/model/key mismatch at %d: host=%q urlhost=%q path=%q model=%q key=%q want=%+v", i, r.host, u.Hostname(), r.path, r.model, r.key, want)
 		}
-		if want.session {
-			if r.session != wantHash || r.session == rawSession {
-				t.Fatalf("session header/HMAC mismatch at %d", i)
-			}
-		} else if r.session != "" {
-			t.Fatalf("template without a session header forwarded one at %d", i)
+		if r.session != "" {
+			t.Fatalf("vendor session identity forwarded at %d", i)
 		}
 		if bodies != nil {
 			var in, out map[string]json.RawMessage
@@ -734,7 +724,7 @@ path_prefix = "/other"
 		t.Fatal("session transaction did not serialize", decisions)
 	}
 	records := f.spy.records()
-	if len(records) != 3 || records[0].key != "Bearer synthetic-code-key" || records[1].key != "Bearer synthetic-code-key" || records[2].key != "Bearer synthetic-chat-key" || records[0].session == records[2].session {
+	if len(records) != 3 || records[0].key != "Bearer synthetic-code-key" || records[1].key != "Bearer synthetic-code-key" || records[2].key != "Bearer synthetic-chat-key" || records[0].session != "" || records[2].session != "" {
 		t.Fatal("parallel network/endpoint dispatch")
 	}
 }

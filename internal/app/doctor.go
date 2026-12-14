@@ -33,8 +33,8 @@ const (
 	doctorProbeBodyLimit = 64 << 10
 )
 
-// liveProbeSession is a fixed, non-sensitive session placeholder so the Go
-// profile's required session header is present without touching real identity.
+// liveProbeSession satisfies a configured {session} placeholder without
+// touching real identity. The derived session header is dropped before egress.
 const liveProbeSession = "0000000000000000000000000000000000000000000000000000000000000000"
 
 // doctorReport is the stable, content-free diagnostics projection.
@@ -206,7 +206,7 @@ func (e cliEnv) diagnoseRouting(cfg config.Loaded, configPath, stateDir string, 
 			if err != nil {
 				entry.LiveError = entry.CredentialError
 			} else {
-				route := configured.Route{ProviderID: p.ID, UpstreamModel: spec.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, Credential: p.Credential, Headers: p.Headers, ProviderBody: p.Body, ModelBody: spec.Body, Limit: spec.Limit}
+				route := configured.Route{ProviderID: p.ID, TemplateID: p.TemplateID, UpstreamModel: spec.WireModel, API: p.API, BaseURL: p.BaseURL, ReasoningField: p.ReasoningField, Credential: p.Credential, Headers: p.Headers, ProviderBody: p.Body, ModelBody: spec.Body, Limit: spec.Limit}
 				if probeErr := probeRoute(e.ctx, e.deps, route, key); probeErr != nil {
 					entry.LiveError = probeErr.Error()
 				} else {
@@ -247,6 +247,13 @@ func probeRoute(ctx context.Context, deps cliDeps, route configured.Route, key s
 	if err != nil {
 		return errors.New("invalid_probe_request")
 	}
+	// The probe is an inference egress edge too: rebuild the same trusted header
+	// allowlist rather than trusting any header preparation happened to retain.
+	header, err := upstream.TrustedInferenceHeaders(route, key, prepared.ExpectedStream, liveProbeSession)
+	if err != nil {
+		return errors.New("invalid_probe_request")
+	}
+	prepared.Header = header
 	ctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prepared.URL, bytes.NewReader(prepared.Body))

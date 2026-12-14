@@ -448,7 +448,7 @@ func TestInstanceImageContextAndUnknownFieldTakePrecedence(t *testing.T) {
 		{"context", `{"error":{"code":"context_length_exceeded","message":"This model does not support image input"}}`, gateway.CodeContextLengthExceeded},
 		{"content", `{"error":{"code":"content_policy_violation","message":"This model does not support image input"}}`, gateway.CodeUpstreamRejected},
 		{"quota", `{"error":{"code":"insufficient_quota","message":"This model does not support image input"}}`, gateway.CodeUpstreamRejected},
-		{"unknown_field", `{"error":{"message":"This model does not support image input","code":"unsupported_parameter","param":"prompt_cache_key"}}`, gateway.CodeUpstreamRejected},
+		{"unknown_field", `{"error":{"message":"This model does not support image input","code":"unsupported_parameter","param":"store"}}`, gateway.CodeUpstreamRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int64
@@ -457,7 +457,7 @@ func TestInstanceImageContextAndUnknownFieldTakePrecedence(t *testing.T) {
 				return hotResponse(http.StatusBadRequest, tc.body), nil
 			}), nil)
 			w := httptest.NewRecorder()
-			raw := json.RawMessage(`{"model":"build","prompt_cache_key":"synthetic","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.example.test/synthetic.png"}}]}]}`)
+			raw := json.RawMessage(`{"model":"build","store":false,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.example.test/synthetic.png"}}]}]}`)
 			_ = d.DispatchRequest(context.Background(), w, configured.RequestContext{Resource: "chat"}, http.Header{"X-Session-Id": {"precedence-" + tc.name}}, raw)
 			code, _ := imageEnvelope(t, w)
 			if w.Code != 400 || code != tc.code || calls.Load() != 1 || len(d.RuntimeImageRefusals()) != 0 {

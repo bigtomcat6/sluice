@@ -13,13 +13,18 @@ import (
 	"sluice/internal/configured"
 )
 
+// The fake upstream cannot distinguish clients by wire User-Agent: the
+// outbound transport blanks every value except the exact neutral
+// http-client/1.0. These distinct inbound values therefore exercise internal
+// health attribution, which keeps the raw client value in context.
 const (
 	client403AgentA = "opencode/2.2.5"
 	client403AgentB = "Python-urllib/3.12"
 )
 
-// client403Dispatch keeps the real header forwarding: each client sends its own
-// User-Agent and logical session through the ordinary admission path.
+// client403Dispatch sends each client's own User-Agent and logical session
+// through the ordinary admission path. The User-Agent identifies the client to
+// internal health evidence, not to the vendor.
 func client403Dispatch(d *Dispatcher, agent string) (*httptest.ResponseRecorder, error) {
 	w := httptest.NewRecorder()
 	raw := json.RawMessage(`{"model":"build","messages":[{"role":"user","content":"SYNTHETIC_CLIENT_403"}],"stream":false}`)
@@ -42,6 +47,7 @@ func client403State(t *testing.T, d *Dispatcher) string {
 // but A must keep reaching the shared candidate.
 func TestClient403DoesNotCoolSharedProvider(t *testing.T) {
 	clock := &policyClock{at: time.Unix(210000, 0)}
+	var reject bool
 	fakeCalls, fallbackCalls := 0, 0
 	d, _ := failoverDispatcher(t, true, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer C1_FAKE_SECRET" {
@@ -49,7 +55,7 @@ func TestClient403DoesNotCoolSharedProvider(t *testing.T) {
 			return hotResponse(http.StatusOK, hotOK), nil
 		}
 		fakeCalls++
-		if r.Header.Get("User-Agent") == client403AgentB {
+		if reject {
 			return hotResponse(http.StatusForbidden, `{"error":{"message":"SYNTHETIC_PRIVATE"}}`), nil
 		}
 		return hotResponse(http.StatusOK, hotOK), nil
@@ -62,6 +68,7 @@ func TestClient403DoesNotCoolSharedProvider(t *testing.T) {
 		}
 		waitCompletionIdle(t, d.queue)
 	}
+	reject = true
 	for i := 0; i < 2; i++ {
 		w, err := client403Dispatch(d, client403AgentB)
 		if err != nil || w.Code != http.StatusOK || fallbackCalls != i+1 {
@@ -76,6 +83,7 @@ func TestClient403DoesNotCoolSharedProvider(t *testing.T) {
 		t.Fatalf("one client's 403 cooled the shared candidate: %s", state)
 	}
 
+	reject = false
 	before := fakeCalls
 	w, err := client403Dispatch(d, client403AgentA)
 	if err != nil || w.Code != http.StatusOK || fakeCalls != before+1 {
@@ -131,6 +139,7 @@ func TestAllClient403StillCoolsSharedProvider(t *testing.T) {
 // that cooldown expires, the next request recovers the candidate in place.
 func TestClient403EvidenceExpiresAndRecovers(t *testing.T) {
 	clock := &policyClock{at: time.Unix(230000, 0)}
+	var reject bool
 	fakeCalls, fallbackCalls := 0, 0
 	d, _ := failoverDispatcher(t, true, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer C1_FAKE_SECRET" {
@@ -138,7 +147,7 @@ func TestClient403EvidenceExpiresAndRecovers(t *testing.T) {
 			return hotResponse(http.StatusOK, hotOK), nil
 		}
 		fakeCalls++
-		if r.Header.Get("User-Agent") == client403AgentB {
+		if reject {
 			return hotResponse(http.StatusForbidden, `{}`), nil
 		}
 		return hotResponse(http.StatusOK, hotOK), nil
@@ -150,6 +159,7 @@ func TestClient403EvidenceExpiresAndRecovers(t *testing.T) {
 	waitCompletionIdle(t, d.queue)
 
 	clock.advance(61 * time.Second)
+	reject = true
 	for i := 0; i < 2; i++ {
 		w, err := client403Dispatch(d, client403AgentB)
 		if err != nil || w.Code != http.StatusOK {
@@ -167,6 +177,7 @@ func TestClient403EvidenceExpiresAndRecovers(t *testing.T) {
 	waitCompletionIdle(t, d.queue)
 
 	clock.advance(61 * time.Second)
+	reject = false
 	if w, err := client403Dispatch(d, client403AgentA); err != nil || w.Code != http.StatusOK || fakeCalls != before+1 {
 		t.Fatalf("expired cooldown was not recovered: status=%d err=%v fake=%d/%d", w.Code, err, fakeCalls, before+1)
 	}
@@ -230,24 +241,27 @@ func TestClient403TwoClientsSwitchToRejections(t *testing.T) {
 // evidence.
 func TestClient403BlankUserAgentIsOneIdentity(t *testing.T) {
 	clock := &policyClock{at: time.Unix(247000, 0)}
+	var reject bool
 	fallbackCalls := 0
 	d, _ := failoverDispatcher(t, true, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer C1_FAKE_SECRET" {
 			fallbackCalls++
 			return hotResponse(http.StatusOK, hotOK), nil
 		}
-		if r.Header.Get("User-Agent") == "" {
+		if reject {
 			return hotResponse(http.StatusForbidden, `{}`), nil
 		}
 		return hotResponse(http.StatusOK, hotOK), nil
 	}), func(s *seams) { s.now = clock.now })
 
 	// A named client's success proves the shared target healthy; the blank
-	// client is a different identity, so its 403s are isolated.
+	// client is a different identity, so its 403s are isolated. Both send the
+	// same blank vendor User-Agent, so attribution stays internal.
 	if w, err := client403Dispatch(d, client403AgentA); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("seed success: status=%d err=%v", w.Code, err)
 	}
 	waitCompletionIdle(t, d.queue)
+	reject = true
 	for i := 0; i < 2; i++ {
 		w, err := client403Dispatch(d, "")
 		if err != nil || w.Code != http.StatusOK || fallbackCalls != i+1 {
@@ -262,8 +276,9 @@ func TestClient403BlankUserAgentIsOneIdentity(t *testing.T) {
 
 func TestClient403KeepsRequesterDiagnostic(t *testing.T) {
 	clock := &policyClock{at: time.Unix(240000, 0)}
+	var reject bool
 	d, _ := failoverDispatcher(t, false, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("User-Agent") == client403AgentB {
+		if reject {
 			return hotResponse(http.StatusForbidden, `{"error":{"message":"SYNTHETIC_PRIVATE"}}`), nil
 		}
 		return hotResponse(http.StatusOK, hotOK), nil
@@ -274,6 +289,7 @@ func TestClient403KeepsRequesterDiagnostic(t *testing.T) {
 	}
 	waitCompletionIdle(t, d.queue)
 
+	reject = true
 	w, err := client403Dispatch(d, client403AgentB)
 	if err == nil || w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "upstream_auth_failed") ||
 		!strings.Contains(w.Body.String(), "[fake]") || !strings.Contains(w.Body.String(), "HTTP 403") {

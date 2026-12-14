@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "request",
   "id": "request-cross-openai-chat-to-openai-responses-hints",
-  "description": "Captured opencode Chat shape: verbosity and the shared OpenAI hint fields convert to the Responses wire; the synthetic target has no verified reasoning row, so effort is covered by unit tests.",
+  "description": "Captured opencode Chat shape: verbosity, tools and independent metadata convert to the Responses wire; the standalone identity hints are omitted at vendor egress. The synthetic target has no verified reasoning row, so effort is covered by unit tests.",
   "inbound": "openai-chat",
   "target": "openai-responses",
   "upstream_model": "wire-large",
@@ -84,9 +84,6 @@
       "text": {
         "verbosity": "low"
       },
-      "prompt_cache_key": "synthetic-cache-key",
-      "safety_identifier": "synthetic-safety-id",
-      "user": "synthetic-user",
       "metadata": {
         "synthetic": "value"
       },

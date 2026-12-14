@@ -46,10 +46,8 @@ var builtinTemplates = []Template{
 		BaseURL:   "https://opencode.ai/zen/go/v1",
 		WireModel: "deepseek-v4.1-flash",
 		Limit:     configured.Limit{Context: 1_000_000, Output: 384_000},
-		// configs/live-opencode-profiles.json "session_header"; the {session}
-		// placeholder is substituted by internal/upstream/assemble.go:101 and the
-		// header name is reserved in internal/session/identity.go.
-		Headers: map[string]string{"x-opencode-session": "{session}"},
+		// No vendor session identity: the internal endpoint-affinity HMAC stays
+		// on the inbound router link and is never a configured egress header.
 		// Common default; configured/routing_graph.go:108-110 and
 		// internal/upstream/profile.go LocalReasoningField.
 		ReasoningField: "reasoning_content",

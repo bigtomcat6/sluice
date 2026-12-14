@@ -42,7 +42,7 @@ func TestRoutertestDropsUncoveredAndNonLoopback(t *testing.T) {
 		}
 		// The override may not inject a wire model, headers or body.
 		builtin, _ := builtinByID("opencode-go")
-		if got[0].WireModel != builtin.WireModel || got[0].Headers["x-opencode-session"] != "{session}" || len(got[0].Body) != 0 {
+		if got[0].WireModel != builtin.WireModel || len(got[0].Headers) != 0 || len(got[0].Body) != 0 {
 			t.Fatalf("override altered non-URL fields: %+v", got[0])
 		}
 	})

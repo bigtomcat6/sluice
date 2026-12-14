@@ -188,7 +188,7 @@ func TestHotDispatchFreezesSelectionBeforeCredential(t *testing.T) {
 	defer cancel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	var reqURL, reqBody, reqSession string
+	var reqURL, reqBody string
 	d, st, q, _ := hotHarness(t, seams{resolveCredential: func(ctx context.Context, ref credentials.Ref) (string, error) {
 		if ref.Env == "HOT_TEST_A" {
 			once.Do(func() { close(entered) })
@@ -203,8 +203,7 @@ func TestHotDispatchFreezesSelectionBeforeCredential(t *testing.T) {
 		reqURL = r.URL.String()
 		raw, _ := io.ReadAll(r.Body)
 		reqBody = string(raw)
-		reqSession = r.Header.Get("X-Session")
-		if r.Header.Get("Authorization") != "Bearer synthetic-key" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Session-ID") != "" {
+		if r.Header.Get("Authorization") != "Bearer synthetic-key" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Session-ID") != "" || r.Header.Get("X-Session") != "" {
 			t.Error("inbound credential/session headers forwarded")
 		}
 		if r.GetBody != nil || r.Header.Get("Accept-Encoding") != "" {
@@ -243,8 +242,8 @@ func TestHotDispatchFreezesSelectionBeforeCredential(t *testing.T) {
 	if reqURL != "https://a.example.invalid/v1/chat/completions" || !strings.Contains(reqBody, `"model":"model-a"`) || r.ProviderID != "a" || r.UpstreamModel != "model-a" || r.SelectionGeneration != 1 || r.Decision != "new_session" || r.Status != "completed" {
 		t.Fatalf("selection was not frozen: %+v URL=%s", r, reqURL)
 	}
-	if len(reqSession) != 64 || reqSession == "synthetic-session" || r.DispatchAtMS == nil || r.CachedTokens == nil || *r.CachedTokens != 3 {
-		t.Fatal("identity, dispatch timing or usage missing")
+	if r.SessionHash == "" || r.DispatchAtMS == nil || r.CachedTokens == nil || *r.CachedTokens != 3 {
+		t.Fatal("internal identity, dispatch timing or usage missing")
 	}
 	current, _ := d.router.CurrentSelection("deepseek")
 	if current.ProviderID != "b" || current.Generation != 2 {

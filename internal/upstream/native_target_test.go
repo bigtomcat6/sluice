@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
+	"sluice/internal/catalog"
 	"sluice/internal/configured"
 	"sluice/internal/protocol"
 )
@@ -167,8 +169,10 @@ func TestNativeTargetNoLeakOrRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prepared.Header.Get("X-Test") != "config session-hmac" || prepared.Header.Get("X-Beta") != "configured-beta" {
-		t.Fatalf("Chat template headers lost: %v", prepared.Header)
+	// A configured value that depends on {session} is generated identity, and an
+	// unrecognized name is not a target header. Neither reaches the vendor.
+	if prepared.Header.Get("X-Test") != "" || prepared.Header.Get("X-Beta") != "" {
+		t.Fatalf("unrecognized or session-derived configured header reached the vendor: %v", prepared.Header)
 	}
 	if len(prepared.Header.Values("User-Agent")) != 0 || len(prepared.Header.Values("X-ModelRouter-Profile")) != 0 {
 		t.Fatalf("Chat router identity leaked: %v", prepared.Header)
@@ -276,5 +280,257 @@ func TestNativeTargetFrozenStreamMode(t *testing.T) {
 	if err := ValidateNativeBody(protocol.Ollama,
 		[]byte(`{"model":"m","messages":[{"role":"user","content":"x"}]}`), false); err == nil {
 		t.Fatal("Ollama body defaulted to stream against the frozen false")
+	}
+}
+
+// Configured headers are operator payload, but the vendored session identity is
+// local to the router's inbound link. No alias or {session}-dependent value may
+// reach a vendor, including mixed literals and case variants.
+func TestConfiguredSessionIdentityNeverReachesVendor(t *testing.T) {
+	const hmac = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const canary = "SYNTHETIC_SESSION_CANARY"
+	route := configured.Route{
+		API: "openai-compatible", BaseURL: "https://chat.example.invalid/v1", UpstreamModel: "wire",
+		Headers: map[string]string{
+			"X-Static":                "keep",
+			"x-opencode-session":      "{session}",
+			"X-OPENCODE-SESSION-ID":   "literal-" + canary,
+			"X-Mixed":                 "Bearer " + canary + ":{session}",
+			"X-Upper":                 "{SESSION}",
+			"X-Dependent-With-Suffix": "{session}-suffix",
+		},
+	}
+	prepared, err := PrepareNativeRequest(route, json.RawMessage(`{"model":"wire","messages":[{"role":"user","content":"x"}],"stream":false}`), false, syntheticTargetKey, hmac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := prepared.Header.Get("X-Static"); got != "" {
+		t.Fatalf("unrecognized configured header reached the vendor: %q", got)
+	}
+	for name, values := range prepared.Header {
+		lower := strings.ToLower(name)
+		if lower == "x-opencode-session" || lower == "x-opencode-session-id" {
+			t.Fatalf("session identity header %s reached the vendor", name)
+		}
+		for _, value := range values {
+			for _, forbidden := range []string{hmac, canary, "{session}", "{SESSION}", "-suffix"} {
+				if strings.Contains(value, forbidden) {
+					t.Fatalf("session-dependent value %q reached %s", value, name)
+				}
+			}
+		}
+	}
+}
+
+// The descriptor keeps target auth and media headers; every saved or local
+// credential, session, observation, RPC/tenant and forwarding category stays
+// local. The preset-owned slot option is tested separately; a header value for
+// an unrelated Chat route must not opt in.
+func TestTrustedConfiguredHeadersKeepLocalIdentityLocal(t *testing.T) {
+	const hmac = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	route := configured.Route{
+		API: "openai-compatible", BaseURL: "https://chat.example.invalid/v1", UpstreamModel: "wire",
+		Headers: map[string]string{
+			"X-Wait-For-Slot":      "true",
+			"X-Static":             "keep",
+			"X-Test":               "arbitrary",
+			"X-Probe":              "arbitrary",
+			"anthropic-beta":       "interleaved-thinking-2025-05-14",
+			"Authorization":        "Bearer configured-override",
+			"x-api-key":            "configured-anthropic-key",
+			"Cookie":               "private=1",
+			"Origin":               "https://client.invalid",
+			"X-Forwarded-For":      "203.0.113.9",
+			"X-Rpc-Request-Id":     "rpc-canary",
+			"x-router-session":     "session-canary",
+			"x-session-affinity":   "session-canary",
+			"X-ModelRouter-Client": "opencode",
+			"User-Agent":           "configured-agent",
+		},
+	}
+	prepared, err := PrepareNativeRequest(route, json.RawMessage(`{"model":"wire","messages":[{"role":"user","content":"x"}],"stream":false}`), false, syntheticTargetKey, hmac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := prepared.Header.Get("Authorization"); got != "Bearer "+syntheticTargetKey {
+		t.Fatalf("target auth was overridden: %q", got)
+	}
+	for _, name := range []string{"X-Wait-For-Slot", "X-Static", "X-Test", "X-Probe", "anthropic-beta", "x-api-key", "Cookie", "Origin", "X-Forwarded-For", "X-Rpc-Request-Id", "x-router-session", "x-session-affinity", "X-ModelRouter-Client", "User-Agent"} {
+		if values, exists := prepared.Header[http.CanonicalHeaderKey(name)]; exists {
+			t.Fatalf("unrecognized or local header %s reached the vendor: %v", name, values)
+		}
+	}
+}
+
+// X-Wait-For-Slot belongs only to the selected OpenScale Chat preset and is
+// always the fixed false option. TemplateID is trusted catalog provenance: a
+// custom account ID, a matching base URL or a route header value cannot opt in,
+// and a replacement value cannot override the fixed one.
+func TestOpenScaleWaitForSlotOptionIsPresetOwned(t *testing.T) {
+	chatBody := json.RawMessage(`{"model":"wire","messages":[{"role":"user","content":"x"}],"stream":false}`)
+	messagesBody := json.RawMessage(`{"model":"wire","max_tokens":1,"messages":[{"role":"user","content":"x"}],"stream":false}`)
+	for _, tc := range []struct {
+		name  string
+		route configured.Route
+		body  json.RawMessage
+		want  string
+	}{
+		{
+			name: "selected openscale preset ignores a header override",
+			route: configured.Route{
+				API: "openai-compatible", BaseURL: "https://api.openscale.so/v1", UpstreamModel: "wire",
+				ProviderID: "openscale-account", TemplateID: "openscale",
+				Headers: map[string]string{"X-Wait-For-Slot": "true", "X-Static": "arbitrary"},
+			},
+			body: chatBody, want: "false",
+		},
+		{
+			name: "unrelated chat route keeps header false local",
+			route: configured.Route{
+				API: "openai-compatible", BaseURL: "https://chat.example.invalid/v1", UpstreamModel: "wire",
+				Headers: map[string]string{"X-Wait-For-Slot": "false"},
+			},
+			body: chatBody, want: "",
+		},
+		{
+			name: "custom provider id and preset host cannot opt in",
+			route: configured.Route{
+				API: "openai-compatible", BaseURL: "https://api.openscale.so/v1", UpstreamModel: "wire",
+				ProviderID: "openscale",
+				Headers:    map[string]string{"X-Wait-For-Slot": "false"},
+			},
+			body: chatBody, want: "",
+		},
+		{
+			name: "preset provenance is chat only",
+			route: configured.Route{
+				API: "anthropic-messages", BaseURL: "https://api.openscale.so/v1", UpstreamModel: "wire",
+				ProviderID: "openscale-account", TemplateID: "openscale",
+				Headers: map[string]string{"X-Wait-For-Slot": "false"},
+			},
+			body: messagesBody, want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, err := PrepareNativeRequest(tc.route, tc.body, false, syntheticTargetKey, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := prepared.Header.Get("X-Wait-For-Slot"); got != tc.want {
+				t.Fatalf("X-Wait-For-Slot = %q, want %q", got, tc.want)
+			}
+			if got := prepared.Header.Get("X-Static"); got != "" {
+				t.Fatalf("arbitrary saved header reached the vendor: %q", got)
+			}
+		})
+	}
+}
+
+// The runtime deliberately keeps the preset-owned header as fixed constants so
+// a header map can never supply it. This test pins those constants to the same
+// catalog preset declaration that defines the provider.
+func TestOpenScaleWaitForSlotConstantsMatchCatalog(t *testing.T) {
+	var found bool
+	for _, tpl := range catalog.Builtins() {
+		if tpl.ID != openScaleTemplateID {
+			continue
+		}
+		found = true
+		if len(tpl.Headers) != 1 || tpl.Headers[openScaleWaitForSlotHeader] != openScaleWaitForSlotValue {
+			t.Fatalf("catalog headers = %v, want only %s: %s", tpl.Headers, openScaleWaitForSlotHeader, openScaleWaitForSlotValue)
+		}
+	}
+	if !found {
+		t.Fatalf("catalog preset %q is missing", openScaleTemplateID)
+	}
+}
+
+// The final vendor body never carries the four client identity hints, even when
+// a configured overlay or a converted wire reintroduced them. Only the direct
+// metadata.user_id member is removed; siblings and nested values stay.
+func TestVendorIdentityFieldsAreStrippedFromFinalBody(t *testing.T) {
+	const prompt = "SYNTHETIC_PROMPT_CANARY"
+	for _, tc := range []struct{ name, api, base, body string }{
+		{"chat", "openai-compatible", "https://chat.example.invalid/v1",
+			`{"model":"wire","prompt_cache_key":"cache","safety_identifier":"safety","user":"user","metadata":{"user_id":"meta","keep":"keep","nested":{"user_id":"nested"}},"messages":[{"role":"user","content":"PROMPT"}],"stream":false}`},
+		{"responses", "openai-responses", "https://responses.example.invalid/v1",
+			`{"model":"wire","input":"PROMPT","prompt_cache_key":"cache","safety_identifier":"safety","user":"user","metadata":{"user_id":"meta","keep":"keep"},"stream":false}`},
+		{"anthropic", "anthropic-messages", "https://messages.example.invalid",
+			`{"model":"wire","max_tokens":10,"messages":[{"role":"user","content":"PROMPT"}],"metadata":{"user_id":"meta","keep":"keep","nested":{"user_id":"nested"}},"stream":false}`},
+		{"gemini", "gemini", "https://generative.example.invalid/v1beta",
+			`{"contents":[{"role":"user","parts":[{"text":"PROMPT"}]}],"prompt_cache_key":"cache","safety_identifier":"safety","user":"user","metadata":{"user_id":"meta","keep":"keep"}}`},
+		{"ollama", "ollama", "http://127.0.0.1:11434",
+			`{"model":"wire","messages":[{"role":"user","content":"PROMPT"}],"prompt_cache_key":"cache","user":"user","metadata":{"user_id":"meta","keep":"keep"},"stream":false}`},
+		{"openai-decisions", "openai-decisions", "https://decisions.example.invalid",
+			`{"model":"wire","input":"PROMPT","prompt_cache_key":"cache","safety_identifier":"safety","user":"user","metadata":{"user_id":"meta","keep":"keep"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.ReplaceAll(tc.body, "PROMPT", prompt)
+			route := configured.Route{API: tc.api, BaseURL: tc.base, UpstreamModel: "wire"}
+			prepared, err := PrepareNativeRequest(route, json.RawMessage(body), false, syntheticTargetKey, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(prepared.Body, &top); err != nil {
+				t.Fatalf("prepared body is not JSON: %v", err)
+			}
+			for _, field := range []string{"prompt_cache_key", "safety_identifier", "user"} {
+				if _, exists := top[field]; exists {
+					t.Fatalf("%s reached the vendor: %s", field, prepared.Body)
+				}
+			}
+			if raw, exists := top["metadata"]; exists {
+				var metadata map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &metadata); err != nil {
+					t.Fatalf("metadata is not an object: %s", raw)
+				}
+				if _, exists := metadata["user_id"]; exists {
+					t.Fatalf("metadata.user_id reached the vendor: %s", raw)
+				}
+				if string(metadata["keep"]) != `"keep"` {
+					t.Fatalf("metadata sibling changed: %s", raw)
+				}
+			}
+			if !bytes.Contains(prepared.Body, []byte(prompt)) {
+				t.Fatalf("prompt content was lost: %s", prepared.Body)
+			}
+		})
+	}
+}
+
+func TestConfiguredOverlaysCannotReAddVendorIdentity(t *testing.T) {
+	route := configured.Route{
+		API: "openai-compatible", BaseURL: "https://chat.example.invalid/v1", UpstreamModel: "wire",
+		EndpointBody: map[string]json.RawMessage{
+			"prompt_cache_key":  json.RawMessage(`"config-cache"`),
+			"safety_identifier": json.RawMessage(`"config-safety"`),
+			"user":              json.RawMessage(`"config-user"`),
+			"metadata":          json.RawMessage(`{"user_id":"config-meta","keep":"keep"}`),
+		},
+	}
+	assembled, err := AssembleBody(route, json.RawMessage(`{"model":"router","messages":[{"role":"user","content":"x"}],"stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := PrepareRequest(route, assembled, syntheticTargetKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(prepared.Body, &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"prompt_cache_key", "safety_identifier", "user"} {
+		if _, exists := top[field]; exists {
+			t.Fatalf("configured %s reached the vendor: %s", field, prepared.Body)
+		}
+	}
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(top["metadata"], &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := metadata["user_id"]; exists || string(metadata["keep"]) != `"keep"` {
+		t.Fatalf("configured metadata = %s", top["metadata"])
 	}
 }

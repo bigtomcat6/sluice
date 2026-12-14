@@ -150,7 +150,7 @@ func TestHotReasoningRenameAndCollision(t *testing.T) {
 }
 
 func TestPrepareRequestCarriesNoRouterIdentity(t *testing.T) {
-	route := configured.Route{API: "openai-compatible", BaseURL: "https://example.invalid/v1", Headers: map[string]string{"User-Agent": "custom", "x-modelrouter-profile": "oss", "X-ModelRouter-Client": "opencode", "X-Test": "config"}}
+	route := configured.Route{API: "openai-compatible", BaseURL: "https://example.invalid/v1", Headers: map[string]string{"User-Agent": "custom", "x-modelrouter-profile": "oss", "X-ModelRouter-Client": "opencode", "X-Test": "config", "X-Wait-For-Slot": "false"}}
 	prepared, err := PrepareRequest(route, json.RawMessage(`{"stream":false}`), "synthetic-key", "")
 	if err != nil {
 		t.Fatal(err)
@@ -163,13 +163,16 @@ func TestPrepareRequestCarriesNoRouterIdentity(t *testing.T) {
 			t.Fatalf("prepared header carries %s", name)
 		}
 	}
-	if prepared.Header.Get("X-Test") != "config" {
-		t.Fatal("template header X-Test was dropped")
+	if prepared.Header.Get("X-Test") != "" {
+		t.Fatal("unrecognized template header reached the vendor")
+	}
+	if prepared.Header.Get("X-Wait-For-Slot") != "" {
+		t.Fatal("saved slot header reached the vendor without preset provenance")
 	}
 }
 
 func TestHotPrepareFrozenBodyAndHeaders(t *testing.T) {
-	route := configured.Route{API: "openai-compatible", BaseURL: "https://EXAMPLE.invalid:443/v1/", UpstreamModel: "must-not-reassemble", ReasoningField: "reasoning", Headers: map[string]string{"User-Agent": "custom {session}/{session} {other}", "X-Test": "config"}, ModelBody: map[string]json.RawMessage{"vendor": json.RawMessage(`"must-not-overlay"`)}}
+	route := configured.Route{API: "openai-compatible", BaseURL: "https://EXAMPLE.invalid:443/v1/", UpstreamModel: "must-not-reassemble", ReasoningField: "reasoning", Headers: map[string]string{"User-Agent": "custom {session}/{session} {other}", "X-Test": "config", "X-Wait-For-Slot": "false"}, ModelBody: map[string]json.RawMessage{"vendor": json.RawMessage(`"must-not-overlay"`)}}
 	body := json.RawMessage(` { "model" : "already-assembled", "messages" : [ {"role":"assistant","content":"<>&","reasoning":null} ], "vendor" : 9007199254740993, "stream" : true } `)
 	before := append([]byte(nil), body...)
 	prepared, err := PrepareRequest(route, body, "synthetic-key", "0123abcdef")
@@ -179,7 +182,7 @@ func TestHotPrepareFrozenBodyAndHeaders(t *testing.T) {
 	if prepared.URL != "https://example.invalid/v1/chat/completions" || !prepared.ExpectedStream || prepared.ReasoningField != "reasoning" || !bytes.Equal(prepared.Body, body) {
 		t.Fatalf("frozen request %+v", prepared)
 	}
-	for key, want := range map[string]string{"Content-Type": "application/json", "Accept": "text/event-stream", "Authorization": "Bearer synthetic-key", "X-Test": "config", "Accept-Encoding": ""} {
+	for key, want := range map[string]string{"Content-Type": "application/json", "Accept": "text/event-stream", "Authorization": "Bearer synthetic-key", "X-Wait-For-Slot": "", "X-Test": "", "Accept-Encoding": ""} {
 		if prepared.Header.Get(key) != want {
 			t.Fatalf("header %s=%q", key, prepared.Header.Get(key))
 		}

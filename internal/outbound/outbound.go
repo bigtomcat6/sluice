@@ -1,10 +1,11 @@
 // Package outbound is the single exit point for HTTP requests leaving the
-// router: it drops every X-ModelRouter-* header and sends User-Agent only
-// from the inbound client (inference) or, in a later slice, a provider's
-// custom value; otherwise it sends a blank User-Agent so net/http cannot add
-// its default. Every external client must wrap its transport with
-// Transport next to where it builds its client; TestOutboundClientInventory
-// guards that registration.
+// router: it drops every X-ModelRouter-* header and forwards at most the exact
+// neutral inbound User-Agent, http-client/1.0. Every other inbound value,
+// including a printable product identifier kept in the context for internal
+// attribution, and any explicit or configured UA value becomes a blank
+// User-Agent so net/http cannot add its default. Every external client must
+// wrap its transport with Transport next to where it builds its client;
+// TestOutboundClientInventory guards that registration.
 package outbound
 
 import (
@@ -37,7 +38,9 @@ func Unwrap(rt http.RoundTripper) http.RoundTripper {
 
 // WithClientUserAgent stores the inbound request's User-Agent in ctx when it
 // is valid: exactly one value of 1-256 bytes, each 0x20-0x7E. An invalid or
-// missing value returns ctx unchanged, treating it as absent.
+// missing value returns ctx unchanged, treating it as absent. Every valid
+// value is preserved for internal attribution even when the egress policy
+// blanks it on the vendor wire.
 func WithClientUserAgent(ctx context.Context, h http.Header) context.Context {
 	values, ok := h["User-Agent"]
 	if !ok || !validUserAgent(values) {
@@ -47,13 +50,20 @@ func WithClientUserAgent(ctx context.Context, h http.Header) context.Context {
 }
 
 // ClientUserAgent returns the client User-Agent stored by
-// WithClientUserAgent, or "" when there is none.
+// WithClientUserAgent, or "" when there is none. It returns the raw inbound
+// value, including identifying products that Transport does not forward.
 func ClientUserAgent(ctx context.Context) string {
 	ua, _ := ctx.Value(clientUserAgentKey{}).(string)
 	return ua
 }
 
 type clientUserAgentKey struct{}
+
+// neutralClientUserAgent is the only inbound User-Agent allowed at vendor
+// egress. A machine client may send this neutral value and it names no
+// product. Case, version and whitespace variants are not accepted: only this
+// exact value forwards.
+const neutralClientUserAgent = "http-client/1.0"
 
 type transport struct {
 	base http.RoundTripper
@@ -65,34 +75,30 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		clone.Header = make(http.Header)
 	}
 	sanitizeHeaders(clone.Header)
-	if _, ok := clone.Header["User-Agent"]; !ok {
-		if ua := ClientUserAgent(clone.Context()); ua != "" {
-			clone.Header["User-Agent"] = []string{ua}
-		} else {
-			clone.Header["User-Agent"] = []string{""}
-		}
-	}
+	clone.Header["User-Agent"] = []string{egressUserAgent(clone.Context())}
 	return t.base.RoundTrip(clone)
 }
 
-// sanitizeHeaders removes router identity headers in every spelling and folds
-// non-canonically spelled User-Agent keys into the canonical one. Go only
-// recognizes the canonical key, so leaving e.g. "user-agent" in place would
-// let net/http add its default agent alongside the intended value.
-func sanitizeHeaders(h http.Header) {
-	var userAgentValues []string
-	for name, values := range h {
-		if strings.HasPrefix(strings.ToLower(name), "x-modelrouter-") {
-			delete(h, name)
-			continue
-		}
-		if strings.EqualFold(name, "User-Agent") && name != http.CanonicalHeaderKey("User-Agent") {
-			userAgentValues = append(userAgentValues, values...)
-			delete(h, name)
-		}
+// egressUserAgent returns the one User-Agent the vendor hop may carry: the
+// exact neutral inbound value, else a canonical blank so net/http does not add
+// its default agent. Explicit headers are not an exception because an outbound
+// request must never choose its own public identity.
+func egressUserAgent(ctx context.Context) string {
+	if ClientUserAgent(ctx) == neutralClientUserAgent {
+		return neutralClientUserAgent
 	}
-	if len(userAgentValues) > 0 {
-		h["User-Agent"] = append(h["User-Agent"], userAgentValues...)
+	return ""
+}
+
+// sanitizeHeaders removes router identity headers and every User-Agent
+// spelling. RoundTrip then installs the single canonical policy value. Go only
+// recognizes the canonical key, so leaving e.g. "user-agent" in place would
+// let net/http add its default agent alongside the policy value.
+func sanitizeHeaders(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-modelrouter-") || strings.EqualFold(name, "User-Agent") {
+			delete(h, name)
+		}
 	}
 }
 

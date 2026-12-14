@@ -2,7 +2,7 @@
   "format": 1,
   "kind": "request",
   "id": "request-same-openai-chat-hints",
-  "description": "Captured opencode Chat shape on a Chat target: the raw Chat path already carries verbosity and every shared hint field unchanged.",
+  "description": "Captured opencode Chat shape on a Chat target: verbosity and independent metadata remain; the standalone identity hints prompt_cache_key, safety_identifier, user and metadata.user_id are omitted at vendor egress.",
   "inbound": "openai-chat",
   "target": "openai-chat",
   "upstream_model": "wire-large",
@@ -45,9 +45,6 @@
       "stream": false,
       "reasoning_effort": "high",
       "verbosity": "low",
-      "prompt_cache_key": "synthetic-cache-key",
-      "safety_identifier": "synthetic-safety-id",
-      "user": "synthetic-user",
       "metadata": {
         "synthetic": "value"
       },

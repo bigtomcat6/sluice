@@ -260,11 +260,22 @@ All paths and commands below are relative to the checkout being edited.
 - Unknown usage, missing history, and unavailable telemetry remain explicit.
   Do not substitute zero or average per-row ratios where the metric requires
   summed eligible tokens and durations.
-- Every external HTTP client goes through `outbound.Transport`: it never sends
-  `X-ModelRouter-*`, and `User-Agent` comes only from the inbound client (inference)
-  or, later, a provider's custom value; otherwise it is sent blank. Never hard-code
-  a Sluice identity in headers or bodies. `TestOutboundClientInventory` must
-  list every client construction.
+- Every external HTTP client goes through `outbound.Transport`: it drops every
+  `X-ModelRouter-*` spelling and sends at most the exact neutral inbound
+  `User-Agent: http-client/1.0`; every other inbound or explicit value,
+  including a configured one, becomes the canonical blank. Inference keeps
+  credentials, sessions, client-observation, RPC/tenant and forwarding headers
+  local; target auth and protocol compatibility headers are resolver-owned, and
+  there is no user-configured header egress exception. Private `router.json`
+  v6/v7 has no provider `headers` member and strict parsing rejects one. The
+  internal compiled route/template header map is not user configuration: only
+  the resolved auth and the selected trusted descriptor/preset headers, plus
+  recognized preset compatibility options (the fixed OpenScale
+  `X-Wait-For-Slot: false`), are sent. Never hard-code a router or client
+  identity in headers or bodies; the only approved body-identity exception is
+  the narrow Mistral Vibe metadata defined in `docs/outbound-identity.md`.
+  `TestOutboundClientInventory` must list every client construction. See
+  `docs/outbound-identity.md`.
 
 ## Code style
 

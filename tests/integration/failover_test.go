@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"io"
-	"sluice/internal/control"
-	"sluice/internal/credentials"
 	"net/http"
 	"path/filepath"
+	"sluice/internal/control"
+	"sluice/internal/credentials"
 	"strings"
 	"testing"
 )
@@ -118,8 +118,8 @@ func failoverEndToEnd(t *testing.T, grouped bool) {
 	f.spy.mu.Lock()
 	calls := append([]configuredAttempt{}, f.spy.attempts...)
 	f.spy.mu.Unlock()
-	if len(calls) != 3 || calls[0].host != "chat.example.invalid" || calls[1].host != "code.example.invalid" || calls[2].host != "code.example.invalid" || calls[0].session != detail.Request.SessionHash || calls[1].session != "" {
-		t.Fatal("attempt sequence or HMAC changed", len(calls))
+	if len(calls) != 3 || calls[0].host != "chat.example.invalid" || calls[1].host != "code.example.invalid" || calls[2].host != "code.example.invalid" || calls[0].session != "" || calls[1].session != "" {
+		t.Fatal("attempt sequence or vendor session identity changed", len(calls))
 	}
 	status, raw, e = c2HTTP(f, "GET", "/api/v3/providers/a/health", nil)
 	var report control.ProviderHealth

@@ -159,6 +159,25 @@ impl std::fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
+/// Remove the standalone identity hints before comparing a vendor wire body.
+/// Standalone Sluice has no trusted replacement scope for these fields, so
+/// request replay models the same final egress as the Go preparation path.
+pub fn strip_vendor_identity(encoded: &[u8]) -> Vec<u8> {
+    let Ok(mut value) = Json::parse(encoded) else {
+        return encoded.to_vec();
+    };
+    let Json::Object(top) = &mut value else {
+        return encoded.to_vec();
+    };
+    for key in ["prompt_cache_key", "safety_identifier", "user"] {
+        top.remove(key);
+    }
+    if let Some(Json::Object(metadata)) = top.get_mut("metadata") {
+        metadata.remove("user_id");
+    }
+    value.to_bytes()
+}
+
 impl Json {
     pub fn parse(input: &[u8]) -> Result<Self, JsonError> {
         let mut parser = Parser {
