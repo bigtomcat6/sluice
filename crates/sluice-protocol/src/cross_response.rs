@@ -968,6 +968,243 @@ mod tests {
     }
 
     #[test]
+    fn source_cache_write_moves_out_of_messages_input() {
+        let chat = json!({
+            "id": "chat-write",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "x"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {
+                    "cached_tokens": 25,
+                    "cache_creation_input_tokens": 40
+                }
+            }
+        });
+        let messages =
+            translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat).unwrap();
+        assert_eq!(messages["usage"]["input_tokens"], 35);
+        assert_eq!(messages["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(messages["usage"]["cache_read_input_tokens"], 25);
+        assert_eq!(messages["usage"]["output_tokens"], 9);
+
+        let responses = json!({
+            "id": "resp-write",
+            "object": "response",
+            "status": "completed",
+            "model": "m",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x", "annotations": []}]
+            }],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 9,
+                "input_tokens_details": {
+                    "cached_tokens": 25,
+                    "cache_write_tokens": 40
+                }
+            }
+        });
+        let messages = translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &responses,
+        )
+        .unwrap();
+        assert_eq!(messages["usage"]["input_tokens"], 35);
+        assert_eq!(messages["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(messages["usage"]["cache_read_input_tokens"], 25);
+        assert_eq!(messages["usage"]["output_tokens"], 9);
+    }
+
+    #[test]
+    fn chat_cache_write_aliases_are_selected_once_for_messages() {
+        let chat = |usage: Value| {
+            json!({
+                "id": "chat-write-alias",
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "x"},
+                    "finish_reason": "stop"
+                }],
+                "usage": usage
+            })
+        };
+        let top_level = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "cache_creation_input_tokens": 12,
+                "prompt_tokens_details": {
+                    "cache_creation_input_tokens": 7,
+                    "cache_write_tokens": 9
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(top_level["usage"]["cache_creation_input_tokens"], 12);
+        assert_eq!(top_level["usage"]["input_tokens"], 88);
+
+        let nested_alias = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {"cache_write_tokens": 9}
+            })),
+        )
+        .unwrap();
+        assert_eq!(nested_alias["usage"]["cache_creation_input_tokens"], 9);
+        assert_eq!(nested_alias["usage"]["input_tokens"], 91);
+    }
+
+    #[test]
+    fn malformed_new_nested_cache_write_detail_is_unusable_not_invalid_usage() {
+        let chat = |usage: Value| {
+            json!({
+                "id": "chat-write-bad",
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "x"},
+                    "finish_reason": "stop"
+                }],
+                "usage": usage
+            })
+        };
+        let bad_primary = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {
+                    "cached_tokens": 25,
+                    "cache_creation_input_tokens": "bad",
+                    "cache_write_tokens": 40
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(bad_primary["usage"]["input_tokens"], 35);
+        assert_eq!(bad_primary["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(bad_primary["usage"]["cache_read_input_tokens"], 25);
+
+        let bad_only = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {
+                    "cached_tokens": 25,
+                    "cache_write_tokens": "bad"
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(bad_only["usage"]["input_tokens"], 75);
+        assert_eq!(bad_only["usage"]["cache_read_input_tokens"], 25);
+        assert!(bad_only["usage"]
+            .get("cache_creation_input_tokens")
+            .is_none());
+
+        let responses = json!({
+            "id": "resp-write-bad",
+            "object": "response",
+            "status": "completed",
+            "model": "m",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x", "annotations": []}]
+            }],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 9,
+                "input_tokens_details": {"cached_tokens": 25, "cache_write_tokens": "bad"}
+            }
+        });
+        let bad_responses = translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &responses,
+        )
+        .unwrap();
+        assert_eq!(bad_responses["usage"]["input_tokens"], 75);
+        assert_eq!(bad_responses["usage"]["cache_read_input_tokens"], 25);
+        assert!(bad_responses["usage"]
+            .get("cache_creation_input_tokens")
+            .is_none());
+    }
+
+    #[test]
+    fn incompatible_cache_write_split_does_not_inflate_nonstream_source_total() {
+        let chat = json!({
+            "id": "chat-write-incompatible",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "x"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 80, "cache_write_tokens": 30}
+            }
+        });
+        let messages =
+            translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat).unwrap();
+        assert_eq!(messages["usage"]["input_tokens"], 20);
+        assert_eq!(messages["usage"]["cache_read_input_tokens"], 80);
+        assert!(messages["usage"]
+            .get("cache_creation_input_tokens")
+            .is_none());
+        assert_eq!(messages["usage"]["output_tokens"], 9);
+
+        let responses = json!({
+            "id": "resp-write-incompatible",
+            "object": "response",
+            "status": "completed",
+            "model": "m",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x", "annotations": []}]
+            }],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 9,
+                "input_tokens_details": {"cached_tokens": 80, "cache_write_tokens": 30}
+            }
+        });
+        let messages = translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            &responses,
+        )
+        .unwrap();
+        assert_eq!(messages["usage"]["input_tokens"], 20);
+        assert_eq!(messages["usage"]["cache_read_input_tokens"], 80);
+        assert!(messages["usage"]
+            .get("cache_creation_input_tokens")
+            .is_none());
+        assert_eq!(messages["usage"]["output_tokens"], 9);
+    }
+
+    #[test]
     fn finish_reasons_map_to_each_target_wire() {
         let chat_length = json!({
             "model": "m",

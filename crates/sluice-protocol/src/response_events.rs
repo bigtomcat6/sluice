@@ -1419,6 +1419,12 @@ fn detail_counter_raw(object: &RawObject, details_key: &str, key: &str) -> Resul
     }
 }
 
+/// New optional usage details are unusable when malformed; they do not
+/// invalidate the rest of the usage or fail the response.
+fn optional_detail_counter_raw(object: &RawObject, details_key: &str, key: &str) -> Option<u64> {
+    detail_counter_raw(object, details_key, key).ok().flatten()
+}
+
 fn chat_usage(fields: &RawObject) -> Result<ResponseUsage, ()> {
     let input = counter_raw(fields, "prompt_tokens")?;
     let output = counter_raw(fields, "completion_tokens")?;
@@ -1427,11 +1433,28 @@ fn chat_usage(fields: &RawObject) -> Result<ResponseUsage, ()> {
         Some(value) => Some(value),
         None => counter_raw(fields, "prompt_cache_hit_tokens")?,
     };
+    let prompt_details = match nonnull(fields, "prompt_tokens_details") {
+        None => None,
+        Some(raw) => Some(raw_object(raw, "usage details").map_err(|_| ())?),
+    };
+    let cache_write = match counter_raw(fields, "cache_creation_input_tokens")? {
+        Some(value) => Some(value),
+        None => match prompt_details {
+            None => None,
+            Some(details) => match counter_raw(&details, "cache_creation_input_tokens")
+                .ok()
+                .flatten()
+            {
+                Some(value) => Some(value),
+                None => counter_raw(&details, "cache_write_tokens").ok().flatten(),
+            },
+        },
+    };
     let reasoning = detail_counter_raw(fields, "completion_tokens_details", "reasoning_tokens")?;
     Ok(ResponseUsage {
         input,
         cached,
-        cache_write: None,
+        cache_write,
         output,
         reasoning,
         ..ResponseUsage::default()
@@ -1442,7 +1465,11 @@ fn responses_usage(fields: &RawObject) -> Result<ResponseUsage, ()> {
     Ok(ResponseUsage {
         input: counter_raw(fields, "input_tokens")?,
         cached: detail_counter_raw(fields, "input_tokens_details", "cached_tokens")?,
-        cache_write: None,
+        cache_write: optional_detail_counter_raw(
+            fields,
+            "input_tokens_details",
+            "cache_write_tokens",
+        ),
         output: counter_raw(fields, "output_tokens")?,
         reasoning: detail_counter_raw(fields, "output_tokens_details", "reasoning_tokens")?,
         ..ResponseUsage::default()
@@ -3800,11 +3827,25 @@ fn messages_stop_reason(finish: ResponseFinish, stop_sequence: Option<&str>) -> 
     }
 }
 
+/// A cache-write split is usable only when the inclusive input can carry the
+/// read and write counters. An incompatible split falls back to the pre-write
+/// behavior: the write is ignored rather than inflating the source total.
+fn compatible_cache_write(usage: ResponseUsage) -> Option<u64> {
+    let write = usage.cache_write?;
+    if let Some(input) = usage.input {
+        if usage.cached.unwrap_or(0).saturating_add(write) > input {
+            return None;
+        }
+    }
+    Some(write)
+}
+
 fn write_messages_usage(
     out: &mut ResponseWriter,
     usage: ResponseUsage,
 ) -> Result<(), ResponseEventError> {
     let mut first = true;
+    let cache_write = compatible_cache_write(usage);
     let field =
         |out: &mut ResponseWriter, key: &str, first: &mut bool| -> Result<(), ResponseEventError> {
             if !*first {
@@ -3817,11 +3858,11 @@ fn write_messages_usage(
     if let Some(input) = usage.input {
         let uncached = input
             .saturating_sub(usage.cached.unwrap_or(0))
-            .saturating_sub(usage.cache_write.unwrap_or(0));
+            .saturating_sub(cache_write.unwrap_or(0));
         field(out, "input_tokens", &mut first)?;
         out.raw_number(uncached)?;
     }
-    if let Some(cache_write) = usage.cache_write {
+    if let Some(cache_write) = cache_write {
         field(out, "cache_creation_input_tokens", &mut first)?;
         out.raw_number(cache_write)?;
     }
