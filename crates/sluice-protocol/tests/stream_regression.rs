@@ -475,24 +475,26 @@ fn chat_text_fast_path_preserves_generic_validation() {
             .expect("duplicate JSON parses at the runtime boundary");
     push_chat(&mut translator, duplicate).expect("parsed duplicate delta");
 
-    // Every non-fast-path shape still follows the general validator.
-    let mut invalid_role = StreamTranslator::new(
+    // Every non-fast-path shape still follows the general validator. An
+    // unknown role is metadata: it does not take the fast path, is not
+    // converted into a different role, and the usable content sibling still
+    // converts.
+    let mut unknown_role = StreamTranslator::new(
         Protocol::OpenAiChat,
         Protocol::OpenAiResponses,
         "build",
         "resp",
     );
     push_chat(
-        &mut invalid_role,
+        &mut unknown_role,
         serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
     )
     .expect("role frame");
-    let error = push_chat(
-        &mut invalid_role,
+    push_chat(
+        &mut unknown_role,
         serde_json::json!({"choices": [{"index": 0, "delta": {"content": "x", "role": "user"}}]}),
     )
-    .expect_err("a wrong role must not take the fast path");
-    assert!(error.to_string().contains("role is not assistant"));
+    .expect("an unknown role is skipped, not rejected");
 
     let mut wrong_type = StreamTranslator::new(
         Protocol::OpenAiChat,

@@ -293,8 +293,12 @@ ordinary emission never report a terminal.
 
 Decode state values: `1 frame`, `2 need input`, `3 clean end`.
 Decode flags: bit 0 means the source frame carried its genuine terminal.
-Chat and Gemini named SSE events are rejected before data handling, including a
-named `[DONE]` sentinel, matching the Go baseline.
+Cross-wire Chat and Gemini frames are untyped: a provider SSE event name is
+ignored as envelope metadata rather than treated as content or a completion. A
+named Chat `[DONE]` is still honored as the Chat terminal; the same sentinel
+remains a protocol error for Gemini. The anthropic-messages and
+openai-responses event name must still match the data `type`. A same-protocol
+`EventStream` keeps the historical named-event rejection for Chat and Gemini.
 
 No provider sentence or request value crosses the boundary. Errors are a fixed
 issue plus a numeric detail:
@@ -322,6 +326,43 @@ fixed recognized shape:
 | 12 | a typed `error` stream event (openai-responses, anthropic-messages) |
 | 13 | a stale, out-of-frame or structurally repeated session reference |
 | 14 | an invalid session edit mask or value set |
+
+Cross-wire source decoding ignores unknown object members, treats an explicit
+null as an omitted member, defaults an unknown enum, and skips an unknown
+content/tool/role/event variant without inventing a replacement. Tolerance is
+enabled only when the source and target protocols differ; a same-protocol
+`EventStream` keeps the strict source gates described above. If such a
+skipped variant leaves no usable content at the source's genuine terminal, the
+decode fails once with issue `unsupported source` and one of these fixed schema
+details. The detail names the member pattern, never the upstream value.
+
+Not every unrecognized value is a future variant. A known hosted Responses
+output item (`web_search_call`, `file_search_call`, ...), a known Anthropic
+server-side block (`server_tool_use`, `web_search_tool_result`, ...), and a
+known terminal status that contradicts its event remain explicit source errors.
+So does a present consumed value of the wrong type, such as a non-string
+`incomplete_details.reason`. A text or refusal delta/done at a content-part
+position whose content part was skipped is suppressed with that part, so its
+fragment cannot become answer text through a known delta event type. A missing,
+null or future `response.completed` status is treated as the incomplete length
+outcome, never as success.
+
+The schema details are:
+
+| detail | schema path |
+| --- | --- |
+| 15 | openai-chat `choices[].delta.tool_calls[].type` |
+| 16 | openai-chat `choices[].delta.tool_calls[].function.name` |
+| 17 | anthropic-messages `content_block.type` |
+| 18 | anthropic-messages `content_block.name` |
+| 19 | anthropic-messages `delta.type` |
+| 20 | openai-responses `content[].type` |
+| 21 | openai-responses `output[].type` |
+| 22 | openai-responses `summary[].type` |
+| 23 | openai-responses `output[].name` |
+| 24 | gemini `candidates[].content.parts[]` |
+| 25 | gemini `candidates[].content.parts[].functionCall.name` |
+| 26 | ollama `message.tool_calls[].function.name` |
 
 Startup `Verify()` checks the linked event format version independently with
 `sluice_event_codec_format_v1()`. It does not change `ABI_VERSION`, the decision

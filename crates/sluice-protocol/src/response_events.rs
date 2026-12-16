@@ -32,17 +32,27 @@
 //!
 //! Signatures and sealed reasoning are never migrated across protocol
 //! families. Gemini assistant output outside the semantic model is rejected by
-//! the non-stream decoder, matching the strict Go output boundary; a caller may
-//! still construct a [`ResponsePartKind::GeminiOpaque`] raw part explicitly,
-//! and it can then only be emitted back to Gemini.
+//! the strict non-stream decoder, matching the strict Go output boundary; a
+//! caller may still construct a [`ResponsePartKind::GeminiOpaque`] raw part
+//! explicitly, and it can then only be emitted back to Gemini.
 //!
 //! A plain Chat `reasoning_content` value has no exact Messages or Responses
 //! member. Those targets may omit it with one counted
 //! [`ResponseLoss::ChatReasoningContent`] only when the same message still
 //! carries emitted nonempty text, refusal text, or a valid tool call; a
 //! reasoning-only message stays a typed [`ResponseEventIssue::Unrepresentable`]
-//! failure. Same-wire Chat, Ollama and structured or legacy reasoning keep
-//! their existing behavior.
+//! failure. The legacy `reasoning` alias is the same plain member; the
+//! canonical `reasoning_content` wins when both are non-null. Same-wire Chat,
+//! Ollama and structured or legacy reasoning keep their existing behavior.
+//!
+//! [`decode_response_events`] keeps the strict same-wire rules.
+//! [`decode_response_events_tolerant`] is the cross-wire entry: unknown object
+//! members are ignored, null is an omitted member, an unknown presentation enum
+//! takes its finite default, and one unknown role, tool or content variant is
+//! skipped without inventing a replacement. If every content variant was
+//! skipped, the failure names one fixed schema position and never an upstream
+//! key or value. Malformed input, duplicate keys, genuine upstream failures and
+//! the resource bounds stay unchanged.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -522,6 +532,21 @@ impl ResponsePart {
             ..Self::default()
         }
     }
+
+    /// Whether this part carries recognized semantic content rather than a
+    /// known empty placeholder. An empty text or thinking block is still a
+    /// valid native answer on its own, but it cannot stand in for a skipped
+    /// variant that carried unrepresentable content. A signature or sealed
+    /// reasoning value is retained provider state, and an accepted tool call
+    /// always has a non-empty name.
+    fn carries_usable_content(&self) -> bool {
+        match self.kind {
+            ResponsePartKind::ToolCall | ResponsePartKind::GeminiOpaque => true,
+            ResponsePartKind::Text | ResponsePartKind::Thinking => {
+                !self.text.is_empty() || !self.signature.is_empty() || !self.opaque.is_empty()
+            }
+        }
+    }
 }
 
 /// Original observations that privacy restoration must not rewrite.
@@ -678,10 +703,34 @@ pub struct EncodedResponse {
     pub losses: ResponseLosses,
 }
 
-/// Strictly decode one bounded successful response body.
+/// Strictly decode one bounded successful response body for same-wire callers.
 pub fn decode_response_events(
     source: Protocol,
     body: &[u8],
+) -> Result<ResponseEvents, ResponseEventError> {
+    decode_response_events_with_mode(source, body, DecodeMode::Strict)
+}
+
+/// Decode one bounded successful response body for a cross-wire conversion.
+///
+/// Unknown object members are ignored, an explicit null is treated as an
+/// omitted member, an unknown presentation enum falls back to its finite
+/// default, and one unknown role, tool or content variant is skipped without
+/// inventing a replacement. When every content variant was skipped the failure
+/// names a fixed schema position and never an upstream key or value. Malformed
+/// input, duplicate keys, genuine upstream failures and the resource bounds stay
+/// unchanged.
+pub fn decode_response_events_tolerant(
+    source: Protocol,
+    body: &[u8],
+) -> Result<ResponseEvents, ResponseEventError> {
+    decode_response_events_with_mode(source, body, DecodeMode::Tolerant)
+}
+
+fn decode_response_events_with_mode(
+    source: Protocol,
+    body: &[u8],
+    mode: DecodeMode,
 ) -> Result<ResponseEvents, ResponseEventError> {
     if body.len() > RESPONSE_EVENT_MAX_BODY_BYTES {
         return Err(too_large("response body exceeds the size limit"));
@@ -691,7 +740,7 @@ pub fn decode_response_events(
     let top: RawObject =
         serde_json::from_str(text).map_err(|_| malformed("response must be an object"))?;
 
-    let mut parts = PartBuilder::default();
+    let mut parts = PartBuilder::new(mode);
     let facts = match source {
         Protocol::OpenAiChat => decode_chat(&top, &mut parts)?,
         Protocol::OpenAiResponses => decode_responses(&top, &mut parts)?,
@@ -699,6 +748,9 @@ pub fn decode_response_events(
         Protocol::Gemini => decode_gemini(&top, &mut parts)?,
         Protocol::Ollama => decode_ollama(&top, &mut parts)?,
     };
+    if let Some(error) = parts.no_usable_content() {
+        return Err(error);
+    }
     let raw_responses = (source == Protocol::OpenAiResponses)
         .then(|| responses_bypass(&top))
         .transpose()?;
@@ -1319,17 +1371,6 @@ fn parse_i64(raw: &RawValue) -> Result<i64, ()> {
     text.parse::<i64>().map_err(|_| ())
 }
 
-fn check_fields(
-    object: &RawObject,
-    allowed: &[&str],
-    detail: &'static str,
-) -> Result<(), ResponseEventError> {
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(unsupported(detail));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Usage observation
 // ---------------------------------------------------------------------------
@@ -1528,15 +1569,142 @@ fn ollama_usage(fields: &RawObject) -> Result<ResponseUsage, ()> {
 // Decoding
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+/// How one complete response body is decoded. Same-wire callers keep the
+/// historical strict rules; a cross-wire conversion opts into tolerance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DecodeMode {
+    #[default]
+    Strict,
+    Tolerant,
+}
+
+// Fixed schema positions for a skipped variant that carried no convertible
+// content. The text is a member-name pattern only: it never includes an
+// upstream key, enum spelling or value.
+const CHAT_NO_USABLE_CONTENT_PART: &str = "openai-chat response has no usable content: unsupported content part at choices[].message.content[].type";
+const CHAT_NO_USABLE_TOOL_TYPE: &str = "openai-chat response has no usable content: unsupported tool call at choices[].message.tool_calls[].type";
+const CHAT_NO_USABLE_TOOL_NAME: &str = "openai-chat response has no usable content: unsupported tool call at choices[].message.tool_calls[].function.name";
+const CHAT_NO_USABLE_FUNCTION_CALL: &str = "openai-chat response has no usable content: unsupported tool call at choices[].message.function_call";
+const CHAT_NO_USABLE_ROLE: &str =
+    "openai-chat response has no usable content: unsupported role at choices[].message.role";
+const RESPONSES_NO_USABLE_ITEM: &str =
+    "openai-responses response has no usable content: unsupported output item at output[].type";
+const RESPONSES_NO_USABLE_PART: &str = "openai-responses response has no usable content: unsupported content part at output[].content[].type";
+const RESPONSES_NO_USABLE_REASONING: &str = "openai-responses response has no usable content: unsupported reasoning part at output[].summary[].type";
+const RESPONSES_NO_USABLE_REASONING_CONTENT: &str = "openai-responses response has no usable content: unsupported reasoning part at output[].content[].type";
+const RESPONSES_NO_USABLE_CALL: &str =
+    "openai-responses response has no usable content: unsupported tool call at output[].caller";
+const RESPONSES_NO_USABLE_TOOL_NAME: &str =
+    "openai-responses response has no usable content: unsupported tool call at output[].name";
+const RESPONSES_NO_USABLE_ROLE: &str =
+    "openai-responses response has no usable content: unsupported role at output[].role";
+const MESSAGES_NO_USABLE_BLOCK: &str = "anthropic-messages response has no usable content: unsupported content block at content[].type";
+const MESSAGES_NO_USABLE_TOOL: &str =
+    "anthropic-messages response has no usable content: unsupported tool call at content[].name";
+const MESSAGES_NO_USABLE_ROLE: &str =
+    "anthropic-messages response has no usable content: unsupported role at message.role";
+const GEMINI_NO_USABLE_PART: &str = "gemini response has no usable content: unsupported content part at candidates[].content.parts[]";
+const GEMINI_NO_USABLE_TOOL: &str = "gemini response has no usable content: unsupported tool call at candidates[].content.parts[].functionCall.name";
+const GEMINI_NO_USABLE_ROLE: &str =
+    "gemini response has no usable content: unsupported role at candidates[].content.role";
+const OLLAMA_NO_USABLE_TOOL_TYPE: &str =
+    "ollama response has no usable content: unsupported tool call at message.tool_calls[].type";
+const OLLAMA_NO_USABLE_TOOL_NAME: &str = "ollama response has no usable content: unsupported tool call at message.tool_calls[].function.name";
+const OLLAMA_NO_USABLE_ROLE: &str =
+    "ollama response has no usable content: unsupported role at message.role";
+
+// Known provider-run Responses output item families. Their content is produced
+// by the provider, not by a client function, so a cross-wire conversion cannot
+// carry them; unlike a future variant, they stay an explicit refusal even when
+// a usable text sibling exists. This mirrors the request-side classification.
+fn hosted_responses_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "computer_call"
+            | "computer_call_output"
+            | "code_interpreter_call"
+            | "image_generation_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "mcp_approval_request"
+            | "mcp_approval_response"
+            | "local_shell_call"
+    )
+}
+
+// Known Anthropic server-side content blocks are not assistant client output,
+// so they cannot be skipped like a future block. This mirrors the request-side
+// classification.
+fn server_messages_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "server_tool_use"
+            | "web_search_tool_result"
+            | "mcp_tool_use"
+            | "mcp_tool_result"
+            | "container_upload"
+            | "bash_code_execution_tool_result"
+            | "text_editor_code_execution_tool_result"
+    )
+}
+
 struct PartBuilder {
     parts: Vec<ResponsePart>,
     retained: usize,
+    mode: DecodeMode,
+    /// First fixed no-usable-content position reached by a skipped variant.
+    skipped: Option<&'static str>,
+    skipped_count: usize,
 }
 
 impl PartBuilder {
+    fn new(mode: DecodeMode) -> Self {
+        Self {
+            parts: Vec::new(),
+            retained: 0,
+            mode,
+            skipped: None,
+            skipped_count: 0,
+        }
+    }
+
+    fn tolerant(&self) -> bool {
+        self.mode == DecodeMode::Tolerant
+    }
+
+    /// Record one skipped semantic variant. Unknown object members alone never
+    /// reach here: they are omitted without a loss. A skipped variant still
+    /// consumes one semantic part slot so a large unknown array cannot bypass
+    /// the same bound as accepted content.
+    fn skip(&mut self, detail: &'static str) -> Result<(), ResponseEventError> {
+        self.skipped_count = self.skipped_count.saturating_add(1);
+        if self.parts.len().saturating_add(self.skipped_count) > RESPONSE_EVENT_MAX_PARTS {
+            return Err(too_large("response has too many parts"));
+        }
+        if self.skipped.is_none() {
+            self.skipped = Some(detail);
+        }
+        Ok(())
+    }
+
+    /// In tolerant mode an unknown member is ignored. Structural members stay
+    /// validated by their own callers.
+    fn check_fields(
+        &self,
+        object: &RawObject,
+        allowed: &[&str],
+        detail: &'static str,
+    ) -> Result<(), ResponseEventError> {
+        if !self.tolerant() && object.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err(unsupported(detail));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, mut part: ResponsePart) -> Result<(), ResponseEventError> {
-        if self.parts.len() >= RESPONSE_EVENT_MAX_PARTS {
+        if self.parts.len().saturating_add(self.skipped_count) >= RESPONSE_EVENT_MAX_PARTS {
             return Err(too_large("response has too many parts"));
         }
         part.index = self.parts.len() as u64;
@@ -1546,6 +1714,14 @@ impl PartBuilder {
         }
         self.parts.push(part);
         Ok(())
+    }
+
+    fn no_usable_content(&self) -> Option<ResponseEventError> {
+        let skipped = self.skipped?;
+        if !self.parts.iter().any(ResponsePart::carries_usable_content) {
+            return Some(unsupported(skipped));
+        }
+        None
     }
 }
 
@@ -1588,8 +1764,8 @@ fn decode_chat(
     // other envelope field is validated. Only a non-refusal array that joins
     // text and thinking is replaced; every other shape keeps the original
     // path below so legacy refusal arrays retain their strict per-part rules.
-    let normalized = normalize_chat_content(top)?;
-    check_fields(
+    let normalized = normalize_chat_content(top, parts)?;
+    parts.check_fields(
         top,
         &[
             "id",
@@ -1615,7 +1791,7 @@ fn decode_chat(
         return Err(unsupported("only a single choice can be converted"));
     };
     let choice = raw_object(raw_choice, "choice must be an object")?;
-    check_fields(
+    parts.check_fields(
         &choice,
         &["index", "message", "finish_reason", "logprobs"],
         "choice contains an unsupported field",
@@ -1624,7 +1800,7 @@ fn decode_chat(
     let raw_message =
         nonnull(&choice, "message").ok_or_else(|| malformed("choice message is required"))?;
     let message = raw_object(raw_message, "choice message must be an object")?;
-    check_fields(
+    parts.check_fields(
         &message,
         &[
             "role",
@@ -1638,58 +1814,86 @@ fn decode_chat(
         "message contains an unsupported field",
     )?;
     if let Some(annotations) = nonnull(&message, "annotations") {
-        if !empty_or_null_array(annotations) {
+        if !parts.tolerant() && !empty_or_null_array(annotations) {
             return Err(unsupported("message annotations cannot be converted"));
         }
     }
     // Go treats an empty optional role as absent; only a non-empty value that
-    // names another role is a strict failure.
-    if let Some(role) = opt_string(&message, "role", "message role must be a string")? {
-        if !role.is_empty() && role != "assistant" {
-            return Err(unsupported("message role is not recognized"));
+    // names another role is a strict failure. A cross-wire response cannot use
+    // that other role as the assistant answer, so it skips the message content
+    // and lets the no-usable-content failure name the fixed role position.
+    let role_usable = match opt_string(&message, "role", "message role must be a string")? {
+        None => true,
+        Some(role) if role.is_empty() || role == "assistant" => true,
+        Some(_) => {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_ROLE)?;
+                false
+            } else {
+                return Err(unsupported("message role is not recognized"));
+            }
         }
+    };
+    if parts.tolerant() && has_nonnull(&message, "function_call") {
+        // The legacy single call has no runnable tool-call list for the
+        // cross-wire target. It is omitted rather than promoted to a call.
+        parts.skip(CHAT_NO_USABLE_FUNCTION_CALL)?;
     }
 
-    if let Some(normalized) = normalized {
-        if !normalized.reasoning.is_empty() {
-            let mut part = ResponsePart::thinking_event(normalized.reasoning);
-            if normalized.reasoning_from_content {
-                // The marker survives the FFI part record unchanged. Encoding
-                // consults it only when a target has no exact member for this
-                // plain Chat field.
-                part.origin = Some(Protocol::OpenAiChat);
-            }
-            parts.push(part)?;
-        }
-        if !normalized.text.is_empty() {
-            parts.push(ResponsePart::text_event(normalized.text))?;
-        }
-    } else {
-        if let Some(reasoning) = chat_message_reasoning(&message)? {
-            if !reasoning.text.is_empty() {
-                let mut part = ResponsePart::thinking_event(reasoning.text);
-                if reasoning.field == ChatReasoningField::ReasoningContent {
+    if role_usable {
+        if let Some(normalized) = normalized {
+            if !normalized.reasoning.is_empty() {
+                let mut part = ResponsePart::thinking_event(normalized.reasoning);
+                if normalized.reasoning_from_content {
+                    // The marker survives the FFI part record unchanged. Encoding
+                    // consults it only when a target has no exact member for this
+                    // plain Chat field.
                     part.origin = Some(Protocol::OpenAiChat);
                 }
                 parts.push(part)?;
             }
+            if !normalized.text.is_empty() {
+                parts.push(ResponsePart::text_event(normalized.text))?;
+            }
+        } else {
+            if let Some(reasoning) = chat_message_reasoning(&message, parts.tolerant())? {
+                if !reasoning.text.is_empty() {
+                    let mut part = ResponsePart::thinking_event(reasoning.text);
+                    // Both plain Chat reasoning members have no exact member on
+                    // a foreign target; either form may use the counted loss.
+                    part.origin = Some(Protocol::OpenAiChat);
+                    parts.push(part)?;
+                }
+            }
+            if let Some(content) = nonnull(&message, "content") {
+                decode_chat_content(content, parts)?;
+            }
         }
-        if let Some(content) = nonnull(&message, "content") {
-            decode_chat_content(content, parts)?;
+        let refusal = opt_string(&message, "refusal", "message refusal must be a string")?;
+        if let Some(text) = refusal.as_deref().filter(|text| !text.is_empty()) {
+            parts.push(ResponsePart::text_event(text))?;
         }
-    }
-    let refusal = opt_string(&message, "refusal", "message refusal must be a string")?;
-    if let Some(text) = refusal.as_deref().filter(|text| !text.is_empty()) {
-        parts.push(ResponsePart::text_event(text))?;
-    }
 
-    if let Some(raw_calls) = nonnull(&message, "tool_calls") {
-        decode_chat_calls(raw_calls, parts)?;
+        if let Some(raw_calls) = nonnull(&message, "tool_calls") {
+            decode_chat_calls(raw_calls, parts)?;
+        }
+    } else {
+        // The finish and usage observations still belong to this response.
+        let _ = opt_string(&message, "refusal", "message refusal must be a string")?;
     }
 
     let reason =
         opt_string(&choice, "finish_reason", "finish_reason must be a string")?.unwrap_or_default();
-    let mut finish = chat_finish(&reason)?;
+    let has_tool_calls = parts
+        .parts
+        .iter()
+        .any(|part| part.kind == ResponsePartKind::ToolCall);
+    let mut finish = if parts.tolerant() {
+        chat_finish_tolerant(&reason, has_tool_calls)
+    } else {
+        chat_finish(&reason)?
+    };
+    let refusal = opt_string(&message, "refusal", "message refusal must be a string")?;
     if refusal.as_deref().is_some_and(|text| !text.is_empty()) && finish == ResponseFinish::Stop {
         finish = ResponseFinish::Refusal;
     }
@@ -1716,20 +1920,13 @@ struct ChatJoinedContent {
     reasoning_from_content: bool,
 }
 
-/// One non-null message reasoning member and the field that supplied it.
+/// One non-null message reasoning member.
 struct ChatReasoning {
     text: String,
-    field: ChatReasoningField,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChatReasoningField {
-    ReasoningContent,
-    Reasoning,
-}
-
-/// Apply the strict non-stream Chat content-array normalization before the
-/// envelope fields are validated, matching the native `DecodeResponse` path.
+/// Apply the Chat content-array normalization before the envelope fields are
+/// validated, matching the native `DecodeResponse` path.
 ///
 /// A single-choice message content array carrying only text and thinking parts
 /// is collapsed exactly like the Go decoder: text parts join into one text
@@ -1741,6 +1938,7 @@ enum ChatReasoningField {
 /// which keeps that shape's narrower field rules and separate text parts.
 fn normalize_chat_content(
     top: &RawObject,
+    parts: &mut PartBuilder,
 ) -> Result<Option<ChatJoinedContent>, ResponseEventError> {
     let Some(raw_choices) = top.get("choices") else {
         return Ok(None);
@@ -1767,42 +1965,43 @@ fn normalize_chat_content(
     if !raw_content.get().trim_start().starts_with('[') {
         return Ok(None);
     }
-    let Some(mut joined) = decode_chat_joinable_content(raw_content)? else {
+    let Some(mut joined) = decode_chat_joinable_content(raw_content, parts)? else {
         return Ok(None);
     };
-    if let Some(existing) = chat_message_reasoning(&message)? {
+    if let Some(existing) = chat_message_reasoning(&message, parts.tolerant())? {
         // A structured thinking block in the same content array is not the
         // plain field, even when its text equals it or is empty. Only a field
         // that did not accompany any structured thinking is safe to omit.
-        let from_content = existing.field == ChatReasoningField::ReasoningContent
-            && !existing.text.is_empty()
-            && !joined.structured_thinking;
+        let from_content = !existing.text.is_empty() && !joined.structured_thinking;
         joined.reasoning = reconcile_chat_reasoning(existing.text, joined.reasoning)?;
         joined.reasoning_from_content = from_content;
     }
     Ok(Some(joined))
 }
 
-/// Read the single non-null message reasoning alias. Both non-null aliases stay
-/// a rejection, as in the native decoder.
+/// Read the single non-null message reasoning member. `reasoning_content` is
+/// canonical; the legacy `reasoning` alias applies only when the canonical
+/// member is absent or null. A strict same-wire decode keeps rejecting two
+/// non-null members because their precedence is ambiguous there.
 fn chat_message_reasoning(
     message: &RawObject,
+    tolerant: bool,
 ) -> Result<Option<ChatReasoning>, ResponseEventError> {
     let reasoning_content = has_nonnull(message, "reasoning_content");
     let reasoning = has_nonnull(message, "reasoning");
-    if reasoning_content && reasoning {
+    if reasoning_content && reasoning && !tolerant {
         return Err(unsupported("message carries two reasoning fields"));
     }
     if !(reasoning_content || reasoning) {
         return Ok(None);
     }
-    let (key, field) = if reasoning_content {
-        ("reasoning_content", ChatReasoningField::ReasoningContent)
+    let key = if reasoning_content {
+        "reasoning_content"
     } else {
-        ("reasoning", ChatReasoningField::Reasoning)
+        "reasoning"
     };
     let text = required_string(message, key, "message reasoning must be a string")?;
-    Ok(Some(ChatReasoning { text, field }))
+    Ok(Some(ChatReasoning { text }))
 }
 
 /// Reconcile joined thinking with an existing message reasoning value. A
@@ -1828,6 +2027,7 @@ fn reconcile_chat_reasoning(
 /// decoder instead.
 fn decode_chat_joinable_content(
     raw: &RawValue,
+    parts: &mut PartBuilder,
 ) -> Result<Option<ChatJoinedContent>, ResponseEventError> {
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -1835,27 +2035,40 @@ fn decode_chat_joinable_content(
     let mut legacy_refusal = false;
     visit_array_entries(raw, "message content must be an array", |raw_entry| {
         let part = raw_object(raw_entry, "content part must be an object")?;
-        let kind = required_string(&part, "type", "content part type is required")?;
+        let Some(kind) = opt_string(&part, "type", "content part type must be a string")? else {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                return Ok(true);
+            }
+            return Err(malformed("content part type is required"));
+        };
         match kind.as_str() {
             "text" => {
-                check_fields(
+                parts.check_fields(
                     &part,
                     &["type", "text", "annotations"],
                     "content part contains an unsupported field",
                 )?;
                 // Official Chat attaches an empty or null annotation list to
-                // text parts. Only an actual citation value is unsupported.
+                // text parts. Citations are presentation metadata this
+                // conversion cannot carry, so a cross-wire decode drops them
+                // while a strict same-wire decode keeps refusing them.
                 if let Some(annotations) = nonnull(&part, "annotations") {
-                    if !empty_or_null_array(annotations) {
+                    if !parts.tolerant() && !empty_or_null_array(annotations) {
                         return Err(unsupported("content citations cannot be converted"));
                     }
                 }
-                text.push_str(&required_string(&part, "text", "text part is required")?);
+                let Some(value) = opt_string(&part, "text", "text part must be a string")? else {
+                    if parts.tolerant() {
+                        parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("text part is required"));
+                };
+                text.push_str(&value);
             }
             "thinking" => {
-                // A block is structured even when its joined text is empty.
-                structured_thinking = true;
-                check_fields(
+                parts.check_fields(
                     &part,
                     &["type", "thinking", "closed", "signature"],
                     "thinking block contains an unsupported field",
@@ -1868,8 +2081,15 @@ fn decode_chat_joinable_content(
                     serde_json::from_str::<String>(signature.get())
                         .map_err(|_| malformed("thinking part signature must be a string"))?;
                 }
-                let raw_thinking = nonnull(&part, "thinking")
-                    .ok_or_else(|| malformed("thinking part is required"))?;
+                let Some(raw_thinking) = nonnull(&part, "thinking") else {
+                    if parts.tolerant() {
+                        parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("thinking part is required"));
+                };
+                // A block is structured even when its joined text is empty.
+                structured_thinking = true;
                 if let Ok(value) = serde_json::from_str::<String>(raw_thinking.get()) {
                     reasoning.push_str(&value);
                     return Ok(true);
@@ -1880,21 +2100,30 @@ fn decode_chat_joinable_content(
                     "thinking part must be a string or an array",
                     |raw_chunk| {
                         let chunk = raw_object(raw_chunk, "thinking part must be an object")?;
-                        check_fields(
+                        parts.check_fields(
                             &chunk,
                             &["type", "text"],
                             "thinking part contains an unsupported field",
                         )?;
                         let kind =
-                            required_string(&chunk, "type", "thinking part type is required")?;
-                        if kind != "text" {
+                            opt_string(&chunk, "type", "thinking part type must be a string")?;
+                        if kind.as_deref() != Some("text") {
+                            if parts.tolerant() {
+                                parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                                return Ok(true);
+                            }
                             return Err(unsupported("thinking part type is not supported"));
                         }
-                        chunks.push_str(&required_string(
-                            &chunk,
-                            "text",
-                            "thinking part text is required",
-                        )?);
+                        let Some(value) =
+                            opt_string(&chunk, "text", "thinking part text must be a string")?
+                        else {
+                            if parts.tolerant() {
+                                parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                                return Ok(true);
+                            }
+                            return Err(malformed("thinking part text is required"));
+                        };
+                        chunks.push_str(&value);
                         Ok(true)
                     },
                 )?;
@@ -1904,7 +2133,13 @@ fn decode_chat_joinable_content(
                 legacy_refusal = true;
                 return Ok(false);
             }
-            _ => return Err(unsupported("content part type is not supported")),
+            _ => {
+                if parts.tolerant() {
+                    parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                    return Ok(true);
+                }
+                return Err(unsupported("content part type is not supported"));
+            }
         }
         Ok(true)
     })?;
@@ -1919,9 +2154,10 @@ fn decode_chat_joinable_content(
     }))
 }
 
-/// Strict original decoder for a Chat content string or a legacy refusal array.
-/// The request decoder owns this shape: text parts stay separate, annotations
-/// and thinking parts are not admitted, and a refusal part remains a text part.
+/// Decoder for a Chat content string or a legacy refusal array. The request
+/// decoder owns this shape: text parts stay separate, annotations and thinking
+/// parts are not admitted, and a refusal part remains a text part. A tolerant
+/// cross-wire decode skips an unknown part and keeps its siblings.
 fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), ResponseEventError> {
     if let Ok(text) = serde_json::from_str::<String>(raw.get()) {
         if !text.is_empty() {
@@ -1931,31 +2167,56 @@ fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
     }
     visit_array_entries(raw, "content must be a string or an array", |entry| {
         let part = raw_object(entry, "content part must be an object")?;
-        let kind = required_string(&part, "type", "content part type is required")?;
+        let Some(kind) = opt_string(&part, "type", "content part type must be a string")? else {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                return Ok(true);
+            }
+            return Err(malformed("content part type is required"));
+        };
         match kind.as_str() {
             "text" => {
-                check_fields(
+                parts.check_fields(
                     &part,
                     &["type", "text"],
                     "content part contains an unsupported field",
                 )?;
-                let text = required_string(&part, "text", "text part is required")?;
+                let Some(text) = opt_string(&part, "text", "text part must be a string")? else {
+                    if parts.tolerant() {
+                        parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("text part is required"));
+                };
                 if !text.is_empty() {
                     parts.push(ResponsePart::text_event(text))?;
                 }
             }
             "refusal" => {
-                check_fields(
+                parts.check_fields(
                     &part,
                     &["type", "refusal"],
                     "content part contains an unsupported field",
                 )?;
-                let text = required_string(&part, "refusal", "refusal part is required")?;
+                let Some(text) = opt_string(&part, "refusal", "refusal part must be a string")?
+                else {
+                    if parts.tolerant() {
+                        parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("refusal part is required"));
+                };
                 if !text.is_empty() {
                     parts.push(ResponsePart::text_event(text))?;
                 }
             }
-            _ => return Err(unsupported("content part type is not supported")),
+            _ => {
+                if parts.tolerant() {
+                    parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                    return Ok(true);
+                }
+                return Err(unsupported("content part type is not supported"));
+            }
         }
         Ok(true)
     })
@@ -1965,7 +2226,7 @@ fn decode_chat_calls(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Resp
     let mut seen = HashSet::new();
     visit_array_entries(raw, "tool_calls must be an array", |raw_call| {
         let call = raw_object(raw_call, "tool call must be an object")?;
-        check_fields(
+        parts.check_fields(
             &call,
             &["id", "type", "function"],
             "tool call contains an unsupported field",
@@ -1976,26 +2237,45 @@ fn decode_chat_calls(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Resp
             .as_deref()
             .is_some_and(|kind| !kind.is_empty() && kind != "function")
         {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_TOOL_TYPE)?;
+                return Ok(true);
+            }
             return Err(unsupported("only function tool calls can be converted"));
         }
         let id = opt_string(&call, "id", "tool call id must be a string")?.unwrap_or_default();
+        let Some(raw_function) = nonnull(&call, "function") else {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_TOOL_NAME)?;
+                return Ok(true);
+            }
+            return Err(malformed("tool call function is required"));
+        };
+        let function = raw_object(raw_function, "tool call function must be an object")?;
+        parts.check_fields(
+            &function,
+            &["name", "arguments"],
+            "tool call function contains an unsupported field",
+        )?;
+        let Some(name) = opt_string(&function, "name", "tool call name must be a string")? else {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_TOOL_NAME)?;
+                return Ok(true);
+            }
+            return Err(malformed("tool call name is required"));
+        };
+        if name.is_empty() {
+            if parts.tolerant() {
+                parts.skip(CHAT_NO_USABLE_TOOL_NAME)?;
+                return Ok(true);
+            }
+            return Err(malformed("tool call name must not be empty"));
+        }
         if !id.is_empty() && !seen.insert(id.clone()) {
             return Err(ResponseEventError::new(
                 ResponseEventIssue::InvalidToolCallId,
                 "tool call ID is duplicated",
             ));
-        }
-        let raw_function = nonnull(&call, "function")
-            .ok_or_else(|| malformed("tool call function is required"))?;
-        let function = raw_object(raw_function, "tool call function must be an object")?;
-        check_fields(
-            &function,
-            &["name", "arguments"],
-            "tool call function contains an unsupported field",
-        )?;
-        let name = required_string(&function, "name", "tool call name is required")?;
-        if name.is_empty() {
-            return Err(malformed("tool call name must not be empty"));
         }
         let text = opt_string(
             &function,
@@ -2023,6 +2303,26 @@ fn chat_finish(reason: &str) -> Result<ResponseFinish, ResponseEventError> {
     }
 }
 
+/// Cross-wire Chat finish mapping. Mixed relay vocabularies are accepted and an
+/// unknown value falls back to a normal stop, or to tool completion while a
+/// runnable tool call remains.
+fn chat_finish_tolerant(reason: &str, tool_calls: bool) -> ResponseFinish {
+    match reason {
+        "stop" | "end_turn" | "stop_sequence" => ResponseFinish::Stop,
+        "length" | "max_tokens" | "model_context_window_exceeded" => ResponseFinish::Length,
+        "tool_calls" | "function_call" | "tool_use" => ResponseFinish::ToolCalls,
+        "content_filter" => ResponseFinish::ContentFilter,
+        "refusal" => ResponseFinish::Refusal,
+        _ => {
+            if tool_calls {
+                ResponseFinish::ToolCalls
+            } else {
+                ResponseFinish::Stop
+            }
+        }
+    }
+}
+
 fn decode_responses(
     top: &RawObject,
     parts: &mut PartBuilder,
@@ -2032,23 +2332,42 @@ fn decode_responses(
     }
     let input_transformations = responses_input_transformations(top)?;
     if let Some(object) = opt_string(top, "object", "response object must be a string")? {
-        if !object.is_empty() && object != "response" {
+        if !parts.tolerant() && !object.is_empty() && object != "response" {
             return Err(malformed("response object is not recognized"));
         }
     }
     let id = opt_string(top, "id", "response id must be a string")?.unwrap_or_default();
     let model = opt_string(top, "model", "response model must be a string")?.unwrap_or_default();
-    let status = required_string(top, "status", "response status is required")?;
+    let status = match opt_string(top, "status", "response status must be a string")? {
+        Some(status) => status,
+        None if parts.tolerant() => String::new(),
+        None => return Err(malformed("response status is required")),
+    };
     let mut refusal = false;
     if let Some(raw_output) = nonnull(top, "output") {
         visit_array_entries(raw_output, "output must be an array", |raw_item| {
             let item = raw_object(raw_item, "output item must be an object")?;
-            let kind = required_string(&item, "type", "output item type is required")?;
+            let Some(kind) = opt_string(&item, "type", "output item type must be a string")? else {
+                if parts.tolerant() {
+                    parts.skip(RESPONSES_NO_USABLE_ITEM)?;
+                    return Ok(true);
+                }
+                return Err(malformed("output item type is required"));
+            };
             match kind.as_str() {
                 "message" => decode_responses_message(&item, parts, &mut refusal)?,
                 "function_call" => decode_responses_call(&item, parts)?,
                 "reasoning" => decode_responses_reasoning(&item, parts)?,
-                _ => return Err(unsupported("output item type is not supported")),
+                _ => {
+                    if parts.tolerant() {
+                        if hosted_responses_item(&kind) {
+                            return Err(unsupported("hosted Responses items cannot be converted"));
+                        }
+                        parts.skip(RESPONSES_NO_USABLE_ITEM)?;
+                        return Ok(true);
+                    }
+                    return Err(unsupported("output item type is not supported"));
+                }
             }
             Ok(true)
         })?;
@@ -2057,7 +2376,7 @@ fn decode_responses(
         .parts
         .iter()
         .any(|part| part.kind == ResponsePartKind::ToolCall);
-    let finish = responses_finish(&status, top, has_tool_calls, refusal)?;
+    let finish = responses_finish(&status, top, parts, has_tool_calls, refusal)?;
     let mut facts = DecodedFacts::new(
         id,
         model,
@@ -2074,11 +2393,24 @@ fn decode_responses_message(
     parts: &mut PartBuilder,
     refusal: &mut bool,
 ) -> Result<(), ResponseEventError> {
-    check_fields(
+    parts.check_fields(
         item,
         &["type", "id", "status", "role", "content", "phase"],
         "output message contains an unsupported field",
     )?;
+    let role = if parts.tolerant() {
+        opt_string(item, "role", "message role must be a string")?
+    } else {
+        None
+    };
+    if role
+        .as_deref()
+        .is_some_and(|role| !role.is_empty() && role != "assistant")
+    {
+        // An output message for another role is not assistant answer content.
+        parts.skip(RESPONSES_NO_USABLE_ROLE)?;
+        return Ok(());
+    }
     let item_id = opt_string(item, "id", "message id must be a string")?.unwrap_or_default();
     let phase = response_phase(item)?;
     let Some(raw_content) = nonnull(item, "content") else {
@@ -2089,25 +2421,42 @@ fn decode_responses_message(
         "message content must be an array",
         |raw_entry| {
             let entry = raw_object(raw_entry, "message content part must be an object")?;
-            let kind = required_string(&entry, "type", "content part type is required")?;
+            let Some(kind) = opt_string(&entry, "type", "content part type must be a string")?
+            else {
+                if parts.tolerant() {
+                    parts.skip(RESPONSES_NO_USABLE_PART)?;
+                    return Ok(true);
+                }
+                return Err(malformed("content part type is required"));
+            };
             match kind.as_str() {
                 "output_text" | "text" => {
-                    check_fields(
+                    parts.check_fields(
                         &entry,
                         &["type", "text", "annotations", "logprobs"],
                         "content part contains an unsupported field",
                     )?;
-                    if let Some(annotations) = nonnull(&entry, "annotations") {
-                        if !empty_or_null_array(annotations) {
-                            return Err(unsupported("content citations cannot be converted"));
+                    if !parts.tolerant() {
+                        if let Some(annotations) = nonnull(&entry, "annotations") {
+                            if !empty_or_null_array(annotations) {
+                                return Err(unsupported("content citations cannot be converted"));
+                            }
+                        }
+                        if let Some(logprobs) = nonnull(&entry, "logprobs") {
+                            if !empty_or_null_array(logprobs) {
+                                return Err(unsupported("content logprobs cannot be converted"));
+                            }
                         }
                     }
-                    if let Some(logprobs) = nonnull(&entry, "logprobs") {
-                        if !empty_or_null_array(logprobs) {
-                            return Err(unsupported("content logprobs cannot be converted"));
+                    let Some(text) =
+                        opt_string(&entry, "text", "output_text text must be a string")?
+                    else {
+                        if parts.tolerant() {
+                            parts.skip(RESPONSES_NO_USABLE_PART)?;
+                            return Ok(true);
                         }
-                    }
-                    let text = required_string(&entry, "text", "output_text text is required")?;
+                        return Err(malformed("output_text text is required"));
+                    };
                     parts.push(ResponsePart {
                         id: item_id.clone(),
                         phase: phase.clone(),
@@ -2115,12 +2464,20 @@ fn decode_responses_message(
                     })?;
                 }
                 "refusal" => {
-                    check_fields(
+                    parts.check_fields(
                         &entry,
                         &["type", "refusal"],
                         "content part contains an unsupported field",
                     )?;
-                    let text = required_string(&entry, "refusal", "refusal text is required")?;
+                    let Some(text) =
+                        opt_string(&entry, "refusal", "refusal text must be a string")?
+                    else {
+                        if parts.tolerant() {
+                            parts.skip(RESPONSES_NO_USABLE_PART)?;
+                            return Ok(true);
+                        }
+                        return Err(malformed("refusal text is required"));
+                    };
                     *refusal = true;
                     parts.push(ResponsePart {
                         id: item_id.clone(),
@@ -2128,7 +2485,13 @@ fn decode_responses_message(
                         ..ResponsePart::text_event(text)
                     })?;
                 }
-                _ => return Err(unsupported("output content cannot be converted")),
+                _ => {
+                    if parts.tolerant() {
+                        parts.skip(RESPONSES_NO_USABLE_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(unsupported("output content cannot be converted"));
+                }
             }
             Ok(true)
         },
@@ -2139,7 +2502,7 @@ fn decode_responses_call(
     item: &RawObject,
     parts: &mut PartBuilder,
 ) -> Result<(), ResponseEventError> {
-    check_fields(
+    parts.check_fields(
         item,
         &[
             "type",
@@ -2154,9 +2517,25 @@ fn decode_responses_call(
         ],
         "function call contains an unsupported field",
     )?;
-    check_responses_call_metadata(item)?;
-    let call_id = required_string(item, "call_id", "function_call call_id is required")?;
-    let name = required_string(item, "name", "function_call name is required")?;
+    if !responses_call_usable(item, parts)? {
+        return Ok(());
+    }
+    let call_id = if parts.tolerant() {
+        opt_string(item, "call_id", "function_call call_id must be a string")?.unwrap_or_default()
+    } else {
+        required_string(item, "call_id", "function_call call_id is required")?
+    };
+    let name = if parts.tolerant() {
+        match opt_string(item, "name", "function_call name must be a string")? {
+            Some(name) if !name.is_empty() => name,
+            _ => {
+                parts.skip(RESPONSES_NO_USABLE_TOOL_NAME)?;
+                return Ok(());
+            }
+        }
+    } else {
+        required_string(item, "name", "function_call name is required")?
+    };
     let namespace = opt_string(
         item,
         "namespace",
@@ -2181,7 +2560,7 @@ fn decode_responses_reasoning(
     item: &RawObject,
     parts: &mut PartBuilder,
 ) -> Result<(), ResponseEventError> {
-    check_fields(
+    parts.check_fields(
         item,
         &[
             "type",
@@ -2194,8 +2573,10 @@ fn decode_responses_reasoning(
         "reasoning item contains an unsupported field",
     )?;
     let id = opt_string(item, "id", "reasoning id must be a string")?.unwrap_or_default();
-    let summary = responses_reasoning_text(item, "summary", "summary_text")?;
-    let content = responses_reasoning_text(item, "content", "reasoning_text")?;
+    let (summary, summary_skipped) =
+        responses_reasoning_text(item, "summary", "summary_text", parts)?;
+    let (content, content_skipped) =
+        responses_reasoning_text(item, "content", "reasoning_text", parts)?;
     if let (Some(summary), Some(content)) = (&summary, &content) {
         if summary != content {
             return Err(unsupported("reasoning summary and content conflict"));
@@ -2208,6 +2589,11 @@ fn decode_responses_reasoning(
         "reasoning encrypted_content must be a string",
     )?
     .unwrap_or_default();
+    if (summary_skipped || content_skipped) && text.is_empty() && opaque.is_empty() {
+        // Every reasoning variant was unknown. Do not emit an empty thinking
+        // part that would hide the no-usable-content failure.
+        return Ok(());
+    }
     parts.push(ResponsePart {
         id,
         text,
@@ -2221,40 +2607,70 @@ fn responses_reasoning_text(
     item: &RawObject,
     key: &str,
     expected: &str,
-) -> Result<Option<String>, ResponseEventError> {
+    parts: &mut PartBuilder,
+) -> Result<(Option<String>, bool), ResponseEventError> {
     let Some(raw) = nonnull(item, key) else {
-        return Ok(None);
+        return Ok((None, false));
     };
+    let skipped_detail = if key == "content" {
+        RESPONSES_NO_USABLE_REASONING_CONTENT
+    } else {
+        RESPONSES_NO_USABLE_REASONING
+    };
+    let mut skipped = false;
     let mut text = String::new();
     let mut first = true;
     visit_array_entries(raw, "reasoning text must be an array", |raw_entry| {
         let entry = raw_object(raw_entry, "reasoning entry must be an object")?;
-        check_fields(
+        parts.check_fields(
             &entry,
             &["type", "text"],
             "reasoning entry contains an unsupported field",
         )?;
-        let kind = required_string(&entry, "type", "reasoning part type is required")?;
+        let Some(kind) = opt_string(&entry, "type", "reasoning part type must be a string")? else {
+            if parts.tolerant() {
+                skipped = true;
+                parts.skip(skipped_detail)?;
+                return Ok(true);
+            }
+            return Err(malformed("reasoning part type is required"));
+        };
         if kind != expected {
+            if parts.tolerant() {
+                skipped = true;
+                parts.skip(skipped_detail)?;
+                return Ok(true);
+            }
             return Err(unsupported("reasoning part type is not supported"));
         }
+        let Some(value) = opt_string(&entry, "text", "reasoning text must be a string")? else {
+            if parts.tolerant() {
+                skipped = true;
+                parts.skip(skipped_detail)?;
+                return Ok(true);
+            }
+            return Err(malformed("reasoning text is required"));
+        };
         if !first {
             text.push_str("\n\n");
         }
         first = false;
-        text.push_str(&required_string(
-            &entry,
-            "text",
-            "reasoning text is required",
-        )?);
+        text.push_str(&value);
         Ok(true)
     })?;
-    Ok(Some(text))
+    Ok((Some(text), skipped))
 }
 
-fn check_responses_call_metadata(item: &RawObject) -> Result<(), ResponseEventError> {
+fn responses_call_usable(
+    item: &RawObject,
+    parts: &mut PartBuilder,
+) -> Result<bool, ResponseEventError> {
     if let Some(asynchronous) = opt_bool(item, "async", "function_call async must be a boolean")? {
         if asynchronous {
+            if parts.tolerant() {
+                parts.skip(RESPONSES_NO_USABLE_CALL)?;
+                return Ok(false);
+            }
             return Err(unsupported(
                 "asynchronous function calls cannot be converted",
             ));
@@ -2262,19 +2678,30 @@ fn check_responses_call_metadata(item: &RawObject) -> Result<(), ResponseEventEr
     }
     if let Some(raw_caller) = nonnull(item, "caller") {
         let caller = raw_object(raw_caller, "function_call caller must be an object")?;
-        check_fields(
+        parts.check_fields(
             &caller,
             &["type"],
             "function call caller contains an unsupported field",
         )?;
-        let kind = required_string(&caller, "type", "function_call caller type is required")?;
-        if kind != "direct" {
+        let kind = opt_string(
+            &caller,
+            "type",
+            "function_call caller type must be a string",
+        )?;
+        if kind.as_deref() != Some("direct") {
+            if parts.tolerant() {
+                parts.skip(RESPONSES_NO_USABLE_CALL)?;
+                return Ok(false);
+            }
+            if kind.is_none() {
+                return Err(malformed("function_call caller type is required"));
+            }
             return Err(unsupported(
                 "only a direct function call caller can be converted",
             ));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn response_phase(item: &RawObject) -> Result<ResponsePhase, ResponseEventError> {
@@ -2292,6 +2719,7 @@ fn response_phase(item: &RawObject) -> Result<ResponsePhase, ResponseEventError>
 fn responses_finish(
     status: &str,
     top: &RawObject,
+    parts: &PartBuilder,
     has_tool_calls: bool,
     has_refusal: bool,
 ) -> Result<ResponseFinish, ResponseEventError> {
@@ -2310,7 +2738,7 @@ fn responses_finish(
                 None => String::new(),
                 Some(raw) => {
                     let details = raw_object(raw, "incomplete_details must be an object")?;
-                    check_fields(
+                    parts.check_fields(
                         &details,
                         &["reason"],
                         "incomplete details contain an unsupported field",
@@ -2319,6 +2747,12 @@ fn responses_finish(
                         .unwrap_or_default()
                 }
             };
+            if parts.tolerant() {
+                return Ok(match reason.as_str() {
+                    "content_filter" => ResponseFinish::ContentFilter,
+                    _ => ResponseFinish::Length,
+                });
+            }
             match reason.as_str() {
                 "max_output_tokens" => Ok(ResponseFinish::Length),
                 "content_filter" => Ok(ResponseFinish::ContentFilter),
@@ -2326,6 +2760,7 @@ fn responses_finish(
             }
         }
         "failed" => Err(upstream_failed("upstream response failed")),
+        _ if parts.tolerant() => Ok(ResponseFinish::Length),
         _ => Err(upstream_failed("upstream response is not complete")),
     }
 }
@@ -2377,10 +2812,11 @@ fn decode_messages(
         match kind.as_str() {
             "error" => return Err(upstream_failed("upstream returned an error")),
             "" | "message" => {}
+            _ if parts.tolerant() => {}
             _ => return Err(unsupported("response type is not supported")),
         }
     }
-    check_fields(
+    parts.check_fields(
         top,
         &[
             "id",
@@ -2396,11 +2832,33 @@ fn decode_messages(
     )?;
     let id = opt_string(top, "id", "response id must be a string")?.unwrap_or_default();
     let model = opt_string(top, "model", "response model must be a string")?.unwrap_or_default();
+    let role_usable = if parts.tolerant() {
+        match opt_string(top, "role", "response role must be a string")? {
+            None => true,
+            Some(role) if role.is_empty() || role == "assistant" => true,
+            Some(_) => {
+                parts.skip(MESSAGES_NO_USABLE_ROLE)?;
+                false
+            }
+        }
+    } else {
+        true
+    };
     let raw_content = nonnull(top, "content").ok_or_else(|| malformed("content is required"))?;
-    decode_messages_content(raw_content, parts)?;
+    if role_usable {
+        decode_messages_content(raw_content, parts)?;
+    }
     let reason =
         opt_string(top, "stop_reason", "stop_reason must be a string")?.unwrap_or_default();
-    let finish = messages_finish(&reason)?;
+    let has_tool_calls = parts
+        .parts
+        .iter()
+        .any(|part| part.kind == ResponsePartKind::ToolCall);
+    let finish = if parts.tolerant() {
+        messages_finish_tolerant(&reason, has_tool_calls)
+    } else {
+        messages_finish(&reason)?
+    };
     let stop_sequence = opt_string(top, "stop_sequence", "stop_sequence must be a string")?
         .filter(|sequence| !sequence.is_empty());
     Ok(DecodedFacts::new(
@@ -2422,38 +2880,78 @@ fn decode_messages_content(
     }
     visit_array_entries(raw, "content must be a string or an array", |raw_block| {
         let block = raw_object(raw_block, "content block must be an object")?;
-        let kind = required_string(&block, "type", "content block type is required")?;
+        let Some(kind) = opt_string(&block, "type", "content block type must be a string")? else {
+            if parts.tolerant() {
+                parts.skip(MESSAGES_NO_USABLE_BLOCK)?;
+                return Ok(true);
+            }
+            return Err(malformed("content block type is required"));
+        };
         match kind.as_str() {
             "text" => {
-                check_fields(
+                parts.check_fields(
                     &block,
                     &["type", "text"],
                     "text block contains an unsupported field",
                 )?;
-                let text = required_string(&block, "text", "text block is required")?;
+                let Some(text) = opt_string(&block, "text", "text block text must be a string")?
+                else {
+                    if parts.tolerant() {
+                        parts.skip(MESSAGES_NO_USABLE_BLOCK)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("text block is required"));
+                };
                 parts.push(ResponsePart::text_event(text))?;
             }
             "tool_use" => {
-                check_fields(
+                parts.check_fields(
                     &block,
                     &["type", "id", "name", "input"],
                     "tool_use contains an unsupported field",
                 )?;
-                let id = required_string(&block, "id", "tool_use id is required")?;
-                let name = required_string(&block, "name", "tool_use name is required")?;
-                let raw_input = nonnull(&block, "input")
-                    .ok_or_else(|| malformed("tool_use input must be an object"))?;
-                if !raw_input.get().trim_start().starts_with('{') {
-                    return Err(malformed("tool_use input must be an object"));
-                }
+                let id = if parts.tolerant() {
+                    opt_string(&block, "id", "tool_use id must be a string")?.unwrap_or_default()
+                } else {
+                    required_string(&block, "id", "tool_use id is required")?
+                };
+                let name = if parts.tolerant() {
+                    match opt_string(&block, "name", "tool_use name must be a string")? {
+                        Some(name) if !name.is_empty() => name,
+                        _ => {
+                            parts.skip(MESSAGES_NO_USABLE_TOOL)?;
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    required_string(&block, "name", "tool_use name is required")?
+                };
+                let json = if parts.tolerant() {
+                    match nonnull(&block, "input") {
+                        None => "{}".to_string(),
+                        Some(raw_input) => {
+                            if !raw_input.get().trim_start().starts_with('{') {
+                                return Err(malformed("tool_use input must be an object"));
+                            }
+                            raw_input.get().to_string()
+                        }
+                    }
+                } else {
+                    let raw_input = nonnull(&block, "input")
+                        .ok_or_else(|| malformed("tool_use input must be an object"))?;
+                    if !raw_input.get().trim_start().starts_with('{') {
+                        return Err(malformed("tool_use input must be an object"));
+                    }
+                    raw_input.get().to_string()
+                };
                 parts.push(ResponsePart::tool_event(
                     id,
                     name,
-                    ResponseArguments::from_object_json(raw_input.get().to_string()),
+                    ResponseArguments::from_object_json(json),
                 ))?;
             }
             "thinking" => {
-                check_fields(
+                parts.check_fields(
                     &block,
                     &["type", "thinking", "signature"],
                     "thinking block contains an unsupported field",
@@ -2471,19 +2969,38 @@ fn decode_messages_content(
                 })?;
             }
             "redacted_thinking" => {
-                check_fields(
+                parts.check_fields(
                     &block,
                     &["type", "data"],
                     "redacted_thinking contains an unsupported field",
                 )?;
-                let data = required_string(&block, "data", "redacted_thinking data is required")?;
+                let Some(data) =
+                    opt_string(&block, "data", "redacted_thinking data must be a string")?
+                else {
+                    if parts.tolerant() {
+                        parts.skip(MESSAGES_NO_USABLE_BLOCK)?;
+                        return Ok(true);
+                    }
+                    return Err(malformed("redacted_thinking data is required"));
+                };
                 parts.push(ResponsePart {
                     opaque: data,
                     origin: Some(Protocol::AnthropicMessages),
                     ..ResponsePart::thinking_event(String::new())
                 })?;
             }
-            _ => return Err(unsupported("response content is not assistant output")),
+            _ => {
+                if parts.tolerant() {
+                    if server_messages_block(&kind) {
+                        return Err(unsupported(
+                            "server-side content blocks cannot be converted",
+                        ));
+                    }
+                    parts.skip(MESSAGES_NO_USABLE_BLOCK)?;
+                    return Ok(true);
+                }
+                return Err(unsupported("response content is not assistant output"));
+            }
         }
         Ok(true)
     })
@@ -2500,6 +3017,24 @@ fn messages_finish(reason: &str) -> Result<ResponseFinish, ResponseEventError> {
     }
 }
 
+/// Cross-wire Messages stop mapping. An unknown value defaults to a normal stop,
+/// or to tool completion while a runnable tool call remains.
+fn messages_finish_tolerant(reason: &str, tool_calls: bool) -> ResponseFinish {
+    match reason {
+        "end_turn" | "stop_sequence" | "stop" => ResponseFinish::Stop,
+        "max_tokens" | "model_context_window_exceeded" | "length" => ResponseFinish::Length,
+        "tool_use" | "tool_calls" | "function_call" => ResponseFinish::ToolCalls,
+        "refusal" | "content_filter" => ResponseFinish::Refusal,
+        _ => {
+            if tool_calls {
+                ResponseFinish::ToolCalls
+            } else {
+                ResponseFinish::Stop
+            }
+        }
+    }
+}
+
 fn decode_gemini(
     top: &RawObject,
     parts: &mut PartBuilder,
@@ -2507,7 +3042,7 @@ fn decode_gemini(
     if has_nonnull(top, "error") {
         return Err(upstream_failed("upstream returned an error"));
     }
-    check_fields(
+    parts.check_fields(
         top,
         &[
             "candidates",
@@ -2531,7 +3066,7 @@ fn decode_gemini(
     };
     let finish = if let Some(raw_candidate) = candidate {
         let candidate = raw_object(raw_candidate, "candidate must be an object")?;
-        check_fields(
+        parts.check_fields(
             &candidate,
             &[
                 "content",
@@ -2544,16 +3079,33 @@ fn decode_gemini(
             ],
             "candidate contains an unsupported field",
         )?;
-        if has_nonnull(&candidate, "citationMetadata") {
-            return Err(unsupported("response citations cannot be converted"));
+        if !parts.tolerant() {
+            if has_nonnull(&candidate, "citationMetadata") {
+                return Err(unsupported("response citations cannot be converted"));
+            }
+            if has_nonnull(&candidate, "groundingMetadata") {
+                return Err(unsupported("response grounding cannot be converted"));
+            }
         }
-        if has_nonnull(&candidate, "groundingMetadata") {
-            return Err(unsupported("response grounding cannot be converted"));
-        }
+        let mut content_usable = true;
         if let Some(raw_content) = nonnull(&candidate, "content") {
             let content = raw_object(raw_content, "candidate content must be an object")?;
-            if let Some(raw_parts) = nonnull(&content, "parts") {
-                decode_gemini_parts(raw_parts, parts)?;
+            let role = if parts.tolerant() {
+                opt_string(&content, "role", "candidate content role must be a string")?
+            } else {
+                None
+            };
+            if role
+                .as_deref()
+                .is_some_and(|role| !role.is_empty() && role != "model")
+            {
+                parts.skip(GEMINI_NO_USABLE_ROLE)?;
+                content_usable = false;
+            }
+            if content_usable {
+                if let Some(raw_parts) = nonnull(&content, "parts") {
+                    decode_gemini_parts(raw_parts, parts)?;
+                }
             }
         }
         let reason = opt_string(&candidate, "finishReason", "finishReason must be a string")?
@@ -2562,12 +3114,16 @@ fn decode_gemini(
             .parts
             .iter()
             .any(|part| part.kind == ResponsePartKind::ToolCall);
-        gemini_finish(&reason, tool_calls)?
+        if parts.tolerant() {
+            gemini_finish_tolerant(&reason, tool_calls)
+        } else {
+            gemini_finish(&reason, tool_calls)?
+        }
     } else {
         let mut blocked = false;
         if let Some(raw_feedback) = nonnull(top, "promptFeedback") {
             let feedback = raw_object(raw_feedback, "promptFeedback must be an object")?;
-            check_fields(
+            parts.check_fields(
                 &feedback,
                 &["blockReason", "safetyRatings"],
                 "promptFeedback contains an unsupported field",
@@ -2610,7 +3166,7 @@ fn decode_gemini_part(
     .unwrap_or_default();
     let thought = opt_bool(&part, "thought", "thought must be a boolean")?;
     if let Some(raw_text) = nonnull(&part, "text") {
-        check_fields(
+        parts.check_fields(
             &part,
             &["text", "thought", "thoughtSignature"],
             "part contains an unsupported field",
@@ -2635,19 +3191,29 @@ fn decode_gemini_part(
         return Ok(());
     }
     if let Some(raw_call) = nonnull(&part, "functionCall") {
-        check_fields(
+        parts.check_fields(
             &part,
             &["functionCall", "thoughtSignature"],
             "part contains an unsupported field",
         )?;
         let call = raw_object(raw_call, "functionCall must be an object")?;
-        check_fields(
+        parts.check_fields(
             &call,
             &["id", "name", "args"],
             "functionCall contains an unsupported field",
         )?;
         let id = opt_string(&call, "id", "functionCall id must be a string")?.unwrap_or_default();
-        let name = required_string(&call, "name", "functionCall name is required")?;
+        let name = if parts.tolerant() {
+            match opt_string(&call, "name", "functionCall name must be a string")? {
+                Some(name) if !name.is_empty() => name,
+                _ => {
+                    parts.skip(GEMINI_NO_USABLE_TOOL)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            required_string(&call, "name", "functionCall name is required")?
+        };
         let json = match nonnull(&call, "args") {
             None => "{}".to_string(),
             Some(raw) => {
@@ -2662,6 +3228,22 @@ fn decode_gemini_part(
             origin: (!signature.is_empty()).then_some(Protocol::Gemini),
             ..ResponsePart::tool_event(id, name, ResponseArguments::from_object_json(json))
         })?;
+        return Ok(());
+    }
+    if parts.tolerant() {
+        // A signature without visible text is still the known empty-text part.
+        // Known media/server-tool variants and an empty unknown part carry no
+        // assistant answer this conversion can express; skip them and keep
+        // their usable siblings.
+        if !signature.is_empty() {
+            parts.push(ResponsePart {
+                signature,
+                origin: Some(Protocol::Gemini),
+                ..ResponsePart::text_event(String::new())
+            })?;
+        } else {
+            parts.skip(GEMINI_NO_USABLE_PART)?;
+        }
         return Ok(());
     }
     if has_nonnull(&part, "functionResponse") {
@@ -2729,6 +3311,29 @@ fn gemini_finish(reason: &str, tool_calls: bool) -> Result<ResponseFinish, Respo
     }
 }
 
+/// Cross-wire Gemini finish mapping. An unknown value defaults to a normal stop,
+/// or to tool completion while a runnable call remains.
+fn gemini_finish_tolerant(reason: &str, tool_calls: bool) -> ResponseFinish {
+    match reason {
+        "MAX_TOKENS" => ResponseFinish::Length,
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => ResponseFinish::ContentFilter,
+        _ => {
+            if tool_calls {
+                ResponseFinish::ToolCalls
+            } else {
+                ResponseFinish::Stop
+            }
+        }
+    }
+}
+
 fn decode_ollama(
     top: &RawObject,
     parts: &mut PartBuilder,
@@ -2736,7 +3341,7 @@ fn decode_ollama(
     if has_nonnull(top, "error") {
         return Err(upstream_failed("upstream returned an error"));
     }
-    check_fields(
+    parts.check_fields(
         top,
         &[
             "model",
@@ -2760,21 +3365,35 @@ fn decode_ollama(
     let model = opt_string(top, "model", "response model must be a string")?.unwrap_or_default();
     if let Some(raw_message) = nonnull(top, "message") {
         let message = raw_object(raw_message, "response message must be an object")?;
-        check_fields(
+        parts.check_fields(
             &message,
             &["role", "content", "thinking", "tool_calls"],
             "response message contains an unsupported field",
         )?;
-        let thinking = opt_string(&message, "thinking", "thinking must be a string")?;
-        if let Some(text) = thinking.filter(|text| !text.is_empty()) {
-            parts.push(ResponsePart::thinking_event(text))?;
-        }
-        let content = opt_string(&message, "content", "content must be a string")?;
-        if let Some(text) = content.filter(|text| !text.is_empty()) {
-            parts.push(ResponsePart::text_event(text))?;
-        }
-        if let Some(raw_calls) = nonnull(&message, "tool_calls") {
-            decode_ollama_calls(raw_calls, parts)?;
+        let role_usable = if parts.tolerant() {
+            match opt_string(&message, "role", "message role must be a string")? {
+                None => true,
+                Some(role) if role.is_empty() || role == "assistant" => true,
+                Some(_) => {
+                    parts.skip(OLLAMA_NO_USABLE_ROLE)?;
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if role_usable {
+            let thinking = opt_string(&message, "thinking", "thinking must be a string")?;
+            if let Some(text) = thinking.filter(|text| !text.is_empty()) {
+                parts.push(ResponsePart::thinking_event(text))?;
+            }
+            let content = opt_string(&message, "content", "content must be a string")?;
+            if let Some(text) = content.filter(|text| !text.is_empty()) {
+                parts.push(ResponsePart::text_event(text))?;
+            }
+            if let Some(raw_calls) = nonnull(&message, "tool_calls") {
+                decode_ollama_calls(raw_calls, parts)?;
+            }
         }
     }
     let reason =
@@ -2783,16 +3402,36 @@ fn decode_ollama(
         .parts
         .iter()
         .any(|part| part.kind == ResponsePartKind::ToolCall);
-    let finish = match reason.as_str() {
-        "stop" | "" => {
-            if tool_calls {
-                ResponseFinish::ToolCalls
-            } else {
-                ResponseFinish::Stop
+    let finish = if parts.tolerant() {
+        match reason.as_str() {
+            "length" | "max_tokens" => ResponseFinish::Length,
+            "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" | "" => {
+                if tool_calls {
+                    ResponseFinish::ToolCalls
+                } else {
+                    ResponseFinish::Stop
+                }
+            }
+            _ => {
+                if tool_calls {
+                    ResponseFinish::ToolCalls
+                } else {
+                    ResponseFinish::Stop
+                }
             }
         }
-        "length" => ResponseFinish::Length,
-        _ => return Err(unmapped_finish("done reason is not recognized")),
+    } else {
+        match reason.as_str() {
+            "stop" | "" => {
+                if tool_calls {
+                    ResponseFinish::ToolCalls
+                } else {
+                    ResponseFinish::Stop
+                }
+            }
+            "length" => ResponseFinish::Length,
+            _ => return Err(unmapped_finish("done reason is not recognized")),
+        }
     };
     Ok(DecodedFacts::new(
         String::new(),
@@ -2806,7 +3445,7 @@ fn decode_ollama(
 fn decode_ollama_calls(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), ResponseEventError> {
     visit_array_entries(raw, "tool_calls must be an array", |raw_call| {
         let call = raw_object(raw_call, "tool call must be an object")?;
-        check_fields(
+        parts.check_fields(
             &call,
             &["id", "type", "function"],
             "tool call contains an unsupported field",
@@ -2817,18 +3456,37 @@ fn decode_ollama_calls(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
             .as_deref()
             .is_some_and(|kind| !kind.is_empty() && kind != "function")
         {
+            if parts.tolerant() {
+                parts.skip(OLLAMA_NO_USABLE_TOOL_TYPE)?;
+                return Ok(true);
+            }
             return Err(unsupported("only function tool calls can be converted"));
         }
         let id = opt_string(&call, "id", "tool call id must be a string")?.unwrap_or_default();
-        let raw_function = nonnull(&call, "function")
-            .ok_or_else(|| malformed("tool call function is required"))?;
+        let Some(raw_function) = nonnull(&call, "function") else {
+            if parts.tolerant() {
+                parts.skip(OLLAMA_NO_USABLE_TOOL_NAME)?;
+                return Ok(true);
+            }
+            return Err(malformed("tool call function is required"));
+        };
         let function = raw_object(raw_function, "tool call function must be an object")?;
-        check_fields(
+        parts.check_fields(
             &function,
             &["name", "arguments"],
             "tool call function contains an unsupported field",
         )?;
-        let name = required_string(&function, "name", "tool call name is required")?;
+        let name = if parts.tolerant() {
+            match opt_string(&function, "name", "tool call name must be a string")? {
+                Some(name) if !name.is_empty() => name,
+                _ => {
+                    parts.skip(OLLAMA_NO_USABLE_TOOL_NAME)?;
+                    return Ok(true);
+                }
+            }
+        } else {
+            required_string(&function, "name", "tool call name is required")?
+        };
         let arguments = match nonnull(&function, "arguments") {
             // Go stores the empty object for an absent or null arguments
             // member, so a string-argument target receives `{}` rather than

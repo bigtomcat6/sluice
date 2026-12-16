@@ -101,12 +101,67 @@ pub enum AdapterConversion {
     MissingMaxTokens,
 }
 
+/// Fixed schema positions for a source variant that no recognized conversion
+/// can carry. A cross-wire stream reports one of these only when it skipped
+/// such a variant and produced no usable content at all; the path is a fixed
+/// member name pattern, never an upstream value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdapterSchema {
+    ChatToolType,
+    ChatToolName,
+    MessagesBlockType,
+    MessagesToolName,
+    MessagesDeltaType,
+    ResponsesPartType,
+    ResponsesItemType,
+    ResponsesReasoningType,
+    ResponsesToolName,
+    GeminiPartType,
+    GeminiFunctionName,
+    OllamaFunctionName,
+}
+
+impl AdapterSchema {
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Self::ChatToolType | Self::ChatToolName => "tool call",
+            Self::MessagesBlockType => "content block",
+            Self::MessagesToolName => "tool call",
+            Self::MessagesDeltaType => "content delta",
+            Self::ResponsesPartType => "content part",
+            Self::ResponsesItemType => "output item",
+            Self::ResponsesReasoningType => "reasoning part",
+            Self::ResponsesToolName => "tool call",
+            Self::GeminiPartType => "content part",
+            Self::GeminiFunctionName | Self::OllamaFunctionName => "tool call",
+        }
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::ChatToolType => "choices[].delta.tool_calls[].type",
+            Self::ChatToolName => "choices[].delta.tool_calls[].function.name",
+            Self::MessagesBlockType => "content_block.type",
+            Self::MessagesToolName => "content_block.name",
+            Self::MessagesDeltaType => "delta.type",
+            Self::ResponsesPartType => "content[].type",
+            Self::ResponsesItemType => "output[].type",
+            Self::ResponsesReasoningType => "summary[].type",
+            Self::ResponsesToolName => "output[].name",
+            Self::GeminiPartType => "candidates[].content.parts[]",
+            Self::GeminiFunctionName => "candidates[].content.parts[].functionCall.name",
+            Self::OllamaFunctionName => "message.tool_calls[].function.name",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AdapterError {
     message: String,
     kind: AdapterErrorKind,
     conversion: AdapterConversion,
     field: Option<String>,
+    schema: Option<AdapterSchema>,
 }
 
 impl AdapterError {
@@ -116,6 +171,7 @@ impl AdapterError {
             kind: AdapterErrorKind::Protocol,
             conversion: AdapterConversion::Invalid,
             field: None,
+            schema: None,
         }
     }
 
@@ -156,6 +212,27 @@ impl AdapterError {
         }
     }
 
+    /// A source stream skipped one unknown semantic variant and produced no
+    /// usable content. The diagnostic names the category and the fixed schema
+    /// path only; the upstream value itself never enters the message.
+    pub(crate) fn no_usable_content(schema: AdapterSchema, protocol: &'static str) -> Self {
+        Self {
+            message: format!(
+                "{protocol} stream has no usable content: unsupported {} at {}",
+                schema.category(),
+                schema.path()
+            ),
+            conversion: AdapterConversion::Unsupported,
+            schema: Some(schema),
+            ..Self::new("no usable stream content")
+        }
+    }
+
+    /// The fixed schema position behind a no-usable-content stream failure.
+    pub(crate) fn schema(&self) -> Option<AdapterSchema> {
+        self.schema
+    }
+
     /// A source stream frame the protocol recognizes as its own upstream
     /// failure envelope. It is not a malformed or unsupported source shape.
     pub(crate) fn upstream_failed(message: impl Into<String>) -> Self {
@@ -189,6 +266,7 @@ impl AdapterError {
             kind: AdapterErrorKind::InterleaveBufferOverflow,
             conversion: AdapterConversion::Invalid,
             field: None,
+            schema: None,
         }
     }
 

@@ -129,6 +129,20 @@ Paths are sorted, deduplicated RFC 6901 JSON Pointers; `~` and `/` in a member
 name become `~0` and `~1`. Counts are occurrences of stripped members, never
 bytes, tokens or values.
 
+`tests/request_tolerance_gemini_ollama.rs` applies the same rule to Gemini and
+Ollama request sources at the top level and every recognized protocol-owned
+object: `contents`, `systemInstruction`, `parts`, tool declarations, tool and
+function-calling configuration, generation config, messages, tool calls,
+options and format. A null optional member or null array entry is the omitted
+form. A future discriminator is skipped beside a usable sibling; when every
+conversation variant is skipped the failure names one fixed category and path
+(`contents[].role`, `contents[].parts[]`, `messages[].role`). Configuration enums use their ordinary
+default: a future Gemini tool-calling mode becomes `auto`, a future reasoning
+level or format is omitted, and a future MIME type is the ordinary text
+response. Known media, state and server-tool guards stay refusals: Gemini
+`model`/`stream`/`cachedContent`, `fileData`, non-text modalities, media
+members and metadata, and Ollama non-empty `images` and builtin tools.
+
 The protocol-owned objects are the top-level request object, message or input
 item objects, content parts/blocks and their source objects, tool declarations,
 tool calls/results, `tool_choice`, text/response-format objects, reasoning
@@ -155,14 +169,17 @@ The details are available without changing `decode_request`'s signature:
 conversion. A clean request keeps its former direct lane and the frozen C2
 allocation budgets.
 
-Explicit semantic refusals are unchanged: Chat `web_search_options`, `n` other
-than one and invalid recognized `stream_options` values; Responses
-`previous_response_id`, `conversation`, `prompt`, `item_reference`, stateful
-`background`/`store`/`include` rules and non-empty `stream_options`; known
-cross-protocol names such as Chat `input` or Responses `max_tokens`; known
-media sources such as Responses `file_id`; and every unknown item, content or
-tool discriminator still fail. Malformed known types, duplicate-key checks and
-existing limits are likewise not relaxed.
+For Chat, Responses and Messages, explicit semantic refusals are unchanged:
+Chat `web_search_options`, `n` other than one and invalid recognized
+`stream_options` values; Responses `previous_response_id`, `conversation`,
+`prompt`, `item_reference`, stateful `background`/`store`/`include` rules and
+non-empty `stream_options`; known cross-protocol names such as Chat `input` or
+Responses `max_tokens`; known media sources such as Responses `file_id`; and
+known multimodal or server-tool variants. An unknown item, content or tool
+discriminator is instead skipped when a usable sibling remains; when none
+remains, the request fails once with one fixed category and schema position.
+Malformed known types, duplicate-key checks and existing limits are likewise
+not relaxed.
 
 The same-wire Responses raw passthrough keeps every known field byte-for-byte
 and adds `passthrough_responses_with_report`, which strips only unknown
@@ -171,9 +188,11 @@ so nested unknown siblings stay raw on that path; the canonical conversion is
 the path that reports and removes them. `passthrough_responses` returns the
 same sanitized body without the report.
 
-Scoped limitations: Gemini and Ollama request decoding are untouched; only the
-three conversation protocols are in scope. Go/Core paths and the C ABI are not
-changed here.
+Gemini and Ollama request decoding now follows the same unknown-member, null
+and future-enum rule through `tests/request_tolerance_gemini_ollama.rs`. Go/Core
+paths and the C ABI are not changed here. A Gemini media part keeps its explicit
+member validation, and Ollama builtin tools and images stay refusals, as listed
+above.
 
 Verified on 2026-12-09 with:
 
@@ -185,6 +204,17 @@ cargo +1.94.0 clippy -p sluice-protocol --all-targets --locked --offline -- -D w
 
 Result: twelve C4b tests and the full allocation-budget suite passed, with
 clippy clean.
+
+Gemini and Ollama request tolerance was added on 2026-12-16 and verified with:
+
+```sh
+cargo +1.94.0 test -p sluice-protocol --test request_tolerance_gemini_ollama --locked --offline
+cargo +1.94.0 test -p sluice-protocol --locked --offline
+cargo +1.94.0 clippy -p sluice-protocol --all-targets --locked --offline -- -D warnings
+```
+
+Result: the ten new Gemini/Ollama request tolerance tests passed, the full
+`sluice-protocol` test suite passed with no failures, and clippy was clean.
 
 ## Public view direct coverage
 

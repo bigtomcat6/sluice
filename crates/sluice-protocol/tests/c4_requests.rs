@@ -480,13 +480,18 @@ fn c4_new_shapes_stay_typed_and_do_not_admit_unknown_members() {
     .unwrap_err();
     assert_eq!(failure.error, RequestConversionError::InvalidBody);
 
-    let invalid_display = r#"{"model":"wire","max_tokens":64,"thinking":{"type":"adaptive","display":"loud"},"messages":[{"role":"user","content":"q"}]}"#;
-    let (display_snapshot, _) = snapshot(Protocol::AnthropicMessages, invalid_display);
-    assert!(decode_request(Protocol::AnthropicMessages, &display_snapshot, false).is_err());
+    // A future display label is presentation only: it is treated as the
+    // omitted form while the adaptive intent stays usable.
+    let future_display = r#"{"model":"wire","max_tokens":64,"thinking":{"type":"adaptive","display":"loud"},"messages":[{"role":"user","content":"q"}]}"#;
+    let (display_snapshot, _) = snapshot(Protocol::AnthropicMessages, future_display);
+    decode_request(Protocol::AnthropicMessages, &display_snapshot, false)
+        .expect("future display defaults to omitted");
 
-    let invalid_context = r#"{"model":"wire","max_output_tokens":64,"reasoning":{"context":"sometimes"},"input":"q"}"#;
-    let (context_snapshot, _) = snapshot(Protocol::OpenAiResponses, invalid_context);
-    assert!(decode_request(Protocol::OpenAiResponses, &context_snapshot, false).is_err());
+    // A future reasoning context keeps the request on the target default.
+    let future_context = r#"{"model":"wire","max_output_tokens":64,"reasoning":{"context":"sometimes"},"input":"q"}"#;
+    let (context_snapshot, _) = snapshot(Protocol::OpenAiResponses, future_context);
+    decode_request(Protocol::OpenAiResponses, &context_snapshot, false)
+        .expect("future context defaults to the target default");
 
     let invalid_additional = r#"{"model":"wire","max_output_tokens":64,"input":[{"type":"additional_tools","role":"user","tools":[]},{"role":"user","content":"q"}]}"#;
     let (additional_snapshot, _) = snapshot(Protocol::OpenAiResponses, invalid_additional);

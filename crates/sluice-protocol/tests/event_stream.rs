@@ -4,8 +4,9 @@ use sluice_protocol::cross_events::{
     DecodeOutcome, DecodedFrame, DecodedFrameFacts, DecodedPayload, DecodedTerminalReasoning,
     EncodeStep, EventCodecError, EventCodecIssue, EventEditMask, EventEdits, EventRecord,
     EventStream, EventUsage, IndexedRecord, EVENT_DETAIL_EDIT, EVENT_DETAIL_ERROR_EVENT,
-    EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_REFERENCE, EVENT_DETAIL_TARGET,
-    EVENT_DETAIL_UPSTREAM_ERROR, EVENT_DETAIL_UPSTREAM_FAILED, EVENT_STREAM_MAX_STEP_BYTES,
+    EVENT_DETAIL_EVENT, EVENT_DETAIL_FRAMING, EVENT_DETAIL_REFERENCE,
+    EVENT_DETAIL_SCHEMA_CHAT_TOOL_TYPE, EVENT_DETAIL_TARGET, EVENT_DETAIL_UPSTREAM_ERROR,
+    EVENT_DETAIL_UPSTREAM_FAILED, EVENT_STREAM_MAX_STEP_BYTES,
 };
 use sluice_protocol::response_events::{InputTransformation, ResponsePhase};
 use sluice_protocol::usage::native::{
@@ -509,7 +510,10 @@ data: {"type":"response.created","response":{"id":"r1","model":"wire-b"}}"#,
 fn unsupported_source_is_not_an_upstream_failure() {
     let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
     let error = stream
-        .decode_next(b"event: unexpected\ndata: {\"choices\":[]}\n\n", true)
+        .decode_next(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":7}}]}\n\n",
+            true,
+        )
         .unwrap_err();
     assert_eq!(error.issue, EventCodecIssue::UnsupportedSource);
 }
@@ -550,7 +554,7 @@ fn ollama_ndjson_to_chat_uses_the_same_record_pipeline() {
 }
 
 #[test]
-fn chat_named_done_is_rejected_before_the_sentinel() {
+fn chat_named_done_ignores_the_event_name_before_the_sentinel() {
     let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
     let step = stream
         .decode_next(
@@ -565,13 +569,56 @@ fn chat_named_done_is_rejected_before_the_sentinel() {
         .records
         .iter()
         .any(|indexed| matches!(indexed.record, EventRecord::Finish { .. })));
-    let error = stream
+    // Chat frames are untyped. A provider event name is envelope metadata,
+    // not content or a completion decision, so the sentinel still terminates.
+    let step = stream
         .decode_next(b"event: message\ndata: [DONE]\n\n", false)
-        .unwrap_err();
+        .expect("a named Chat sentinel is still the terminal");
+    let DecodeOutcome::Frame(frame) = step.outcome else {
+        panic!("the done frame is missing");
+    };
+    assert!(frame.source_terminal);
+}
+
+#[test]
+fn same_protocol_chat_named_done_is_rejected_before_the_sentinel() {
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::OpenAiChat, "m", "r");
+    let error = decode_first_error(&mut stream, b"event: extension\ndata: [DONE]\n\n");
     assert_eq!(
         error,
         EventCodecError::new(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_EVENT),
-        "a named Chat frame is not the terminal sentinel"
+        "a same-protocol named Chat sentinel is not accepted"
+    );
+}
+
+#[test]
+fn no_usable_content_carries_a_stable_schema_detail() {
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
+    let error = decode_first_error(
+        &mut stream,
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"future_tool\"}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    );
+    assert_eq!(
+        error,
+        EventCodecError::new(
+            EventCodecIssue::UnsupportedSource,
+            EVENT_DETAIL_SCHEMA_CHAT_TOOL_TYPE
+        ),
+        "the numeric detail names the fixed schema position, not the input value"
+    );
+}
+
+#[test]
+fn same_protocol_event_stream_keeps_strict_source_gates() {
+    let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::OpenAiChat, "m", "r");
+    let error = decode_first_error(
+        &mut stream,
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"future\"}]}\n\n",
+    );
+    assert_eq!(
+        error,
+        EventCodecError::new(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_EVENT),
+        "a same-protocol event codec keeps the old unknown-finish rejection"
     );
 }
 
