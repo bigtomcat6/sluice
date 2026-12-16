@@ -220,6 +220,119 @@ mod tests {
     }
 
     #[test]
+    fn responses_sse_completed_reads_the_cache_write_counter() {
+        let mut observer = UsageObserver::new(Protocol::OpenAiResponses, BodyKind::Stream);
+        observer.on_chunk(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":25,\"cache_write_tokens\":40}}}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, Some(100));
+        assert_eq!(u.output, Some(50));
+        assert_eq!(u.cached_read, Some(25));
+        assert_eq!(u.cache_write, Some(40));
+    }
+
+    #[test]
+    fn chat_sse_final_usage_reads_the_nested_cache_write_aliases() {
+        let mut observer = UsageObserver::new(Protocol::OpenAiChat, BodyKind::Stream);
+        observer.on_chunk(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":25,\"cache_write_tokens\":40}}}\n\n");
+        observer.on_chunk(b"data: [DONE]\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, Some(100));
+        assert_eq!(u.cache_write, Some(40));
+        assert!(u.cache_write_breakdown.is_empty());
+    }
+
+    #[test]
+    fn messages_sse_keeps_the_cache_creation_breakdown_across_the_delta() {
+        let mut observer = UsageObserver::new(Protocol::AnthropicMessages, BodyKind::Stream);
+        observer.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":200,\"cache_creation\":{\"ephemeral_5m_input_tokens\":120,\"ephemeral_1h_input_tokens\":80},\"output_tokens\":1}}}\n\n");
+        observer.on_chunk(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, Some(303));
+        assert_eq!(u.cache_write, Some(200));
+        assert_eq!(u.output, Some(42));
+        let mut breakdown: Vec<(u64, u64)> = u
+            .cache_write_breakdown
+            .iter()
+            .map(|entry| (entry.seconds, entry.tokens))
+            .collect();
+        breakdown.sort_unstable();
+        assert_eq!(breakdown, vec![(300, 120), (3600, 80)]);
+    }
+
+    #[test]
+    fn responses_sse_completed_keeps_the_cache_write_breakdown() {
+        let mut observer = UsageObserver::new(Protocol::OpenAiResponses, BodyKind::Stream);
+        observer.on_chunk(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":25,\"cache_write_tokens\":40,\"cache_write_tokens_details\":{\"ttl_5m_tokens\":30,\"ttl_1h_tokens\":10}}}}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.cache_write, Some(40));
+        let mut breakdown: Vec<(u64, u64)> = u
+            .cache_write_breakdown
+            .iter()
+            .map(|entry| (entry.seconds, entry.tokens))
+            .collect();
+        breakdown.sort_unstable();
+        assert_eq!(breakdown, vec![(300, 30), (3600, 10)]);
+    }
+
+    #[test]
+    fn messages_sse_delta_cache_aware_usage_reconstructs_the_inclusive_total() {
+        let mut observer = UsageObserver::new(Protocol::AnthropicMessages, BodyKind::Stream);
+        // Chat->Messages conversion emits the first assistant frame before the
+        // final usage is known and puts the complete final usage on
+        // message_delta.
+        observer.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n");
+        observer.on_chunk(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":35,\"cache_read_input_tokens\":25,\"cache_creation_input_tokens\":40,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":10},\"output_tokens\":9}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, Some(100));
+        assert_eq!(u.cached_read, Some(25));
+        assert_eq!(u.cache_write, Some(40));
+        assert_eq!(u.output, Some(9));
+        let mut breakdown: Vec<(u64, u64)> = u
+            .cache_write_breakdown
+            .iter()
+            .map(|entry| (entry.seconds, entry.tokens))
+            .collect();
+        breakdown.sort_unstable();
+        assert_eq!(breakdown, vec![(300, 30), (3600, 10)]);
+        assert!(!u.has_invalid());
+    }
+
+    #[test]
+    fn messages_sse_legacy_delta_still_ignores_input_and_cache_read() {
+        let mut observer = UsageObserver::new(Protocol::AnthropicMessages, BodyKind::Stream);
+        observer.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n");
+        observer.on_chunk(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":35,\"cache_read_input_tokens\":25,\"output_tokens\":9}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(u.input, None);
+        assert_eq!(u.cached_read, None);
+        assert_eq!(u.cache_write, None);
+        assert_eq!(u.output, Some(9));
+    }
+
+    #[test]
+    fn messages_sse_sparse_cache_write_delta_keeps_the_prior_inclusive_total() {
+        let mut observer = UsageObserver::new(Protocol::AnthropicMessages, BodyKind::Stream);
+        observer.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":200,\"output_tokens\":1}}}\n\n");
+        observer.on_chunk(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"cache_creation_input_tokens\":40,\"output_tokens\":9}}\n\n");
+        observer.finish();
+        let u = observer.usage();
+        assert_eq!(
+            u.input,
+            Some(303),
+            "a partial split must not replace the complete inclusive total"
+        );
+        assert_eq!(u.cached_read, Some(100));
+        assert_eq!(u.cache_write, Some(40));
+        assert_eq!(u.output, Some(9));
+    }
+
+    #[test]
     fn messages_sse_start_and_delta() {
         let mut observer = UsageObserver::new(Protocol::AnthropicMessages, BodyKind::Stream);
         observer.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":200,\"output_tokens\":1}}}\n\n");

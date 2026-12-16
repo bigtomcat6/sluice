@@ -7473,15 +7473,29 @@ fn responses_usage(tokens: Tokens) -> Value {
     Value::Object(usage)
 }
 
+/// A cache-write split is usable only when the inclusive input can carry the
+/// read and write counters. An incompatible split falls back to the pre-write
+/// behavior: the write is ignored rather than inflating the source total.
+fn messages_cache_write(tokens: Tokens) -> Option<u64> {
+    let write = tokens.cache_write?;
+    if let Some(input) = tokens.input {
+        if tokens.cached_read.unwrap_or(0).saturating_add(write) > input {
+            return None;
+        }
+    }
+    Some(write)
+}
+
 fn messages_usage(tokens: Tokens) -> Value {
     let mut usage = Map::new();
+    let cache_write = messages_cache_write(tokens);
     if let Some(input) = tokens.input {
         let uncached = input
             .saturating_sub(tokens.cached_read.unwrap_or(0))
-            .saturating_sub(tokens.cache_write.unwrap_or(0));
+            .saturating_sub(cache_write.unwrap_or(0));
         usage.insert("input_tokens".to_string(), json!(uncached));
     }
-    if let Some(write) = tokens.cache_write {
+    if let Some(write) = cache_write {
         usage.insert("cache_creation_input_tokens".to_string(), json!(write));
     }
     if let Some(read) = tokens.cached_read {
@@ -7503,14 +7517,15 @@ fn messages_usage_len(tokens: Tokens) -> usize {
     const OUTPUT: usize = "\"output_tokens\":".len();
     let mut fields = 0usize;
     let mut len = 2usize;
+    let cache_write = messages_cache_write(tokens);
     if let Some(input) = tokens.input {
         let uncached = input
             .saturating_sub(tokens.cached_read.unwrap_or(0))
-            .saturating_sub(tokens.cache_write.unwrap_or(0));
+            .saturating_sub(cache_write.unwrap_or(0));
         fields += 1;
         len += INPUT + decimal_len_u64(uncached);
     }
-    if let Some(write) = tokens.cache_write {
+    if let Some(write) = cache_write {
         fields += 1;
         len += CACHE_WRITE + decimal_len_u64(write);
     }
@@ -7552,6 +7567,12 @@ fn parse_chat_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, Adapt
             let details = as_object(details, "prompt token details")?;
             if let Some(cached) = opt_u64(details, "cached_tokens")? {
                 tokens.cached_read = Some(cached);
+            }
+            if tokens.cache_write.is_none() {
+                tokens.cache_write = opt_detail_u64(details, "cache_creation_input_tokens");
+                if tokens.cache_write.is_none() {
+                    tokens.cache_write = opt_detail_u64(details, "cache_write_tokens");
+                }
             }
         }
     }
@@ -7644,14 +7665,19 @@ fn parse_responses_usage(object: &Map<String, Value>) -> Result<Option<Tokens>, 
     let mut tokens = Tokens {
         input: opt_u64(usage, "input_tokens")?,
         output: opt_u64(usage, "output_tokens")?,
-        cache_write: opt_u64(usage, "cache_creation_input_tokens")?,
         ..Tokens::default()
     };
     if let Some(details) = usage.get("input_tokens_details") {
         if !details.is_null() {
             let details = as_object(details, "input token details")?;
             tokens.cached_read = opt_u64(details, "cached_tokens")?;
+            tokens.cache_write = opt_detail_u64(details, "cache_write_tokens");
         }
+    }
+    // Prefer the documented nested cache-write field. The top-level Anthropic
+    // spelling remains the legacy fallback only when the nested field is absent.
+    if tokens.cache_write.is_none() {
+        tokens.cache_write = opt_u64(usage, "cache_creation_input_tokens")?;
     }
     if let Some(details) = usage.get("output_tokens_details") {
         if !details.is_null() {
@@ -7740,6 +7766,13 @@ fn opt_u64(object: &Map<String, Value>, key: &'static str) -> Result<Option<u64>
         }
         Some(_) => Err(AdapterError::new(format!("{key} must be an integer"))),
     }
+}
+
+/// New optional usage details are observations, not stream invariants. A
+/// malformed value makes just that detail unusable; an otherwise valid body or
+/// stream must not fail because of it.
+fn opt_detail_u64(object: &Map<String, Value>, key: &'static str) -> Option<u64> {
+    opt_u64(object, key).ok().flatten()
 }
 
 /// Whether a Chat delta still carries answer content. Unknown members and
@@ -7861,6 +7894,25 @@ mod tests {
         run(from, to, wire).unwrap()
     }
 
+    fn chat_completed_wire(usage: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"x\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{usage}}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    fn responses_completed_wire(usage: &str) -> String {
+        format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}}}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_up\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[{{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"x\",\"annotations\":[]}}]}}],\"usage\":{usage}}}}}\n\n"
+        )
+    }
+
+    fn messages_usage_of(from: Protocol, wire: &str) -> Value {
+        let (frames, _, _) = translate(from, Protocol::AnthropicMessages, wire);
+        view(Protocol::AnthropicMessages, &frames)
+            .usage
+            .expect("translated messages usage")
+    }
+
     #[test]
     fn messages_usage_len_matches_the_serialized_usage() {
         for tokens in [
@@ -7874,6 +7926,13 @@ mod tests {
                 output: Some(50),
                 cached_read: Some(30),
                 cache_write: Some(20),
+                ..Tokens::default()
+            },
+            Tokens {
+                input: Some(100),
+                output: Some(50),
+                cached_read: Some(80),
+                cache_write: Some(30),
                 ..Tokens::default()
             },
             Tokens {
@@ -8551,6 +8610,175 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn source_cache_write_moves_out_of_streamed_messages_input() {
+        let chat = concat!(
+            "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":25,\"cache_write_tokens\":40}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (frames, _, _) = translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, chat);
+        let usage = view(Protocol::AnthropicMessages, &frames)
+            .usage
+            .expect("translated messages usage");
+        assert_eq!(usage["input_tokens"], 35);
+        assert_eq!(usage["cache_creation_input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+        assert_eq!(usage["output_tokens"], 9);
+
+        let alias_chat = concat!(
+            "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"cache_creation_input_tokens\":12,\"prompt_tokens_details\":{\"cache_creation_input_tokens\":7,\"cache_write_tokens\":9}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (frames, _, _) = translate(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            alias_chat,
+        );
+        let usage = view(Protocol::AnthropicMessages, &frames)
+            .usage
+            .expect("translated messages usage");
+        assert_eq!(usage["cache_creation_input_tokens"], 12);
+        assert_eq!(usage["input_tokens"], 88);
+
+        let responses = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"model\":\"wire-large\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"x\"}\n\n",
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"text\":\"x\"}\n\n",
+            "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"x\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"x\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"wire-large\",\"output\":[{\"type\":\"message\",\"id\":\"msg_up\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"x\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":25,\"cache_write_tokens\":40}}}}\n\n"
+        );
+        let (frames, _, _) = translate(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            responses,
+        );
+        let usage = view(Protocol::AnthropicMessages, &frames)
+            .usage
+            .expect("translated messages usage");
+        assert_eq!(usage["input_tokens"], 35);
+        assert_eq!(usage["cache_creation_input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+        assert_eq!(usage["output_tokens"], 9);
+    }
+
+    #[test]
+    fn converted_chat_stream_reobserves_the_full_cache_usage() {
+        let chat = chat_completed_wire(
+            r#"{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":25,"cache_write_tokens":40}}"#,
+        );
+        let (frames, _, _) = translate(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat);
+        let wire = Bytes::from(frames.concat());
+        let usage = crate::observer::observe_bytes(
+            Protocol::AnthropicMessages,
+            crate::observer::BodyKind::Stream,
+            &wire,
+        );
+        assert_eq!(usage.input, Some(100));
+        assert_eq!(usage.cached_read, Some(25));
+        assert_eq!(usage.cache_write, Some(40));
+        assert_eq!(usage.output, Some(9));
+    }
+
+    #[test]
+    fn malformed_new_nested_cache_write_detail_does_not_fail_stream_conversion() {
+        let chat_bad_alias = chat_completed_wire(
+            r#"{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":25,"cache_creation_input_tokens":"bad","cache_write_tokens":40}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiChat, &chat_bad_alias);
+        assert_eq!(usage["input_tokens"], 35);
+        assert_eq!(usage["cache_creation_input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+
+        let chat_bad = chat_completed_wire(
+            r#"{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":25,"cache_write_tokens":"bad"}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiChat, &chat_bad);
+        assert_eq!(usage["input_tokens"], 75);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+        assert!(usage.get("cache_creation_input_tokens").is_none());
+
+        let responses_bad = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":25,"cache_write_tokens":"bad"}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &responses_bad);
+        assert_eq!(usage["input_tokens"], 75);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+        assert!(usage.get("cache_creation_input_tokens").is_none());
+
+        let responses_bad_alias = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"cache_creation_input_tokens":40,"input_tokens_details":{"cached_tokens":25,"cache_write_tokens":"bad"}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &responses_bad_alias);
+        assert_eq!(usage["input_tokens"], 35);
+        assert_eq!(usage["cache_creation_input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+    }
+
+    #[test]
+    fn responses_documented_nested_cache_write_wins_over_the_legacy_top_level_zero() {
+        let nested = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"cache_creation_input_tokens":0,"input_tokens_details":{"cached_tokens":25,"cache_write_tokens":40}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &nested);
+        assert_eq!(usage["input_tokens"], 35);
+        assert_eq!(usage["cache_creation_input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+
+        let legacy_only = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"cache_creation_input_tokens":0,"input_tokens_details":{"cached_tokens":25}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &legacy_only);
+        assert_eq!(usage["input_tokens"], 75);
+        assert_eq!(usage["cache_creation_input_tokens"], 0);
+        assert_eq!(usage["cache_read_input_tokens"], 25);
+    }
+
+    #[test]
+    fn incompatible_cache_write_split_does_not_inflate_the_streamed_source_total() {
+        let chat = chat_completed_wire(
+            r#"{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":30}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiChat, &chat);
+        assert_eq!(usage["input_tokens"], 20);
+        assert_eq!(usage["cache_read_input_tokens"], 80);
+        assert!(usage.get("cache_creation_input_tokens").is_none());
+        assert_eq!(usage["output_tokens"], 9);
+
+        let responses = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":30}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &responses);
+        assert_eq!(usage["input_tokens"], 20);
+        assert_eq!(usage["cache_read_input_tokens"], 80);
+        assert!(usage.get("cache_creation_input_tokens").is_none());
+        assert_eq!(usage["output_tokens"], 9);
+
+        let zero_remaining = responses_completed_wire(
+            r#"{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":70,"cache_write_tokens":30}}"#,
+        );
+        let usage = messages_usage_of(Protocol::OpenAiResponses, &zero_remaining);
+        assert_eq!(usage["input_tokens"], 0);
+        assert_eq!(usage["cache_read_input_tokens"], 70);
+        assert_eq!(usage["cache_creation_input_tokens"], 30);
+
+        let late_write = concat!(
+            "data: {\"id\":\"chatcmpl-up\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wire-large\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cache_write_tokens\":30}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let usage = messages_usage_of(Protocol::OpenAiChat, late_write);
+        assert_eq!(usage["input_tokens"], 20);
+        assert_eq!(usage["cache_read_input_tokens"], 80);
+        assert!(usage.get("cache_creation_input_tokens").is_none());
+        assert_eq!(usage["output_tokens"], 9);
     }
 
     fn chat_tool(id: &str, name: &str, arguments: &str, index: usize) -> String {
