@@ -59,7 +59,8 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::adapter::{
-    project_native_frame, AdapterConversion, AdapterError, NativeFrameContext, TerminalReasoning,
+    project_native_frame, AdapterConversion, AdapterError, AdapterSchema, NativeFrameContext,
+    TerminalReasoning,
 };
 use crate::cross_stream::{
     BlockId, BlockKind as CoreBlockKind, Decoder, Encoder, Event, EventList, Finish as CoreFinish,
@@ -147,6 +148,21 @@ pub const EVENT_DETAIL_REFERENCE: u16 = 13;
 /// A session emission carried an edit mask or value set that does not match
 /// the target record's finite editable fields.
 pub const EVENT_DETAIL_EDIT: u16 = 14;
+/// Cross-wire no-usable-content schema positions. Each value names the fixed
+/// member pattern that carried only skipped semantic variants; no upstream
+/// value crosses this boundary.
+pub const EVENT_DETAIL_SCHEMA_CHAT_TOOL_TYPE: u16 = 15;
+pub const EVENT_DETAIL_SCHEMA_CHAT_TOOL_NAME: u16 = 16;
+pub const EVENT_DETAIL_SCHEMA_MESSAGES_BLOCK_TYPE: u16 = 17;
+pub const EVENT_DETAIL_SCHEMA_MESSAGES_TOOL_NAME: u16 = 18;
+pub const EVENT_DETAIL_SCHEMA_MESSAGES_DELTA_TYPE: u16 = 19;
+pub const EVENT_DETAIL_SCHEMA_RESPONSES_PART_TYPE: u16 = 20;
+pub const EVENT_DETAIL_SCHEMA_RESPONSES_ITEM_TYPE: u16 = 21;
+pub const EVENT_DETAIL_SCHEMA_RESPONSES_REASONING_TYPE: u16 = 22;
+pub const EVENT_DETAIL_SCHEMA_RESPONSES_TOOL_NAME: u16 = 23;
+pub const EVENT_DETAIL_SCHEMA_GEMINI_PART_TYPE: u16 = 24;
+pub const EVENT_DETAIL_SCHEMA_GEMINI_FUNCTION_NAME: u16 = 25;
+pub const EVENT_DETAIL_SCHEMA_OLLAMA_FUNCTION_NAME: u16 = 26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCodecError {
@@ -947,6 +963,10 @@ enum StreamState {
 /// reference to caller memory.
 pub struct EventStream {
     source: Protocol,
+    /// True when source and target are the same protocol. That path keeps the
+    /// historical strict source gates, including the Chat/Gemini named-event
+    /// rejection, while cross-wire frames are untyped.
+    same_wire: bool,
     decoder: Decoder,
     encoder: Encoder,
     framing: Framing,
@@ -1026,7 +1046,8 @@ impl EventStream {
         let budget = Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES));
         Self {
             source,
-            decoder: Decoder::new(source),
+            same_wire: source == target,
+            decoder: Decoder::new(source, source != target),
             encoder: Encoder::new(
                 target,
                 source,
@@ -1932,10 +1953,13 @@ impl EventStream {
             SourceItem::Ndjson(line) => (None, line),
         };
         let data = data.trim();
-        // Chat and Gemini use untyped `data:` frames. A named event is a
-        // protocol disagreement even when its data is the `[DONE]` sentinel,
-        // matching the Go baseline's event-name check before the sentinel.
-        if matches!(self.source, Protocol::OpenAiChat | Protocol::Gemini)
+        // Chat and Gemini use untyped `data:` frames. A named event on a
+        // same-protocol stream is a protocol disagreement even when its data
+        // is the `[DONE]` sentinel or empty, matching the Go baseline's
+        // event-name check before the sentinel. A cross-wire frame accepts the
+        // name as envelope metadata.
+        if self.same_wire
+            && matches!(self.source, Protocol::OpenAiChat | Protocol::Gemini)
             && event_name.as_deref().is_some_and(|name| !name.is_empty())
         {
             return Err(self.fail(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_EVENT));
@@ -1977,7 +2001,13 @@ impl EventStream {
                 let detail = upstream_failed_detail(self.source, event_name.as_deref(), &value);
                 return Err(self.fail(EventCodecIssue::UpstreamFailed, detail));
             }
-            Err(_) => return Err(self.fail(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_EVENT)),
+            Err(error) => {
+                let detail = error
+                    .schema()
+                    .map(schema_detail)
+                    .unwrap_or(EVENT_DETAIL_EVENT);
+                return Err(self.fail(EventCodecIssue::UnsupportedSource, detail));
+            }
         };
         if terminal && self.source_terminal {
             return Err(self.fail(EventCodecIssue::UnsupportedSource, EVENT_DETAIL_TERMINAL));
@@ -2244,6 +2274,25 @@ fn upstream_failed_detail(source: Protocol, event: Option<&str>, value: &Value) 
                 EVENT_DETAIL_ERROR_EVENT
             }
         }
+    }
+}
+
+/// Stable numeric schema position for a cross-wire no-usable-content failure.
+/// The detail names a fixed member pattern, never an upstream value.
+fn schema_detail(schema: AdapterSchema) -> u16 {
+    match schema {
+        AdapterSchema::ChatToolType => EVENT_DETAIL_SCHEMA_CHAT_TOOL_TYPE,
+        AdapterSchema::ChatToolName => EVENT_DETAIL_SCHEMA_CHAT_TOOL_NAME,
+        AdapterSchema::MessagesBlockType => EVENT_DETAIL_SCHEMA_MESSAGES_BLOCK_TYPE,
+        AdapterSchema::MessagesToolName => EVENT_DETAIL_SCHEMA_MESSAGES_TOOL_NAME,
+        AdapterSchema::MessagesDeltaType => EVENT_DETAIL_SCHEMA_MESSAGES_DELTA_TYPE,
+        AdapterSchema::ResponsesPartType => EVENT_DETAIL_SCHEMA_RESPONSES_PART_TYPE,
+        AdapterSchema::ResponsesItemType => EVENT_DETAIL_SCHEMA_RESPONSES_ITEM_TYPE,
+        AdapterSchema::ResponsesReasoningType => EVENT_DETAIL_SCHEMA_RESPONSES_REASONING_TYPE,
+        AdapterSchema::ResponsesToolName => EVENT_DETAIL_SCHEMA_RESPONSES_TOOL_NAME,
+        AdapterSchema::GeminiPartType => EVENT_DETAIL_SCHEMA_GEMINI_PART_TYPE,
+        AdapterSchema::GeminiFunctionName => EVENT_DETAIL_SCHEMA_GEMINI_FUNCTION_NAME,
+        AdapterSchema::OllamaFunctionName => EVENT_DETAIL_SCHEMA_OLLAMA_FUNCTION_NAME,
     }
 }
 

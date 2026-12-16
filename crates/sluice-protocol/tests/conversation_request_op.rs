@@ -146,23 +146,28 @@ fn empty_target_arrays_stay_null_like_the_go_encoders() {
 }
 
 #[test]
-fn a_long_top_level_key_stays_in_the_unsupported_category() {
-    // Go's Ollama decoder has no per-key byte cap: it reads the body and
-    // reports the unsupported category, including when a message also carries
-    // an unsupported member. The snapshot must not pre-empt that with an
-    // invalid-body refusal from a 256-byte key cap.
+fn a_long_top_level_key_is_stripped_without_an_invalid_body() {
+    // The snapshot must not apply a 256-byte key cap. A long unknown top-level
+    // member is stripped and reported like any other unknown sibling, and the
+    // usable message still converts.
     let key = "0".repeat(257);
-    let body = format!(r#"{{"model":"a","{key}":0,"messages":[{{"role":"user","":""}}]}}"#);
+    let body = format!(r#"{{"model":"a","{key}":0,"messages":[{{"role":"user","content":"x"}}]}}"#);
     let (snapshot, _, parsed_stream) =
         RequestSnapshot::parse(body.as_bytes(), Protocol::Ollama).expect("body parses");
     let mut options = base_options("wire", false, &[]);
+    options.stream = parsed_stream;
     options.body_stream = parsed_stream;
-    let error = convert_request(Protocol::Ollama, Protocol::OpenAiChat, &snapshot, &options)
-        .expect_err("the long key must not become an invalid body");
-    assert!(matches!(
-        error.error,
-        RequestConversionError::UnsupportedFeature { .. }
-    ));
+    let converted = convert_request(Protocol::Ollama, Protocol::OpenAiChat, &snapshot, &options)
+        .expect("the long unknown key is stripped");
+    let value: Value = serde_json::from_slice(&converted.body).unwrap();
+    assert_eq!(value["messages"][0]["content"], "x");
+    assert!(!serde_json::to_string(&value).unwrap().contains(&key));
+    assert_eq!(
+        converted
+            .losses
+            .count(sluice_protocol::cross_request::RequestLoss::UnknownField),
+        1
+    );
 }
 
 fn carry_record() -> CarryRecord {
@@ -268,38 +273,45 @@ fn missing_tool_type_stays_invalid_body_before_an_unknown_member() {
 }
 
 #[test]
-fn non_function_tool_type_is_unsupported_like_go() {
+fn non_function_tool_type_keeps_ollama_strict_and_skips_conversation_variants() {
+    let ollama = br#"{"model":"a","stream":false,"messages":[{"role":"user","content":""}],"tools":[{"type":""}]}"#;
+    let error = convert(
+        Protocol::Ollama,
+        Protocol::AnthropicMessages,
+        ollama,
+        &base_options("wire", false, &[]),
+    )
+    .expect_err("Ollama keeps its explicit non-function tool refusal");
+    assert!(
+        matches!(
+            error,
+            RequestConversionError::UnsupportedFeature {
+                field_shaped: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+
     for (source, target, body) in [
         (
-            Protocol::Ollama,
-            Protocol::AnthropicMessages,
-            br#"{"model":"a","stream":false,"messages":[{"role":"user","content":""}],"tools":[{"type":""}]}"#
-                .as_slice(),
-        ),
-        (
             Protocol::OpenAiChat,
-            Protocol::AnthropicMessages,
-            br#"{"model":"a","messages":[{"role":"user","content":"x"}],"tools":[{"type":"x"}]}"#
+            Protocol::OpenAiResponses,
+            br#"{"model":"a","messages":[{"role":"user","content":"q"}],"tools":[{"type":"x"}]}"#
                 .as_slice(),
         ),
         (
             Protocol::AnthropicMessages,
-            Protocol::OpenAiChat,
-            br#"{"model":"a","max_tokens":64,"messages":[{"role":"user","content":"x"}],"tools":[{"type":"x"}]}"#
+            Protocol::OpenAiResponses,
+            br#"{"model":"a","max_tokens":64,"messages":[{"role":"user","content":"q"}],"tools":[{"type":"x"}]}"#
                 .as_slice(),
         ),
     ] {
-        let error = convert(source, target, body, &base_options("wire", false, &[]))
-            .expect_err("non-function tool type");
+        let output = convert(source, target, body, &base_options("wire", false, &[]))
+            .expect("future tool type is skipped beside a usable user turn");
         assert!(
-            matches!(
-                error,
-                RequestConversionError::UnsupportedFeature {
-                    field_shaped: false,
-                    ..
-                }
-            ),
-            "{source:?}: {error:?}"
+            !serde_json::to_string(&output).unwrap().contains("\"x\""),
+            "{source:?}: {output}"
         );
     }
 }

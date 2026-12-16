@@ -307,7 +307,7 @@ fn chat_refusals_do_not_change_category_or_priority() {
             RequestConversionError::UnsupportedFeature {
                 field_shaped: false,
                 field: None,
-                detail: String::new(),
+                detail: "legacy function messages cannot be converted".to_owned(),
             },
         ),
         (

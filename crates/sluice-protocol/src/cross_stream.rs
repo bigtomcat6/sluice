@@ -38,7 +38,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::adapter::AdapterError;
+use crate::adapter::{AdapterError, AdapterSchema};
 use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
 use crate::response_events::{InputTransformation, ResponsePhase};
@@ -237,6 +237,10 @@ const MAX_RESPONSES_DECODER_BYTES: usize = 1024 * 1024;
 /// A whole stream holds at most this many item identities. This bounds maps,
 /// vectors and empty items even when their byte charges stay small.
 const MAX_RETAINED_ITEMS: usize = 1024;
+
+/// One Responses item may skip at most this many content-part positions before
+/// the stream is rejected. The decoder byte budget remains the overall bound.
+const MAX_SKIPPED_CONTENT_PARTS: usize = 1024;
 
 /// Per-item bookkeeping (map nodes, vector slots, flags) charged before an
 /// identity, text, reasoning or argument byte is retained.
@@ -800,7 +804,7 @@ impl StreamTranslator {
         tool_names: ToolNameMap,
     ) -> Self {
         Self {
-            decoder: Decoder::new(from),
+            decoder: Decoder::new(from, from != to),
             encoder: Encoder::new(
                 to,
                 from,
@@ -1182,6 +1186,40 @@ impl IntoIterator for EventList {
 // Source decoders
 // ---------------------------------------------------------------------------
 
+/// Cross-wire tolerance for one source stream.
+///
+/// Unknown object members are ignored, an explicit null is an omitted member,
+/// an unknown enum falls back to its finite default, and an unknown semantic
+/// variant (content part, tool call, role or extension-only event) is skipped
+/// without inventing a replacement. This state records that a skipped variant
+/// carried semantics we could not represent. If the stream then reaches its
+/// genuine terminal with no usable content at all, the conversion fails with
+/// a fixed category and schema path instead of completing an empty answer.
+#[derive(Default)]
+struct Tolerance {
+    skipped: Option<AdapterSchema>,
+    usable: bool,
+}
+
+impl Tolerance {
+    fn skip(&mut self, schema: AdapterSchema) {
+        if self.skipped.is_none() {
+            self.skipped = Some(schema);
+        }
+    }
+
+    fn usable(&mut self) {
+        self.usable = true;
+    }
+
+    fn check(&self, protocol: &'static str) -> Result<(), AdapterError> {
+        match self.skipped {
+            Some(schema) if !self.usable => Err(AdapterError::no_usable_content(schema, protocol)),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(crate) enum Decoder {
     Chat(ChatDecoder),
     Responses(ResponsesDecoder),
@@ -1191,16 +1229,22 @@ pub(crate) enum Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new(protocol: Protocol) -> Self {
+    /// Build one source decoder. Cross-wire translation is tolerant; a
+    /// same-protocol translation keeps the strict source gates and defaults
+    /// the same-wire forwarding and projection contracts already rely on.
+    pub(crate) fn new(protocol: Protocol, tolerant: bool) -> Self {
         match protocol {
-            Protocol::OpenAiChat => Self::Chat(ChatDecoder::default()),
-            Protocol::OpenAiResponses => Self::Responses(ResponsesDecoder::new()),
-            Protocol::AnthropicMessages => Self::Messages(MessagesDecoder::default()),
-            Protocol::Gemini => Self::Gemini(GeminiDecoder::default()),
-            Protocol::Ollama => Self::Ollama(OllamaDecoder::default()),
+            Protocol::OpenAiChat => Self::Chat(ChatDecoder::with_tolerance(tolerant)),
+            Protocol::OpenAiResponses => {
+                Self::Responses(ResponsesDecoder::with_tolerance(tolerant))
+            }
+            Protocol::AnthropicMessages => {
+                Self::Messages(MessagesDecoder::with_tolerance(tolerant))
+            }
+            Protocol::Gemini => Self::Gemini(GeminiDecoder::with_tolerance(tolerant)),
+            Protocol::Ollama => Self::Ollama(OllamaDecoder::with_tolerance(tolerant)),
         }
     }
-
     pub(crate) fn decode(
         &mut self,
         event: Option<&str>,
@@ -1256,6 +1300,8 @@ pub(crate) struct ChatDecoder {
     open_tools: BTreeSet<BlockId>,
     content: Option<(BlockId, BlockKind)>,
     next_generated_id: usize,
+    tolerance: Tolerance,
+    tolerant: bool,
 }
 
 #[derive(Clone)]
@@ -1263,17 +1309,25 @@ struct ChatTool {
     id: String,
     ordinal: usize,
     block: BlockId,
+    /// The variant was skipped as unknown. Later fragments at the same source
+    /// index stay skipped instead of becoming a second tool start.
+    skipped: bool,
 }
 
 impl ChatDecoder {
+    fn with_tolerance(tolerant: bool) -> Self {
+        Self {
+            tolerant,
+            ..Self::default()
+        }
+    }
+
     fn decode(
         &mut self,
         event: Option<&str>,
         value: &Value,
     ) -> Result<(EventList, bool), AdapterError> {
-        // Chat streams are untyped `data:` frames. A provider event name is a
-        // protocol disagreement, not something to guess around.
-        if event.is_some() {
+        if !self.tolerant && event.is_some() {
             return Err(AdapterError::new(
                 "openai-chat stream frame carried an unexpected event name",
             ));
@@ -1297,14 +1351,16 @@ impl ChatDecoder {
         }
 
         if let Some(raw_choices) = object.get("choices") {
-            let choices = as_array(raw_choices, "choices")?;
-            if choices.len() > 1 {
-                return Err(AdapterError::new(
-                    "openai-chat stream carries more than one choice",
-                ));
-            }
-            if let Some(choice) = choices.first() {
-                events.extend(self.choice(choice)?);
+            if !raw_choices.is_null() || !self.tolerant {
+                let choices = as_array(raw_choices, "choices")?;
+                if choices.len() > 1 {
+                    return Err(AdapterError::new(
+                        "openai-chat stream carries more than one choice",
+                    ));
+                }
+                if let Some(choice) = choices.first() {
+                    events.extend(self.choice(choice)?);
+                }
             }
         }
 
@@ -1351,6 +1407,7 @@ impl ChatDecoder {
             return Ok(Some(EventList::none()));
         }
         let text = text.to_string();
+        self.tolerance.usable();
         Ok(Some(match self.content {
             Some((block, BlockKind::Text)) => EventList::one(Event::Text {
                 block,
@@ -1392,6 +1449,7 @@ impl ChatDecoder {
         if text.is_empty() {
             return;
         }
+        self.tolerance.usable();
         let block = match self.content {
             Some((block, open)) if open == kind => block,
             _ => {
@@ -1430,24 +1488,51 @@ impl ChatDecoder {
         if let Some(raw_delta) = choice.get("delta") {
             if !raw_delta.is_null() {
                 let delta = as_object(raw_delta, "openai-chat delta")?;
-                if self.finished && !chat_delta_is_empty(delta) {
+                let content_after_finish = if self.tolerant {
+                    chat_delta_has_content(delta)
+                } else {
+                    !chat_delta_is_empty(delta)
+                };
+                if self.finished && content_after_finish {
                     return Err(AdapterError::new(
                         "openai-chat stream carried content after its finish reason",
                     ));
                 }
+                // A role marker is metadata. An unknown or non-assistant role
+                // is not converted into a different role; it simply carries no
+                // content and the frame's usable siblings still convert. The
+                // strict same-protocol path keeps its historical rejection.
                 if let Some(role) = opt_str(delta, "role")? {
-                    if role != "assistant" {
+                    if !self.tolerant && role != "assistant" {
                         return Err(AdapterError::new("openai-chat delta role is not assistant"));
                     }
                 }
-                let reasoning = match (delta.get("reasoning_content"), delta.get("reasoning")) {
-                    (Some(_), Some(_)) => {
-                        return Err(AdapterError::new(
-                            "openai-chat delta carries two reasoning fields",
-                        ));
+                // `reasoning_content` is canonical. Cross-wire accepts the
+                // `reasoning` alias only when the canonical member is absent
+                // or null; the strict same-protocol path keeps the historical
+                // either-or shape and rejects both members.
+                let reasoning = if self.tolerant {
+                    match (delta.get("reasoning_content"), delta.get("reasoning")) {
+                        (Some(value), _) if !value.is_null() => {
+                            opt_string_value(value, "reasoning_content")?
+                        }
+                        (_, Some(value)) if !value.is_null() => {
+                            opt_string_value(value, "reasoning")?
+                        }
+                        _ => None,
                     }
-                    (Some(v), None) | (None, Some(v)) => opt_string_value(v, "reasoning")?,
-                    (None, None) => None,
+                } else {
+                    match (delta.get("reasoning_content"), delta.get("reasoning")) {
+                        (Some(_), Some(_)) => {
+                            return Err(AdapterError::new(
+                                "openai-chat delta carries two reasoning fields",
+                            ));
+                        }
+                        (Some(value), None) | (None, Some(value)) => {
+                            opt_string_value(value, "reasoning")?
+                        }
+                        (None, None) => None,
+                    }
                 };
                 if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
                     self.push_content(BlockKind::Thinking, text, &mut events);
@@ -1462,7 +1547,9 @@ impl ChatDecoder {
                     }
                 }
                 if let Some(raw_calls) = delta.get("tool_calls") {
-                    events.extend(self.tool_calls(raw_calls)?);
+                    if !raw_calls.is_null() || !self.tolerant {
+                        events.extend(self.tool_calls(raw_calls)?);
+                    }
                 }
             }
         }
@@ -1473,7 +1560,17 @@ impl ChatDecoder {
                         "openai-chat stream repeated its finish reason",
                     ));
                 }
-                let mut finish = chat_finish(reason)?;
+                let has_calls = !self.open_tools.is_empty();
+                let mut finish = if self.tolerant {
+                    chat_finish(reason, has_calls)
+                } else {
+                    chat_finish_strict(reason)?
+                };
+                if self.tolerant && finish == Finish::ToolCalls && !has_calls {
+                    // A known tool completion without a usable call would leave
+                    // the client waiting for a tool that was skipped.
+                    finish = Finish::Stop;
+                }
                 if self.refusal && finish == Finish::Stop {
                     finish = Finish::Refusal;
                 }
@@ -1482,6 +1579,9 @@ impl ChatDecoder {
                 // only point where held blocks may be promoted; [DONE] alone
                 // is the success terminal and must not invent an end.
                 self.end_open_blocks(&mut events);
+                if self.tolerant {
+                    self.tolerance.check("openai-chat")?;
+                }
                 events.push(Event::Finish {
                     finish,
                     stop_sequence: None,
@@ -1497,13 +1597,6 @@ impl ChatDecoder {
         let mut events = Vec::new();
         for (position, raw) in calls.iter().enumerate() {
             let call = as_object(raw, "tool call delta")?;
-            if let Some(kind) = opt_str(call, "type")? {
-                if kind != "function" {
-                    return Err(AdapterError::new(
-                        "openai-chat stream carries a non-function tool call",
-                    ));
-                }
-            }
             let source_index = match call.get("index") {
                 None | Some(Value::Null) => position,
                 Some(_) => opt_u64(call, "index")?
@@ -1514,21 +1607,64 @@ impl ChatDecoder {
             let mut name = "";
             let mut args = "";
             if let Some(raw_function) = call.get("function") {
-                let function = as_object(raw_function, "tool call function")?;
-                name = opt_str(function, "name")?.unwrap_or("");
-                args = opt_str(function, "arguments")?.unwrap_or("");
+                if !raw_function.is_null() || !self.tolerant {
+                    let function = as_object(raw_function, "tool call function")?;
+                    name = opt_str(function, "name")?.unwrap_or("");
+                    args = opt_str(function, "arguments")?.unwrap_or("");
+                }
             }
             let known = self.tools.get(&source_index).cloned();
             let new_call = match &known {
                 None => true,
                 Some(tool) => !id.is_empty() && id != tool.id,
             };
+            if known.as_ref().is_some_and(|tool| tool.skipped) && !new_call {
+                // A later fragment of an already-skipped tool variant never
+                // becomes a tool start, content or a finish decision.
+                continue;
+            }
             if new_call {
-                if name.is_empty() {
-                    return Err(AdapterError::new(
-                        "openai-chat tool call started without a name",
-                    ));
+                let kind_ok = match opt_str(call, "type")? {
+                    None | Some("function") => true,
+                    Some(_) => false,
+                };
+                if !kind_ok {
+                    if !self.tolerant {
+                        return Err(AdapterError::new(
+                            "openai-chat stream carries a non-function tool call",
+                        ));
+                    }
+                    self.tolerance.skip(AdapterSchema::ChatToolType);
+                    self.tools.insert(
+                        source_index,
+                        ChatTool {
+                            id: id.to_string(),
+                            ordinal: 0,
+                            block: BlockId(0),
+                            skipped: true,
+                        },
+                    );
+                    continue;
                 }
+                if name.is_empty() {
+                    if !self.tolerant {
+                        return Err(AdapterError::new(
+                            "openai-chat tool call started without a name",
+                        ));
+                    }
+                    self.tolerance.skip(AdapterSchema::ChatToolName);
+                    self.tools.insert(
+                        source_index,
+                        ChatTool {
+                            id: id.to_string(),
+                            ordinal: 0,
+                            block: BlockId(0),
+                            skipped: true,
+                        },
+                    );
+                    continue;
+                }
+                self.tolerance.usable();
                 self.end_content(&mut events);
                 let stable_id = if id.is_empty() {
                     self.next_generated_id += 1;
@@ -1546,6 +1682,7 @@ impl ChatDecoder {
                         id: stable_id.clone(),
                         ordinal,
                         block,
+                        skipped: false,
                     },
                 );
                 events.push(Event::ToolStart {
@@ -1561,6 +1698,9 @@ impl ChatDecoder {
                 .get(&source_index)
                 .cloned()
                 .ok_or_else(|| AdapterError::new("tool call state disappeared"))?;
+            if tool.skipped {
+                continue;
+            }
             if !args.is_empty() {
                 events.push(Event::ToolArgs {
                     block: tool.block,
@@ -1594,6 +1734,8 @@ pub(crate) struct MessagesDecoder {
     open: Option<OpenBlock>,
     next_index: usize,
     next_tool: usize,
+    tolerance: Tolerance,
+    tolerant: bool,
 }
 
 struct OpenBlock {
@@ -1613,9 +1755,20 @@ enum MessagesBlockKind {
     Text,
     Thinking,
     Tool,
+    /// A recognized block position whose content variant is unknown. Its
+    /// deltas and stop remain accepted so later blocks keep their indices, but
+    /// it produces no event.
+    Skipped,
 }
 
 impl MessagesDecoder {
+    fn with_tolerance(tolerant: bool) -> Self {
+        Self {
+            tolerant,
+            ..Self::default()
+        }
+    }
+
     fn decode(
         &mut self,
         event: Option<&str>,
@@ -1639,14 +1792,18 @@ impl MessagesDecoder {
             ));
         }
         if !self.started {
-            if kind != "message_start" {
-                return Err(AdapterError::new(
-                    "anthropic-messages stream did not begin with message_start",
-                ));
+            if kind == "message_start" {
+                return self
+                    .start(object)
+                    .map(|events| (EventList::many(events), false));
             }
-            return self
-                .start(object)
-                .map(|events| (EventList::many(events), false));
+            if self.tolerant && !messages_known_kind(kind) {
+                // Extension-only event: it carries no content or completion.
+                return Ok((EventList::none(), false));
+            }
+            return Err(AdapterError::new(
+                "anthropic-messages stream did not begin with message_start",
+            ));
         }
         if kind == "content_block_delta" {
             if let Some(event) = self.fast_text_delta(object) {
@@ -1682,16 +1839,24 @@ impl MessagesDecoder {
                 }
                 Ok((EventList::none(), true))
             }
-            _ => Err(AdapterError::new(
-                "anthropic-messages stream event type is not supported",
-            )),
+            _ => {
+                if self.tolerant {
+                    // An unknown named event before the stop reason is an
+                    // extension-only frame: no content and no completion.
+                    Ok((EventList::none(), false))
+                } else {
+                    Err(AdapterError::new(
+                        "anthropic-messages stream event type is not supported",
+                    ))
+                }
+            }
         }
     }
 
     /// One non-empty text delta in the already-open text block. Any other
     /// delta kind, shape or type is handled by `block_delta`, which repeats
     /// the full validation and error vocabulary.
-    fn fast_text_delta(&self, event: &Map<String, Value>) -> Option<EventList> {
+    fn fast_text_delta(&mut self, event: &Map<String, Value>) -> Option<EventList> {
         let index = event.get("index")?.as_u64()?;
         let open = self.open.as_ref()?;
         if open.index != usize::try_from(index).ok()? || open.kind != MessagesBlockKind::Text {
@@ -1705,9 +1870,12 @@ impl MessagesDecoder {
         if text.is_empty() {
             return Some(EventList::none());
         }
+        let block = open.block_id();
+        let text = text.to_string();
+        self.tolerance.usable();
         Some(EventList::one(Event::Text {
-            block: open.block_id(),
-            text: text.to_string(),
+            block,
+            text,
             signature: None,
         }))
     }
@@ -1767,6 +1935,7 @@ impl MessagesDecoder {
                 });
                 if let Some(text) = opt_str(block, "text")? {
                     if !text.is_empty() {
+                        self.tolerance.usable();
                         events.push(Event::Text {
                             block: block_id,
                             text: text.to_string(),
@@ -1787,6 +1956,7 @@ impl MessagesDecoder {
                 });
                 if let Some(text) = opt_str(block, "thinking")? {
                     if !text.is_empty() {
+                        self.tolerance.usable();
                         events.push(Event::Thinking {
                             block: block_id,
                             text: text.to_string(),
@@ -1795,6 +1965,7 @@ impl MessagesDecoder {
                 }
                 if let Some(signature) = opt_str(block, "signature")? {
                     if !signature.is_empty() {
+                        self.tolerance.usable();
                         events.push(Event::Signature {
                             block: block_id,
                             signature: signature.to_string(),
@@ -1814,6 +1985,7 @@ impl MessagesDecoder {
                         "anthropic-messages redacted_thinking data is empty",
                     ));
                 }
+                self.tolerance.usable();
                 events.push(Event::BlockStart {
                     block: block_id,
                     kind: BlockKind::Thinking,
@@ -1824,16 +1996,39 @@ impl MessagesDecoder {
                 });
             }
             "tool_use" => {
-                let id = req_str(block, "id")?;
-                let name = req_str(block, "name")?;
+                let id = if self.tolerant {
+                    opt_str(block, "id")?.unwrap_or("")
+                } else {
+                    req_str(block, "id")?
+                };
+                let name = if self.tolerant {
+                    opt_str(block, "name")?.unwrap_or("")
+                } else {
+                    req_str(block, "name")?
+                };
                 if let Some(input) = block.get("input") {
-                    let input = as_object(input, "tool_use input")?;
-                    if !input.is_empty() {
-                        return Err(AdapterError::new(
-                            "anthropic-messages tool_use started with complete input",
-                        ));
+                    if !input.is_null() || !self.tolerant {
+                        let input = as_object(input, "tool_use input")?;
+                        if !input.is_empty() {
+                            return Err(AdapterError::new(
+                                "anthropic-messages tool_use started with complete input",
+                            ));
+                        }
                     }
                 }
+                if name.is_empty() && self.tolerant {
+                    // Without a name this is not a usable tool call. Keep the
+                    // block position so later blocks and the stop stay valid,
+                    // but do not invent a tool.
+                    self.tolerance.skip(AdapterSchema::MessagesToolName);
+                    self.open = Some(OpenBlock {
+                        index,
+                        kind: MessagesBlockKind::Skipped,
+                        tool_ordinal: None,
+                    });
+                    return Ok(events);
+                }
+                self.tolerance.usable();
                 let ordinal = self.next_tool;
                 self.next_tool += 1;
                 self.open = Some(OpenBlock {
@@ -1854,9 +2049,17 @@ impl MessagesDecoder {
                 });
             }
             _ => {
-                return Err(AdapterError::new(
-                    "anthropic-messages content block type is not supported",
-                ));
+                if !skippable_messages_block(kind, self.tolerant) {
+                    return Err(AdapterError::new(
+                        "anthropic-messages content block type is not supported",
+                    ));
+                }
+                self.tolerance.skip(AdapterSchema::MessagesBlockType);
+                self.open = Some(OpenBlock {
+                    index,
+                    kind: MessagesBlockKind::Skipped,
+                    tool_ordinal: None,
+                });
             }
         }
         Ok(events)
@@ -1872,6 +2075,9 @@ impl MessagesDecoder {
                 "anthropic-messages delta targets a block that is not open",
             ));
         }
+        if open.kind == MessagesBlockKind::Skipped {
+            return Ok(Vec::new());
+        }
         let delta = as_object(
             event
                 .get("delta")
@@ -1886,6 +2092,7 @@ impl MessagesDecoder {
                 if text.is_empty() {
                     Ok(Vec::new())
                 } else {
+                    self.tolerance.usable();
                     Ok(vec![Event::Text {
                         block: open.block_id(),
                         text: text.to_string(),
@@ -1899,6 +2106,7 @@ impl MessagesDecoder {
                 if text.is_empty() {
                     Ok(Vec::new())
                 } else {
+                    self.tolerance.usable();
                     Ok(vec![Event::Thinking {
                         block: open.block_id(),
                         text: text.to_string(),
@@ -1908,6 +2116,7 @@ impl MessagesDecoder {
             "signature_delta" => {
                 require_kind(open, MessagesBlockKind::Thinking)?;
                 let signature = req_str(delta, "signature")?;
+                self.tolerance.usable();
                 Ok(vec![Event::Signature {
                     block: open.block_id(),
                     signature: signature.to_string(),
@@ -1929,12 +2138,29 @@ impl MessagesDecoder {
                     }])
                 }
             }
-            "citations_delta" => Err(AdapterError::new(
-                "anthropic-messages citations cannot be converted",
-            )),
-            _ => Err(AdapterError::new(
-                "anthropic-messages delta type is not supported",
-            )),
+            "citations_delta" => {
+                if self.tolerant {
+                    self.tolerance.skip(AdapterSchema::MessagesDeltaType);
+                    Ok(Vec::new())
+                } else {
+                    Err(AdapterError::new(
+                        "anthropic-messages citations cannot be converted",
+                    ))
+                }
+            }
+            _ => {
+                if self.tolerant {
+                    // Unknown delta variants carry content this conversion
+                    // cannot represent; skip the variant and keep the block's
+                    // usable siblings.
+                    self.tolerance.skip(AdapterSchema::MessagesDeltaType);
+                    Ok(Vec::new())
+                } else {
+                    Err(AdapterError::new(
+                        "anthropic-messages delta type is not supported",
+                    ))
+                }
+            }
         }
     }
 
@@ -1949,9 +2175,14 @@ impl MessagesDecoder {
             ));
         }
         let block = open.block_id();
+        let skipped = open.kind == MessagesBlockKind::Skipped;
         self.open = None;
         self.next_index += 1;
-        Ok(vec![Event::BlockEnd { block }])
+        if skipped {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![Event::BlockEnd { block }])
+        }
     }
 
     fn message_delta(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
@@ -1976,8 +2207,16 @@ impl MessagesDecoder {
                         ));
                     }
                     self.finished = true;
+                    let finish = if self.tolerant {
+                        messages_finish(reason, self.next_tool > 0)
+                    } else {
+                        messages_finish_strict(reason)?
+                    };
+                    if self.tolerant {
+                        self.tolerance.check("anthropic-messages")?;
+                    }
                     events.push(Event::Finish {
-                        finish: messages_finish(reason)?,
+                        finish,
                         stop_sequence,
                         input_transformations: Vec::new(),
                     });
@@ -1986,6 +2225,22 @@ impl MessagesDecoder {
         }
         Ok(events)
     }
+}
+
+/// Whether the event type is one this converter knows and therefore cannot
+/// skip as an extension-only frame.
+fn messages_known_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "message_start"
+            | "ping"
+            | "error"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+    )
 }
 
 fn require_kind(open: &OpenBlock, expected: MessagesBlockKind) -> Result<(), AdapterError> {
@@ -2003,6 +2258,11 @@ pub(crate) struct ResponsesDecoder {
     started: bool,
     finished: bool,
     refusal: bool,
+    /// Cross-wire tolerance. The same decoder also validates a native
+    /// Responses stream for the same-wire relay; that caller keeps every
+    /// strict gate, so liberal skipping is enabled only by the cross-wire
+    /// constructor.
+    liberal: bool,
     /// The private same-wire bypass validates a native stream only to relay
     /// its exact bytes. It removes `input_transformations` before forwarding
     /// them, so the diagnostic's own shape is not this decoder's to police.
@@ -2017,11 +2277,17 @@ pub(crate) struct ResponsesDecoder {
     /// would move the lifecycle node to a larger allocation class.
     items: BTreeMap<String, Box<ResponsesItem>>,
     retained: Retained,
+    tolerance: Tolerance,
 }
 
 impl ResponsesDecoder {
     pub(crate) fn new() -> Self {
+        Self::with_tolerance(false)
+    }
+
+    pub(crate) fn with_tolerance(tolerant: bool) -> Self {
         Self {
+            liberal: tolerant,
             retained: Retained::with_limit(MAX_RESPONSES_DECODER_BYTES),
             ..Self::default()
         }
@@ -2033,9 +2299,12 @@ impl ResponsesDecoder {
         value: &Value,
     ) -> Result<bool, AdapterError> {
         let prior = self.bypass_diagnostics;
+        let prior_liberal = self.liberal;
         self.bypass_diagnostics = true;
+        self.liberal = false;
         let result = self.decode(Some(event), value);
         self.bypass_diagnostics = prior;
+        self.liberal = prior_liberal;
         result.map(|(_, terminal)| terminal)
     }
 }
@@ -2061,6 +2330,13 @@ struct ResponsesItem {
     args_digest: ArgsDigest,
     args_seen: bool,
     opaque_seen: bool,
+    /// An unknown item variant was skipped. Deltas and closures for this id
+    /// stay skipped instead of becoming a different item.
+    skipped: bool,
+    /// Content-part indexes whose source variant was skipped. Text and refusal
+    /// fragments at the same item and part are not answer content and stay
+    /// suppressed even though they use a known delta event type.
+    skipped_parts: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -2149,6 +2425,12 @@ impl ResponsesDecoder {
         }
         if !self.started {
             if kind != "response.created" && kind != "response.in_progress" {
+                if self.liberal && !responses_known_kind(kind) {
+                    // Extension-only frame: it carries no content, usage or
+                    // completion, and the stream still starts at its genuine
+                    // response.created/in_progress.
+                    return Ok((EventList::none(), false));
+                }
                 return Err(AdapterError::new(
                     "openai-responses stream did not begin with response.created",
                 ));
@@ -2162,7 +2444,13 @@ impl ResponsesDecoder {
                 self.item_added(object).map(|e| (EventList::many(e), false))
             }
             "response.content_part.added" | "response.content_part.done" => {
-                check_responses_part(object, kind)?;
+                if !check_responses_part(object, kind, self.liberal)? {
+                    self.mark_skipped_part(
+                        req_str(object, "item_id")?,
+                        responses_content_index(object)?,
+                    )?;
+                    self.tolerance.skip(AdapterSchema::ResponsesPartType);
+                }
                 Ok((EventList::none(), false))
             }
             "response.output_text.delta" => self
@@ -2184,7 +2472,9 @@ impl ResponsesDecoder {
                 .thinking_done(object, kind == "response.reasoning_text.done")
                 .map(|e| (EventList::optional(e), false)),
             "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
-                check_responses_reasoning_part(object)?;
+                if !check_responses_reasoning_part(object, self.liberal)? {
+                    self.tolerance.skip(AdapterSchema::ResponsesReasoningType);
+                }
                 Ok((EventList::none(), false))
             }
             "response.function_call_arguments.delta" => {
@@ -2205,12 +2495,27 @@ impl ResponsesDecoder {
             "error" => Err(AdapterError::upstream_failed(
                 "upstream reported an openai-responses stream error",
             )),
-            "response.output_text.annotation.added" => Err(AdapterError::new(
-                "openai-responses citations cannot be converted",
-            )),
-            _ => Err(AdapterError::new(
-                "openai-responses stream event type is not supported",
-            )),
+            "response.output_text.annotation.added" => {
+                if self.liberal {
+                    // Citation metadata is not answer content and has no
+                    // cross-wire representation; skip it, keep the text.
+                    Ok((EventList::none(), false))
+                } else {
+                    Err(AdapterError::new(
+                        "openai-responses citations cannot be converted",
+                    ))
+                }
+            }
+            _ => {
+                if self.liberal {
+                    // Extension-only frame: no content, usage or completion.
+                    Ok((EventList::none(), false))
+                } else {
+                    Err(AdapterError::new(
+                        "openai-responses stream event type is not supported",
+                    ))
+                }
+            }
         }
     }
 
@@ -2228,6 +2533,37 @@ impl ResponsesDecoder {
 
     fn reserve(&mut self, bytes: usize) -> Result<(), AdapterError> {
         self.retained.reserve(bytes)
+    }
+
+    fn skipped_item(&self, id: &str) -> bool {
+        self.items.get(id).is_some_and(|item| item.skipped)
+    }
+
+    fn skipped_part(&self, id: &str, index: u64) -> bool {
+        self.items
+            .get(id)
+            .is_some_and(|item| item.skipped_parts.contains(&index))
+    }
+
+    /// Remember one skipped content-part position. Its later text/refusal
+    /// fragments must not become answer content. The marker is charged to the
+    /// decoder's existing retained-state budget and capped per item.
+    fn mark_skipped_part(&mut self, id: &str, index: u64) -> Result<(), AdapterError> {
+        if self.skipped_part(id, index) {
+            return Ok(());
+        }
+        if self
+            .items
+            .get(id)
+            .is_some_and(|item| item.skipped_parts.len() >= MAX_SKIPPED_CONTENT_PARTS)
+        {
+            return Err(AdapterError::new(
+                "openai-responses skipped too many content parts",
+            ));
+        }
+        self.reserve(RETAINED_ITEM_OVERHEAD)?;
+        self.item(id)?.skipped_parts.insert(index);
+        Ok(())
     }
 
     /// Record a message item's phase tri-state. An absent member is not a
@@ -2265,24 +2601,31 @@ impl ResponsesDecoder {
                 let id = req_str(item, "id")?;
                 let block = self.ensure_block(id, BlockKind::Text)?;
                 if let Some(raw) = item.get("content") {
-                    let content = as_array(raw, "message content")?;
-                    for part in content {
-                        let part = as_object(part, "message content part")?;
-                        let part_kind = req_str(part, "type")?;
-                        if part_kind != "output_text" && part_kind != "refusal" {
-                            return Err(AdapterError::new(
-                                "openai-responses output content cannot be converted",
-                            ));
-                        }
-                        let text_key = if part_kind == "refusal" {
-                            "refusal"
-                        } else {
-                            "text"
-                        };
-                        if opt_str(part, text_key)?.is_some_and(|s| !s.is_empty()) {
-                            return Err(AdapterError::new(
-                                "openai-responses output message started with text",
-                            ));
+                    if !raw.is_null() || !self.liberal {
+                        let content = as_array(raw, "message content")?;
+                        for (index, part) in content.iter().enumerate() {
+                            let part = as_object(part, "message content part")?;
+                            let part_kind = req_str(part, "type")?;
+                            if part_kind != "output_text" && part_kind != "refusal" {
+                                if self.liberal {
+                                    self.mark_skipped_part(id, index as u64)?;
+                                    self.tolerance.skip(AdapterSchema::ResponsesPartType);
+                                    continue;
+                                }
+                                return Err(AdapterError::new(
+                                    "openai-responses output content cannot be converted",
+                                ));
+                            }
+                            let text_key = if part_kind == "refusal" {
+                                "refusal"
+                            } else {
+                                "text"
+                            };
+                            if opt_str(part, text_key)?.is_some_and(|s| !s.is_empty()) {
+                                return Err(AdapterError::new(
+                                    "openai-responses output message started with text",
+                                ));
+                            }
                         }
                     }
                 }
@@ -2298,8 +2641,16 @@ impl ResponsesDecoder {
             }
             "function_call" => {
                 let item_id = req_str(item, "id")?;
-                let call_id = req_str(item, "call_id")?;
-                let name = req_str(item, "name")?;
+                let call_id = if self.liberal {
+                    opt_str(item, "call_id")?.unwrap_or("")
+                } else {
+                    req_str(item, "call_id")?
+                };
+                let name = if self.liberal {
+                    opt_str(item, "name")?.unwrap_or("")
+                } else {
+                    req_str(item, "name")?
+                };
                 let namespace = opt_str(item, "namespace")?;
                 if opt_str(item, "arguments")?.is_some_and(|s| !s.is_empty()) {
                     return Err(AdapterError::new(
@@ -2311,6 +2662,15 @@ impl ResponsesDecoder {
                         "openai-responses tool call started twice",
                     ));
                 }
+                if name.is_empty() && self.liberal {
+                    // Without a name there is no usable tool call. Keep the
+                    // item identity so its later deltas stay skipped and
+                    // later usable siblings still convert.
+                    self.tolerance.skip(AdapterSchema::ResponsesToolName);
+                    self.item(item_id)?.skipped = true;
+                    return Ok(Vec::new());
+                }
+                self.tolerance.usable();
                 let block = self.ensure_block(item_id, BlockKind::Tool)?;
                 let ordinal = self.next_tool;
                 self.next_tool += 1;
@@ -2345,6 +2705,9 @@ impl ResponsesDecoder {
                 }
                 for key in ["summary", "content"] {
                     if let Some(raw) = item.get(key) {
+                        if raw.is_null() && self.liberal {
+                            continue;
+                        }
                         let parts = as_array(raw, "reasoning parts")?;
                         for part in parts {
                             let part = as_object(part, "reasoning part")?;
@@ -2361,9 +2724,20 @@ impl ResponsesDecoder {
                     kind: BlockKind::Thinking,
                 }])
             }
-            _ => Err(AdapterError::new(
-                "openai-responses output item type is not supported",
-            )),
+            _ => {
+                if !skippable_responses_item(kind, self.liberal) {
+                    return Err(AdapterError::new(
+                        "openai-responses output item type is not supported",
+                    ));
+                }
+                self.tolerance.skip(AdapterSchema::ResponsesItemType);
+                if let Some(id) = opt_str(item, "id")? {
+                    if !id.is_empty() {
+                        self.item(id)?.skipped = true;
+                    }
+                }
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -2373,6 +2747,12 @@ impl ResponsesDecoder {
         refusal: bool,
     ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(None);
+        }
+        if self.skipped_part(item_id, responses_content_index(event)?) {
+            return Ok(None);
+        }
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Text)?;
         let item = self.item(item_id)?;
@@ -2391,6 +2771,7 @@ impl ResponsesDecoder {
         if delta.is_empty() {
             return Ok(None);
         }
+        self.tolerance.usable();
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.text.push_str(delta);
@@ -2408,6 +2789,12 @@ impl ResponsesDecoder {
         refusal: bool,
     ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(None);
+        }
+        if self.skipped_part(item_id, responses_content_index(event)?) {
+            return Ok(None);
+        }
         let key = if refusal { "refusal" } else { "text" };
         let text = opt_str(event, key)?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Text)?;
@@ -2439,6 +2826,7 @@ impl ResponsesDecoder {
         if text.is_empty() {
             Ok(None)
         } else {
+            self.tolerance.usable();
             Ok(Some(Event::Text {
                 block,
                 text: text.to_string(),
@@ -2453,6 +2841,9 @@ impl ResponsesDecoder {
         content: bool,
     ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(None);
+        }
         let delta = opt_str(event, "delta")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
         let item = self.item(item_id)?;
@@ -2468,6 +2859,7 @@ impl ResponsesDecoder {
         if delta.is_empty() {
             return Ok(None);
         }
+        self.tolerance.usable();
         self.reserve(delta.len())?;
         let item = self.item(item_id)?;
         item.thinking.push_str(delta);
@@ -2484,6 +2876,9 @@ impl ResponsesDecoder {
         content: bool,
     ) -> Result<Option<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(None);
+        }
         let text = opt_str(event, "text")?.unwrap_or("");
         let block = self.ensure_block(item_id, BlockKind::Thinking)?;
         let item = self.item(item_id)?;
@@ -2511,6 +2906,7 @@ impl ResponsesDecoder {
         if text.is_empty() {
             Ok(None)
         } else {
+            self.tolerance.usable();
             Ok(Some(Event::Thinking {
                 block,
                 text: text.to_string(),
@@ -2520,6 +2916,9 @@ impl ResponsesDecoder {
 
     fn args_delta(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(Vec::new());
+        }
         let ordinal = *self.tools.get(item_id).ok_or_else(|| {
             AdapterError::new("openai-responses arguments target an unknown tool call")
         })?;
@@ -2544,6 +2943,9 @@ impl ResponsesDecoder {
 
     fn args_done(&mut self, event: &Map<String, Value>) -> Result<Vec<Event>, AdapterError> {
         let item_id = req_str(event, "item_id")?;
+        if self.skipped_item(item_id) {
+            return Ok(Vec::new());
+        }
         let ordinal = *self.tools.get(item_id).ok_or_else(|| {
             AdapterError::new("openai-responses arguments target an unknown tool call")
         })?;
@@ -2590,6 +2992,9 @@ impl ResponsesDecoder {
             "output item",
         )?;
         let id = req_str(item, "id")?;
+        if self.skipped_item(id) {
+            return Ok(Vec::new());
+        }
         let mut events = self.process_final_item(item)?;
         if let Some(block) = self.end_block(id) {
             events.push(Event::BlockEnd { block });
@@ -2601,6 +3006,11 @@ impl ResponsesDecoder {
         &mut self,
         item: &Map<String, Value>,
     ) -> Result<Vec<Event>, AdapterError> {
+        if let Some(id) = opt_str(item, "id")? {
+            if self.skipped_item(id) {
+                return Ok(Vec::new());
+            }
+        }
         let kind = req_str(item, "type")?;
         let mut events = Vec::new();
         match kind {
@@ -2615,6 +3025,9 @@ impl ResponsesDecoder {
                 let Some(raw_content) = item.get("content") else {
                     return Ok(events);
                 };
+                if raw_content.is_null() && self.liberal {
+                    return Ok(events);
+                }
                 let content = as_array(raw_content, "message content")?;
                 for raw_part in content {
                     let part = as_object(raw_part, "message content part")?;
@@ -2623,12 +3036,16 @@ impl ResponsesDecoder {
                         "output_text" => false,
                         "refusal" => true,
                         _ => {
+                            if self.liberal {
+                                self.tolerance.skip(AdapterSchema::ResponsesPartType);
+                                continue;
+                            }
                             return Err(AdapterError::new(
                                 "openai-responses output content cannot be converted",
                             ));
                         }
                     };
-                    check_responses_text_part(part, part_kind)?;
+                    check_responses_text_part(part, part_kind, self.liberal)?;
                     let key = if refusal { "refusal" } else { "text" };
                     let text = opt_str(part, key)?.unwrap_or("");
                     if let Some(state) = self.items.get(id) {
@@ -2652,6 +3069,7 @@ impl ResponsesDecoder {
                         state.text_refusal = Some(true);
                     }
                     if !text.is_empty() {
+                        self.tolerance.usable();
                         events.push(Event::Text {
                             block,
                             text: text.to_string(),
@@ -2662,10 +3080,24 @@ impl ResponsesDecoder {
             }
             "function_call" => {
                 let item_id = req_str(item, "id")?;
-                let call_id = req_str(item, "call_id")?;
-                let name = req_str(item, "name")?;
+                let call_id = if self.liberal {
+                    opt_str(item, "call_id")?.unwrap_or("")
+                } else {
+                    req_str(item, "call_id")?
+                };
+                let name = if self.liberal {
+                    opt_str(item, "name")?.unwrap_or("")
+                } else {
+                    req_str(item, "name")?
+                };
                 let namespace = opt_str(item, "namespace")?;
                 let args = opt_str(item, "arguments")?.unwrap_or("");
+                if name.is_empty() && self.liberal {
+                    self.tolerance.skip(AdapterSchema::ResponsesToolName);
+                    self.item(item_id)?.skipped = true;
+                    return Ok(Vec::new());
+                }
+                self.tolerance.usable();
                 let block = self.ensure_block(item_id, BlockKind::Tool)?;
                 let ordinal = if let Some(ordinal) = self.tools.get(item_id).copied() {
                     if let Some(namespace) = namespace {
@@ -2725,7 +3157,10 @@ impl ResponsesDecoder {
             "reasoning" => {
                 let item_id = req_str(item, "id")?;
                 let block = self.ensure_block(item_id, BlockKind::Thinking)?;
-                let (text, opaque) = responses_reasoning_values(item)?;
+                let (text, opaque, skipped) = responses_reasoning_values(item, self.liberal)?;
+                if skipped {
+                    self.tolerance.skip(AdapterSchema::ResponsesReasoningType);
+                }
                 let prior = self.items.get(item_id);
                 let thinking_seen = prior.is_some_and(|state| state.thinking_seen);
                 let opaque_seen = prior.is_some_and(|state| state.opaque_seen);
@@ -2736,6 +3171,7 @@ impl ResponsesDecoder {
                         ));
                     }
                 } else if !text.is_empty() {
+                    self.tolerance.usable();
                     self.reserve(text.len())?;
                     events.push(Event::Thinking {
                         block,
@@ -2744,6 +3180,7 @@ impl ResponsesDecoder {
                 }
                 if let Some(ref opaque) = opaque {
                     if !opaque_seen {
+                        self.tolerance.usable();
                         self.reserve(opaque.len())?;
                         events.push(Event::Opaque {
                             block,
@@ -2761,9 +3198,18 @@ impl ResponsesDecoder {
                 }
             }
             _ => {
-                return Err(AdapterError::new(
-                    "openai-responses output item type is not supported",
-                ));
+                if !skippable_responses_item(kind, self.liberal) {
+                    return Err(AdapterError::new(
+                        "openai-responses output item type is not supported",
+                    ));
+                }
+                self.tolerance.skip(AdapterSchema::ResponsesItemType);
+                if let Some(id) = opt_str(item, "id")? {
+                    if !id.is_empty() {
+                        self.item(id)?.skipped = true;
+                    }
+                }
+                return Ok(Vec::new());
             }
         }
         Ok(events)
@@ -2780,26 +3226,40 @@ impl ResponsesDecoder {
                 .ok_or_else(|| AdapterError::new("terminal event is missing its response"))?,
             "terminal response",
         )?;
-        let status = req_str(response, "status")?;
-        if kind == "response.completed" && status != "completed" {
-            return Err(AdapterError::new(
-                "openai-responses completed event did not carry a completed response",
-            ));
-        }
-        if kind == "response.incomplete" && status != "incomplete" {
-            return Err(AdapterError::new(
-                "openai-responses incomplete event did not carry an incomplete response",
-            ));
+        let status = if self.liberal {
+            opt_str(response, "status")?
+        } else {
+            Some(req_str(response, "status")?)
+        };
+        if let Some(status) = status {
+            responses_check_terminal_status(kind, status, self.liberal)?;
         }
         let mut events = Vec::new();
         if let Some(raw_output) = response.get("output") {
-            let output = as_array(raw_output, "output")?;
-            for raw_item in output {
-                let item = as_object(raw_item, "output item")?;
-                let id = req_str(item, "id")?;
-                events.extend(self.process_final_item(item)?);
-                if let Some(block) = self.end_block(id) {
-                    events.push(Event::BlockEnd { block });
+            if !raw_output.is_null() {
+                let output = as_array(raw_output, "output")?;
+                for raw_item in output {
+                    let item = as_object(raw_item, "output item")?;
+                    let item_kind = req_str(item, "type")?;
+                    if !responses_item_known(item_kind) {
+                        if !skippable_responses_item(item_kind, self.liberal) {
+                            return Err(AdapterError::new(
+                                "openai-responses output item type is not supported",
+                            ));
+                        }
+                        self.tolerance.skip(AdapterSchema::ResponsesItemType);
+                        if let Some(id) = opt_str(item, "id")? {
+                            if !id.is_empty() {
+                                self.item(id)?.skipped = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let id = req_str(item, "id")?;
+                    events.extend(self.process_final_item(item)?);
+                    if let Some(block) = self.end_block(id) {
+                        events.push(Event::BlockEnd { block });
+                    }
                 }
             }
         }
@@ -2821,15 +3281,22 @@ impl ResponsesDecoder {
                 events.push(Event::BlockEnd { block });
             }
         }
-        let finish = responses_finish(response, status, !self.tools.is_empty(), self.refusal)?;
+        let finish = responses_finish(
+            response,
+            status,
+            !self.tools.is_empty(),
+            self.refusal,
+            self.liberal,
+        )?;
         let input_transformations = if self.bypass_diagnostics {
-            responses_input_transformations(response).unwrap_or_default()
+            responses_input_transformations(response, self.liberal).unwrap_or_default()
         } else {
-            responses_input_transformations(response)?
+            responses_input_transformations(response, self.liberal)?
         };
         if let Some(usage) = parse_responses_usage(response)? {
             events.push(Event::Usage(usage));
         }
+        self.tolerance.check("openai-responses")?;
         self.finished = true;
         events.push(Event::Finish {
             finish,
@@ -2845,7 +3312,20 @@ impl ResponsesDecoder {
     }
 }
 
-fn check_responses_part(event: &Map<String, Value>, kind: &str) -> Result<(), AdapterError> {
+/// The content-part position a Responses delta belongs to. A missing index is
+/// treated as the first part; a present value must be a non-negative integer.
+fn responses_content_index(event: &Map<String, Value>) -> Result<u64, AdapterError> {
+    Ok(opt_u64(event, "content_index")?.unwrap_or(0))
+}
+
+/// Validate one content-part add/done event. `Ok(false)` means the part type is
+/// unknown and was skipped under liberal conversion; the caller records the
+/// schema path.
+fn check_responses_part(
+    event: &Map<String, Value>,
+    kind: &str,
+    liberal: bool,
+) -> Result<bool, AdapterError> {
     let part = as_object(
         event
             .get("part")
@@ -2853,7 +3333,15 @@ fn check_responses_part(event: &Map<String, Value>, kind: &str) -> Result<(), Ad
         "content part",
     )?;
     let part_kind = req_str(part, "type")?;
-    check_responses_text_part(part, part_kind)?;
+    if part_kind != "output_text" && part_kind != "refusal" {
+        if liberal {
+            return Ok(false);
+        }
+        return Err(AdapterError::new(
+            "openai-responses content part type is not supported",
+        ));
+    }
+    check_responses_text_part(part, part_kind, liberal)?;
     if kind == "response.content_part.added" {
         let key = if part_kind == "refusal" {
             "refusal"
@@ -2866,24 +3354,34 @@ fn check_responses_part(event: &Map<String, Value>, kind: &str) -> Result<(), Ad
             ));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-fn check_responses_text_part(part: &Map<String, Value>, kind: &str) -> Result<(), AdapterError> {
+fn check_responses_text_part(
+    part: &Map<String, Value>,
+    kind: &str,
+    liberal: bool,
+) -> Result<(), AdapterError> {
     match kind {
         "output_text" => {
             if let Some(raw) = part.get("annotations") {
-                if !as_array(raw, "annotations")?.is_empty() {
-                    return Err(AdapterError::new(
-                        "openai-responses citations cannot be converted",
-                    ));
+                if !raw.is_null() || !liberal {
+                    let annotations = as_array(raw, "annotations")?;
+                    if !annotations.is_empty() && !liberal {
+                        return Err(AdapterError::new(
+                            "openai-responses citations cannot be converted",
+                        ));
+                    }
                 }
             }
             if let Some(raw) = part.get("logprobs") {
-                if !raw.is_null() && !as_array(raw, "logprobs")?.is_empty() {
-                    return Err(AdapterError::new(
-                        "openai-responses logprobs cannot be converted",
-                    ));
+                if !raw.is_null() {
+                    let logprobs = as_array(raw, "logprobs")?;
+                    if !logprobs.is_empty() && !liberal {
+                        return Err(AdapterError::new(
+                            "openai-responses logprobs cannot be converted",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -2895,30 +3393,53 @@ fn check_responses_text_part(part: &Map<String, Value>, kind: &str) -> Result<()
     }
 }
 
-fn check_responses_reasoning_part(event: &Map<String, Value>) -> Result<(), AdapterError> {
+fn check_responses_reasoning_part(
+    event: &Map<String, Value>,
+    liberal: bool,
+) -> Result<bool, AdapterError> {
     let Some(raw_part) = event.get("part") else {
-        return Ok(());
+        return Ok(true);
     };
+    if raw_part.is_null() && liberal {
+        return Ok(true);
+    }
     let part = as_object(raw_part, "reasoning summary part")?;
     if let Some(kind) = opt_str(part, "type")? {
         if kind != "summary_text" {
+            if liberal {
+                return Ok(false);
+            }
             return Err(AdapterError::new(
                 "openai-responses reasoning summary part type is not supported",
             ));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn responses_reasoning_values(
     item: &Map<String, Value>,
-) -> Result<(String, Option<String>), AdapterError> {
+    liberal: bool,
+) -> Result<(String, Option<String>, bool), AdapterError> {
     let mut text = String::new();
-    if let Some(raw) = item.get("summary") {
+    let mut skipped = false;
+    let summary = match item.get("summary") {
+        Some(value) if !value.is_null() || !liberal => Some(value),
+        _ => None,
+    };
+    let content = match item.get("content") {
+        Some(value) if !value.is_null() || !liberal => Some(value),
+        _ => None,
+    };
+    if let Some(raw) = summary {
         for raw_part in as_array(raw, "reasoning summary")? {
             let part = as_object(raw_part, "reasoning summary part")?;
             if let Some(kind) = opt_str(part, "type")? {
                 if kind != "summary_text" {
+                    if liberal {
+                        skipped = true;
+                        continue;
+                    }
                     return Err(AdapterError::new(
                         "openai-responses reasoning summary part type is not supported",
                     ));
@@ -2926,11 +3447,15 @@ fn responses_reasoning_values(
             }
             text.push_str(opt_str(part, "text")?.unwrap_or(""));
         }
-    } else if let Some(raw) = item.get("content") {
+    } else if let Some(raw) = content {
         for raw_part in as_array(raw, "reasoning content")? {
             let part = as_object(raw_part, "reasoning content part")?;
             if let Some(kind) = opt_str(part, "type")? {
                 if kind != "reasoning_text" {
+                    if liberal {
+                        skipped = true;
+                        continue;
+                    }
                     return Err(AdapterError::new(
                         "openai-responses reasoning content type is not supported",
                     ));
@@ -2940,7 +3465,92 @@ fn responses_reasoning_values(
         }
     }
     let opaque = opt_str(item, "encrypted_content")?.map(str::to_string);
-    Ok((text, opaque.filter(|s| !s.is_empty())))
+    Ok((text, opaque.filter(|s| !s.is_empty()), skipped))
+}
+
+/// Whether the event type is one this converter knows and therefore cannot
+/// skip as an extension-only frame.
+fn responses_known_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.created"
+            | "response.in_progress"
+            | "response.output_item.added"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.output_text.done"
+            | "response.refusal.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.output_item.done"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "error"
+            | "response.output_text.annotation.added"
+    )
+}
+
+/// Whether an output item type is one this converter knows.
+fn responses_item_known(kind: &str) -> bool {
+    matches!(kind, "message" | "function_call" | "reasoning")
+}
+
+/// Known hosted Responses output item families. Their content is produced by
+/// the provider, not by a client function, so they remain explicit refusals
+/// even under cross-wire tolerance. Keep this list aligned with the request
+/// decoder's `hosted_responses_item`.
+fn hosted_responses_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "computer_call"
+            | "computer_call_output"
+            | "code_interpreter_call"
+            | "image_generation_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "mcp_approval_request"
+            | "mcp_approval_response"
+            | "local_shell_call"
+    )
+}
+
+/// Known Anthropic server-side blocks are not client conversation content and
+/// stay explicit refusals. Keep this list aligned with the request decoder's
+/// `server_messages_block`.
+fn server_messages_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "server_tool_use"
+            | "web_search_tool_result"
+            | "mcp_tool_use"
+            | "mcp_tool_result"
+            | "container_upload"
+            | "bash_code_execution_tool_result"
+            | "text_editor_code_execution_tool_result"
+    )
+}
+
+/// A genuine future variant is the only unknown Responses item that may be
+/// skipped. A known hosted item stays an explicit refusal.
+fn skippable_responses_item(kind: &str, liberal: bool) -> bool {
+    liberal && !responses_item_known(kind) && !hosted_responses_item(kind)
+}
+
+/// A genuine future variant is the only unknown Messages block that may be
+/// skipped. A known server-side block stays an explicit refusal.
+fn skippable_messages_block(kind: &str, tolerant: bool) -> bool {
+    tolerant && !server_messages_block(kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -2959,9 +3569,18 @@ pub(crate) struct GeminiDecoder {
     /// different part kind (or the finish reason) arrives, so the target can
     /// emit one client block/item for the whole run.
     content: Option<(BlockId, BlockKind)>,
+    tolerance: Tolerance,
+    tolerant: bool,
 }
 
 impl GeminiDecoder {
+    fn with_tolerance(tolerant: bool) -> Self {
+        Self {
+            tolerant,
+            ..Self::default()
+        }
+    }
+
     fn open_content(&mut self, kind: BlockKind, events: &mut Vec<Event>) -> BlockId {
         if let Some((block, open)) = self.content {
             if open == kind {
@@ -2986,7 +3605,7 @@ impl GeminiDecoder {
         event: Option<&str>,
         value: &Value,
     ) -> Result<(Vec<Event>, bool), AdapterError> {
-        if event.is_some() {
+        if !self.tolerant && event.is_some() {
             return Err(AdapterError::new(
                 "gemini stream frame carried an unexpected event name",
             ));
@@ -3004,13 +3623,18 @@ impl GeminiDecoder {
         }
         if self.finished {
             if let Some(raw_candidates) = chunk.get("candidates") {
-                if !as_array(raw_candidates, "candidates")?.is_empty() {
+                if (!raw_candidates.is_null() || !self.tolerant)
+                    && !as_array(raw_candidates, "candidates")?.is_empty()
+                {
                     return Err(AdapterError::new(
                         "gemini stream carried content after its finish reason",
                     ));
                 }
             }
-            if chunk.get("promptFeedback").is_some() {
+            if chunk
+                .get("promptFeedback")
+                .is_some_and(|value| !value.is_null() || !self.tolerant)
+            {
                 return Err(AdapterError::new(
                     "gemini stream carried prompt feedback after its finish reason",
                 ));
@@ -3021,128 +3645,188 @@ impl GeminiDecoder {
             return Ok((events, false));
         }
         if let Some(raw_candidates) = chunk.get("candidates") {
-            let candidates = as_array(raw_candidates, "candidates")?;
-            if candidates.len() > 1 {
-                return Err(AdapterError::new(
-                    "gemini stream carries more than one candidate",
-                ));
-            }
-            if let Some(raw_candidate) = candidates.first() {
-                let candidate = as_object(raw_candidate, "gemini candidate")?;
-                if let Some(content) = candidate.get("content") {
-                    let content = as_object(content, "gemini candidate content")?;
-                    if let Some(raw_parts) = content.get("parts") {
-                        for raw_part in as_array(raw_parts, "gemini parts")? {
-                            let part = as_object(raw_part, "gemini part")?;
-                            if let Some(text) = opt_str(part, "text")? {
-                                let thought = part
-                                    .get("thought")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                let signature = opt_str(part, "thoughtSignature")?
-                                    .filter(|signature| !signature.is_empty())
-                                    .map(str::to_string);
-                                if thought {
-                                    let block = self.open_content(BlockKind::Thinking, &mut events);
-                                    if !text.is_empty() {
-                                        events.push(Event::Thinking {
-                                            block,
-                                            text: text.to_string(),
-                                        });
-                                    }
-                                    if let Some(signature) = signature {
-                                        events.push(Event::Signature { block, signature });
-                                    }
-                                    continue;
-                                }
-                                if !text.is_empty() || signature.is_some() {
-                                    let block = self.open_content(BlockKind::Text, &mut events);
-                                    events.push(Event::Text {
-                                        block,
-                                        text: text.to_string(),
-                                        signature,
-                                    });
-                                }
-                                continue;
-                            }
-                            if let Some(raw_call) = part.get("functionCall") {
-                                let call = as_object(raw_call, "functionCall")?;
-                                let signature = opt_str(part, "thoughtSignature")?
-                                    .filter(|signature| !signature.is_empty())
-                                    .map(str::to_string);
-                                // A function call is a complete part of its own.
-                                self.close_content(&mut events);
-                                let block = self.block();
-                                let index = self.next_tool;
-                                self.next_tool += 1;
-                                self.tool_seen = true;
-                                let id = opt_str(call, "id")?.unwrap_or_default();
-                                let name = req_str(call, "name")?;
-                                events.push(Event::BlockStart {
-                                    block,
-                                    kind: BlockKind::Tool,
-                                });
-                                events.push(Event::ToolStart {
-                                    block,
-                                    index,
-                                    id: id.to_string(),
-                                    name: name.to_string(),
-                                    signature,
-                                });
-                                let arguments =
-                                    call.get("args").cloned().unwrap_or_else(|| json!({}));
-                                events.push(Event::ToolArgs {
-                                    block,
-                                    index,
-                                    text: serde_json::to_string(&arguments)
-                                        .unwrap_or_else(|_| "{}".into()),
-                                });
-                                events.push(Event::BlockEnd { block });
-                                continue;
-                            }
-                            return Err(AdapterError::new(
-                                "gemini stream part type is not supported",
-                            ));
+            if !raw_candidates.is_null() || !self.tolerant {
+                let candidates = as_array(raw_candidates, "candidates")?;
+                if candidates.len() > 1 {
+                    return Err(AdapterError::new(
+                        "gemini stream carries more than one candidate",
+                    ));
+                }
+                if let Some(raw_candidate) = candidates.first() {
+                    let candidate = as_object(raw_candidate, "gemini candidate")?;
+                    if let Some(content) = candidate.get("content") {
+                        if !content.is_null() || !self.tolerant {
+                            let content = as_object(content, "gemini candidate content")?;
+                            self.decode_parts(content, &mut events)?;
                         }
                     }
+                    let reason = opt_str(candidate, "finishReason")?.unwrap_or_default();
+                    if !reason.is_empty() {
+                        if self.finished {
+                            return Err(AdapterError::new("gemini stream finish reason repeated"));
+                        }
+                        self.finished = true;
+                        self.close_content(&mut events);
+                        let finish = if self.tolerant {
+                            gemini_stream_finish(reason, self.tool_seen)
+                        } else {
+                            gemini_stream_finish_strict(reason)?
+                        };
+                        if self.tolerant {
+                            self.tolerance.check("gemini")?;
+                        }
+                        events.push(Event::Finish {
+                            finish,
+                            stop_sequence: None,
+                            input_transformations: Vec::new(),
+                        });
+                    }
                 }
-                let reason = opt_str(candidate, "finishReason")?.unwrap_or_default();
-                if !reason.is_empty() {
+            }
+        }
+        if let Some(raw_feedback) = chunk.get("promptFeedback") {
+            if !raw_feedback.is_null() || !self.tolerant {
+                let feedback = as_object(raw_feedback, "promptFeedback")?;
+                let blocked =
+                    opt_str(feedback, "blockReason")?.is_some_and(|reason| !reason.is_empty());
+                if blocked {
                     if self.finished {
                         return Err(AdapterError::new("gemini stream finish reason repeated"));
                     }
                     self.finished = true;
                     self.close_content(&mut events);
-                    let finish = gemini_stream_finish(reason, self.tool_seen)?;
+                    if self.tolerant {
+                        self.tolerance.check("gemini")?;
+                    }
                     events.push(Event::Finish {
-                        finish,
+                        finish: Finish::ContentFilter,
                         stop_sequence: None,
                         input_transformations: Vec::new(),
                     });
                 }
             }
         }
-        if let Some(raw_feedback) = chunk.get("promptFeedback") {
-            let feedback = as_object(raw_feedback, "promptFeedback")?;
-            let blocked =
-                opt_str(feedback, "blockReason")?.is_some_and(|reason| !reason.is_empty());
-            if blocked {
-                if self.finished {
-                    return Err(AdapterError::new("gemini stream finish reason repeated"));
-                }
-                self.finished = true;
-                self.close_content(&mut events);
-                events.push(Event::Finish {
-                    finish: Finish::ContentFilter,
-                    stop_sequence: None,
-                    input_transformations: Vec::new(),
-                });
-            }
-        }
         if let Some(tokens) = gemini_tokens_from_value(value) {
             events.push(Event::Usage(tokens));
         }
         Ok((events, false))
+    }
+
+    /// Convert one candidate content object. Unknown part variants carry
+    /// content this conversion cannot represent; they are skipped and their
+    /// usable siblings still convert.
+    fn decode_parts(
+        &mut self,
+        content: &Map<String, Value>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), AdapterError> {
+        let Some(raw_parts) = content.get("parts") else {
+            return Ok(());
+        };
+        if raw_parts.is_null() && self.tolerant {
+            return Ok(());
+        }
+        for raw_part in as_array(raw_parts, "gemini parts")? {
+            let part = as_object(raw_part, "gemini part")?;
+            if let Some(text) = opt_str(part, "text")? {
+                let thought = part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let signature = opt_str(part, "thoughtSignature")?
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                if thought {
+                    let block = self.open_content(BlockKind::Thinking, events);
+                    if !text.is_empty() {
+                        self.tolerance.usable();
+                        events.push(Event::Thinking {
+                            block,
+                            text: text.to_string(),
+                        });
+                    }
+                    if let Some(signature) = signature {
+                        self.tolerance.usable();
+                        events.push(Event::Signature { block, signature });
+                    }
+                    continue;
+                }
+                if !text.is_empty() || signature.is_some() {
+                    self.tolerance.usable();
+                    let block = self.open_content(BlockKind::Text, events);
+                    events.push(Event::Text {
+                        block,
+                        text: text.to_string(),
+                        signature,
+                    });
+                }
+                continue;
+            }
+            if let Some(raw_call) = part.get("functionCall") {
+                if raw_call.is_null() && !self.tolerant {
+                    return Err(AdapterError::new("functionCall is not a JSON object"));
+                }
+                if raw_call.is_null() {
+                    self.tolerance.skip(AdapterSchema::GeminiPartType);
+                    continue;
+                }
+                let call = as_object(raw_call, "functionCall")?;
+                let name = if self.tolerant {
+                    opt_str(call, "name")?.unwrap_or("")
+                } else {
+                    req_str(call, "name")?
+                };
+                if name.is_empty() && self.tolerant {
+                    // No usable tool call. Do not invent one; keep later parts.
+                    self.tolerance.skip(AdapterSchema::GeminiFunctionName);
+                    continue;
+                }
+                let signature = opt_str(part, "thoughtSignature")?
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string);
+                // A function call is a complete part of its own.
+                self.tolerance.usable();
+                self.close_content(events);
+                let block = self.block();
+                let index = self.next_tool;
+                self.next_tool += 1;
+                self.tool_seen = true;
+                let id = opt_str(call, "id")?.unwrap_or_default();
+                events.push(Event::BlockStart {
+                    block,
+                    kind: BlockKind::Tool,
+                });
+                events.push(Event::ToolStart {
+                    block,
+                    index,
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    signature,
+                });
+                let arguments = if self.tolerant {
+                    call.get("args")
+                        .filter(|value| !value.is_null())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    call.get("args").cloned().unwrap_or_else(|| json!({}))
+                };
+                events.push(Event::ToolArgs {
+                    block,
+                    index,
+                    text: serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into()),
+                });
+                events.push(Event::BlockEnd { block });
+                continue;
+            }
+            if !self.tolerant {
+                return Err(AdapterError::new(
+                    "gemini stream part type is not supported",
+                ));
+            }
+            self.tolerance.skip(AdapterSchema::GeminiPartType);
+        }
+        Ok(())
     }
 
     /// Gemini has no typed end marker: a clean framed EOF after the finish
@@ -3164,13 +3848,41 @@ impl GeminiDecoder {
     }
 }
 
-fn gemini_stream_finish(reason: &str, tool_calls: bool) -> Result<Finish, AdapterError> {
+/// Finite Gemini finish mapping. An unknown finish reason defaults to a normal
+/// stop, or to tool completion when a usable function call was seen.
+fn gemini_stream_finish(reason: &str, tool_calls: bool) -> Finish {
     match reason {
-        "STOP" => Ok(if tool_calls {
-            Finish::ToolCalls
-        } else {
-            Finish::Stop
-        }),
+        "STOP" => {
+            if tool_calls {
+                Finish::ToolCalls
+            } else {
+                Finish::Stop
+            }
+        }
+        "MAX_TOKENS" => Finish::Length,
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => Finish::ContentFilter,
+        _ => {
+            if tool_calls {
+                Finish::ToolCalls
+            } else {
+                Finish::Stop
+            }
+        }
+    }
+}
+
+/// The strict same-protocol Gemini finish vocabulary. Unknown values stay
+/// errors.
+fn gemini_stream_finish_strict(reason: &str) -> Result<Finish, AdapterError> {
+    match reason {
+        "STOP" => Ok(Finish::Stop),
         "MAX_TOKENS" => Ok(Finish::Length),
         "SAFETY"
         | "RECITATION"
@@ -3198,9 +3910,18 @@ pub(crate) struct OllamaDecoder {
     /// event stream, and close it only when another part kind or the done line
     /// arrives.
     content: Option<(BlockId, BlockKind)>,
+    tolerance: Tolerance,
+    tolerant: bool,
 }
 
 impl OllamaDecoder {
+    fn with_tolerance(tolerant: bool) -> Self {
+        Self {
+            tolerant,
+            ..Self::default()
+        }
+    }
+
     fn open_content(&mut self, kind: BlockKind, events: &mut Vec<Event>) -> BlockId {
         if let Some((block, open)) = self.content {
             if open == kind {
@@ -3242,65 +3963,110 @@ impl OllamaDecoder {
             events.push(Event::Start);
         }
         if let Some(raw_message) = line.get("message") {
-            let message = as_object(raw_message, "ollama stream message")?;
-            if let Some(role) = opt_str(message, "role")? {
-                if !role.is_empty() && role != "assistant" {
-                    return Err(AdapterError::new(
-                        "ollama stream message role is not recognized",
-                    ));
+            if !raw_message.is_null() || !self.tolerant {
+                let message = as_object(raw_message, "ollama stream message")?;
+                // A role marker is metadata. An unknown or non-assistant role
+                // is not converted into a different role; content siblings
+                // still convert. The strict same-protocol path keeps its
+                // historical rejection.
+                if let Some(role) = opt_str(message, "role")? {
+                    if !self.tolerant && !role.is_empty() && role != "assistant" {
+                        return Err(AdapterError::new(
+                            "ollama stream message role is not recognized",
+                        ));
+                    }
                 }
-            }
-            if let Some(thinking) = opt_str(message, "thinking")?.filter(|text| !text.is_empty()) {
-                let block = self.open_content(BlockKind::Thinking, &mut events);
-                events.push(Event::Thinking {
-                    block,
-                    text: thinking.to_string(),
-                });
-            }
-            if let Some(text) = opt_str(message, "content")?.filter(|text| !text.is_empty()) {
-                let block = self.open_content(BlockKind::Text, &mut events);
-                events.push(Event::Text {
-                    block,
-                    text: text.to_string(),
-                    signature: None,
-                });
-            }
-            if let Some(raw_calls) = message.get("tool_calls") {
-                self.close_content(&mut events);
-                for raw_call in as_array(raw_calls, "ollama tool_calls")? {
-                    let call = as_object(raw_call, "ollama tool call")?;
-                    let block = self.block();
-                    let index = self.next_tool;
-                    self.next_tool += 1;
-                    self.tool_seen = true;
-                    let function = as_object(
-                        call.get("function")
-                            .ok_or_else(|| AdapterError::new("tool call function is required"))?,
-                        "ollama tool call function",
-                    )?;
-                    let id = opt_str(call, "id")?.unwrap_or_default();
-                    let name = req_str(function, "name")?;
-                    let arguments = function
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    events.push(Event::BlockStart {
+                if let Some(thinking) =
+                    opt_str(message, "thinking")?.filter(|text| !text.is_empty())
+                {
+                    self.tolerance.usable();
+                    let block = self.open_content(BlockKind::Thinking, &mut events);
+                    events.push(Event::Thinking {
                         block,
-                        kind: BlockKind::Tool,
+                        text: thinking.to_string(),
                     });
-                    events.push(Event::ToolStart {
+                }
+                if let Some(text) = opt_str(message, "content")?.filter(|text| !text.is_empty()) {
+                    self.tolerance.usable();
+                    let block = self.open_content(BlockKind::Text, &mut events);
+                    events.push(Event::Text {
                         block,
-                        index,
-                        id: id.to_string(),
-                        name: name.to_string(),
+                        text: text.to_string(),
                         signature: None,
                     });
-                    events.push(Event::ToolArgs {
-                        block,
-                        index,
-                        text: serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into()),
-                    });
-                    events.push(Event::BlockEnd { block });
+                }
+                if let Some(raw_calls) = message.get("tool_calls") {
+                    if !raw_calls.is_null() || !self.tolerant {
+                        self.close_content(&mut events);
+                        for raw_call in as_array(raw_calls, "ollama tool_calls")? {
+                            let call = as_object(raw_call, "ollama tool call")?;
+                            let Some(raw_function) = call.get("function") else {
+                                if !self.tolerant {
+                                    return Err(AdapterError::new(
+                                        "tool call function is required",
+                                    ));
+                                }
+                                self.tolerance.skip(AdapterSchema::OllamaFunctionName);
+                                continue;
+                            };
+                            if raw_function.is_null() {
+                                if !self.tolerant {
+                                    return Err(AdapterError::new(
+                                        "ollama tool call function is not a JSON object",
+                                    ));
+                                }
+                                self.tolerance.skip(AdapterSchema::OllamaFunctionName);
+                                continue;
+                            }
+                            let function = as_object(raw_function, "ollama tool call function")?;
+                            let name = if self.tolerant {
+                                opt_str(function, "name")?.unwrap_or("")
+                            } else {
+                                req_str(function, "name")?
+                            };
+                            if name.is_empty() && self.tolerant {
+                                // No usable tool call. Do not invent a name.
+                                self.tolerance.skip(AdapterSchema::OllamaFunctionName);
+                                continue;
+                            }
+                            self.tolerance.usable();
+                            let block = self.block();
+                            let index = self.next_tool;
+                            self.next_tool += 1;
+                            self.tool_seen = true;
+                            let id = opt_str(call, "id")?.unwrap_or_default();
+                            let arguments = if self.tolerant {
+                                function
+                                    .get("arguments")
+                                    .filter(|value| !value.is_null())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}))
+                            } else {
+                                function
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}))
+                            };
+                            events.push(Event::BlockStart {
+                                block,
+                                kind: BlockKind::Tool,
+                            });
+                            events.push(Event::ToolStart {
+                                block,
+                                index,
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                signature: None,
+                            });
+                            events.push(Event::ToolArgs {
+                                block,
+                                index,
+                                text: serde_json::to_string(&arguments)
+                                    .unwrap_or_else(|_| "{}".into()),
+                            });
+                            events.push(Event::BlockEnd { block });
+                        }
+                    }
                 }
             }
         }
@@ -3312,21 +4078,44 @@ impl OllamaDecoder {
             self.finished = true;
             self.close_content(&mut events);
             let reason = opt_str(line, "done_reason")?.unwrap_or_default();
-            let finish = match reason {
-                "stop" | "" => {
-                    if self.tool_seen {
-                        Finish::ToolCalls
-                    } else {
-                        Finish::Stop
+            let finish = if self.tolerant {
+                match reason {
+                    "stop" | "" => {
+                        if self.tool_seen {
+                            Finish::ToolCalls
+                        } else {
+                            Finish::Stop
+                        }
+                    }
+                    "length" => Finish::Length,
+                    _ => {
+                        if self.tool_seen {
+                            Finish::ToolCalls
+                        } else {
+                            Finish::Stop
+                        }
                     }
                 }
-                "length" => Finish::Length,
-                _ => {
-                    return Err(AdapterError::new(
-                        "ollama stream done reason is not recognized",
-                    ))
+            } else {
+                match reason {
+                    "stop" | "" => {
+                        if self.tool_seen {
+                            Finish::ToolCalls
+                        } else {
+                            Finish::Stop
+                        }
+                    }
+                    "length" => Finish::Length,
+                    _ => {
+                        return Err(AdapterError::new(
+                            "ollama stream done reason is not recognized",
+                        ))
+                    }
                 }
             };
+            if self.tolerant {
+                self.tolerance.check("ollama")?;
+            }
             if let Some(tokens) =
                 tokens_from_usage(crate::usage::usage_from_value(Protocol::Ollama, value))
             {
@@ -6392,7 +7181,27 @@ fn ndjson_line(value: &Value) -> Result<Vec<u8>, AdapterError> {
 // Finish mapping and usage rendering
 // ---------------------------------------------------------------------------
 
-fn chat_finish(reason: &str) -> Result<Finish, AdapterError> {
+/// Finite Chat finish mapping. `end_turn` and `max_tokens` are Anthropic-style
+/// values some relays put in a Chat envelope; an unknown value defaults to a
+/// normal stop, or to tool completion while a usable call is still open.
+fn chat_finish(reason: &str, tool_calls: bool) -> Finish {
+    match reason {
+        "stop" | "end_turn" => Finish::Stop,
+        "length" | "max_tokens" => Finish::Length,
+        "tool_calls" | "function_call" => Finish::ToolCalls,
+        "content_filter" => Finish::ContentFilter,
+        _ => {
+            if tool_calls {
+                Finish::ToolCalls
+            } else {
+                Finish::Stop
+            }
+        }
+    }
+}
+
+/// The strict same-protocol Chat finish vocabulary. Unknown values stay errors.
+fn chat_finish_strict(reason: &str) -> Result<Finish, AdapterError> {
     match reason {
         "stop" => Ok(Finish::Stop),
         "length" => Ok(Finish::Length),
@@ -6404,7 +7213,33 @@ fn chat_finish(reason: &str) -> Result<Finish, AdapterError> {
     }
 }
 
-fn messages_finish(reason: &str) -> Result<Finish, AdapterError> {
+/// Finite Messages stop mapping. An unknown stop reason defaults to a normal
+/// stop, or to tool completion when a usable tool block started.
+fn messages_finish(reason: &str, tool_calls: bool) -> Finish {
+    match reason {
+        "end_turn" | "stop_sequence" => Finish::Stop,
+        "max_tokens" | "model_context_window_exceeded" => Finish::Length,
+        "tool_use" => {
+            if tool_calls {
+                Finish::ToolCalls
+            } else {
+                Finish::Stop
+            }
+        }
+        "refusal" => Finish::Refusal,
+        _ => {
+            if tool_calls {
+                Finish::ToolCalls
+            } else {
+                Finish::Stop
+            }
+        }
+    }
+}
+
+/// The strict same-protocol Messages stop vocabulary. Unknown values stay
+/// errors.
+fn messages_finish_strict(reason: &str) -> Result<Finish, AdapterError> {
     match reason {
         "end_turn" | "stop_sequence" => Ok(Finish::Stop),
         "max_tokens" | "model_context_window_exceeded" => Ok(Finish::Length),
@@ -6416,42 +7251,86 @@ fn messages_finish(reason: &str) -> Result<Finish, AdapterError> {
     }
 }
 
+/// Validate the finite event/status pair before any final item or finish is
+/// consumed. A known status that contradicts the terminal event remains a
+/// source error. A missing, null or unrecognized future status is not success:
+/// it falls through to the incomplete mapping instead. Only the same-wire
+/// strict mode also rejects an unrecognized future status.
+fn responses_check_terminal_status(
+    kind: &str,
+    status: &str,
+    liberal: bool,
+) -> Result<(), AdapterError> {
+    let expected = if kind == "response.completed" {
+        "completed"
+    } else {
+        "incomplete"
+    };
+    if status == expected {
+        return Ok(());
+    }
+    if liberal && !responses_status_known(status) {
+        return Ok(());
+    }
+    Err(AdapterError::new(if kind == "response.completed" {
+        "openai-responses completed event did not carry a completed response"
+    } else {
+        "openai-responses incomplete event did not carry an incomplete response"
+    }))
+}
+
+fn responses_status_known(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "incomplete" | "failed" | "queued" | "in_progress" | "cancelled"
+    )
+}
+
+/// Finite Responses terminal mapping.
+///
+/// A completed status is the only success. Every other status is an
+/// unsuccessful incomplete outcome: `max_output_tokens` maps to length,
+/// `content_filter` stays filtered, and an absent or unknown reason defaults
+/// to length under liberal conversion so an incomplete answer is never
+/// presented as a complete stop. A present consumed value with the wrong type
+/// is malformed, not missing.
 fn responses_finish(
     response: &Map<String, Value>,
-    status: &str,
+    status: Option<&str>,
     tool_calls: bool,
     refusal: bool,
+    liberal: bool,
 ) -> Result<Finish, AdapterError> {
-    match status {
-        "completed" => {
-            if tool_calls {
-                Ok(Finish::ToolCalls)
-            } else if refusal {
-                Ok(Finish::Refusal)
-            } else {
-                Ok(Finish::Stop)
+    if status == Some("completed") {
+        return Ok(if tool_calls {
+            Finish::ToolCalls
+        } else if refusal {
+            Finish::Refusal
+        } else {
+            Finish::Stop
+        });
+    }
+    let reason = match response.get("incomplete_details") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let details = as_object(raw, "incomplete details")?;
+            match details.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(reason)) => Some(reason.as_str()),
+                Some(_) => {
+                    return Err(AdapterError::new(
+                        "openai-responses incomplete_details.reason must be a string",
+                    ))
+                }
             }
         }
-        "incomplete" => {
-            let reason = response
-                .get("incomplete_details")
-                .and_then(|v| v.as_object())
-                .and_then(|details| details.get("reason"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            match reason {
-                "max_output_tokens" => Ok(Finish::Length),
-                "content_filter" => Ok(Finish::ContentFilter),
-                _ => Err(AdapterError::new(
-                    "openai-responses incomplete reason is not recognized",
-                )),
-            }
-        }
-        "failed" => Err(AdapterError::new(
-            "upstream reported a failed openai-responses stream",
-        )),
+    };
+    match reason {
+        Some("max_output_tokens") => Ok(Finish::Length),
+        Some("content_filter") => Ok(Finish::ContentFilter),
+        _ if liberal => Ok(Finish::Length),
         _ => Err(AdapterError::new(
-            "openai-responses terminal status is not complete",
+            "openai-responses incomplete reason is not recognized",
         )),
     }
 }
@@ -6500,10 +7379,18 @@ fn set_responses_phase(item: &mut Value, phase: &ResponsePhase) {
 /// reason vocabulary is retained; ids and any other member are discarded.
 fn responses_input_transformations(
     response: &Map<String, Value>,
+    liberal: bool,
 ) -> Result<Vec<InputTransformation>, AdapterError> {
     let Some(raw) = response.get("input_transformations") else {
         return Ok(Vec::new());
     };
+    if raw.is_null() {
+        return if liberal {
+            Ok(Vec::new())
+        } else {
+            Err(AdapterError::new("input_transformations must be an array"))
+        };
+    }
     let entries = as_array(raw, "input_transformations")?;
     let mut reasons = Vec::with_capacity(entries.len());
     for raw_entry in entries {
@@ -6855,6 +7742,29 @@ fn opt_u64(object: &Map<String, Value>, key: &'static str) -> Result<Option<u64>
     }
 }
 
+/// Whether a Chat delta still carries answer content. Unknown members and
+/// metadata such as `provider` or `native_finish_reason` are not content, so a
+/// metadata-only frame after the finish reason does not rewrite the completion.
+fn chat_delta_has_content(delta: &Map<String, Value>) -> bool {
+    let non_empty = |key: &str| {
+        delta
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.as_str().is_some_and(str::is_empty))
+    };
+    non_empty("content")
+        || non_empty("reasoning_content")
+        || non_empty("reasoning")
+        || non_empty("refusal")
+        || delta
+            .get("tool_calls")
+            .is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|a| !a.is_empty()))
+        || delta.get("function_call").is_some_and(|value| {
+            !value.is_null() && value.as_object().is_none_or(|o| !o.is_empty())
+        })
+}
+
+/// The strict same-protocol Chat delta emptiness rule: every non-role member
+/// that is not an empty string or null counts as content.
 fn chat_delta_is_empty(delta: &Map<String, Value>) -> bool {
     delta.iter().all(|(key, value)| {
         key == "role" || value.is_null() || value.as_str().is_some_and(str::is_empty)
@@ -8388,7 +9298,9 @@ mod tests {
         );
         push_wire(&mut translator, &chat_waiting_tool("12345678")).unwrap();
         assert!(budget.used() > 0);
-        let malformed = chat_finish("not-a-finish-reason");
+        let malformed = chat_frame(json!({
+            "choices": [{"index": 0, "delta": {"content": 7}, "finish_reason": null}],
+        }));
         let error = push_wire(&mut translator, &malformed).unwrap_err();
         assert!(!error.is_interleave_buffer_overflow());
         assert_eq!(
@@ -9385,20 +10297,31 @@ mod tests {
     }
 
     #[test]
-    fn named_event_mismatch_unknown_events_and_bad_terminals_are_errors() {
+    fn named_event_mismatch_repeated_or_missing_finish_and_unknown_events() {
         let mismatch = concat!(
             "event: response.completed\n",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"up\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
         );
         assert!(run(Protocol::OpenAiResponses, Protocol::OpenAiChat, mismatch).is_err());
 
+        // An unknown event type is an extension-only frame: it is skipped, not
+        // converted into content or a completion.
         let unknown = concat!(
             "event: response.created\n",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"up\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
             "event: response.magic\n",
             "data: {\"type\":\"response.magic\"}\n\n"
         );
-        assert!(run(Protocol::OpenAiResponses, Protocol::OpenAiChat, unknown).is_err());
+        let (frames, semantic, terminal) =
+            run(Protocol::OpenAiResponses, Protocol::OpenAiChat, unknown)
+                .expect("an extension-only event is skipped");
+        assert!(!semantic, "the extension frame is not semantic");
+        assert!(!terminal, "the extension frame is not a completion");
+        let output = String::from_utf8_lossy(&frames.concat()).into_owned();
+        assert!(
+            !output.contains("\"finish_reason\":\""),
+            "no completion was invented: {output}"
+        );
 
         let duplicate_finish = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",

@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
 use crate::response_events::{
-    decode_response_events, encode_response_events_with_tool_names_counted, ResponseLosses,
+    decode_response_events, decode_response_events_tolerant,
+    encode_response_events_with_tool_names_counted, ResponseLosses,
 };
 use crate::tool_names::ToolNameMap;
 
@@ -70,7 +71,16 @@ pub fn translate_response_with_tool_names_counted(
 ) -> Result<TranslatedResponse, AdapterError> {
     let raw =
         serde_json::to_vec(body).map_err(|_| AdapterError::new("response must be valid JSON"))?;
-    let events = decode_response_events(from, &raw).map_err(|error| error.into_adapter_error())?;
+    // Same-wire callers keep the historical strict decode so native shape and
+    // finish guards still apply. A cross-wire conversion tolerates unknown
+    // members, null-as-omitted, unknown presentation enums and one skipped
+    // semantic variant.
+    let events = if from == to {
+        decode_response_events(from, &raw)
+    } else {
+        decode_response_events_tolerant(from, &raw)
+    }
+    .map_err(|error| error.into_adapter_error())?;
     let encoded = encode_response_events_with_tool_names_counted(to, &events, tool_names)
         .map_err(|error| error.into_adapter_error())?;
     let body = serde_json::from_slice(&encoded.body)
@@ -448,10 +458,14 @@ mod tests {
             }]
         });
         for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
-            assert!(
-                translate_response_counted(Protocol::OpenAiChat, target, &alias).is_err(),
-                "the legacy reasoning alias must not be silently dropped for {target:?}"
+            let translated = translate_response_counted(Protocol::OpenAiChat, target, &alias)
+                .expect("the legacy alias uses the same plain-field loss");
+            assert_eq!(
+                translated.losses.count(ResponseLoss::ChatReasoningContent),
+                1,
+                "{target:?}"
             );
+            assert!(!translated.body.to_string().contains("plan"), "{target:?}");
         }
 
         let structured = json!({
@@ -567,8 +581,8 @@ mod tests {
     }
 
     #[test]
-    fn responses_async_and_non_direct_calls_are_rejected() {
-        let response = |extra: Value| {
+    fn responses_async_and_non_direct_calls_are_skipped_but_malformed_metadata_is_typed() {
+        let response = |extra: Value, with_text: bool| {
             let mut item = json!({
                 "type": "function_call",
                 "id": "fc_1",
@@ -580,38 +594,72 @@ mod tests {
             item.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
+            let mut output = Vec::new();
+            if with_text {
+                output.push(json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "answer"}]
+                }));
+            }
+            output.push(item);
             json!({
                 "id": "resp-1",
                 "object": "response",
                 "status": "completed",
                 "model": "m",
-                "output": [item]
+                "output": output
             })
         };
 
+        // A recognized but non-runnable call variant is skipped; its usable
+        // text sibling still converts and no tool is invented.
         for extra in [
             json!({"async": true}),
-            json!({"async": "yes"}),
             json!({"caller": {"type": "external"}}),
-            json!({"caller": {"type": "direct", "extra": 1}}),
         ] {
+            let translated = translate_response(
+                Protocol::OpenAiResponses,
+                Protocol::OpenAiChat,
+                &response(extra.clone(), true),
+            )
+            .unwrap_or_else(|error| panic!("{extra}: {error}"));
+            assert_eq!(translated["choices"][0]["message"]["content"], "answer");
             assert!(
-                translate_response(
-                    Protocol::OpenAiResponses,
-                    Protocol::OpenAiChat,
-                    &response(extra.clone())
-                )
-                .is_err(),
-                "unsupported call metadata must be rejected: {extra}"
+                translated["choices"][0]["message"]
+                    .get("tool_calls")
+                    .is_none(),
+                "{extra}: skipped call became executable"
             );
         }
 
-        // Explicit null bookkeeping means "absent" in the native Go decoder
-        // and is not an asynchronous or foreign call.
+        // A wrong JSON type is malformed input, not an unknown variant.
+        assert!(translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &response(json!({"async": "yes"}), true)
+        )
+        .is_err());
+
+        // Unknown caller members are ignored. Explicit null bookkeeping means
+        // "absent" in the native Go decoder and is not an asynchronous or
+        // foreign call.
+        let direct_extra = translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &response(json!({"caller": {"type": "direct", "extra": 1}}), false),
+        )
+        .unwrap();
+        assert_eq!(direct_extra["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            direct_extra["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+
         let null_bookkeeping = translate_response(
             Protocol::OpenAiResponses,
             Protocol::OpenAiChat,
-            &response(json!({"async": null, "caller": null})),
+            &response(json!({"async": null, "caller": null}), false),
         )
         .unwrap();
         assert_eq!(
@@ -622,7 +670,7 @@ mod tests {
         let synchronous = translate_response(
             Protocol::OpenAiResponses,
             Protocol::OpenAiChat,
-            &response(json!({"async": false, "caller": {"type": "direct"}})),
+            &response(json!({"async": false, "caller": {"type": "direct"}}), false),
         )
         .unwrap();
         assert_eq!(synchronous["choices"][0]["finish_reason"], "tool_calls");
@@ -633,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_citations_and_logprobs_are_rejected() {
+    fn citations_and_logprobs_are_dropped_cross_wire_and_strict_same_wire_keeps_them() {
         let responses_text = |part: Value| {
             json!({
                 "id": "resp-1",
@@ -647,32 +695,28 @@ mod tests {
                 }]
             })
         };
-        assert!(
-            translate_response(
-                Protocol::OpenAiResponses,
-                Protocol::OpenAiChat,
-                &responses_text(json!({
-                    "type": "output_text",
-                    "text": "x",
-                    "annotations": [{"type": "url_citation"}]
-                }))
-            )
-            .is_err(),
-            "nonempty Responses citations are not convertible"
-        );
-        assert!(
-            translate_response(
-                Protocol::OpenAiResponses,
-                Protocol::OpenAiChat,
-                &responses_text(json!({
-                    "type": "output_text",
-                    "text": "x",
-                    "logprobs": [{"token": "x"}]
-                }))
-            )
-            .is_err(),
-            "nonempty Responses logprobs are not convertible"
-        );
+        for part in [
+            json!({
+                "type": "output_text",
+                "text": "x",
+                "annotations": [{"type": "url_citation"}]
+            }),
+            json!({
+                "type": "output_text",
+                "text": "x",
+                "logprobs": [{"token": "x"}]
+            }),
+        ] {
+            let body = responses_text(part);
+            let chat = translate_response(Protocol::OpenAiResponses, Protocol::OpenAiChat, &body)
+                .expect("cross-wire citations are presentation metadata");
+            assert_eq!(chat["choices"][0]["message"]["content"], "x");
+            assert!(
+                translate_response(Protocol::OpenAiResponses, Protocol::OpenAiResponses, &body)
+                    .is_err(),
+                "same-wire validation stays strict"
+            );
+        }
         translate_response(
             Protocol::OpenAiResponses,
             Protocol::OpenAiChat,
@@ -697,9 +741,12 @@ mod tests {
                 "finish_reason": "stop"
             }]
         });
+        let messages = translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat)
+            .expect("cross-wire citations are dropped");
+        assert_eq!(messages["content"][0]["text"], "x");
         assert!(
-            translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat).is_err(),
-            "nonempty Chat message citations are not convertible"
+            translate_response(Protocol::OpenAiChat, Protocol::OpenAiChat, &chat).is_err(),
+            "same-wire validation stays strict"
         );
 
         let messages = json!({
@@ -714,10 +761,17 @@ mod tests {
             }],
             "stop_reason": "end_turn"
         });
+        let chat = translate_response(Protocol::AnthropicMessages, Protocol::OpenAiChat, &messages)
+            .expect("cross-wire citations are dropped");
+        assert_eq!(chat["choices"][0]["message"]["content"], "x");
         assert!(
-            translate_response(Protocol::AnthropicMessages, Protocol::OpenAiChat, &messages)
-                .is_err(),
-            "nonempty Anthropic text citations are not convertible"
+            translate_response(
+                Protocol::AnthropicMessages,
+                Protocol::AnthropicMessages,
+                &messages
+            )
+            .is_err(),
+            "same-wire validation stays strict"
         );
     }
 
@@ -900,21 +954,124 @@ mod tests {
     }
 
     #[test]
-    fn unknown_finish_reasons_are_errors() {
+    fn chat_extension_and_null_regressions_convert_cross_wire() {
+        let chat = json!({
+            "id": "chat_ext",
+            "object": "chat.completion",
+            "model": "m",
+            "provider": "relay-a",
+            "service_tier": null,
+            "choices": [{
+                "index": 0,
+                "native_finish_reason": "stop",
+                "logprobs": null,
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "function_call": null,
+                    "tool_calls": null,
+                    "reasoning": "plan",
+                    "reasoning_details": [
+                        {"type": "reasoning.text", "text": "OPAQUE_DETAIL"}
+                    ],
+                    "annotations": []
+                },
+                "finish_reason": "end_turn"
+            }],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "cost": 0.001,
+                "prompt_tokens_details": {"cached_tokens": 1}
+            }
+        });
+
+        let messages =
+            translate_response_counted(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat)
+                .expect("extension members are ignored");
+        assert_eq!(messages.losses.count(ResponseLoss::ChatReasoningContent), 1);
+        assert_eq!(messages.body["content"][0]["text"], "done");
+        assert_eq!(messages.body["stop_reason"], "end_turn");
+        let messages_text = messages.body.to_string();
+        for absent in ["plan", "OPAQUE_DETAIL", "relay-a"] {
+            assert!(!messages_text.contains(absent), "{absent}: {messages_text}");
+        }
+
+        let responses = translate_response(Protocol::OpenAiChat, Protocol::OpenAiResponses, &chat)
+            .expect("extension members are ignored");
+        assert_eq!(responses["status"], "completed");
+        assert_eq!(responses["output"][0]["content"][0]["text"], "done");
+        assert!(!responses.to_string().contains("plan"));
+
+        let max_tokens = json!({
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "partial"},
+                "finish_reason": "max_tokens"
+            }]
+        });
+        let messages = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &max_tokens,
+        )
+        .unwrap();
+        assert_eq!(messages["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn unknown_finish_reasons_default_cross_wire_and_stay_strict_same_wire() {
         let messages: Value = serde_json::from_str(UNMAPPED_FINISH).unwrap();
         let body: Value =
             serde_json::from_str(messages["upstream_body"].as_str().unwrap()).unwrap();
-        assert!(
-            translate_response(Protocol::AnthropicMessages, Protocol::OpenAiChat, &body).is_err()
-        );
+        // The fixture is a same-wire Messages error case; that native guard
+        // stays. The same body is tolerated across a protocol boundary.
+        assert!(translate_response(
+            Protocol::AnthropicMessages,
+            Protocol::AnthropicMessages,
+            &body
+        )
+        .is_err());
+        let chat =
+            translate_response(Protocol::AnthropicMessages, Protocol::OpenAiChat, &body).unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+        assert_eq!(chat["choices"][0]["message"]["content"], "partial");
 
-        let chat = json!({
-            "model": "m",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "sparkle"}]
-        });
-        assert!(
-            translate_response(Protocol::OpenAiChat, Protocol::AnthropicMessages, &chat).is_err()
-        );
+        let chat = |reason: &str, tool: bool| {
+            let mut message = json!({"role": "assistant", "content": "x"});
+            if tool {
+                message["tool_calls"] = json!([{
+                    "id": "call_a",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{}"}
+                }]);
+            }
+            json!({
+                "model": "m",
+                "choices": [{"index": 0, "message": message, "finish_reason": reason}]
+            })
+        };
+        for (reason, expected) in [
+            ("end_turn", "end_turn"),
+            ("max_tokens", "max_tokens"),
+            ("sparkle", "end_turn"),
+        ] {
+            let messages = translate_response(
+                Protocol::OpenAiChat,
+                Protocol::AnthropicMessages,
+                &chat(reason, false),
+            )
+            .unwrap();
+            assert_eq!(messages["stop_reason"], expected, "{reason}");
+        }
+        let tool_finish = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::AnthropicMessages,
+            &chat("sparkle", true),
+        )
+        .unwrap();
+        assert_eq!(tool_finish["stop_reason"], "tool_use");
 
         let responses = json!({
             "id": "r",
@@ -924,10 +1081,35 @@ mod tests {
             "model": "m",
             "output": []
         });
+        // An unknown status defaults to incomplete rather than a successful
+        // terminal; an unknown incomplete reason defaults to length.
+        let chat = translate_response(Protocol::OpenAiResponses, Protocol::OpenAiChat, &responses)
+            .unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "length");
         assert!(
-            translate_response(Protocol::OpenAiResponses, Protocol::OpenAiChat, &responses)
-                .is_err()
+            translate_response(
+                Protocol::OpenAiResponses,
+                Protocol::OpenAiResponses,
+                &responses
+            )
+            .is_err(),
+            "same-wire Responses validation stays strict"
         );
+
+        let in_progress = json!({
+            "id": "r",
+            "object": "response",
+            "status": "in_progress",
+            "model": "m",
+            "output": []
+        });
+        let chat = translate_response(
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+            &in_progress,
+        )
+        .unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "length");
     }
 
     #[test]

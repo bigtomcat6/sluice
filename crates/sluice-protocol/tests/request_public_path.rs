@@ -905,7 +905,7 @@ fn invalid_media_and_signature_errors_match_the_canonical_refusal() {
                 RequestConversionError::UnsupportedFeature {
                     field_shaped: false,
                     field: None,
-                    detail: String::new(),
+                    detail: canonical_error.detail().to_owned(),
                 }
             }
             sluice_protocol::adapter::AdapterConversion::UnsupportedField => {
@@ -1220,7 +1220,7 @@ fn responses_messages_sampling_beside_frozen_reasoning_matches_the_canonical_ref
     let expected = RequestConversionError::UnsupportedFeature {
         field_shaped: false,
         field: None,
-        detail: String::new(),
+        detail: "sampling cannot be represented".to_owned(),
     };
     let one_shot = public_convert(
         Protocol::OpenAiResponses,
@@ -2094,7 +2094,7 @@ fn typed_reasoning_refusal_precedes_overrides_and_removals() {
         RequestConversionError::UnsupportedFeature {
             field_shaped: false,
             field: None,
-            detail: String::new(),
+            detail: "reasoning effort has no exact Responses spelling".to_owned(),
         }
     );
 
@@ -2146,14 +2146,14 @@ fn typed_reasoning_refusal_precedes_overrides_and_removals() {
         &with_effort,
     )
     .unwrap_err();
-    assert_eq!(
-        budget_error,
+    match budget_error {
         RequestConversionError::UnsupportedFeature {
             field_shaped: false,
             field: None,
-            detail: String::new(),
-        }
-    );
+            detail,
+        } => assert!(!detail.is_empty(), "fixed diagnostic is retained"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

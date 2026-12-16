@@ -1637,7 +1637,7 @@ fn plain_chat_reasoning_without_output_stays_a_typed_error() {
 }
 
 #[test]
-fn legacy_and_structured_chat_reasoning_never_takes_the_plain_loss() {
+fn chat_reasoning_alias_takes_the_plain_loss_but_structured_thinking_stays_strict() {
     let alias = decoded(
         "openai-chat",
         r#"{"id":"chat_1","model":"m","choices":[{"index":0,
@@ -1646,17 +1646,22 @@ fn legacy_and_structured_chat_reasoning_never_takes_the_plain_loss() {
     );
     assert_eq!(alias.parts[0].kind, ResponsePartKind::Thinking);
     assert_eq!(
-        alias.parts[0].origin, None,
-        "the legacy alias must not be marked as plain reasoning_content"
+        alias.parts[0].origin,
+        Some(Protocol::OpenAiChat),
+        "the legacy alias is the same plain Chat reasoning member"
     );
     for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
-        let error = encode_response_events_counted(target, &alias)
-            .expect_err("the legacy alias must not be silently dropped");
+        let encoded = encode_response_events_counted(target, &alias)
+            .expect("the alias uses the existing plain-field omission");
         assert_eq!(
-            error.issue,
-            ResponseEventIssue::Unrepresentable,
+            encoded
+                .losses
+                .count(sluice_protocol::response_events::ResponseLoss::ChatReasoningContent),
+            1,
             "{target:?}"
         );
+        let wire: Value = serde_json::from_slice(&encoded.body).expect("wire JSON");
+        assert!(!wire.to_string().contains("plan"), "{target:?}");
     }
     assert_eq!(
         encoded("openai-chat", &alias)["choices"][0]["message"]["reasoning_content"],
