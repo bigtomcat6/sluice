@@ -1359,18 +1359,19 @@ fn canonical_client_shapes_match_the_pinned_oracle() {
                                 check_probe(fixture.name, target.target, &value, probe);
                             }
                         }
-                        TargetOutcome::Unsupported => assert_eq!(
-                            actual.unwrap_err(),
+                        TargetOutcome::Unsupported => match actual.unwrap_err() {
                             RequestConversionError::UnsupportedFeature {
                                 field_shaped: false,
                                 field: None,
-                                detail: String::new(),
-                            },
-                            "{} -> {} ({:?})",
-                            fixture.name,
-                            target.target.as_str(),
-                            fixture.group
-                        ),
+                                ..
+                            } => {}
+                            other => panic!(
+                                "{} -> {} ({:?}): {other:?}",
+                                fixture.name,
+                                target.target.as_str(),
+                                fixture.group
+                            ),
+                        },
                     }
                 }
             }

@@ -247,6 +247,32 @@ fn recognized_upstream_error_is_a_fixed_typed_code() {
     unsafe { sluice_event_stream_free_v1(stream) };
 }
 
+#[test]
+fn no_usable_content_reports_the_schema_detail_numerically() {
+    let stream = new_stream();
+    let body = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"future_tool\"}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+    let mut first = true;
+    let error = loop {
+        // SAFETY: the handle is live; an empty follow-up chunk drains queued
+        // frames.
+        let (status, state, out, _) = decode(stream, if first { body } else { &[] }, true);
+        first = false;
+        assert_eq!(status, 0);
+        if out.code != 0 {
+            assert_eq!(state, 0, "a typed error still reported a state");
+            break out;
+        }
+        assert_eq!(state, EVENT_DECODE_FRAME as u32);
+    };
+    assert_eq!(error.code, 3, "unsupported-source code");
+    assert_eq!(
+        error.detail, 15,
+        "the chat tool-type schema path: fixed and numeric, never the input value"
+    );
+    // SAFETY: one matching free.
+    unsafe { sluice_event_stream_free_v1(stream) };
+}
+
 fn materialized_envelope(records: &[[u8; 112]]) -> Vec<u8> {
     const HEADER: usize = 32;
     const FACTS: usize = 64;
