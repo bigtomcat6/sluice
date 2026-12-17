@@ -5414,6 +5414,23 @@ fn decode_messages_document(
     unknown: &mut UnknownFields,
 ) -> Result<Option<DocumentPart>, AdapterError> {
     unknown.strip(block, &["type", "source", "title", "context", "citations"]);
+    // The newly admitted inline text path matches the Go decoder: explicit
+    // null title/context are refused when citations are present. Previously
+    // admitted source forms keep the historical null-as-absent behavior.
+    let text_with_citations = block
+        .get("source")
+        .and_then(Value::as_object)
+        .and_then(|source| source.get("type"))
+        .and_then(Value::as_str)
+        == Some("text")
+        && block.contains_key("citations");
+    if text_with_citations {
+        for (key, what) in [("title", "document title"), ("context", "document context")] {
+            if matches!(block.get(key), Some(Value::Null)) {
+                return Err(AdapterError::unsupported(format!("{what} cannot be null")));
+            }
+        }
+    }
     let mut document = DocumentPart {
         title: take_optional_string(block, "title", "document title")?,
         context: take_optional_string(block, "context", "document context")?,
@@ -7921,14 +7938,6 @@ fn chat_document_parts(document: &DocumentPart) -> Result<Vec<Value>, AdapterErr
         parts.push(json!({"type": "text", "text": document.context}));
     }
     if document.media_type == DOCUMENT_TEXT {
-        // Citations remain outside Chat's text-document path; only an inline
-        // PDF may drop them on a Chat target.
-        if document.citations_enabled.is_some() {
-            return Err(
-                AdapterError::unsupported("document metadata cannot be represented")
-                    .unsupported_media(),
-            );
-        }
         parts.push(json!({"type": "text", "text": chat_text_document_text(document)}));
         return Ok(parts);
     }
@@ -8354,18 +8363,12 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
     validate_responses_document(document)?;
     // A URL document keeps its old metadata guard: Responses cannot carry a
     // Messages title or context, and neither source may add citations there.
-    // Inline PDFs may drop the citations hint; inline text keeps the old guard.
-    if !document.url.is_empty() {
-        if !document.title.is_empty()
+    // Inline PDF and plain-text documents may drop the citations hint.
+    if !document.url.is_empty()
+        && (!document.title.is_empty()
             || !document.context.is_empty()
-            || document.citations_enabled.is_some()
-        {
-            return Err(
-                AdapterError::unsupported("document metadata cannot be represented")
-                    .unsupported_media(),
-            );
-        }
-    } else if document.media_type == DOCUMENT_TEXT && document.citations_enabled.is_some() {
+            || document.citations_enabled.is_some())
+    {
         return Err(
             AdapterError::unsupported("document metadata cannot be represented")
                 .unsupported_media(),
@@ -8373,7 +8376,7 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
     }
     // Responses has no title or context. A title names the inline file like a
     // Chat filename; context was emitted as a preceding input_text part.
-    // Citations are a server behavior hint and are dropped for inline PDFs.
+    // Citations are a server behavior hint and are dropped for inline files.
     let filename = if !document.filename.is_empty() {
         document.filename.clone()
     } else if !document.title.is_empty() {
@@ -8944,7 +8947,7 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
     }
     if document.citations_enabled == Some(true) {
         // Same-wire Messages keeps its old refusal; only Chat/Responses targets
-        // drop an inline PDF's enabled-citations hint.
+        // drop an inline PDF or text document's enabled-citations hint.
         return Err(
             AdapterError::unsupported("document citations cannot be enabled").unsupported_media(),
         );

@@ -114,7 +114,7 @@ func TestMediaNativeDocument(t *testing.T) {
 		assertProtocolCode(t, err, CodeUnsupported)
 	})
 
-	t.Run("url_and_text_metadata_guards_stay", func(t *testing.T) {
+	t.Run("url_metadata_guards_and_text_citations_cross", func(t *testing.T) {
 		messagesURL := `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.test/a.pdf"},"title":"Doc","context":"Notes","citations":{"enabled":false}}]}]}`
 		if _, err := ConvertRequest(AnthropicMessages, OpenAIResponses, []byte(messagesURL), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
 			t.Fatal("Messages URL metadata crossed to Responses")
@@ -124,10 +124,36 @@ func TestMediaNativeDocument(t *testing.T) {
 			t.Fatal("Responses URL filename crossed to Messages")
 		}
 		for _, citations := range []string{"true", "false"} {
-			textDoc := `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"body"},"citations":{"enabled":` + citations + `}}]}]}`
-			for _, out := range []ID{OpenAIChat, OpenAIResponses} {
-				if _, err := ConvertRequest(AnthropicMessages, out, []byte(textDoc), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
-					t.Fatalf("Messages text citations=%s crossed to %s", citations, out)
+			for _, stream := range []bool{false, true} {
+				textDoc := fmt.Sprintf(`{"model":"m1","stream":%t,"max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"body"},"citations":{"enabled":%s}}]}]}`, stream, citations)
+				for _, out := range []ID{OpenAIChat, OpenAIResponses} {
+					converted, err := ConvertRequest(AnthropicMessages, out, []byte(textDoc), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+					if err != nil {
+						t.Fatalf("Messages text citations=%s stream=%v crossed to %s: %v", citations, stream, out, err)
+					}
+					if converted.Stream != stream {
+						t.Fatalf("Messages text citations=%s stream=%v to %s kept stream=%v", citations, stream, out, converted.Stream)
+					}
+					if bytes.Contains(converted.Body, []byte("citations")) {
+						t.Fatalf("Messages text citations=%s stream=%v to %s carried citations: %s", citations, stream, out, converted.Body)
+					}
+					want := `"text":"body"`
+					if out == OpenAIResponses {
+						want = `"file_data":"data:text/plain;base64,` + base64.StdEncoding.EncodeToString([]byte("body")) + `"`
+					}
+					if !bytes.Contains(converted.Body, []byte(want)) {
+						t.Fatalf("Messages text citations=%s stream=%v to %s lost text content: %s", citations, stream, out, converted.Body)
+					}
+				}
+			}
+		}
+		for _, field := range []string{"title", "context"} {
+			for _, citations := range []string{"true", "false"} {
+				textDoc := fmt.Sprintf(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"body"},"%s":null,"citations":{"enabled":%s}}]}]}`, field, citations)
+				for _, out := range []ID{OpenAIChat, OpenAIResponses} {
+					if _, err := ConvertRequest(AnthropicMessages, out, []byte(textDoc), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+						t.Fatalf("Messages text %s=null citations=%s crossed to %s", field, citations, out)
+					}
 				}
 			}
 		}
@@ -144,19 +170,21 @@ func TestMediaNativeDocument(t *testing.T) {
 			return `{"type":"document","source":` + source + extra + `}`
 		}
 		rejected := map[string][]byte{
-			"file source":          body(document(`{"type":"file","file_id":"file-abc"}`, "")),
-			"container upload":     body(document(`{"type":"container_upload","file_id":"file-abc"}`, "")),
-			"unknown source":       body(document(`{"type":"content","content":"x"}`, "")),
-			"base64 text":          body(document(`{"type":"base64","media_type":"text/plain","data":"`+pdf+`"}`, "")),
-			"text pdf":             body(document(`{"type":"text","media_type":"application/pdf","data":"`+pdf+`"}`, "")),
-			"url data":             body(document(`{"type":"url","url":"data:application/pdf;base64,`+pdf+`"}`, "")),
-			"citations null":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":null`)),
-			"citations empty":      body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{}`)),
-			"title null":           body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":null`)),
-			"title empty":          body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":""`)),
-			"assistant document":   []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"assistant","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}`),
-			"system document":      []byte(`{"model":"m1","max_tokens":64,"system":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `],"messages":[{"role":"user","content":"x"}]}`),
-			"tool result document": []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}]}`),
+			"file source":                 body(document(`{"type":"file","file_id":"file-abc"}`, "")),
+			"container upload":            body(document(`{"type":"container_upload","file_id":"file-abc"}`, "")),
+			"unknown source":              body(document(`{"type":"content","content":"x"}`, "")),
+			"base64 text":                 body(document(`{"type":"base64","media_type":"text/plain","data":"`+pdf+`"}`, "")),
+			"text pdf":                    body(document(`{"type":"text","media_type":"application/pdf","data":"`+pdf+`"}`, "")),
+			"url data":                    body(document(`{"type":"url","url":"data:application/pdf;base64,`+pdf+`"}`, "")),
+			"citations null":              body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":null`)),
+			"citations empty":             body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{}`)),
+			"text citations title null":   body(document(`{"type":"text","media_type":"text/plain","data":"plain body"}`, `,"citations":{"enabled":false},"title":null`)),
+			"text citations context null": body(document(`{"type":"text","media_type":"text/plain","data":"plain body"}`, `,"citations":{"enabled":true},"context":null`)),
+			"title null":                  body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":null`)),
+			"title empty":                 body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":""`)),
+			"assistant document":          []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"assistant","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}`),
+			"system document":             []byte(`{"model":"m1","max_tokens":64,"system":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `],"messages":[{"role":"user","content":"x"}]}`),
+			"tool result document":        []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[` + document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, "") + `]}]}]}`),
 		}
 		for name, raw := range rejected {
 			t.Run(name, func(t *testing.T) {

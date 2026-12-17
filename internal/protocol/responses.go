@@ -1563,9 +1563,9 @@ func responseDocumentFilename(d *DocumentInput) string {
 
 // validateResponsesDocumentPart keeps the Responses field vocabulary and the
 // shared source/allowlist rules together before a document leaves this codec.
-// A URL keeps the old metadata guard; an inline PDF may drop citations while a
-// title names the file and context becomes a preceding text part. Inline text
-// keeps the old citations guard.
+// A URL keeps the old metadata guard; inline PDF and plain-text documents may
+// drop citations while a title names the file and context becomes a preceding
+// text part.
 func validateResponsesDocumentPart(p Part) error {
 	if err := ValidateDocumentPart(p); err != nil {
 		return err
@@ -1575,8 +1575,6 @@ func validateResponsesDocumentPart(p Part) error {
 		if d.Title != "" || d.Context != "" || d.CitationsEnabled != nil {
 			return unsupportedf("document metadata cannot be represented")
 		}
-	} else if d.MediaType == documentText && d.CitationsEnabled != nil {
-		return unsupportedf("document metadata cannot be represented")
 	}
 	return validateResponsesDocumentInput(*d)
 }

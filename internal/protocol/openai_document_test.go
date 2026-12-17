@@ -235,20 +235,25 @@ func mediaOpenAIDocument(t *testing.T) {
 			}
 		}
 
-		textBody := []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[
-			{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain body"},"title":"notes"}]}]}`)
-		textOut, err := ConvertRequest(AnthropicMessages, OpenAIChat, textBody, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var wire struct {
-			Messages []openAIChatDocumentMessageWire `json:"messages"`
-		}
-		if err := json.Unmarshal(textOut.Body, &wire); err != nil {
-			t.Fatal(err)
-		}
-		if got := wire.Messages[0].Content[0].Text; got != "notes\nplain body" {
-			t.Fatalf("text document = %q", got)
+		for _, citations := range []string{"true", "false"} {
+			textBody := []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[
+				{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain body"},"title":"notes","citations":{"enabled":` + citations + `}}]}]}`)
+			textOut, err := ConvertRequest(AnthropicMessages, OpenAIChat, textBody, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+			if err != nil {
+				t.Fatalf("text citations=%s: %v", citations, err)
+			}
+			var wire struct {
+				Messages []openAIChatDocumentMessageWire `json:"messages"`
+			}
+			if err := json.Unmarshal(textOut.Body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := wire.Messages[0].Content[0].Text; got != "notes\nplain body" {
+				t.Fatalf("text citations=%s document = %q", citations, got)
+			}
+			if bytes.Contains(textOut.Body, []byte("citations")) {
+				t.Fatalf("text citations=%s Chat carried a citations flag: %s", citations, textOut.Body)
+			}
 		}
 	})
 
@@ -352,19 +357,24 @@ func mediaOpenAIDocument(t *testing.T) {
 			t.Fatalf("Chat carried a citations flag: %s", out)
 		}
 
-		textDocument := DocumentInput{MediaType: documentText, Data: text, Filename: "a.txt"}
-		req = &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{
-			{Kind: PartDocument, Document: &textDocument},
-		}}}}
-		out, _, err = EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(out, &wire); err != nil {
-			t.Fatal(err)
-		}
-		if got := wire.Messages[0].Content[0].Text; got != "a.txt\n"+text {
-			t.Fatalf("plain-text document text = %q", got)
+		for _, citations := range []bool{false, true} {
+			textDocument := DocumentInput{MediaType: documentText, Data: text, Filename: "a.txt", CitationsEnabled: documentTestBool(citations)}
+			req = &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{
+				{Kind: PartDocument, Document: &textDocument},
+			}}}}
+			out, _, err = EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("text citations=%v: %v", citations, err)
+			}
+			if err := json.Unmarshal(out, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := wire.Messages[0].Content[0].Text; got != "a.txt\n"+text {
+				t.Fatalf("plain-text citations=%v document text = %q", citations, got)
+			}
+			if bytes.Contains(out, []byte("citations")) {
+				t.Fatalf("plain-text citations=%v Chat carried a citations flag: %s", citations, out)
+			}
 		}
 	})
 
@@ -587,12 +597,6 @@ func mediaOpenAIDocument(t *testing.T) {
 			"url_citations_false": {
 				URL: "https://example.test/a.pdf", CitationsEnabled: documentTestBool(false),
 			},
-			"text_citations_true": {
-				MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(true),
-			},
-			"text_citations_false": {
-				MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(false),
-			},
 		} {
 			t.Run("rejected_"+name, func(t *testing.T) {
 				d := document
@@ -635,6 +639,21 @@ func mediaOpenAIDocument(t *testing.T) {
 		}
 		if bytes.Contains(out, []byte("citations")) {
 			t.Fatalf("Responses carried a citations flag: %s", out)
+		}
+
+		for _, citations := range []bool{false, true} {
+			textDocument := DocumentInput{MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(citations)}
+			req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &textDocument}}}}}
+			out, _, err := EncodeRequest(OpenAIResponses, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("text citations=%v: %v", citations, err)
+			}
+			if !bytes.Contains(out, []byte(`"type":"input_file"`)) || !bytes.Contains(out, []byte(`"file_data":"`+textURL+`"`)) {
+				t.Fatalf("text citations=%v did not become an input_file: %s", citations, out)
+			}
+			if bytes.Contains(out, []byte("citations")) || bytes.Contains(out, []byte(`"filename"`)) {
+				t.Fatalf("text citations=%v carried metadata: %s", citations, out)
+			}
 		}
 	})
 

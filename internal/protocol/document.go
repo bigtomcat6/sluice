@@ -98,11 +98,11 @@ func validateDocumentInput(d DocumentInput) error {
 	}
 	if d.CitationsEnabled != nil {
 		if *d.CitationsEnabled {
-			// Only an inline PDF may carry enabled citations across Chat or
-			// Responses; the decoder keeps the flag so those targets can ignore
-			// it. Same-wire Messages and every other media/target keep the old
-			// refusal.
-			if d.URL != "" || d.MediaType != documentPDF {
+			// Inline PDF and plain-text documents may carry enabled citations
+			// across Chat or Responses; the decoder keeps the flag so those
+			// targets can ignore it. Same-wire Messages and every other
+			// media/target keep the old refusal.
+			if d.URL != "" || (d.MediaType != documentPDF && d.MediaType != documentText) {
 				return unsupportedf("document citations cannot be enabled")
 			}
 		} else if d.URL == "" && d.MediaType != documentPDF && d.MediaType != documentText {

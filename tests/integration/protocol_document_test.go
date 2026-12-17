@@ -12,7 +12,8 @@ package integration
 // a PDF filename/title and a Messages context text part, drops citations, and
 // turns plain text into a Chat text part; Gemini still refuses that metadata.
 // Provider file IDs/URIs, Chat file URLs, Office in Chat/Anthropic/Gemini,
-// enabled citations and non-user media remain rejected before send. The fake
+// citations outside inline PDF/plain-text Chat and Responses conversions, and
+// non-user media remain rejected before send. The fake
 // upstream only proves the Router wire contract and admitted metadata; model
 // document understanding is not tested.
 
@@ -20,6 +21,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -724,7 +726,6 @@ func TestMediaCoreDocuments(t *testing.T) {
 		responsesText := documentTextDocumentPart("plain text", documentPrivateSentinel+".txt", "", "", nil)
 		messagesURLMeta := documentPart{url: "https://docs.example.test/a.pdf", title: "Doc", context: "Notes", citations: documentBool(false)}
 		responsesURLName := documentPart{url: "https://docs.example.test/a.pdf", filename: "report.pdf"}
-		messagesTextCited := documentTextDocumentPart("plain text", "", "", "", documentBool(false))
 		cases := []struct {
 			name string
 			in   protocol.ID
@@ -743,10 +744,6 @@ func TestMediaCoreDocuments(t *testing.T) {
 				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesURLMeta)},
 			{"responses_url_filename_to_messages", protocol.OpenAIResponses, protocol.AnthropicMessages,
 				documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesURLName)},
-			{"messages_text_citations_to_chat", protocol.AnthropicMessages, protocol.OpenAIChat,
-				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesTextCited)},
-			{"messages_text_citations_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses,
-				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesTextCited)},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -850,6 +847,47 @@ func TestMediaCoreDocuments(t *testing.T) {
 				documentTextPart("x"),
 				documentTextPart(documentPrivateSentinel + ".txt\nplain text"),
 			})
+		})
+
+		t.Run("anthropic_text_citations_to_chat_and_responses", func(t *testing.T) {
+			for _, enabled := range []bool{true, false} {
+				for _, stream := range []bool{false, true} {
+					for _, out := range []protocol.ID{protocol.OpenAIChat, protocol.OpenAIResponses} {
+						t.Run(fmt.Sprintf("%s_citations_%v_stream_%v", out, enabled, stream), func(t *testing.T) {
+							f := newProtocolCore(t, protocol.AnthropicMessages, out)
+							protocolMediaPrivacy(t, f, true, true, nil)
+							if stream {
+								setStreamReply(t, f, protocolUpstreamResponse(out, false, true), out)
+							} else {
+								setJSONReply(t, f, protocolUpstreamResponse(out, false, false))
+							}
+							part := documentTextDocumentPart("plain text", "", "Notes", "Plain context", documentBool(enabled))
+							body := documentCoreBody(t, protocol.AnthropicMessages, stream, documentTextPart("x"), part)
+							status, _, raw := f.SendClient(t, protocol.AnthropicMessages, stream, protocolSessionID, body)
+							requireClientSuccess(t, status, raw)
+							sends := f.Upstream.Sends()
+							if len(sends) != 1 {
+								t.Fatalf("Anthropic text citations=%v stream=%v to %s sends=%d want=1", enabled, stream, out, len(sends))
+							}
+							target := sends[0].Body
+							if bytes.Contains(target, []byte("citations")) {
+								t.Fatalf("Anthropic text citations=%v stream=%v to %s carried citations: %s", enabled, stream, out, target)
+							}
+							want := []documentPart{documentTextPart("x"), documentTextPart("Plain context")}
+							if out == protocol.OpenAIChat {
+								want = append(want, documentTextPart("Notes\nplain text"))
+							} else {
+								want = append(want, documentPart{
+									mediaType: "text/plain",
+									data:      base64.StdEncoding.EncodeToString([]byte("plain text")),
+									filename:  "Notes",
+								})
+							}
+							documentRequireParts(t, out, target, want)
+						})
+					}
+				}
+			}
 		})
 	})
 

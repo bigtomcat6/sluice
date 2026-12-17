@@ -199,11 +199,11 @@ pub(crate) fn validate_document_values(
     }
     if let Some(enabled) = citations_enabled {
         if enabled {
-            // Only an inline PDF may carry enabled citations across Chat or
-            // Responses; the decoder keeps the flag so those targets can ignore
-            // it. Same-wire Messages and every other media/target keep the old
-            // refusal.
-            if !(url.is_empty() && media_type == DOCUMENT_PDF) {
+            // Inline PDF and plain-text documents may carry enabled citations
+            // across Chat or Responses; the decoder keeps the flag so those
+            // targets can ignore it. Same-wire Messages and every other
+            // media/target keep the old refusal.
+            if !(url.is_empty() && (media_type == DOCUMENT_PDF || media_type == DOCUMENT_TEXT)) {
                 return Err(unsupported("document citations cannot be enabled"));
             }
         } else if url.is_empty() && media_type != DOCUMENT_PDF && media_type != DOCUMENT_TEXT {

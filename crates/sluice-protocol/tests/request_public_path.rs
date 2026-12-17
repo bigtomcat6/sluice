@@ -1985,7 +1985,7 @@ fn messages_pdf_metadata_and_plain_text_documents_reach_chat() {
 }
 
 #[test]
-fn inline_messages_pdf_citations_are_ignored_only_for_chat_and_responses() {
+fn inline_messages_citations_are_ignored_only_for_chat_and_responses() {
     const PDF: &str = "JVBERi0xLjQK";
     let overrides = BodyOverrides::new();
     for citations in ["true", "false"] {
@@ -1997,7 +1997,7 @@ fn inline_messages_pdf_citations_are_ignored_only_for_chat_and_responses() {
             );
             for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
                 let public = options(MODEL, stream, &overrides);
-                let (out, _) = public_convert(
+                let (out, direct) = public_convert(
                     Protocol::AnthropicMessages,
                     target,
                     body.as_bytes(),
@@ -2009,6 +2009,11 @@ fn inline_messages_pdf_citations_are_ignored_only_for_chat_and_responses() {
                         target.as_str()
                     )
                 });
+                assert!(
+                    !direct,
+                    "citations={citations} stream={stream} target={} took the direct lane; document metadata uses canonical IR",
+                    target.as_str()
+                );
                 let value: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
                 assert!(
                     !value.to_string().contains("citations"),
@@ -2082,26 +2087,122 @@ fn inline_messages_pdf_citations_are_ignored_only_for_chat_and_responses() {
         "same-wire Messages still preserves citations false"
     );
 
-    // Text documents keep the old citations guard.
+    // Inline text documents drop the citations hint on the same Chat and
+    // Responses targets, keeping context and title mapping by target.
     for citations in ["true", "false"] {
-        let text = format!(
-            r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
-                {{"type":"document","source":{{"type":"text","media_type":"text/plain","data":"body"}},
-                 "citations":{{"enabled":{citations}}}}}]}}]}}"#
-        );
-        for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
-            assert!(
-                public_convert(
+        for stream in [false, true] {
+            let text = format!(
+                r#"{{"model":"wire","stream":{stream},"max_tokens":64,"messages":[{{"role":"user","content":[
+                    {{"type":"document","source":{{"type":"text","media_type":"text/plain","data":"plain body"}},
+                     "title":"notes","context":"Read this.","citations":{{"enabled":{citations}}}}}]}}]}}"#
+            );
+            for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+                let public = options(MODEL, stream, &overrides);
+                let (out, direct) = public_convert(
                     Protocol::AnthropicMessages,
                     target,
                     text.as_bytes(),
-                    &public
+                    &public,
                 )
-                .is_err(),
-                "text citations={citations} must stay refused for {}",
-                target.as_str()
-            );
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "text citations={citations} stream={stream} target={} failed: {error:?}",
+                        target.as_str()
+                    )
+                });
+                assert!(
+                    !direct,
+                    "text citations={citations} stream={stream} target={} took the direct lane; document metadata uses canonical IR",
+                    target.as_str()
+                );
+                let value: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+                assert!(
+                    !value.to_string().contains("citations"),
+                    "text citations={citations} stream={stream} target={} carried citations",
+                    target.as_str()
+                );
+                let expected = reference_value(
+                    Protocol::AnthropicMessages,
+                    target,
+                    text.as_bytes(),
+                    MODEL,
+                    stream,
+                    None,
+                    None,
+                    &BodyOverrides::new(),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    value,
+                    expected,
+                    "text citations={citations} stream={stream} target={} drifted",
+                    target.as_str()
+                );
+                if target == Protocol::OpenAiChat {
+                    assert_eq!(value["messages"][0]["content"][0]["text"], "Read this.");
+                    assert_eq!(
+                        value["messages"][0]["content"][1]["text"],
+                        "notes\nplain body"
+                    );
+                } else {
+                    assert_eq!(value["input"][0]["content"][0]["text"], "Read this.");
+                    assert_eq!(
+                        value["input"][0]["content"][1]["file_data"],
+                        "data:text/plain;base64,cGxhaW4gYm9keQ=="
+                    );
+                    assert_eq!(value["input"][0]["content"][1]["filename"], "notes");
+                }
+            }
         }
+    }
+
+    // The new inline text-citation path refuses explicit null title/context
+    // like the Go decoder. Previously admitted source forms keep the historical
+    // null-as-absent behavior.
+    for field in ["title", "context"] {
+        for citations in ["true", "false"] {
+            let body = format!(
+                r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+                    {{"type":"document","source":{{"type":"text","media_type":"text/plain","data":"plain body"}},
+                     "{field}":null,"citations":{{"enabled":{citations}}}}}]}}]}}"#
+            );
+            for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+                let public = options(MODEL, false, &overrides);
+                assert!(
+                    public_convert(
+                        Protocol::AnthropicMessages,
+                        target,
+                        body.as_bytes(),
+                        &public
+                    )
+                    .is_err(),
+                    "text {field}=null citations={citations} must be refused for {}",
+                    target.as_str()
+                );
+            }
+        }
+    }
+
+    let pdf_null = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},
+             "title":null,"context":null}}]}}]}}"#
+    );
+    for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+        let public = options(MODEL, false, &overrides);
+        public_convert(
+            Protocol::AnthropicMessages,
+            target,
+            pdf_null.as_bytes(),
+            &public,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "previously admitted PDF null metadata changed for {}: {error:?}",
+                target.as_str()
+            )
+        });
     }
 
     // PDF URL metadata keeps the old cross-protocol guards.

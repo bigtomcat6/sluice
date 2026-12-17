@@ -1015,11 +1015,6 @@ func validateChatDocumentPart(p Part) error {
 	if d.Detail != "" {
 		return unsupportedf("document detail cannot be represented")
 	}
-	if d.MediaType == documentText && d.CitationsEnabled != nil {
-		// Citations remain outside Chat's text-document path; only an inline
-		// PDF may drop the hint on a Chat target.
-		return unsupportedf("document metadata cannot be represented")
-	}
 	return nil
 }
 

@@ -416,9 +416,9 @@ func decodeAnthropicImageSource(raw json.RawMessage, strictImages bool) (Part, e
 
 // decodeAnthropicDocumentBlock reads one user document block. This release
 // admits base64 and URL PDFs plus the explicit plain-text source; file and
-// container-upload sources, enabled citations and any metadata the source did
-// not name are errors. The shared validator owns source, metadata and citation
-// closure checks, so the codec never keeps a second copy of those rules.
+// container-upload sources and any metadata the source did not name are
+// errors. The shared validator owns source, metadata and citation closure
+// checks, so the codec never keeps a second copy of those rules.
 func decodeAnthropicDocumentBlock(block object) (Part, error) {
 	if len(restOf(block, "type", "source", "title", "context", "citations")) > 0 {
 		return Part{}, unsupportedf("document block contains an unsupported field")
