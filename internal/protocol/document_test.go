@@ -52,6 +52,15 @@ func TestMediaDocumentSources(t *testing.T) {
 			{"citations false", Part{Kind: PartDocument, Document: &DocumentInput{
 				MediaType: documentPDF, Data: pdf, CitationsEnabled: documentTestBool(false),
 			}}},
+			{"citations true inline pdf", Part{Kind: PartDocument, Document: &DocumentInput{
+				MediaType: documentPDF, Data: pdf, CitationsEnabled: documentTestBool(true),
+			}}},
+			{"citations true inline text", Part{Kind: PartDocument, Document: &DocumentInput{
+				MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(true),
+			}}},
+			{"citations false inline text", Part{Kind: PartDocument, Document: &DocumentInput{
+				MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(false),
+			}}},
 			{"url detail without media type", Part{Kind: PartDocument, Document: &DocumentInput{
 				URL: "https://example.com/report", Detail: "low",
 			}}},
@@ -118,7 +127,7 @@ func TestMediaDocumentSources(t *testing.T) {
 			{"newline base64", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: strings.Replace(pdf, "J", "J\n", 1)}}, CodeInvalidBody},
 			{"text url detail", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentText, Data: text, Detail: "high"}}, CodeUnsupported},
 			{"invalid detail", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, Detail: "original"}}, CodeUnsupported},
-			{"citations true", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, CitationsEnabled: documentTestBool(true)}}, CodeUnsupported},
+			{"citations true url", Part{Kind: PartDocument, Document: &DocumentInput{URL: "https://example.com/a.pdf", CitationsEnabled: documentTestBool(true)}}, CodeUnsupported},
 			{"filename control", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, Filename: "a\nb.pdf"}}, CodeInvalidBody},
 			{"title null byte", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, Title: "a\x00b"}}, CodeInvalidBody},
 			{"context null byte", Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, Context: "a\x00b"}}, CodeInvalidBody},
@@ -355,10 +364,10 @@ func TestMediaDocumentSources(t *testing.T) {
 				documents: 1,
 			},
 			{
-				name: "anthropic citations true",
-				id:   AnthropicMessages,
-				body: `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"citations":{"enabled":true}}]}]}`,
-				code: CodeUnsupported,
+				name:      "anthropic citations true",
+				id:        AnthropicMessages,
+				body:      `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},"citations":{"enabled":true}}]}]}`,
+				documents: 1,
 			},
 			{
 				name: "anthropic citations empty",

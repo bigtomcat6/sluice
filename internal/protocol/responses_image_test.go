@@ -7,11 +7,29 @@ import (
 	"testing"
 )
 
+func TestSameResponsesConversionKeepsStrictImageAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		code string
+	}{
+		{"data:image/gif;base64,R0lGODlhAQABAAAAACw=", CodeUnsupported},
+		{"data:image/jpg;base64,/9j/", CodeUnsupported},
+		{"data:image/jpeg;base64,iVBORw0KGgo=", CodeInvalidBody},
+	} {
+		body := []byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"` + tc.url + `"}]}]}`)
+		_, err := ConvertRequest(OpenAIResponses, OpenAIResponses, body, RequestOptions{Strict: true})
+		if typed, ok := err.(*Error); !ok || typed.Code != tc.code {
+			t.Fatalf("same Responses %q: got %v, want %v", tc.url, err, tc.code)
+		}
+	}
+}
+
 // Real one-pixel images, so the shared validator can check signature bytes.
 const (
 	responsesImagePNG64  = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 	responsesImageJPEG64 = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
 	responsesImageWebP64 = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"
+	responsesImageGIF64  = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
 )
 
 type responsesImageWirePart struct {
@@ -65,7 +83,61 @@ func responsesImageEncode(t *testing.T, req *Request) (responsesImageWire, []byt
 	return wire, out
 }
 
+func TestResponsesSameProtocolStrictImages(t *testing.T) {
+	const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+	body := func(content string) []byte {
+		return []byte(`{"model":"m1","input":[{"type":"message","role":"user","content":[` + content + `]}]}`)
+	}
+	for name, raw := range map[string][]byte{
+		"gif":          body(`{"type":"input_image","image_url":"data:image/gif;base64,` + gif + `"}`),
+		"jpg_alias":    body(`{"type":"input_image","image_url":"data:image/jpg;base64,` + responsesImageJPEG64 + `"}`),
+		"png_ad_jpeg":  body(`{"type":"input_image","image_url":"data:image/png;base64,` + responsesImageJPEG64 + `"}`),
+		"unknown":      body(`{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`),
+		"escaped_type": body(`{"type":"input\u005fimage","image_url":"data:image/gif;base64,` + gif + `"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			top, err := decodeObject(raw, "request")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InspectStrictResponsesMediaTop(top); err == nil {
+				t.Fatal("same-protocol Responses image grammar was loosened")
+			}
+		})
+	}
+	valid := body(`{"type":"input_image","image_url":"data:image/png;base64,` + responsesImagePNG64 + `"}`)
+	if top, err := decodeObject(valid, "request"); err != nil {
+		t.Fatal(err)
+	} else if _, err := InspectStrictResponsesMediaTop(top); err != nil {
+		t.Fatalf("matching PNG rejected: %v", err)
+	}
+	textOnly := body(`{"type":"input_text","text":"mentions \"input_image\" but is not one"}`)
+	if top, err := decodeObject(textOnly, "request"); err != nil {
+		t.Fatal(err)
+	} else if _, err := InspectStrictResponsesMediaTop(top); err != nil {
+		t.Fatalf("text-only body rejected: %v", err)
+	}
+}
+
 func TestMediaResponsesImage(t *testing.T) {
+	t.Run("gif_and_jpg_alias", func(t *testing.T) {
+		for _, media := range []struct{ declared, want, data string }{
+			{"image/gif", "image/gif", responsesImageGIF64},
+			{"image/jpg", "image/jpeg", responsesImageJPEG64},
+			{"image/png", "image/jpeg", responsesImageJPEG64},
+		} {
+			req := responsesImageRequest(t, `[{"type":"input_image","image_url":"data:`+media.declared+`;base64,`+media.data+`"}]`)
+			img := req.Messages[0].Parts[0]
+			if img.Kind != PartImage || img.MediaType != media.want || img.Data != media.data {
+				t.Fatalf("%s source: %+v", media.declared, img)
+			}
+			wire, _ := responsesImageEncode(t, req)
+			if got := wire.Input[0].Content[0].ImageURL; got != "data:"+media.want+";base64,"+media.data {
+				t.Fatalf("%s canonical URL: %q", media.declared, got)
+			}
+		}
+	})
+
 	t.Run("string_url_and_order", func(t *testing.T) {
 		const url = "https://cdn.example.com/a.png?token=synthetic-image-token"
 		req := responsesImageRequest(t, `[
@@ -263,7 +335,7 @@ func TestMediaResponsesImage(t *testing.T) {
 			"detail_original":        `{"type":"input_image","image_url":"https://example.com/a.png","detail":"original"}`,
 			"detail_unknown":         `{"type":"input_image","image_url":"https://example.com/a.png","detail":"medium"}`,
 			"detail_number":          `{"type":"input_image","image_url":"https://example.com/a.png","detail":1}`,
-			"gif_data_url":           `{"type":"input_image","image_url":"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}`,
+			"avif_data_url":          `{"type":"input_image","image_url":"data:image/avif;base64,AAAA"}`,
 			"plain_data_url":         `{"type":"input_image","image_url":"data:text/plain;base64,aGVsbG8="}`,
 			"data_url_no_base64":     `{"type":"input_image","image_url":"data:image/png,aGVsbG8="}`,
 			"data_url_empty_payload": `{"type":"input_image","image_url":"data:image/png;base64,"}`,

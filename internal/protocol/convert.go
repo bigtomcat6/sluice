@@ -88,8 +88,9 @@ type RequestResult struct {
 }
 
 type requestContext struct {
-	opts   RequestOptions
-	losses *losses
+	opts         RequestOptions
+	losses       *losses
+	strictImages bool
 	// limit is the admitted decoded request bound for this conversion. Zero
 	// keeps the leaf default for direct protocol callers.
 	limit int64
@@ -117,6 +118,7 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 		return RequestResult{}, err
 	}
 	ctx := &requestContext{opts: opts, losses: newLosses(opts.Strict), limit: limit}
+	ctx.strictImages = from == OpenAIResponses && to == from || to == Gemini || to == Ollama
 	if err := checkDocument(body, ctx.documentLimit()); err != nil {
 		return RequestResult{}, err
 	}

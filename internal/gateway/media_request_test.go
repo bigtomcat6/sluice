@@ -119,7 +119,7 @@ func TestMediaGatewayAudit(t *testing.T) {
 			{"null image detail", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":null}}]}]}`, CodeUnsupportedContent},
 			{"empty image detail", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":""}}]}]}`, CodeUnsupportedContent},
 			{"unknown image detail", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + signedURL + `","detail":"original"}}]}]}`, CodeUnsupportedContent},
-			{"unsupported data url media", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}]}]}`, CodeUnsupportedContent},
+			{"unsupported data url media", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/avif;base64,AAAA"}}]}]}`, CodeUnsupportedContent},
 			{"provider file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://api.openai.com/v1/files/file-abc/content"}}]}]}`, CodeUnsupportedContent},
 			{"encoded openai file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://api.openai.com/v1/%66iles/file-abc/content"}}]}]}`, CodeUnsupportedContent},
 			{"encoded anthropic file url", `{"model":"router","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://api.anthropic.com/v1/%66iles/file-abc/content"}}]}]}`, CodeUnsupportedContent},

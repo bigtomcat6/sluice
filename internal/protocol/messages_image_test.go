@@ -155,6 +155,31 @@ func TestMediaMessagesImage(t *testing.T) {
 		}
 	})
 
+	t.Run("gif_and_jpg_alias", func(t *testing.T) {
+		for _, media := range []struct{ declared, want, data string }{
+			{"image/gif", "image/gif", messagesGIF},
+			{"image/jpg", "image/jpeg", messagesJPEG},
+			{"image/jpeg", "image/png", messagesPNG},
+		} {
+			body := messagesImageBody(messagesUserImageMessage(`{"type":"base64","media_type":"` + media.declared + `","data":"` + media.data + `"}`))
+			req, loss, err := DecodeRequest(AnthropicMessages, body, RequestOptions{Strict: true})
+			if err != nil || len(loss) != 0 {
+				t.Fatalf("%s decode: %v %v", media.declared, err, loss)
+			}
+			part := req.Messages[0].Parts[0]
+			if part.Kind != PartImage || part.MediaType != media.want || part.Data != media.data {
+				t.Fatalf("%s shape: %+v", media.declared, part)
+			}
+			out, _, err := EncodeRequest(AnthropicMessages, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("%s encode: %v", media.declared, err)
+			}
+			if !bytes.Contains(out, []byte(`"media_type":"`+media.want+`","data":"`+media.data+`"`)) {
+				t.Fatalf("%s canonical media type not written: %s", media.declared, out)
+			}
+		}
+	})
+
 	t.Run("explicit_detail_is_not_dropped", func(t *testing.T) {
 		for _, detail := range []string{"auto", "low", "high", "original"} {
 			for _, part := range []Part{
@@ -183,7 +208,7 @@ func TestMediaMessagesImage(t *testing.T) {
 			"data_url_source": request(RoleUser,
 				Part{Kind: PartImage, URL: "data:image/png;base64," + messagesPNG}),
 			"unlisted_media": request(RoleUser,
-				Part{Kind: PartImage, MediaType: "image/gif", Data: messagesGIF}),
+				Part{Kind: PartImage, MediaType: "image/avif", Data: "AAAA"}),
 			"no_source": request(RoleUser, Part{Kind: PartImage}),
 		}
 		for name, req := range cases {
@@ -208,8 +233,7 @@ func TestMediaMessagesImage(t *testing.T) {
 			"null_data":           `{"type":"base64","media_type":"image/png","data":null}`,
 			"data_url_not_bare":   `{"type":"base64","media_type":"image/png","data":"data:image/png;base64,` + messagesPNG + `"}`,
 			"bad_base64":          `{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo*"}`,
-			"mime_magic_mismatch": `{"type":"base64","media_type":"image/png","data":"` + messagesJPEG + `"}`,
-			"unlisted_media_type": `{"type":"base64","media_type":"image/gif","data":"` + messagesGIF + `"}`,
+			"unlisted_media_type": `{"type":"base64","media_type":"image/avif","data":"AAAA"}`,
 			"empty_data":          `{"type":"base64","media_type":"image/png","data":""}`,
 			"missing_url":         `{"type":"url"}`,
 			"null_url":            `{"type":"url","url":null}`,

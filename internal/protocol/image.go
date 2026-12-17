@@ -26,10 +26,13 @@ func (s *MediaSummary) add(other MediaSummary) {
 }
 
 // Supported inline image media types. The first release accepts only these
-// three self-contained formats and never decodes a whole image.
+// self-contained formats and never decodes a whole image. GIF and the
+// `image/jpg` alias are accepted for Chat, Responses and Messages conversion;
+// Gemini keeps its narrower documented set.
 const (
 	imageJPEG = "image/jpeg"
 	imagePNG  = "image/png"
+	imageGIF  = "image/gif"
 	imageWebP = "image/webp"
 )
 
@@ -165,6 +168,10 @@ func imagePartFromWireSource(ref, detail string) (Part, error) {
 		if err != nil {
 			return Part{}, err
 		}
+		mediaType, err = canonicalImageMediaType(mediaType, data)
+		if err != nil {
+			return Part{}, err
+		}
 		part.MediaType, part.Data = mediaType, data
 	} else {
 		part.URL = ref
@@ -192,57 +199,78 @@ func parseImageDataURL(raw string) (string, string, error) {
 	switch meta {
 	case "image/jpeg;base64":
 		return imageJPEG, payload, nil
+	case "image/jpg;base64":
+		return imageJPEG, payload, nil
 	case "image/png;base64":
 		return imagePNG, payload, nil
+	case "image/gif;base64":
+		return imageGIF, payload, nil
 	case "image/webp;base64":
 		return imageWebP, payload, nil
 	}
 	return "", "", unsupportedf("image data URL media type or encoding is not supported")
 }
 
-// validateInlineImage checks bare base64 Data. It validates the whole encoding
-// while decoding only the header bytes, so a large image never becomes a second
-// full decoded copy.
-func validateInlineImage(mediaType, data string) error {
-	need := imageHeaderBytes(mediaType)
-	if need == 0 {
-		return unsupportedf("image media type is not supported")
+// canonicalImageMediaType resolves one inline image source to the media type
+// its leading bytes actually name. A supported declaration (including the
+// image/jpg alias) is required; the header then wins when it names another
+// supported image so cross-protocol targets never pair mismatched bytes and
+// label. A header outside JPEG, PNG, GIF and WebP is still refused.
+func canonicalImageMediaType(mediaType, data string) (string, error) {
+	if _, ok := declaredImageMediaType(mediaType); !ok {
+		return "", unsupportedf("image media type is not supported")
 	}
 	if strings.HasPrefix(data, "data:") {
-		return unsupportedf("inline image data must be bare base64")
+		return "", unsupportedf("inline image data must be bare base64")
 	}
-	header, err := decodeBase64Prefix(data, need)
+	header, err := decodeBase64Prefix(data, 12)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case len(header) >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff:
+		return imageJPEG, nil
+	case len(header) >= len(pngSignature) && bytes.Equal(header[:len(pngSignature)], pngSignature):
+		return imagePNG, nil
+	case len(header) >= 6 && (string(header[:6]) == "GIF87a" || string(header[:6]) == "GIF89a"):
+		return imageGIF, nil
+	case len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WEBP":
+		return imageWebP, nil
+	}
+	return "", invalidf("image data does not match its media type")
+}
+
+func declaredImageMediaType(mediaType string) (string, bool) {
+	switch mediaType {
+	case imageJPEG, "image/jpg":
+		return imageJPEG, true
+	case imagePNG:
+		return imagePNG, true
+	case imageGIF:
+		return imageGIF, true
+	case imageWebP:
+		return imageWebP, true
+	}
+	return "", false
+}
+
+// validateInlineImage checks bare base64 Data. It validates the whole encoding
+// while decoding only the header bytes, so a large image never becomes a second
+// full decoded copy. The IR carries the canonical type its decoder chose, so a
+// direct mismatch is still an invalid shared-representation part.
+func validateInlineImage(mediaType, data string) error {
+	declared, ok := declaredImageMediaType(mediaType)
+	if !ok {
+		return unsupportedf("image media type is not supported")
+	}
+	canonical, err := canonicalImageMediaType(mediaType, data)
 	if err != nil {
 		return err
 	}
-	if !imageHeaderMatches(mediaType, header) {
+	if canonical != declared {
 		return invalidf("image data does not match its media type")
 	}
 	return nil
-}
-
-func imageHeaderBytes(mediaType string) int {
-	switch mediaType {
-	case imageJPEG:
-		return 3
-	case imagePNG:
-		return len(pngSignature)
-	case imageWebP:
-		return 12
-	}
-	return 0
-}
-
-func imageHeaderMatches(mediaType string, raw []byte) bool {
-	switch mediaType {
-	case imageJPEG:
-		return len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff
-	case imagePNG:
-		return len(raw) >= len(pngSignature) && bytes.Equal(raw[:len(pngSignature)], pngSignature)
-	case imageWebP:
-		return len(raw) >= 12 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP"
-	}
-	return false
 }
 
 // decodeBase64Prefix strictly validates a padded standard base64 string and
@@ -376,9 +404,9 @@ func inspectRequestPrivacyValidated(id ID, body []byte) (MediaSummary, bool, err
 	case OpenAIChat:
 		summary, err = inspectChatMedia(top)
 	case OpenAIResponses:
-		summary, err = inspectResponsesMedia(top, &sealedReasoning)
+		summary, err = inspectResponsesMedia(top, &sealedReasoning, false)
 	case AnthropicMessages:
-		summary, err = inspectAnthropicMedia(top)
+		summary, err = inspectAnthropicMedia(top, false)
 	case Gemini:
 		summary, err = inspectGeminiMedia(top)
 	case Ollama:
@@ -480,28 +508,33 @@ func inspectChatContent(raw json.RawMessage, user bool) (MediaSummary, error) {
 }
 
 func inspectChatImagePart(item object) error {
+	_, _, _, err := chatImageInput(item)
+	return err
+}
+
+func chatImageInput(item object) (object, string, Part, error) {
 	rawSource, ok := item.get("image_url")
 	if !ok {
-		return invalidf("image content part source is required")
+		return nil, "", Part{}, invalidf("image content part source is required")
 	}
 	source, err := decodeObject(rawSource, "image_url")
 	if err != nil {
-		return err
+		return nil, "", Part{}, err
 	}
 	// The request boundary retains this wrong-wire field for explicit refusal.
 	if _, present := source["cache_control"]; present {
-		return unsupportedf("image source contains an unsupported field")
+		return nil, "", Part{}, unsupportedf("image source contains an unsupported field")
 	}
 	ref, err := source.requiredStr("url", "image URL")
 	if err != nil {
-		return err
+		return nil, "", Part{}, err
 	}
 	detail, err := strictDetail(source)
 	if err != nil {
-		return err
+		return nil, "", Part{}, err
 	}
-	_, err = imagePartFromWireSource(ref, detail)
-	return err
+	part, err := imagePartFromWireSource(ref, detail)
+	return source, ref, part, err
 }
 
 // strictDetail reads an optional detail. Absence stays absent; an explicit
@@ -525,7 +558,7 @@ func strictDetail(o object) (string, error) {
 	return detail, nil
 }
 
-func inspectResponsesMedia(top object, sealedReasoning *bool) (MediaSummary, error) {
+func inspectResponsesMedia(top object, sealedReasoning *bool, strict bool) (MediaSummary, error) {
 	var summary MediaSummary
 	rawInput, ok := top.get("input")
 	if !ok {
@@ -562,7 +595,7 @@ func inspectResponsesMedia(top object, sealedReasoning *bool) (MediaSummary, err
 			if !ok {
 				continue
 			}
-			n, err := inspectResponsesContent(content, role == "user")
+			n, err := inspectResponsesContent(content, role == "user", strict)
 			if err != nil {
 				return MediaSummary{}, err
 			}
@@ -584,7 +617,7 @@ func inspectResponsesMedia(top object, sealedReasoning *bool) (MediaSummary, err
 	return summary, nil
 }
 
-func inspectResponsesContent(raw json.RawMessage, user bool) (MediaSummary, error) {
+func inspectResponsesContent(raw json.RawMessage, user bool, strict bool) (MediaSummary, error) {
 	if firstByte(raw) != '[' {
 		return MediaSummary{}, nil
 	}
@@ -607,7 +640,7 @@ func inspectResponsesContent(raw json.RawMessage, user bool) (MediaSummary, erro
 			if !user {
 				return MediaSummary{}, unsupportedf("image content is only supported in a user message")
 			}
-			if err := inspectResponsesImagePart(item); err != nil {
+			if err := inspectResponsesImagePart(item, strict); err != nil {
 				return MediaSummary{}, err
 			}
 			summary.Images++
@@ -626,7 +659,7 @@ func inspectResponsesContent(raw json.RawMessage, user bool) (MediaSummary, erro
 	return summary, nil
 }
 
-func inspectResponsesImagePart(item object) error {
+func inspectResponsesImagePart(item object, strict bool) error {
 	if _, exists := item["file_id"]; exists {
 		return unsupportedf("image file sources cannot be converted")
 	}
@@ -645,8 +678,100 @@ func inspectResponsesImagePart(item object) error {
 	if err != nil {
 		return err
 	}
+	if strict {
+		return validateStrictImageWireSource(ref, detail)
+	}
 	_, err = imagePartFromWireSource(ref, detail)
 	return err
+}
+
+// InspectStrictResponsesMediaTop applies the original same-protocol Responses
+// image grammar during the ordinary parsed media walk over an already decoded
+// top-level object, so it adds no extra body parse.
+func InspectStrictResponsesMediaTop(top map[string]json.RawMessage) (MediaSummary, error) {
+	var sealedReasoning bool
+	return inspectResponsesMedia(object(top), &sealedReasoning, true)
+}
+
+// InspectStrictMessagesMediaTop applies the original same-wire Messages
+// document guard over an already decoded top-level object, so it adds no extra
+// body parse.
+func InspectStrictMessagesMediaTop(top map[string]json.RawMessage) (MediaSummary, error) {
+	return inspectAnthropicMedia(object(top), true)
+}
+
+func validateStrictImageWireSource(ref, detail string) error {
+	if strings.HasPrefix(ref, "data:") {
+		if detail != "" && !validImageDetail(detail) {
+			return unsupportedf("image detail is not supported")
+		}
+		mediaType, data, err := parseStrictImageDataURL(ref)
+		if err != nil {
+			return err
+		}
+		return validateInlineImageStrict(mediaType, data)
+	}
+	if detail != "" && !validImageDetail(detail) {
+		return unsupportedf("image detail is not supported")
+	}
+	return validateMediaReference(ref)
+}
+
+func parseStrictImageDataURL(raw string) (string, string, error) {
+	rest, ok := strings.CutPrefix(raw, "data:")
+	if !ok {
+		return "", "", invalidf("image data URL is not recognized")
+	}
+	comma := strings.IndexByte(rest, ',')
+	if comma < 0 {
+		return "", "", invalidf("image data URL has no payload")
+	}
+	meta, payload := rest[:comma], rest[comma+1:]
+	switch meta {
+	case "image/jpeg;base64":
+		return imageJPEG, payload, nil
+	case "image/png;base64":
+		return imagePNG, payload, nil
+	case "image/webp;base64":
+		return imageWebP, payload, nil
+	}
+	return "", "", unsupportedf("image data URL media type or encoding is not supported")
+}
+
+func validateInlineImageStrict(mediaType, data string) error {
+	need := 0
+	switch mediaType {
+	case imageJPEG:
+		need = 3
+	case imagePNG:
+		need = len(pngSignature)
+	case imageWebP:
+		need = 12
+	default:
+		return unsupportedf("image media type is not supported")
+	}
+	if strings.HasPrefix(data, "data:") {
+		return unsupportedf("inline image data must be bare base64")
+	}
+	header, err := decodeBase64Prefix(data, need)
+	if err != nil {
+		return err
+	}
+	switch mediaType {
+	case imageJPEG:
+		if len(header) < 3 || header[0] != 0xff || header[1] != 0xd8 || header[2] != 0xff {
+			return invalidf("image data does not match its media type")
+		}
+	case imagePNG:
+		if len(header) < len(pngSignature) || !bytes.Equal(header[:len(pngSignature)], pngSignature) {
+			return invalidf("image data does not match its media type")
+		}
+	case imageWebP:
+		if len(header) < 12 || string(header[:4]) != "RIFF" || string(header[8:12]) != "WEBP" {
+			return invalidf("image data does not match its media type")
+		}
+	}
+	return nil
 }
 
 func inspectResponsesOutput(item object) (MediaSummary, error) {
@@ -654,13 +779,13 @@ func inspectResponsesOutput(item object) (MediaSummary, error) {
 	if !ok || firstByte(rawOutput) != '[' {
 		return MediaSummary{}, nil
 	}
-	return inspectResponsesContent(rawOutput, false)
+	return inspectResponsesContent(rawOutput, false, false)
 }
 
-func inspectAnthropicMedia(top object) (MediaSummary, error) {
+func inspectAnthropicMedia(top object, strict bool) (MediaSummary, error) {
 	var summary MediaSummary
 	if rawSystem, ok := top.get("system"); ok {
-		n, err := inspectAnthropicContent(rawSystem, false)
+		n, err := inspectAnthropicContent(rawSystem, false, strict)
 		if err != nil {
 			return MediaSummary{}, err
 		}
@@ -687,7 +812,7 @@ func inspectAnthropicMedia(top object) (MediaSummary, error) {
 		if !ok {
 			continue
 		}
-		n, err := inspectAnthropicContent(content, role == "user")
+		n, err := inspectAnthropicContent(content, role == "user", strict)
 		if err != nil {
 			return MediaSummary{}, err
 		}
@@ -696,7 +821,7 @@ func inspectAnthropicMedia(top object) (MediaSummary, error) {
 	return summary, nil
 }
 
-func inspectAnthropicContent(raw json.RawMessage, user bool) (MediaSummary, error) {
+func inspectAnthropicContent(raw json.RawMessage, user bool, strict bool) (MediaSummary, error) {
 	if firstByte(raw) != '[' {
 		return MediaSummary{}, nil
 	}
@@ -727,7 +852,7 @@ func inspectAnthropicContent(raw json.RawMessage, user bool) (MediaSummary, erro
 			if !user {
 				return MediaSummary{}, unsupportedf("document content is only supported in a user message")
 			}
-			if err := inspectAnthropicDocumentBlock(block); err != nil {
+			if err := inspectAnthropicDocumentBlock(block, strict); err != nil {
 				return MediaSummary{}, err
 			}
 			summary.Documents++
@@ -788,6 +913,10 @@ func inspectAnthropicImageBlock(block object) error {
 			return err
 		}
 		data, err := source.requiredStr("data", "image data")
+		if err != nil {
+			return err
+		}
+		mediaType, err = canonicalImageMediaType(mediaType, data)
 		if err != nil {
 			return err
 		}
@@ -945,6 +1074,10 @@ func inspectGeminiInlineData(part object) (MediaSummary, error) {
 	}
 	if strings.HasPrefix(mediaType, "video/") {
 		return MediaSummary{}, unsupportedf("video media type is not supported")
+	}
+	// Gemini's documented inline image set stays JPEG/PNG/WebP.
+	if mediaType == imageGIF || mediaType == "image/jpg" {
+		return MediaSummary{}, unsupportedf("image media type is not supported")
 	}
 	if err := ValidateImagePart(Part{Kind: PartImage, MediaType: mediaType, Data: data}); err != nil {
 		return MediaSummary{}, err

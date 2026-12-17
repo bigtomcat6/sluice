@@ -12,6 +12,31 @@ import (
 	"sluice/internal/requestbudget"
 )
 
+func TestSelectedChatNormalizesUserMedia(t *testing.T) {
+	const png = "iVBORw0KGgo="
+	dataURL, bare := documentAdmissionPDF()
+	route := configured.Route{API: "openai-compatible", UpstreamModel: "wire", Limit: configured.Limit{Output: 1000}}
+	for _, tc := range []struct{ name, part, want string }{
+		{"escaped_pdf_field", `{"type":"file","file":{"file_\u0064ata":"` + bare + `"}}`, `"file_data":"` + dataURL + `","filename":"document.pdf"`},
+		{"named_text_file", `{"type":"file","file":{"file_data":"data:text/plain;base64,SGVsbG8=","filename":"note.txt"}}`, `"text":"note.txt\nHello"`},
+		{"image_label", `{"type":"image_url","image_url":{"url":"data:image/jpg;base64,` + png + `","detail":"low"}}`, `"url":"data:image/png;base64,` + png + `"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := selectedChatRequest(t, `{"model":"router","messages":[{"role":"user","content":[`+tc.part+`]}]}`)
+			body, err := ValidateSelectedRequest(req, route)
+			if err != nil || !bytes.Contains(body, []byte(tc.want)) {
+				t.Fatalf("selected body = %s, err = %v", body, err)
+			}
+			if tc.name == "image_label" {
+				cached, err := EvaluateCandidateReuse(&RequestEvaluationCache{}, req, reuseEvaluationRoute("wire"), RequestBudget{Output: 100})
+				if err != nil || !bytes.Contains(cached.Body, []byte(tc.want)) || !bytes.Contains(cached.Body, []byte(`"detail":"low"`)) {
+					t.Fatalf("cached selected body = %s, err = %v", cached.Body, err)
+				}
+			}
+		})
+	}
+}
+
 // documentAdmissionPDF returns one valid inline PDF data URL and the bare
 // base64 form the Chat wire slot carries.
 func documentAdmissionPDF() (dataURL, encoded string) {
@@ -83,8 +108,9 @@ func TestMediaDocumentAdmission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bare PDF source not selected: %v", err)
 		}
-		if parts := documentAdmissionContent(t, body); len(parts) != 3 || parts[1].File.FileData != encoded {
-			t.Fatalf("bare PDF source changed: %+v", parts)
+		parts := documentAdmissionContent(t, body)
+		if len(parts) != 3 || parts[1].File.FileData != dataURL || parts[1].File.Filename != "document.pdf" {
+			t.Fatalf("bare PDF source was not normalized to the canonical Chat file: %+v", parts)
 		}
 	})
 

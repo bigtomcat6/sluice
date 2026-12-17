@@ -313,9 +313,9 @@ func inspectRequestPrivacyTop(id ID, top object) (MediaSummary, bool, error) {
 	case OpenAIChat:
 		summary, err = inspectChatMedia(top)
 	case OpenAIResponses:
-		summary, err = inspectResponsesMedia(top, &sealedReasoning)
+		summary, err = inspectResponsesMedia(top, &sealedReasoning, false)
 	case AnthropicMessages:
-		summary, err = inspectAnthropicMedia(top)
+		summary, err = inspectAnthropicMedia(top, false)
 	case Gemini:
 		summary, err = inspectGeminiMedia(top)
 	case Ollama:

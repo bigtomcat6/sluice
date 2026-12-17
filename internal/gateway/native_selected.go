@@ -115,7 +115,11 @@ func validateSelectedNative(req ValidatedRequest, route configured.Route, checkO
 			}
 		}
 		body = encodeRawObject(top)
-		if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
+		if target == protocol.AnthropicMessages {
+			if _, err := protocol.InspectStrictMessagesMediaTop(top); err != nil {
+				return nil, upstream.ThinkingSendUnset, nil, selectedProtocolError(err)
+			}
+		} else if _, err := req.audit.InspectMedia(target, body, req.bodyLimits().HardCapLimit()); err != nil {
 			return nil, upstream.ThinkingSendUnset, nil, selectedProtocolError(err)
 		}
 		if err := upstream.ValidateNativeBodyWithin(target, body, req.Stream, req.bodyLimits().HardCapLimit()); err != nil {

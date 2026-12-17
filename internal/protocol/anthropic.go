@@ -77,7 +77,7 @@ func (anthropicCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 		return nil, invalidf("messages must not be empty")
 	}
 	for _, raw := range messages {
-		m, err := decodeAnthropicMessage(raw, l)
+		m, err := decodeAnthropicMessage(raw, l, ctx.strictImages)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +185,7 @@ func acceptAnthropicCacheControl(block object, l *losses) error {
 	return nil
 }
 
-func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
+func decodeAnthropicMessage(raw json.RawMessage, l *losses, strictImages bool) (Message, error) {
 	m, err := decodeObject(raw, "message")
 	if err != nil {
 		return Message{}, err
@@ -205,7 +205,7 @@ func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
 		return Message{}, invalidf("message content is required")
 	}
 	if role == "system" {
-		parts, err := decodeAnthropicContent(rawContent, l, false, false)
+		parts, err := decodeAnthropicContent(rawContent, l, false, false, false)
 		if err != nil {
 			return Message{}, err
 		}
@@ -216,7 +216,7 @@ func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
 		}
 		return Message{Role: RoleSystem, Parts: parts}, nil
 	}
-	parts, err := decodeAnthropicContent(rawContent, l, true, role == "user")
+	parts, err := decodeAnthropicContent(rawContent, l, true, role == "user", strictImages)
 	if err != nil {
 		return Message{}, err
 	}
@@ -226,7 +226,7 @@ func decodeAnthropicMessage(raw json.RawMessage, l *losses) (Message, error) {
 // decodeAnthropicContent reads request content when allowResults is set and
 // response content otherwise. Images and documents are only ever user request
 // content, so allowMedia is true only for a user turn's top-level blocks.
-func decodeAnthropicContent(raw json.RawMessage, l *losses, allowResults, allowMedia bool) ([]Part, error) {
+func decodeAnthropicContent(raw json.RawMessage, l *losses, allowResults, allowMedia, strictImages bool) ([]Part, error) {
 	if firstByte(raw) == '"' {
 		text, err := decodeString(raw, "content")
 		if err != nil {
@@ -240,7 +240,7 @@ func decodeAnthropicContent(raw json.RawMessage, l *losses, allowResults, allowM
 	}
 	var parts []Part
 	for _, rawBlock := range blocks {
-		part, keep, err := decodeAnthropicBlock(rawBlock, l, allowResults, allowMedia)
+		part, keep, err := decodeAnthropicBlock(rawBlock, l, allowResults, allowMedia, strictImages)
 		if err != nil {
 			return nil, err
 		}
@@ -251,7 +251,7 @@ func decodeAnthropicContent(raw json.RawMessage, l *losses, allowResults, allowM
 	return parts, nil
 }
 
-func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMedia bool) (Part, bool, error) {
+func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMedia, strictImages bool) (Part, bool, error) {
 	block, err := decodeObject(raw, "content block")
 	if err != nil {
 		return Part{}, false, err
@@ -343,7 +343,7 @@ func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMed
 		if !ok {
 			return Part{}, false, invalidf("image source is required")
 		}
-		part, err := decodeAnthropicImageSource(rawSource)
+		part, err := decodeAnthropicImageSource(rawSource, strictImages)
 		if err != nil {
 			return Part{}, false, err
 		}
@@ -367,7 +367,7 @@ func decodeAnthropicBlock(raw json.RawMessage, l *losses, allowResults, allowMed
 // one of base64 bytes or an absolute URL; the file (ID) variant has no
 // representable source in this release. The shared validator owns byte,
 // media-type and URL rules so no codec keeps a second copy of them.
-func decodeAnthropicImageSource(raw json.RawMessage) (Part, error) {
+func decodeAnthropicImageSource(raw json.RawMessage, strictImages bool) (Part, error) {
 	source, err := decodeObject(raw, "image source")
 	if err != nil {
 		return Part{}, err
@@ -386,6 +386,14 @@ func decodeAnthropicImageSource(raw json.RawMessage) (Part, error) {
 			return Part{}, err
 		}
 		if part.Data, err = source.requiredStr("data", "image data"); err != nil {
+			return Part{}, err
+		}
+		if strictImages {
+			err = validateInlineImageStrict(part.MediaType, part.Data)
+		} else {
+			part.MediaType, err = canonicalImageMediaType(part.MediaType, part.Data)
+		}
+		if err != nil {
 			return Part{}, err
 		}
 	case "url":
@@ -408,9 +416,9 @@ func decodeAnthropicImageSource(raw json.RawMessage) (Part, error) {
 
 // decodeAnthropicDocumentBlock reads one user document block. This release
 // admits base64 and URL PDFs plus the explicit plain-text source; file and
-// container-upload sources, enabled citations and any metadata the source did
-// not name are errors. The shared validator owns source, metadata and citation
-// closure checks, so the codec never keeps a second copy of those rules.
+// container-upload sources and any metadata the source did not name are
+// errors. The shared validator owns source, metadata and citation closure
+// checks, so the codec never keeps a second copy of those rules.
 func decodeAnthropicDocumentBlock(block object) (Part, error) {
 	if len(restOf(block, "type", "source", "title", "context", "citations")) > 0 {
 		return Part{}, unsupportedf("document block contains an unsupported field")
@@ -1027,18 +1035,22 @@ func anthropicImageBlock(p Part) (*ordered, error) {
 
 // anthropicDocumentBlock writes one user document in IR order. Anthropic can
 // carry title, context and an explicit citations false, but has no filename or
-// PDF detail field; either is refused rather than dropped. Citations true was
-// already refused by the shared validator, never rewritten to false.
+// PDF detail field; an inline Chat/Responses filename becomes the title, while
+// a URL keeps the old filename guard. Enabled citations remain refused here so
+// same-wire Messages and excluded targets keep their prior behavior.
 func anthropicDocumentBlock(p Part) (*ordered, error) {
 	if err := ValidateDocumentPart(p); err != nil {
 		return nil, err
 	}
 	d := p.Document
-	if d.Filename != "" {
-		return nil, unsupportedf("document filename cannot be represented")
-	}
 	if d.Detail != "" {
 		return nil, unsupportedf("document detail cannot be represented")
+	}
+	if d.URL != "" && d.Filename != "" {
+		return nil, unsupportedf("document filename cannot be represented")
+	}
+	if d.CitationsEnabled != nil && *d.CitationsEnabled {
+		return nil, unsupportedf("document citations cannot be enabled")
 	}
 	source := obj()
 	switch {
@@ -1052,8 +1064,12 @@ func anthropicDocumentBlock(p Part) (*ordered, error) {
 		return nil, unsupportedf("document media type cannot be represented")
 	}
 	block := obj().set("type", "document").set("source", source)
-	if d.Title != "" {
-		block.set("title", d.Title)
+	title := d.Title
+	if title == "" && d.URL == "" {
+		title = d.Filename
+	}
+	if title != "" {
+		block.set("title", title)
 	}
 	if d.Context != "" {
 		block.set("context", d.Context)
@@ -1117,7 +1133,7 @@ func (anthropicCodec) decodeResponse(body []byte, l *losses) (*Response, error) 
 	if !ok {
 		return nil, invalidf("content is required")
 	}
-	if resp.Parts, err = decodeAnthropicContent(rawContent, l, false, false); err != nil {
+	if resp.Parts, err = decodeAnthropicContent(rawContent, l, false, false, false); err != nil {
 		return nil, err
 	}
 	reason, err := top.str("stop_reason", "stop_reason")
