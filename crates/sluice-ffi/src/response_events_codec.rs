@@ -105,6 +105,7 @@ const PART_TAG_TEXT: u8 = 1;
 const PART_TAG_THINKING: u8 = 2;
 const PART_TAG_TOOL_CALL: u8 = 3;
 const PART_TAG_GEMINI_OPAQUE: u8 = 4;
+const PART_TAG_IMAGE: u8 = 5;
 
 const FINISH_STOP: u8 = 1;
 const FINISH_LENGTH: u8 = 2;
@@ -229,6 +230,7 @@ fn part_tag(kind: ResponsePartKind) -> u8 {
         ResponsePartKind::Text => PART_TAG_TEXT,
         ResponsePartKind::Thinking => PART_TAG_THINKING,
         ResponsePartKind::ToolCall => PART_TAG_TOOL_CALL,
+        ResponsePartKind::Image => PART_TAG_IMAGE,
         ResponsePartKind::GeminiOpaque => PART_TAG_GEMINI_OPAQUE,
     }
 }
@@ -238,6 +240,7 @@ fn part_kind_from_tag(tag: u8) -> Option<ResponsePartKind> {
         PART_TAG_TEXT => Some(ResponsePartKind::Text),
         PART_TAG_THINKING => Some(ResponsePartKind::Thinking),
         PART_TAG_TOOL_CALL => Some(ResponsePartKind::ToolCall),
+        PART_TAG_IMAGE => Some(ResponsePartKind::Image),
         PART_TAG_GEMINI_OPAQUE => Some(ResponsePartKind::GeminiOpaque),
         _ => None,
     }
@@ -590,6 +593,55 @@ fn encode_part(
                 || part.gemini_raw.is_some()
             {
                 return Err(malformed("tool part carried kind-inappropriate fields"));
+            }
+        }
+        ResponsePartKind::Image => {
+            if part.phase.present
+                || part.phase.null
+                || !part.phase.value.is_empty()
+                || part.arguments.text.is_some()
+                || part.arguments.json.is_some()
+                || part.gemini_raw.is_some()
+                || part.namespace.is_some()
+                || !part.signature.is_empty()
+                || !part.opaque.is_empty()
+                || (part.text.is_empty() == part.id.is_empty())
+                || (part.text.is_empty() != part.name.is_empty())
+            {
+                return Err(malformed("image part carried kind-inappropriate fields"));
+            }
+            if !part.text.is_empty() {
+                put_part_string(
+                    &mut record,
+                    &mut presence,
+                    strings,
+                    PART_TEXT,
+                    &part.text,
+                    true,
+                    16,
+                    20,
+                )?;
+                put_part_string(
+                    &mut record,
+                    &mut presence,
+                    strings,
+                    PART_NAME,
+                    &part.name,
+                    true,
+                    32,
+                    36,
+                )?;
+            } else {
+                put_part_string(
+                    &mut record,
+                    &mut presence,
+                    strings,
+                    PART_ID,
+                    &part.id,
+                    true,
+                    24,
+                    28,
+                )?;
             }
         }
         ResponsePartKind::GeminiOpaque => {
@@ -1069,6 +1121,32 @@ fn decode_part(
             part.signature = signature.unwrap_or_default();
             if text.is_some() || opaque.is_some() || phase_value.is_some() || gemini_raw.is_some() {
                 return Err(malformed("tool part carried kind-inappropriate fields"));
+            }
+        }
+        ResponsePartKind::Image => {
+            if phase_state != PHASE_ABSENT
+                || origin.is_some()
+                || presence & !(PART_TEXT | PART_ID | PART_NAME) != 0
+            {
+                return Err(malformed("image part carried kind-inappropriate fields"));
+            }
+            match (text, name, id) {
+                (Some(data), Some(media_type), None) => {
+                    part.text = data;
+                    part.name = media_type;
+                }
+                (None, None, Some(url)) => part.id = url,
+                _ => return Err(malformed("image part has no complete source")),
+            }
+            if arguments_text.is_some()
+                || arguments_json.is_some()
+                || signature.is_some()
+                || opaque.is_some()
+                || phase_value.is_some()
+                || gemini_raw.is_some()
+                || namespace.is_some()
+            {
+                return Err(malformed("image part carried kind-inappropriate fields"));
             }
         }
         ResponsePartKind::GeminiOpaque => {

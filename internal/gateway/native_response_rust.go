@@ -58,7 +58,12 @@ var (
 )
 
 func (c rustNativeResponseCodec) Decode(body []byte) (nativeResponseDecoded, error) {
-	events, err := decisions.DecodeResponseEvents(c.upstream, body)
+	decode := decisions.DecodeResponseEvents
+	if c.upstream == protocol.OpenAIChat &&
+		(c.client == protocol.OpenAIResponses || c.client == protocol.AnthropicMessages) {
+		decode = decisions.DecodeCrossResponseEvents
+	}
+	events, err := decode(c.upstream, body)
 	if len(body) <= decisions.ResponseEventMaxBodyBytes {
 		c.observe.notify(nativeResponseRustDecodeOperation, c.upstream, c.client)
 	}
@@ -335,6 +340,14 @@ func rustNativeProtocolPart(part decisions.ResponsePart) (protocol.Part, error) 
 		if part.Arguments.HasJSON {
 			out.Args = append(json.RawMessage(nil), part.Arguments.JSON...)
 		}
+	case decisions.ResponsePartImage:
+		if part.Phase.State != decisions.ResponsePhaseAbsent {
+			return protocol.Part{}, errRustNativePhase
+		}
+		out.Kind = protocol.PartImage
+		out.Data = part.Text
+		out.URL = part.ID
+		out.MediaType = part.Name
 	default:
 		return protocol.Part{}, errRustNativePart
 	}
@@ -456,6 +469,14 @@ func rustNativeDecisionPart(part protocol.Part, index uint64) (decisions.Respons
 			out.Arguments.JSON = string(part.Args)
 			out.Arguments.HasJSON = true
 		}
+	case protocol.PartImage:
+		if part.HasPhase {
+			return decisions.ResponsePart{}, errRustNativePhase
+		}
+		out.Kind = decisions.ResponsePartImage
+		out.Text = part.Data
+		out.ID = part.URL
+		out.Name = part.MediaType
 	default:
 		return decisions.ResponsePart{}, errRustNativePart
 	}

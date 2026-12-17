@@ -1444,6 +1444,7 @@ const EVENT_TAG_TOOL_ARGS: u8 = 8;
 const EVENT_TAG_BLOCK_END: u8 = 9;
 const EVENT_TAG_USAGE: u8 = 10;
 const EVENT_TAG_FINISH: u8 = 11;
+const EVENT_TAG_IMAGE: u8 = 12;
 
 /// One single-owner stream handle. The arenas are owned by Rust and are only
 /// valid until the next call that writes the same arena, or until the handle is
@@ -1789,6 +1790,22 @@ fn serialize_records(
                     None,
                     None,
                     None,
+                    None,
+                )
+            }
+            EventRecord::Image {
+                block: record_block,
+                media_type,
+                data,
+                url,
+            } => {
+                block = *record_block;
+                (
+                    EVENT_TAG_IMAGE,
+                    (!data.is_empty()).then(|| data.as_str()),
+                    None,
+                    (!url.is_empty()).then(|| url.as_str()),
+                    (!media_type.is_empty()).then(|| media_type.as_str()),
                     None,
                 )
             }
@@ -2345,6 +2362,20 @@ fn parse_records(blob: &[u8]) -> Result<Option<EventRecord>, EventCodecError> {
         EVENT_TAG_OPAQUE if presence == EVENT_PRESENCE_TEXT => EventRecord::Opaque {
             block,
             data: text.ok_or_else(malformed)?,
+        },
+        EVENT_TAG_IMAGE if presence == EVENT_PRESENCE_TEXT + EVENT_PRESENCE_NAME => {
+            EventRecord::Image {
+                block,
+                media_type: name.ok_or_else(malformed)?,
+                data: text.ok_or_else(malformed)?,
+                url: String::new(),
+            }
+        }
+        EVENT_TAG_IMAGE if presence == EVENT_PRESENCE_ID => EventRecord::Image {
+            block,
+            media_type: String::new(),
+            data: String::new(),
+            url: id.ok_or_else(malformed)?,
         },
         EVENT_TAG_TOOL_START
             if no_usage
@@ -3008,7 +3039,7 @@ pub unsafe extern "C" fn sluice_response_events_decode_v1(
     body_len: usize,
     out: *mut SluiceResponseEventsOutput,
 ) -> u32 {
-    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, false) }
+    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, false, false) }
 }
 
 /// Additive v2 decode that accepts the namespace lane. The v1 export above
@@ -3025,7 +3056,28 @@ pub unsafe extern "C" fn sluice_response_events_decode_v2(
     body_len: usize,
     out: *mut SluiceResponseEventsOutput,
 ) -> u32 {
-    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, true) }
+    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, true, false) }
+}
+
+/// Decode one complete successful response body for the exact Chat-to-
+/// Responses/Messages cross-wire pairs. The ordinary strict rules apply,
+/// plus Chat's `message.images`/`image_url` output-image extension. A
+/// same-wire or other-pair caller keeps
+/// [`sluice_response_events_decode_v2`].
+///
+/// # Safety
+/// The source-id and body pointer/length pairs must describe readable ranges
+/// for this call, `out` must be null or writable, and `out` must not overlap
+/// either input range.
+#[no_mangle]
+pub unsafe extern "C" fn sluice_response_events_decode_cross_v2(
+    source_id: *const u8,
+    source_id_len: usize,
+    body: *const u8,
+    body_len: usize,
+    out: *mut SluiceResponseEventsOutput,
+) -> u32 {
+    unsafe { response_events_decode(source_id, source_id_len, body, body_len, out, true, true) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3036,6 +3088,7 @@ unsafe fn response_events_decode(
     body_len: usize,
     out: *mut SluiceResponseEventsOutput,
     names: bool,
+    cross: bool,
 ) -> u32 {
     guard_response_events(out, |out| {
         if let Err(status) = check_event_part(source_id as usize, source_id_len, EVENT_MAX_ID_BYTES)
@@ -3056,7 +3109,12 @@ unsafe fn response_events_decode(
             None => return STATUS_INVALID_ARGUMENT,
         };
         let body = unsafe { bytes(body as usize, body_len) };
-        match sluice_protocol::response_events::decode_response_events(source, body) {
+        let decoded = if cross {
+            sluice_protocol::response_events::decode_response_events_with_chat_images(source, body)
+        } else {
+            sluice_protocol::response_events::decode_response_events(source, body)
+        };
+        match decoded {
             Ok(events) => {
                 let encoded = if names {
                     response_events_codec::encode_envelope_v2(&events)

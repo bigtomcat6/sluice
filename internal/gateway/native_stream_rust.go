@@ -447,6 +447,14 @@ func rustNativeStreamEvent(record decisions.EventRecord, model string) (protocol
 		return protocol.Event{Kind: protocol.EventSignature, ItemIndex: int(record.Block), Signature: record.Signature}, true, nil
 	case decisions.EventOpaque:
 		return protocol.Event{Kind: protocol.EventOpaque, ItemIndex: int(record.Block), Text: record.Text}, true, nil
+	case decisions.EventImage:
+		return protocol.Event{
+			Kind:           protocol.EventImage,
+			ItemIndex:      int(record.Block),
+			ImageData:      record.ImageData,
+			ImageURL:       record.ImageURL,
+			ImageMediaType: record.ImageMediaType,
+		}, true, nil
 	case decisions.EventToolStart:
 		return protocol.Event{Kind: protocol.EventToolStart, Index: int(record.ToolIndex), ID: record.ID, Name: record.Name, Signature: record.Signature}, true, nil
 	case decisions.EventToolArgs:

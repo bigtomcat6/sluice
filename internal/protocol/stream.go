@@ -28,6 +28,11 @@ const (
 	// opened and identified by ID. It carries no content and never opens a new
 	// message item; protocols without an assistant phase ignore it.
 	EventPhase
+	// EventImage is one assistant output image. Exactly one source is set:
+	// ImageData with ImageMediaType for inline bytes, or ImageURL for an HTTPS
+	// reference. It carries no text; a target that cannot return it uses the
+	// fixed notice.
+	EventImage
 )
 
 // Event is one decoded stream occurrence. ItemIndex identifies a content item
@@ -67,6 +72,11 @@ type Event struct {
 	// InputTransformations lists only the reasons an upstream reported for
 	// dropping replayed reasoning, carried on the finish event.
 	InputTransformations []string
+	// ImageData and ImageURL are the one image source EventImage carries.
+	// ImageMediaType accompanies ImageData. They are empty on every other kind.
+	ImageData      string
+	ImageURL       string
+	ImageMediaType string
 }
 
 // Frame is one validated native stream frame and the events decoded from it.
@@ -126,6 +136,23 @@ func NewDecoder(id ID) (*Decoder, error) {
 		framer: &framer{ndjson: d.StreamFraming == FramingNDJSON},
 		dec:    c.newStreamDecoder(newLosses(false)),
 	}, nil
+}
+
+// NewDecoderForTarget prepares a decoder for one directed conversation pair.
+// The only target-dependent source extension today is Chat assistant output
+// images: they are admitted for Chat-to-Responses and Chat-to-Messages, while
+// NewDecoder keeps every previous same-wire and other-pair behavior.
+func NewDecoderForTarget(source, target ID) (*Decoder, error) {
+	d, err := NewDecoder(source)
+	if err != nil {
+		return nil, err
+	}
+	if source == OpenAIChat && (target == OpenAIResponses || target == AnthropicMessages) {
+		if chat, ok := d.dec.(*chatStreamDecoder); ok {
+			chat.allowImages = true
+		}
+	}
+	return d, nil
 }
 
 // Feed decodes the next upstream bytes. Bytes may be split anywhere, including

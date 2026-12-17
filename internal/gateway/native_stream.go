@@ -445,6 +445,13 @@ func nativeStreamEventBuffered(client protocol.ID, event protocol.Event) bool {
 	if client == protocol.Gemini && event.GeminiPart != nil && event.GeminiPart.Position >= 0 {
 		return !event.PartEnd
 	}
+	if (client == protocol.OpenAIResponses || client == protocol.AnthropicMessages) &&
+		event.Kind == protocol.EventImage {
+		// A repeated HTTPS image is suppressed after the one notice. The event
+		// is semantic but intentionally produces no bytes. Messages also emits
+		// its notice at End when a tool block is still open.
+		return true
+	}
 	return (client == protocol.Gemini || client == protocol.Ollama) &&
 		(event.Kind == protocol.EventToolStart || event.Kind == protocol.EventToolArgs)
 }
@@ -457,6 +464,8 @@ func nativeStreamEventSemantic(event protocol.Event) bool {
 		return event.Name != ""
 	case protocol.EventToolArgs:
 		return event.Text != ""
+	case protocol.EventImage:
+		return event.ImageData != "" || event.ImageURL != ""
 	}
 	return false
 }

@@ -1026,6 +1026,12 @@ type responsesStreamEncoder struct {
 	tools       map[int]*responsesTool
 	toolOrd     []int
 	held        int
+	// doneEarly marks image/notice items whose done record was emitted
+	// adjacent to their own added frame. Their slot is skipped when the
+	// normal output-slot order reaches it.
+	doneEarly map[int]bool
+	// imageNotice emits the fixed HTTPS notice once per response.
+	imageNotice bool
 
 	usage  Usage
 	finish Finish
@@ -1140,6 +1146,18 @@ func (e *responsesStreamEncoder) encode(ev Event) error {
 			return err
 		}
 		return e.addDone(item, ev.ID)
+	case EventImage:
+		// An image separates text items, but tool arguments can still follow it.
+		if err := e.closeItem(); err != nil {
+			return err
+		}
+		if ev.ImageData != "" {
+			return e.addImage(ev)
+		}
+		if ev.ImageURL != "" {
+			return e.addImageNotice()
+		}
+		return nil
 	case EventToolStart:
 		if err := e.closeItem(); err != nil {
 			return err
@@ -1405,6 +1423,106 @@ func (e *responsesStreamEncoder) closeToolsInternal(keepCustom bool) error {
 	return e.emitDone(false)
 }
 
+// responsesImageItem spells one assistant output image item. The added frame
+// omits result; the done frame carries the bare base64 payload.
+func responsesImageOutputItem(itemID, result, status string) *ordered {
+	item := obj().set("type", "image_generation_call").set("id", itemID).set("status", status)
+	if result != "" {
+		item.set("result", result)
+	}
+	return item
+}
+
+// addImage emits added and done adjacently, leaving open tools untouched.
+func (e *responsesStreamEncoder) addImage(ev Event) error {
+	if err := e.hold(responsesRetainedItemCost + len(ev.ImageData) + len(ev.ImageMediaType)); err != nil {
+		return err
+	}
+	index := len(e.output)
+	e.output = append(e.output, nil)
+	itemID := newID("ig_")
+	if err := e.emit("response.output_item.added", func(o *ordered) {
+		o.set("output_index", index).set("item", responsesImageOutputItem(itemID, "", "in_progress"))
+	}); err != nil {
+		return err
+	}
+	item := responsesImageOutputItem(itemID, ev.ImageData, "completed")
+	e.output[index] = item
+	if err := e.emit("response.output_item.done", func(o *ordered) {
+		o.set("output_index", index).set("item", item)
+	}); err != nil {
+		return err
+	}
+	e.markEarlyDone(index)
+	return nil
+}
+
+// addImageNotice emits one fixed text notice for an HTTPS image. It carries a
+// real output_text.delta so streaming clients observe the text, and it never
+// contains the source URL.
+func (e *responsesStreamEncoder) addImageNotice() error {
+	if e.imageNotice {
+		return nil
+	}
+	e.imageNotice = true
+	const notice = "An image was generated, but this interface cannot return it."
+	if err := e.hold(responsesRetainedItemCost + len(notice)); err != nil {
+		return err
+	}
+	index := len(e.output)
+	e.output = append(e.output, nil)
+	itemID := newID("msg_")
+	part := obj().set("type", "output_text").set("text", notice).set("annotations", []any{})
+	item := obj().set("type", "message").set("id", itemID).set("status", "completed").
+		set("role", "assistant").set("content", []any{part})
+	e.output[index] = item
+	if err := e.emit("response.output_item.added", func(o *ordered) {
+		o.set("output_index", index).set("item", obj().set("type", "message").set("id", itemID).
+			set("status", "in_progress").set("role", "assistant").set("content", []any{}))
+	}); err != nil {
+		return err
+	}
+	if err := e.emit("response.content_part.added", func(o *ordered) {
+		o.set("item_id", itemID).set("output_index", index).set("content_index", 0).
+			set("part", obj().set("type", "output_text").set("text", "").set("annotations", []any{}))
+	}); err != nil {
+		return err
+	}
+	if err := e.emit("response.output_text.delta", func(o *ordered) {
+		o.set("item_id", itemID).set("output_index", index).set("content_index", 0).set("delta", notice)
+	}); err != nil {
+		return err
+	}
+	if err := e.emit("response.output_text.done", func(o *ordered) {
+		o.set("item_id", itemID).set("output_index", index).set("content_index", 0).set("text", notice)
+	}); err != nil {
+		return err
+	}
+	if err := e.emit("response.content_part.done", func(o *ordered) {
+		o.set("item_id", itemID).set("output_index", index).set("content_index", 0).set("part", part)
+	}); err != nil {
+		return err
+	}
+	if err := e.emit("response.output_item.done", func(o *ordered) {
+		o.set("output_index", index).set("item", item)
+	}); err != nil {
+		return err
+	}
+	e.markEarlyDone(index)
+	return nil
+}
+
+func (e *responsesStreamEncoder) markEarlyDone(index int) {
+	if index == e.nextDone {
+		e.nextDone++
+		return
+	}
+	if e.doneEarly == nil {
+		e.doneEarly = make(map[int]bool)
+	}
+	e.doneEarly[index] = true
+}
+
 func (e *responsesStreamEncoder) addDone(item *ordered, sourceID string) error {
 	if item == nil {
 		return nil
@@ -1458,6 +1576,11 @@ func responsesCustomInput(args string) (string, error) {
 // sealed content arrives. Clients may replay item.done rather than the snapshot.
 func (e *responsesStreamEncoder) emitDone(final bool) error {
 	for e.nextDone < len(e.output) {
+		if e.doneEarly[e.nextDone] {
+			delete(e.doneEarly, e.nextDone)
+			e.nextDone++
+			continue
+		}
 		item, ok := e.output[e.nextDone].(*ordered)
 		if !ok {
 			break

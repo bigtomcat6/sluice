@@ -1212,7 +1212,7 @@ func schemaName(f ResponseFormat) string {
 }
 
 func (chatCodec) decodeResponse(body []byte, l *losses) (*Response, error) {
-	normalized, changed, err := normalizeChatContentParts(body, false, "", true)
+	normalized, changed, err := normalizeChatContentParts(body, false, "", true, false)
 	if err != nil {
 		return nil, err
 	}

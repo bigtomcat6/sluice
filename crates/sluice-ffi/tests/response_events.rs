@@ -175,6 +175,34 @@ fn format_version_is_independent() {
 }
 
 #[test]
+fn image_parts_round_trip_through_the_envelope() {
+    let mut events = minimal_events();
+    events.parts.push(ResponsePart {
+        kind: ResponsePartKind::Image,
+        index: 1,
+        text: "c3ludGhldGljLWltYWdlLWJ5dGVz".into(),
+        name: "image/png".into(),
+        ..ResponsePart::default()
+    });
+    events.parts.push(ResponsePart {
+        kind: ResponsePartKind::Image,
+        index: 2,
+        id: "https://images.example.test/a.png".into(),
+        ..ResponsePart::default()
+    });
+    let blob = encode_envelope(&events).expect("image envelope");
+    let decoded = decode_envelope(&blob).expect("image envelope decodes");
+    assert_eq!(decoded.parts[1].kind, ResponsePartKind::Image);
+    assert_eq!(decoded.parts[1].text, "c3ludGhldGljLWltYWdlLWJ5dGVz");
+    assert_eq!(decoded.parts[1].name, "image/png");
+    assert!(decoded.parts[1].id.is_empty());
+    assert_eq!(decoded.parts[2].kind, ResponsePartKind::Image);
+    assert_eq!(decoded.parts[2].id, "https://images.example.test/a.png");
+    assert!(decoded.parts[2].text.is_empty());
+    assert!(decoded.parts[2].name.is_empty());
+}
+
+#[test]
 fn linked_decode_rewrite_encode_round_trips() {
     let body = br#"{
         "id":"chat_up","model":"wire-large",

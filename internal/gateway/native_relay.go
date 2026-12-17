@@ -437,6 +437,10 @@ func nativeResponseSemantic(resp *protocol.Response) bool {
 			if part.Name != "" || nativePartArguments(part) != "" {
 				return true
 			}
+		case protocol.PartImage:
+			if part.Data != "" || part.URL != "" {
+				return true
+			}
 		}
 	}
 	return false

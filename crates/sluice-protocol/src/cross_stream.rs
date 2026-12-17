@@ -41,7 +41,7 @@ use serde_json::{json, Map, Value};
 use crate::adapter::{AdapterError, AdapterSchema};
 use crate::ndjson::MAX_NDJSON_LINE_BYTES;
 use crate::protocol::Protocol;
-use crate::response_events::{InputTransformation, ResponsePhase};
+use crate::response_events::{InputTransformation, ResponsePhase, OUTPUT_IMAGE_NOTICE};
 use crate::sse::{encode_event, MAX_SSE_LINE_BYTES};
 use crate::tool_names::ToolNameMap;
 
@@ -804,7 +804,12 @@ impl StreamTranslator {
         tool_names: ToolNameMap,
     ) -> Self {
         Self {
-            decoder: Decoder::new(from, from != to),
+            decoder: Decoder::new(
+                from,
+                from != to,
+                from == Protocol::OpenAiChat
+                    && matches!(to, Protocol::OpenAiResponses | Protocol::AnthropicMessages),
+            ),
             encoder: Encoder::new(
                 to,
                 from,
@@ -1055,6 +1060,16 @@ pub(crate) enum Event {
         block: BlockId,
         data: String,
     },
+    /// One assistant output image. Exactly one source is set: `data` with
+    /// `media_type` for an inline image, or `url` for an HTTPS reference. A
+    /// Responses target emits the inline payload as an `image_generation_call`;
+    /// Messages and a URL source emit one fixed notice instead.
+    Image {
+        block: BlockId,
+        media_type: String,
+        data: String,
+        url: String,
+    },
     ToolStart {
         block: BlockId,
         index: usize,
@@ -1232,9 +1247,9 @@ impl Decoder {
     /// Build one source decoder. Cross-wire translation is tolerant; a
     /// same-protocol translation keeps the strict source gates and defaults
     /// the same-wire forwarding and projection contracts already rely on.
-    pub(crate) fn new(protocol: Protocol, tolerant: bool) -> Self {
+    pub(crate) fn new(protocol: Protocol, tolerant: bool, allow_images: bool) -> Self {
         match protocol {
-            Protocol::OpenAiChat => Self::Chat(ChatDecoder::with_tolerance(tolerant)),
+            Protocol::OpenAiChat => Self::Chat(ChatDecoder::with_tolerance(tolerant, allow_images)),
             Protocol::OpenAiResponses => {
                 Self::Responses(ResponsesDecoder::with_tolerance(tolerant))
             }
@@ -1302,6 +1317,9 @@ pub(crate) struct ChatDecoder {
     next_generated_id: usize,
     tolerance: Tolerance,
     tolerant: bool,
+    /// Image output is admitted only for the exact Chat-to-Responses and
+    /// Chat-to-Messages cross-wire pairs.
+    allow_images: bool,
 }
 
 #[derive(Clone)]
@@ -1315,9 +1333,10 @@ struct ChatTool {
 }
 
 impl ChatDecoder {
-    fn with_tolerance(tolerant: bool) -> Self {
+    fn with_tolerance(tolerant: bool, allow_images: bool) -> Self {
         Self {
             tolerant,
+            allow_images,
             ..Self::default()
         }
     }
@@ -1482,6 +1501,165 @@ impl ChatDecoder {
         }
     }
 
+    /// Decode one Chat content array. Text parts keep the ordinary text block;
+    /// an image part is a complete output item of its own.
+    fn content_parts(
+        &mut self,
+        parts: &[Value],
+        events: &mut Vec<Event>,
+    ) -> Result<(), AdapterError> {
+        let mut has_image = false;
+        for value in parts {
+            let part = as_object(value, "openai-chat content part")?;
+            let kind = match part.get("type") {
+                None | Some(Value::Null) => {
+                    if self.tolerant {
+                        self.tolerance.skip(AdapterSchema::ChatContentPart);
+                        continue;
+                    }
+                    return Err(AdapterError::new(
+                        "openai-chat content part type is required",
+                    ));
+                }
+                Some(Value::String(kind)) => kind.as_str(),
+                Some(_) => {
+                    return Err(AdapterError::new(
+                        "openai-chat content part type must be a string",
+                    ))
+                }
+            };
+            match kind {
+                "text" => {
+                    let text = opt_str(part, "text")?.unwrap_or("");
+                    if !text.is_empty() {
+                        self.push_content(BlockKind::Text, text, events);
+                    }
+                }
+                "image_url" => {
+                    let Some((media_type, data, url)) = self.image_value(part)? else {
+                        return Err(AdapterError::new(
+                            "openai-chat image source is not supported",
+                        ));
+                    };
+                    self.push_image(media_type, data, url, events);
+                    has_image = true;
+                }
+                _ => {
+                    if self.tolerant {
+                        self.tolerance.skip(AdapterSchema::ChatContentPart);
+                        continue;
+                    }
+                    return Err(AdapterError::new(
+                        "openai-chat content part type is not supported",
+                    ));
+                }
+            }
+        }
+        if !has_image {
+            return Err(AdapterError::new(
+                "openai-chat delta content must be a string",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decode Chat's `images` extension. Each element is a complete image; the
+    /// target decides whether it becomes an image item or the fixed notice.
+    fn images(&mut self, images: &[Value], events: &mut Vec<Event>) -> Result<(), AdapterError> {
+        for value in images {
+            let image = as_object(value, "openai-chat image")?;
+            match opt_str(image, "type")? {
+                Some("image_url") | None => {}
+                Some(_) => {
+                    // The extension keeps its previous ignored behavior for
+                    // any variant this conversion does not recognize.
+                    continue;
+                }
+            }
+            if let Some((media_type, data, url)) = self.image_value(image)? {
+                if self.finished {
+                    return Err(AdapterError::new(
+                        "openai-chat stream carried content after its finish reason",
+                    ));
+                }
+                self.push_image(media_type, data, url, events);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one Chat image source. Only inline `data:image/...` and ordinary
+    /// HTTPS references are recognized. The caller decides whether other
+    /// sources are ignored (`images`) or rejected (a content part).
+    fn image_value(
+        &self,
+        part: &Map<String, Value>,
+    ) -> Result<Option<(String, String, String)>, AdapterError> {
+        let Some(raw_image) = part.get("image_url").filter(|value| !value.is_null()) else {
+            if self.tolerant {
+                return Ok(None);
+            }
+            return Err(AdapterError::new("openai-chat image source is required"));
+        };
+        let reference = match raw_image {
+            Value::String(reference) => reference.clone(),
+            Value::Object(image) => match image.get("url") {
+                None | Some(Value::Null) => {
+                    if self.tolerant {
+                        return Ok(None);
+                    }
+                    return Err(AdapterError::new("openai-chat image url is required"));
+                }
+                Some(Value::String(url)) => url.clone(),
+                Some(_) => return Err(AdapterError::new("openai-chat image url must be a string")),
+            },
+            _ => {
+                return Err(AdapterError::new(
+                    "openai-chat image source must be an object or a string",
+                ))
+            }
+        };
+        if reference.is_empty() {
+            if self.tolerant {
+                return Ok(None);
+            }
+            return Err(AdapterError::new("openai-chat image url must not be empty"));
+        }
+        if !reference.starts_with("data:") && !reference.starts_with("https://") {
+            if self.tolerant {
+                return Ok(None);
+            }
+            return Err(AdapterError::new(
+                "openai-chat image source is not supported",
+            ));
+        }
+        match crate::media::image_from_wire_source_owned(reference, String::new()) {
+            Ok(image) => Ok(Some((image.media_type, image.data, image.url))),
+            Err(_) if self.tolerant => Ok(None),
+            Err(_) => Err(AdapterError::new(
+                "openai-chat image source is not supported",
+            )),
+        }
+    }
+
+    fn push_image(
+        &mut self,
+        media_type: String,
+        data: String,
+        url: String,
+        events: &mut Vec<Event>,
+    ) {
+        self.tolerance.usable();
+        self.end_content(events);
+        let block = self.allocate_block();
+        events.push(Event::Image {
+            block,
+            media_type,
+            data,
+            url,
+        });
+    }
+
     fn choice(&mut self, value: &Value) -> Result<Vec<Event>, AdapterError> {
         let choice = as_object(value, "openai-chat choice")?;
         let mut events = Vec::new();
@@ -1537,13 +1715,24 @@ impl ChatDecoder {
                 if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
                     self.push_content(BlockKind::Thinking, text, &mut events);
                 }
-                if let Some(text) = opt_str(delta, "content")? {
+                if let Some(Value::Array(parts)) =
+                    delta.get("content").filter(|_| self.allow_images)
+                {
+                    self.content_parts(parts, &mut events)?;
+                } else if let Some(text) = opt_str(delta, "content")? {
                     self.push_content(BlockKind::Text, text, &mut events);
                 }
                 if let Some(text) = opt_str(delta, "refusal")? {
                     if !text.is_empty() {
                         self.refusal = true;
                         self.push_content(BlockKind::Text, text, &mut events);
+                    }
+                }
+                if self.allow_images {
+                    if let Some(images) = delta.get("images") {
+                        if !images.is_null() {
+                            self.images(as_array(images, "images")?, &mut events)?;
+                        }
                     }
                 }
                 if let Some(raw_calls) = delta.get("tool_calls") {
@@ -4465,6 +4654,24 @@ impl ChatEncoder {
             Event::Opaque { .. } => Err(AdapterError::new(
                 "sealed reasoning cannot be represented in openai-chat",
             )),
+            Event::Image {
+                media_type, data, ..
+            } => {
+                // Chat has no answer-image member for a URL; keeping the
+                // source domain out of the client matches the other targets.
+                if data.is_empty() || media_type.is_empty() {
+                    return Ok(Encoded::default());
+                }
+                let image_url = format!("data:{media_type};base64,{data}");
+                self.chunk(
+                    json!({"images": [{
+                        "type": "image_url",
+                        "image_url": {"url": image_url},
+                    }]}),
+                    Value::Null,
+                )
+                .map(|frames| Encoded::new(frames, true))
+            }
             Event::ToolStart {
                 index,
                 id,
@@ -4583,6 +4790,8 @@ pub(crate) struct MessagesEncoder {
     /// Already emitted tool identities. Anthropic tool IDs must be unique, so
     /// two source IDs that sanitize to the same wire ID are rejected.
     tool_ids: BTreeSet<String>,
+    /// The fixed image notice is emitted once per response.
+    image_notice: bool,
 }
 
 struct InterleaveBlock {
@@ -4762,6 +4971,7 @@ impl MessagesEncoder {
             reserved: 0,
             lease_pending: 0,
             tool_ids: BTreeSet::new(),
+            image_notice: false,
         }
     }
 
@@ -4909,6 +5119,7 @@ impl MessagesEncoder {
         self.tool_ids.clear();
         self.closed_through = None;
         self.waiting_tool_bytes = 0;
+        self.image_notice = false;
         self.release_all();
     }
 
@@ -5326,6 +5537,29 @@ impl MessagesEncoder {
         }
     }
 
+    /// Emit the one fixed image notice as a complete text block. The source
+    /// image has no Anthropic block shape, so the notice stands in for every
+    /// image in this response.
+    fn image_notice(&mut self, block: BlockId) -> Result<Encoded, AdapterError> {
+        if self.image_notice {
+            return Ok(Encoded::default());
+        }
+        self.image_notice = true;
+        self.create_block(block, BlockKind::Text, None)?;
+        let first = self.push_segment(
+            block,
+            BlockKind::Text,
+            BlockSegment::Text(OUTPUT_IMAGE_NOTICE.to_string()),
+        )?;
+        if let Some(state) = self.blocks.get_mut(&block) {
+            state.ended = true;
+        }
+        let second = self.flush_head()?;
+        let mut frames = first.frames;
+        frames.extend(second.frames);
+        Ok(Encoded::new(frames, true))
+    }
+
     fn encode(&mut self, event: Event) -> Result<Encoded, AdapterError> {
         match event {
             Event::Start => {
@@ -5336,6 +5570,7 @@ impl MessagesEncoder {
                 self.ensure_block(block, kind)?;
                 Ok(Encoded::default())
             }
+            Event::Image { block, .. } => self.image_notice(block),
             Event::ToolNamespace { .. } => Ok(Encoded::default()),
             Event::Text {
                 block,
@@ -5527,6 +5762,12 @@ pub(crate) struct ResponsesEncoder {
     generated: usize,
     retained: Retained,
     tool_names: ToolNameMap,
+    /// The fixed image notice is emitted once per response.
+    image_notice: bool,
+    /// Image items finish adjacent to their own added frame, even while an
+    /// earlier item is still open. Their terminal done record is already sent,
+    /// so `drain_ready_done` skips these slots.
+    done_early: BTreeSet<usize>,
 }
 
 struct ResponsesClose {
@@ -5615,6 +5856,8 @@ impl ResponsesEncoder {
             generated: 0,
             retained: Retained::default(),
             tool_names,
+            image_notice: false,
+            done_early: BTreeSet::new(),
         }
     }
 
@@ -6270,6 +6513,72 @@ impl ResponsesEncoder {
                 }
                 Ok(Encoded::new(frames, true))
             }
+            Event::Image {
+                block,
+                media_type,
+                data,
+                url,
+            } => {
+                let mut frames = self.ensure_started();
+                if !data.is_empty() {
+                    self.generated += 1;
+                    let id = format!("ig_{}", self.generated);
+                    self.retained
+                        .reserve(data.len().saturating_add(media_type.len()))?;
+                    let output_index = self.allocate_output(&id)?;
+                    frames.push(self.event(
+                        "response.output_item.added",
+                        json!({
+                            "output_index": output_index,
+                            "item": {
+                                "type": "image_generation_call",
+                                "id": id,
+                                "status": "in_progress",
+                            },
+                        }),
+                    ));
+                    let item = json!({
+                        "type": "image_generation_call",
+                        "id": id,
+                        "status": "completed",
+                        "result": data,
+                    });
+                    self.outputs[output_index] = Some(item.clone());
+                    // The image is complete as soon as it arrives. Emit its
+                    // done record next instead of holding it behind an open
+                    // tool/message slot.
+                    frames.push(self.event(
+                        "response.output_item.done",
+                        json!({"output_index": output_index, "item": item}),
+                    ));
+                    self.done_early.insert(output_index);
+                    while self.done_early.remove(&self.next_done) {
+                        self.next_done = self.next_done.saturating_add(1);
+                    }
+                } else if !url.is_empty() && !self.image_notice {
+                    self.image_notice = true;
+                    frames.extend(self.open_message(block)?);
+                    self.retained.reserve(OUTPUT_IMAGE_NOTICE.len())?;
+                    let (item_id, output_index) = {
+                        let message = self.messages.get_mut(&block).ok_or_else(|| {
+                            AdapterError::new("openai-responses image notice state disappeared")
+                        })?;
+                        message.text.push_str(OUTPUT_IMAGE_NOTICE);
+                        (message.id.clone(), message.output_index)
+                    };
+                    frames.push(Self::text_delta_frame(
+                        &mut self.seq,
+                        &item_id,
+                        output_index,
+                        OUTPUT_IMAGE_NOTICE,
+                    ));
+                    if let Some(message) = self.messages.remove(&block) {
+                        let closed = self.close_message(block, *message);
+                        frames.extend(closed.frames);
+                    }
+                }
+                Ok(Encoded::new(frames, true))
+            }
             Event::ToolNamespace { index, namespace } => {
                 self.apply_tool_namespace(index, namespace)?;
                 Ok(Encoded::default())
@@ -6625,6 +6934,9 @@ impl ResponsesEncoder {
     /// earlier close stays withheld; a native message stays withheld until the
     /// genuine terminal, which is when its phase becomes final.
     fn drain_ready_done(&mut self) -> Option<Encoded> {
+        while self.done_early.remove(&self.next_done) {
+            self.next_done = self.next_done.saturating_add(1);
+        }
         let done = *self.ready_done.get(&self.next_done)?;
         if done.terminal_only && !self.finishing {
             return None;
@@ -6656,6 +6968,9 @@ impl ResponsesEncoder {
 
     fn emit_terminal(&mut self) -> Result<Encoded, AdapterError> {
         let finish = self.finish.expect("finish accepted before terminal drain");
+        while self.done_early.remove(&self.next_done) {
+            self.next_done = self.next_done.saturating_add(1);
+        }
         if !self.ready_done.is_empty() || self.next_done != self.outputs.len() {
             return Err(AdapterError::new(
                 "openai-responses output item was not completed",
@@ -6708,6 +7023,8 @@ impl ResponsesEncoder {
         self.sealed_after_close = None;
         self.finishing = false;
         self.open_at_finish = VecDeque::new();
+        self.image_notice = false;
+        self.done_early.clear();
     }
 }
 
@@ -6824,6 +7141,8 @@ impl GeminiEncoder {
             }
             Event::BlockStart { .. } => Ok(Encoded::default()),
             Event::ToolNamespace { .. } => Ok(Encoded::default()),
+            // Gemini output media is outside this slice.
+            Event::Image { .. } => Ok(Encoded::default()),
             Event::BlockEnd { .. } => {
                 // Go flushes buffered Gemini calls only at a native source part
                 // boundary or at end(). Every other source has no block-end
@@ -7036,6 +7355,8 @@ impl OllamaEncoder {
             }
             Event::BlockStart { .. } | Event::BlockEnd { .. } => Ok(Encoded::default()),
             Event::ToolNamespace { .. } => Ok(Encoded::default()),
+            // Ollama output media is outside this slice.
+            Event::Image { .. } => Ok(Encoded::default()),
             // The assistant-message phase does not exist on the Ollama wire.
             Event::Phase { .. } => Ok(Encoded::default()),
             Event::Text {
