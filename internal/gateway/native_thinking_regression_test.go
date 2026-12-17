@@ -92,65 +92,78 @@ func TestSelectedNativeRequiredThinkingRegressions(t *testing.T) {
 	})
 }
 
-// TestSelectedNativeForcedThinkingKeepsStrictSiblings pins the boundary: a
-// forced level replaces only the governed thinking control. C4b strips an
-// unknown member of that object before the strict source decode, so the known
-// control survives without being misreported as a target thinking refusal.
-func TestSelectedNativeForcedThinkingKeepsStrictSiblings(t *testing.T) {
+// TestSelectedNativeForcedThinkingToleratesUnknownSiblings pins the boundary: a
+// forced level replaces only the governed thinking control. Unknown members and
+// future variants elsewhere in the request are stripped instead of being
+// rejected or misreported as a target thinking refusal. The known conversation
+// and forced level survive in the outbound body.
+func TestSelectedNativeForcedThinkingToleratesUnknownSiblings(t *testing.T) {
+	const crossWireWant = `{"max_tokens":32768,"messages":[{"content":[{"text":"x","type":"text"}],"role":"user"}],` +
+		`"model":"claude-opus-4-6","output_config":{"effort":"high"},"stream":false,"thinking":{"type":"adaptive"}}`
+	const messagesWant = `{"model":"claude-opus-4-6","max_tokens":32768,` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"x"}]}],` +
+		`"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"stream":false}`
 	cases := []struct {
-		name     string
-		context  configured.RequestContext
-		body     string
-		stripped bool
+		name    string
+		context configured.RequestContext
+		body    string
+		want    string
 	}{
 		{"responses reasoning sibling",
 			configured.RequestContext{Protocol: protocol.OpenAIResponses},
-			`{"model":"build","input":"x","reasoning":{"effort":"low","unknown":true}}`, true},
-		{"chat reasoning sibling",
+			`{"model":"build","input":"x","reasoning":{"effort":"low","unknown":true}}`,
+			crossWireWant},
+		// The Chat case uses a future response-format variant that the older
+		// strict source conversion rejected, so it exercises the new tolerance
+		// rather than a control member the source decoder already ignored.
+		{"chat unknown response format sibling",
 			configured.RequestContext{Protocol: protocol.OpenAIChat},
-			`{"model":"build","messages":[{"role":"user","content":"x"}],"reasoning":{"effort":"low","unknown":true}}`, false},
+			`{"model":"build","messages":[{"role":"user","content":"x"}],"reasoning_effort":"low","response_format":{"type":"future","unknown":true}}`,
+			crossWireWant},
 		{"messages thinking sibling",
 			configured.RequestContext{Protocol: protocol.AnthropicMessages},
-			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":4096,"unknown":true}}`, true},
+			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":4096,"unknown":true}}`,
+			messagesWant},
 		{"messages output_config sibling",
 			configured.RequestContext{Protocol: protocol.AnthropicMessages},
-			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"low","unknown":true}}`, true},
+			`{"model":"build","max_tokens":32768,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"low","unknown":true}}`,
+			messagesWant},
 		{"gemini thinking sibling",
 			configured.RequestContext{Protocol: protocol.Gemini, EndpointID: "build"},
-			`{"contents":[{"role":"user","parts":[{"text":"x"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":4096,"unknown":true}}}`, false},
+			`{"contents":[{"role":"user","parts":[{"text":"x"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":4096,"unknown":true}}}`,
+			crossWireWant},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			request := nativeRequest(t, tc.context, tc.body)
-			// A non-official native target keeps the strict source decode as the
-			// first failure; the official Responses target now refuses this
-			// cross-protocol shape before that decode.
 			selected, err := ValidateSelectedRequestResult(request, matrixTargetRoute(protocol.AnthropicMessages, "high"))
-			if tc.stripped {
-				if err != nil {
-					t.Fatalf("unknown sibling was not stripped: %v", err)
-				}
-				if bytes.Contains(selected.Body, []byte(`"unknown"`)) {
-					t.Fatalf("unknown sibling reached the target: %s", selected.Body)
-				}
-				if !bytes.Contains(selected.Body, []byte(`"effort":"high"`)) {
-					t.Fatalf("forced level lost beside the stripped sibling: %s", selected.Body)
-				}
-				var refusal *upstream.ThinkingUnsupportedError
-				if errors.As(err, &refusal) {
-					t.Fatalf("strict sibling misreported as target thinking refusal: %v", err)
-				}
-				return
+			if err != nil {
+				t.Fatalf("unknown sibling was rejected: %v", err)
 			}
-			if err == nil || selected.Body != nil {
-				t.Fatalf("unrelated sibling admitted: body=%s err=%v", selected.Body, err)
+			if bytes.Contains(selected.Body, []byte(`"unknown"`)) {
+				t.Fatalf("unknown sibling reached the target: %s", selected.Body)
 			}
-			var refusal *upstream.ThinkingUnsupportedError
-			if errors.As(err, &refusal) {
-				t.Fatalf("strict sibling misreported as target thinking refusal: %v", err)
-			}
+			selectedOptionJSONEqual(t, string(selected.Body), tc.want)
 		})
 	}
+}
+
+// TestSelectedNativeForcedThinkingRefusesKnownChatReasoningSibling keeps the
+// known cross-protocol Chat reasoning field refused even under a forced level.
+// It is not an unknown extension, and must not be misreported as a target
+// thinking refusal.
+func TestSelectedNativeForcedThinkingRefusesKnownChatReasoningSibling(t *testing.T) {
+	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.OpenAIChat},
+		`{"model":"build","messages":[{"role":"user","content":"x"}],"reasoning":{"effort":"low","unknown":true}}`)
+	selected, err := ValidateSelectedRequestResult(request, matrixTargetRoute(protocol.AnthropicMessages, "high"))
+	if err == nil || selected.Body != nil {
+		t.Fatalf("known Chat reasoning sibling admitted: body=%s err=%v", selected.Body, err)
+	}
+	var refusal *upstream.ThinkingUnsupportedError
+	if errors.As(err, &refusal) {
+		t.Fatalf("known Chat reasoning sibling became a thinking refusal: %v", err)
+	}
+	wantSelectedCode(t, err, CodeUnsupportedFeature)
 }
 
 // TestSelectedNativeThinkingPrecedenceOverlayThenClient pins the selected
