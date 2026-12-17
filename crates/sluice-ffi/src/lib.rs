@@ -1802,10 +1802,10 @@ fn serialize_records(
                 block = *record_block;
                 (
                     EVENT_TAG_IMAGE,
-                    (!data.is_empty()).then(|| data.as_str()),
+                    (!data.is_empty()).then_some(data.as_str()),
                     None,
-                    (!url.is_empty()).then(|| url.as_str()),
-                    (!media_type.is_empty()).then(|| media_type.as_str()),
+                    (!url.is_empty()).then_some(url.as_str()),
+                    (!media_type.is_empty()).then_some(media_type.as_str()),
                     None,
                 )
             }
