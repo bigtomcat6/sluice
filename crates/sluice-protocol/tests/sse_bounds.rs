@@ -309,6 +309,93 @@ fn oversized_line_keeps_a_trailing_cr_across_reads() {
 }
 
 #[test]
+fn oversized_line_partitions_keep_crlf_split_recovery_and_eof() {
+    let mut wire = sse_data("{\"ok\":1}");
+    let line_start = wire.len() + b"data: ".len();
+    wire.extend_from_slice(b"data: ");
+    wire.extend(std::iter::repeat_n(b'x', MAX_SSE_LINE_BYTES + 1));
+    let line_end = line_start + MAX_SSE_LINE_BYTES + 1;
+    assert_eq!(wire.len(), line_end);
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend(sse_data("{\"ok\":2}"));
+    wire.extend_from_slice(b"data: eof\r");
+
+    let expected = {
+        let mut decoder = SseDecoder::new();
+        let mut items = decoder.feed_ordered(&wire);
+        items.extend(decoder.finish_ordered());
+        assert_eq!(decoder.truncated_events(), 1);
+        items
+    };
+    assert_eq!(expected.len(), 4);
+    assert!(matches!(&expected[0], SseItem::Event(event) if event.data == "{\"ok\":1}"));
+    assert_eq!(expected[1], SseItem::Truncated);
+    assert!(matches!(&expected[2], SseItem::Event(event) if event.data == "{\"ok\":2}"));
+    assert!(matches!(&expected[3], SseItem::Event(event) if event.data == "eof"));
+
+    let partitions = [
+        vec![64 * 1024],
+        vec![MAX_SSE_LINE_BYTES],
+        vec![line_end, 1, wire.len() - line_end - 1],
+        vec![line_end + 1, 1, wire.len() - line_end - 2],
+        vec![1, 8191, 64 * 1024, 7],
+    ];
+    for pattern in partitions {
+        let mut decoder = SseDecoder::new();
+        let mut items = Vec::new();
+        let mut offset = 0;
+        let mut index = 0;
+        while offset < wire.len() {
+            let take = pattern[index % pattern.len()].min(wire.len() - offset);
+            items.extend(decoder.feed_ordered(&wire[offset..offset + take]));
+            offset += take;
+            index += 1;
+        }
+        items.extend(decoder.finish_ordered());
+        assert_eq!(decoder.truncated_events(), 1, "pattern {pattern:?}");
+        assert_eq!(items, expected, "pattern {pattern:?}");
+    }
+}
+
+#[test]
+fn unterminated_oversized_line_reports_one_truncation_at_eof() {
+    let mut line = b"data: ".to_vec();
+    line.extend(std::iter::repeat_n(b'x', MAX_SSE_LINE_BYTES + 1));
+    for trailing_cr in [false, true] {
+        let mut wire = line.clone();
+        if trailing_cr {
+            wire.push(b'\r');
+        }
+        for chunk in [64 * 1024, wire.len()] {
+            let mut decoder = SseDecoder::new();
+            let mut items = Vec::new();
+            let mut offset = 0;
+            while offset < wire.len() {
+                let take = chunk.min(wire.len() - offset);
+                items.extend(decoder.feed_ordered(&wire[offset..offset + take]));
+                offset += take;
+            }
+            assert!(
+                items.is_empty(),
+                "trailing CR {trailing_cr}, chunk {chunk}: the over-bound line must not dispatch"
+            );
+            assert!(decoder.finish_framed_ordered().is_empty());
+            assert!(
+                decoder.has_unframed_tail(),
+                "trailing CR {trailing_cr}, chunk {chunk}: an unclosed over-bound line is not a framed EOF"
+            );
+            items.extend(decoder.finish_ordered());
+            assert_eq!(decoder.truncated_events(), 1);
+            assert_eq!(
+                items,
+                vec![SseItem::Truncated],
+                "trailing CR {trailing_cr}, chunk {chunk}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_utf8_cannot_expand_a_decoded_event_past_the_bound() {
     let mut wire = b"data: ".to_vec();
     // Lossy decoding would replace each byte with a three-byte U+FFFD.
