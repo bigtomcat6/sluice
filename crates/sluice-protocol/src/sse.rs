@@ -28,6 +28,9 @@ const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 /// multi-line `data` fields, and a bounded line/event size.
 pub struct SseDecoder {
     pending: Vec<u8>,
+    /// Bytes at the start of `pending` already searched for a line terminator.
+    /// A trailing CR stays at this cursor so the next chunk can complete CRLF.
+    pending_scanned: usize,
     event: Option<String>,
     data: String,
     event_open: bool,
@@ -45,6 +48,11 @@ pub struct SseDecoder {
     bom_checked: bool,
     bom_rejected: bool,
     truncated_events: u64,
+    /// Test-only count of bytes inspected by the line-terminator search. It
+    /// pins the pending-line scan to one pass over the input instead of a
+    /// rescan whenever a chunk arrives.
+    #[cfg(test)]
+    scanned_bytes: usize,
 }
 
 impl SseDecoder {
@@ -55,6 +63,7 @@ impl SseDecoder {
     pub fn new() -> Self {
         Self {
             pending: Vec::new(),
+            pending_scanned: 0,
             event: None,
             data: String::new(),
             event_open: false,
@@ -65,6 +74,8 @@ impl SseDecoder {
             bom_checked: true,
             bom_rejected: false,
             truncated_events: 0,
+            #[cfg(test)]
+            scanned_bytes: 0,
         }
     }
 
@@ -73,6 +84,7 @@ impl SseDecoder {
     pub fn new_relay() -> Self {
         Self {
             pending: Vec::new(),
+            pending_scanned: 0,
             event: None,
             data: String::new(),
             event_open: false,
@@ -83,6 +95,8 @@ impl SseDecoder {
             bom_checked: false,
             bom_rejected: false,
             truncated_events: 0,
+            #[cfg(test)]
+            scanned_bytes: 0,
         }
     }
 
@@ -118,6 +132,7 @@ impl SseDecoder {
             self.bom_checked = true;
             if self.pending.starts_with(BYTE_ORDER_MARK) {
                 self.pending.clear();
+                self.pending_scanned = 0;
                 self.bom_rejected = true;
                 return vec![SseItem::LeadingBom];
             }
@@ -137,7 +152,8 @@ impl SseDecoder {
         if self.pending.is_empty() {
             // The common relay case hands over a complete record. Frame it in
             // place and copy only an incomplete trailing line into `pending`.
-            let consumed = self.frame_buffer(chunk, &mut out);
+            let (consumed, scanned) = self.frame_buffer(chunk, 0, &mut out);
+            self.pending_scanned = scanned;
             self.pending.extend_from_slice(&chunk[consumed..]);
         } else {
             self.pending.extend_from_slice(chunk);
@@ -149,38 +165,55 @@ impl SseDecoder {
 
     fn frame_pending(&mut self, out: &mut Vec<SseItem>) {
         let pending = std::mem::take(&mut self.pending);
-        let consumed = self.frame_buffer(&pending, out);
+        let (consumed, scanned) = self.frame_buffer(&pending, self.pending_scanned, out);
         if consumed == 0 {
             self.pending = pending;
+            self.pending_scanned = scanned;
         } else if consumed == pending.len() {
             // Reuse the buffer for the next complete record rather than
             // allocating a fresh one.
             let mut pending = pending;
             pending.clear();
             self.pending = pending;
+            self.pending_scanned = 0;
         } else {
             let mut pending = pending;
             pending.drain(..consumed);
             self.pending = pending;
+            self.pending_scanned = scanned;
         }
     }
 
-    /// Frame every complete line in `buffer` without copying it. Returns the
-    /// number of bytes consumed; the remainder is an incomplete line or a
-    /// trailing CR that may still become CRLF.
-    fn frame_buffer(&mut self, buffer: &[u8], out: &mut Vec<SseItem>) -> usize {
+    /// Frame every complete line in `buffer` without copying it. `scan_from` is
+    /// the offset where the search for the next terminator resumes; earlier
+    /// bytes were already searched and cannot contain a terminator except a
+    /// trailing CR left for CRLF resolution. Returns the number of bytes
+    /// consumed and the scan cursor relative to the unconsumed remainder, which
+    /// is an incomplete line or a trailing CR that may still become CRLF.
+    fn frame_buffer(
+        &mut self,
+        buffer: &[u8],
+        scan_from: usize,
+        out: &mut Vec<SseItem>,
+    ) -> (usize, usize) {
         let mut start = 0;
+        let mut scan = scan_from.min(buffer.len());
         while start < buffer.len() {
-            let Some(rel) = buffer[start..]
+            let found = buffer[scan..]
                 .iter()
-                .position(|b| *b == b'\n' || *b == b'\r')
-            else {
-                break;
+                .position(|b| *b == b'\n' || *b == b'\r');
+            #[cfg(test)]
+            {
+                self.scanned_bytes += found.map_or(buffer.len() - scan, |rel| rel + 1);
+            }
+            let Some(rel) = found else {
+                return (start, buffer.len() - start);
             };
-            let pos = start + rel;
-            // A trailing CR may be the first half of CRLF; wait for the next byte.
+            let pos = scan + rel;
+            // A trailing CR may be the first half of CRLF; wait for the next
+            // byte, leaving the cursor on that CR so it is revisited.
             if buffer[pos] == b'\r' && pos + 1 == buffer.len() {
-                break;
+                return (start, pos - start);
             }
             // Enforce the line bound on complete lines too, not only on a line
             // still growing in `pending`. Otherwise one large chunk would be
@@ -193,6 +226,7 @@ impl SseDecoder {
             }
             let line_bytes = consumed - start;
             start = consumed;
+            scan = start;
             if self.skip_line {
                 // This terminator ends the tail of an already over-bound line.
                 self.skip_line = false;
@@ -229,13 +263,14 @@ impl SseDecoder {
             // retained event data is copied.
             self.process_line(line);
         }
-        start
+        (start, 0)
     }
 
     fn finish_partial_line(&mut self) {
         let trailing_cr = self.pending.ends_with(b"\r");
         if self.pending.len() - usize::from(trailing_cr) > MAX_SSE_LINE_BYTES {
             self.pending.clear();
+            self.pending_scanned = 0;
             // Even when skipping the line, resolve CR vs. CRLF on the next read.
             if trailing_cr {
                 self.pending.push(b'\r');
@@ -301,6 +336,7 @@ impl SseDecoder {
             }
         }
         self.pending.clear();
+        self.pending_scanned = 0;
         if self.discard_event {
             // An over-bound event that never reached its blank separator is
             // still truncated, and still reports exactly one ordered marker.
@@ -439,6 +475,140 @@ mod tests {
             out.extend(decoder.feed_ordered(part));
         }
         out
+    }
+
+    fn run_partition(decoder: &mut SseDecoder, wire: &[u8], pattern: &[usize]) -> Vec<SseItem> {
+        let mut items = Vec::new();
+        let mut offset = 0;
+        let mut index = 0;
+        while offset < wire.len() {
+            let take = pattern[index % pattern.len()].min(wire.len() - offset);
+            items.extend(decoder.feed_ordered(&wire[offset..offset + take]));
+            offset += take;
+            index += 1;
+        }
+        items.extend(decoder.finish_ordered());
+        items
+    }
+
+    #[test]
+    fn pending_line_scanning_is_proportional_to_the_input_bytes() {
+        let mut wire = b"data: ".to_vec();
+        wire.extend(std::iter::repeat_n(b'x', 2048));
+        wire.extend_from_slice(b"\r\n\r\n");
+        for relay in [false, true] {
+            for chunk_size in [1, 3, 17] {
+                let mut decoder = if relay {
+                    SseDecoder::new_relay()
+                } else {
+                    SseDecoder::new()
+                };
+                let mut items = Vec::new();
+                for chunk in wire.chunks(chunk_size) {
+                    items.extend(decoder.feed_ordered(chunk));
+                }
+                items.extend(decoder.finish_ordered());
+                assert_eq!(items.len(), 1, "relay {relay}, chunk size {chunk_size}");
+                assert_eq!(decoder.truncated_events(), 0);
+                // Each byte is searched once, plus a second look only for a CR
+                // that ended a chunk and might pair with an LF. A pending scan
+                // that restarted at byte zero would grow quadratically with the
+                // number of chunks.
+                assert!(
+                    decoder.scanned_bytes <= 2 * wire.len() + 2,
+                    "relay {relay}, chunk size {chunk_size}: scanned {} bytes for {} input bytes",
+                    decoder.scanned_bytes,
+                    wire.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_partitions_keep_split_crlf_and_long_lines_identical() {
+        let mut wire = b"event: alpha\r\ndata: ".to_vec();
+        wire.extend(std::iter::repeat_n(b'a', 257));
+        wire.extend_from_slice(b"\rdata: second\r\n\r\n");
+        wire.extend_from_slice(b"event: beta\r\ndata: ");
+        wire.extend(std::iter::repeat_n(b'b', 129));
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(b"data: tail\r");
+        let expected = run_partition(&mut SseDecoder::new(), &wire, &[wire.len()]);
+        assert_eq!(
+            expected,
+            vec![
+                SseItem::Event(SseEvent {
+                    event: Some("alpha".to_owned()),
+                    data: format!("{}\nsecond", "a".repeat(257)),
+                }),
+                SseItem::Event(SseEvent {
+                    event: Some("beta".to_owned()),
+                    data: "b".repeat(129),
+                }),
+                SseItem::Event(SseEvent {
+                    event: None,
+                    data: "tail".to_owned(),
+                }),
+            ]
+        );
+        // These patterns split CRLF, bare CR, and line endings across chunks
+        // while the long line is pending, including the final trailing CR.
+        for pattern in [
+            vec![1usize],
+            vec![2],
+            vec![3],
+            vec![7, 1, 5],
+            vec![64],
+            vec![wire.len() - 1],
+            vec![wire.len() - 2],
+        ] {
+            assert_eq!(
+                run_partition(&mut SseDecoder::new(), &wire, &pattern),
+                expected,
+                "pattern {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_initial_byte_order_mark_keeps_relay_and_legacy_results() {
+        let wire = b"\xEF\xBB\xBF: prelude\r\ndata: {\"ok\":1}\r\n\r\ndata: tail";
+        let expected_legacy = vec![
+            SseItem::Event(SseEvent {
+                event: None,
+                data: "{\"ok\":1}".to_owned(),
+            }),
+            SseItem::Event(SseEvent {
+                event: None,
+                data: "tail".to_owned(),
+            }),
+        ];
+        for pattern in [
+            vec![1usize],
+            vec![2],
+            vec![1, 2, 1],
+            vec![3, 5],
+            vec![wire.len()],
+        ] {
+            let mut relay = SseDecoder::new_relay();
+            let items = run_partition(&mut relay, wire, &pattern);
+            assert_eq!(
+                items,
+                vec![SseItem::LeadingBom],
+                "relay pattern {pattern:?}"
+            );
+            assert!(
+                relay.feed(b"data: {\"ok\":2}\n\n").is_empty(),
+                "relay stays rejected after pattern {pattern:?}"
+            );
+
+            let mut legacy = SseDecoder::new();
+            assert_eq!(
+                run_partition(&mut legacy, wire, &pattern),
+                expected_legacy,
+                "legacy pattern {pattern:?}"
+            );
+        }
     }
 
     #[test]

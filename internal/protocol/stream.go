@@ -343,6 +343,13 @@ type framer struct {
 	ndjson bool
 	limit  int
 	buf    []byte
+	// scan is the prefix of buf already examined for a line terminator, so a
+	// pending line is never rescanned when the next chunk arrives.
+	scan int
+	// workBytes counts pending-frame bytes examined or copied while scanning
+	// lines. Tests use it to assert linear work across chunk boundaries
+	// without timing.
+	workBytes int
 
 	name    string
 	data    []byte
@@ -368,23 +375,35 @@ func (f *framer) pushTo(p []byte, emit func(frame) error) error {
 	f.buf = append(f.buf, p...)
 	start := 0
 	for {
-		i := bytes.IndexByte(f.buf[start:], '\n')
+		// Bytes before f.scan were already searched for a terminator; only the
+		// newly appended region can contain one.
+		i := bytes.IndexByte(f.buf[f.scan:], '\n')
 		if i < 0 {
+			f.workBytes += len(f.buf) - f.scan
 			break
 		}
-		line := bytes.TrimSuffix(f.buf[start:start+i], []byte("\r"))
-		start += i + 1
+		f.workBytes += i + 1
+		end := f.scan + i
+		line := bytes.TrimSuffix(f.buf[start:end], []byte("\r"))
+		start = end + 1
+		f.scan = start
 		fr, ok, err := f.line(line)
 		if err != nil {
+			f.scan = 0
 			return err
 		}
 		if ok {
 			if err := emit(fr); err != nil {
+				f.scan = 0
 				return err
 			}
 		}
 	}
-	f.buf = append(f.buf[:0], f.buf[start:]...)
+	if start > 0 {
+		f.workBytes += len(f.buf) - start
+		f.buf = append(f.buf[:0], f.buf[start:]...)
+	}
+	f.scan = len(f.buf)
 	if f.size+len(f.buf) > frameLimit(f.limit) {
 		return errorf(CodeFrameTooLarge, "stream frame exceeds the size limit")
 	}
@@ -438,6 +457,7 @@ func (f *framer) line(line []byte) (frame, bool, error) {
 func (f *framer) finish() ([]frame, error) {
 	rest := bytes.TrimSpace(f.buf)
 	f.buf = nil
+	f.scan = 0
 	if f.ndjson {
 		if len(rest) == 0 {
 			return nil, nil
