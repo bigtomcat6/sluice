@@ -586,7 +586,7 @@ fn validate_http_media_reference(reference: &str, notice: bool) -> Result<(), Ad
         return Err(error("media URL must be absolute"));
     }
     let https = scheme.eq_ignore_ascii_case("https");
-    if !https && !(notice && scheme.eq_ignore_ascii_case("http")) {
+    if !(https || notice && scheme.eq_ignore_ascii_case("http")) {
         return Err(unsupported("media URL scheme is not supported"));
     }
     let Some(rest) = rest.strip_prefix("//") else {
