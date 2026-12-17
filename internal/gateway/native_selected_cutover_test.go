@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -32,17 +33,22 @@ func TestSelectedNativeOversizedConversionIsRefusedBeforeSend(t *testing.T) {
 	}
 }
 
-// TestSelectedNativeLongTopLevelKeyKeepsTheGoCategory pins the admitted input
-// boundary: Go has no per-key byte cap, so a long unknown top-level key must
-// reach the selected conversion and keep the unsupported-feature category
-// instead of becoming an invalid body at the Rust snapshot.
-func TestSelectedNativeLongTopLevelKeyKeepsTheGoCategory(t *testing.T) {
+// TestSelectedNativeLongTopLevelKeyIsToleratedAndStripped pins the admitted
+// input boundary: Go has no per-key byte cap, so a long unknown top-level key
+// must reach the selected conversion. The unknown top-level key and its
+// empty-key message sibling are stripped from the outbound request, while the
+// known conversation and target envelope survive.
+func TestSelectedNativeLongTopLevelKeyIsToleratedAndStripped(t *testing.T) {
 	key := strings.Repeat("0", 257)
 	raw := `{"model":"build","` + key + `":0,"messages":[{"role":"user","content":"x","":""}]}`
 	req := nativeRequest(t, configured.RequestContext{Protocol: protocol.Ollama}, raw)
-	_, _, err := selectedOptionBody(t, req, selectedOptionTarget(t, protocol.OpenAIChat), true, nil)
-	var gatewayError *Error
-	if !errors.As(err, &gatewayError) || gatewayError.Code != CodeUnsupportedFeature {
-		t.Fatalf("long top-level key error = %v, want %s", err, CodeUnsupportedFeature)
+	body, _, err := selectedOptionBody(t, req, selectedOptionTarget(t, protocol.OpenAIChat), true, nil)
+	if err != nil {
+		t.Fatalf("long top-level key was rejected: %v", err)
 	}
+	if bytes.Contains(body, []byte(key)) || bytes.Contains(body, []byte(`"":`)) {
+		t.Fatalf("unknown field reached the target: %s", body)
+	}
+	selectedOptionJSONEqual(t, string(body),
+		`{"messages":[{"content":"x","role":"user"}],"model":"wire-chat","stream":true,"stream_options":{"include_usage":true}}`)
 }

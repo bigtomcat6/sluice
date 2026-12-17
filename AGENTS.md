@@ -113,10 +113,11 @@ override any task, spec, report, transcript, log or habit that says otherwise.
   the explicit Rust roots (`crates/`, `.cargo/`, `apps/gui/src-tauri/`) is
   Go-only, including root and `tests/` Go files; root
   `Cargo.toml`/`Cargo.lock`/`rust-toolchain`/
-  `rust-toolchain.toml` and non-Go `crates/` changes run Rust and skip heavy
-  Go, while Go source under `crates/` runs both; mixed, shared conformance/
-  config/workflow changes, empty diffs, unknown/new paths, and undeterminable
-  diffs run both.
+  `rust-toolchain.toml` and non-Go `.cargo/` changes run Rust and skip heavy
+  Go, while every `crates/` change, including a deletion or either side of a
+  rename, runs both because the Core and its gateway tests link those Rust
+  libraries; mixed, shared conformance/config/workflow changes, empty diffs,
+  unknown/new paths, and undeterminable diffs run both.
 - Workflow exception: every job in this repository runs on GitHub-hosted
   runners. Linux jobs use `ubuntu-24.04`; the only macOS job is the
   `build-macos` producer in `.github/workflows/release-macos.yml`, which uses

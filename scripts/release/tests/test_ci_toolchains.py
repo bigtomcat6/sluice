@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -228,3 +230,47 @@ class CiToolchainsTests(unittest.TestCase):
         path = root / '.github/workflows/warm-go-cache.yml'
         path.write_text(path.read_text() + '  warm:\n    env:\n      GO_VERSION: go1.27.1\n')
         self.assert_rejected(root)
+
+
+def _classifier_script():
+    workflow = (ROOT / '.github/workflows/verify.yml').read_text()
+    marker = "classification=$(python3 - \"$changed\" <<'PY'\n"
+    start = workflow.index(marker) + len(marker)
+    body = []
+    for line in workflow[start:].splitlines(keepends=True):
+        if line.strip() == 'PY':
+            break
+        body.append(line)
+    else:
+        raise AssertionError('verify.yml changed-path classifier heredoc is not terminated')
+    indent = min(len(line) - len(line.lstrip(' ')) for line in body if line.strip())
+    return ''.join(line[indent:] if line.strip() else '\n' for line in body)
+
+
+class ChangedPathSelectionTests(unittest.TestCase):
+    """Run the actual verify.yml classifier used by the changes job."""
+
+    def classify(self, paths):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        changed = Path(temporary.name) / 'changed'
+        changed.write_bytes(b''.join(path.encode('utf-8') + b'\0' for path in paths))
+        result = subprocess.run(
+            [sys.executable, '-', str(changed)],
+            input=_classifier_script(), text=True, capture_output=True,
+        )
+        if result.returncode:
+            self.fail('changed-path classifier failed: ' + result.stderr)
+        return result.stdout.strip()
+
+    def test_crates_changes_run_both_and_other_roots_keep_their_track(self):
+        for paths, want in (
+            (('crates/sluice-protocol/src/lib.rs',), 'true true'),
+            (('crates/sluice-ffi/Cargo.toml',), 'true true'),
+            (('crates/sluice-protocol/stray.go',), 'true true'),
+            (('Cargo.toml',), 'false true'),
+            (('.cargo/config.toml',), 'false true'),
+            (('internal/gateway/native_stream_rust_test.go',), 'true false'),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.classify(paths), want)

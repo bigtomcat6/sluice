@@ -196,7 +196,11 @@ jobs:
               "rust-toolchain",
               "rust-toolchain.toml",
           }
-          rust_prefixes = ("crates/", ".cargo/")
+          # The Go Core and its gateway tests link the Rust crates, so every
+          # `crates/` change is shared and runs both tracks. `.cargo/` stays
+          # Rust-only for non-Go files, like the root Rust files.
+          rust_roots = ("crates/", ".cargo/")
+          rust_only_prefixes = (".cargo/",)
 
           def is_go_only(path):
               if path in go_root_files:
@@ -210,7 +214,7 @@ jobs:
                   # Rust root or the GUI Rust crate. A `.go` file under
                   # `crates/` stays mixed so a stray Go file cannot skip Rust.
                   return not (
-                      path.startswith(rust_prefixes)
+                      path.startswith(rust_roots)
                       or path.startswith("apps/gui/src-tauri/")
                   )
               return False
@@ -218,7 +222,7 @@ jobs:
           def is_rust_only(path):
               if path in rust_root_files:
                   return True
-              if path.startswith(rust_prefixes):
+              if path.startswith(rust_only_prefixes):
                   # Go source under a Rust-rooted tree is compiled by Go; the
                   # Rust-only classification would skip that toolchain.
                   return not path.endswith(".go")
