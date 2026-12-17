@@ -292,7 +292,8 @@ type EventRecord struct {
 
 	// Image source fields. Exactly one source is set: ImageData with
 	// ImageMediaType for an inline image, or ImageURL for an HTTPS reference.
-	// The other record fields stay empty on an EventImage.
+	// All empty is the fixed notice for an unsupported source. The other record
+	// fields stay empty on an EventImage.
 	ImageData      string
 	ImageURL       string
 	ImageMediaType string
@@ -906,6 +907,9 @@ func parseEventRecord(record []byte, strings []byte, copied *int) (EventRecord, 
 		case 4:
 			parsed.ImageURL = parsed.ID
 			parsed.ID = ""
+		case 0:
+			// The empty source is the fixed notice for an unsupported image;
+			// no payload, media type or URL is carried.
 		default:
 			return EventRecord{}, false
 		}
@@ -1392,6 +1396,8 @@ func encodeEventRecord(record EventRecord) ([]byte, error) {
 			return nil, malformedEvent()
 		}
 		switch {
+		case record.ImageData == "" && record.ImageMediaType == "" && record.ImageURL == "":
+			// The empty source is the fixed notice; it carries no fields.
 		case record.ImageData != "" && record.ImageMediaType != "" && record.ImageURL == "":
 			if err := putField(1, record.ImageData, true, 72, 76); err != nil {
 				return nil, err

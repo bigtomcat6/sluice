@@ -605,8 +605,8 @@ fn encode_part(
                 || part.namespace.is_some()
                 || !part.signature.is_empty()
                 || !part.opaque.is_empty()
-                || (part.text.is_empty() == part.id.is_empty())
                 || (part.text.is_empty() != part.name.is_empty())
+                || (!part.text.is_empty() && !part.id.is_empty())
             {
                 return Err(malformed("image part carried kind-inappropriate fields"));
             }
@@ -631,7 +631,7 @@ fn encode_part(
                     32,
                     36,
                 )?;
-            } else {
+            } else if !part.id.is_empty() {
                 put_part_string(
                     &mut record,
                     &mut presence,
@@ -643,6 +643,7 @@ fn encode_part(
                     28,
                 )?;
             }
+            // No source is the fixed notice; the empty presence word carries it.
         }
         ResponsePartKind::GeminiOpaque => {
             let raw = part
@@ -1136,6 +1137,9 @@ fn decode_part(
                     part.name = media_type;
                 }
                 (None, None, Some(url)) => part.id = url,
+                // The empty source is the fixed notice for an image the cross
+                // decoder could not carry as bytes.
+                (None, None, None) => {}
                 _ => return Err(malformed("image part has no complete source")),
             }
             if arguments_text.is_some()

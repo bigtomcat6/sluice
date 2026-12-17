@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"strings"
 )
 
@@ -27,6 +28,9 @@ type chatStreamDecoder struct {
 	// allowImages admits Chat's assistant output-image extension only for the
 	// Chat-to-Responses and Chat-to-Messages directed pairs.
 	allowImages bool
+	// frameBytes is zero for the ordinary 1 MiB JSON bound and is set to the
+	// approved 16 MiB cross-stream bound only for those image-capable pairs.
+	frameBytes int
 }
 
 func (d *chatStreamDecoder) decode(f frame) ([]Event, bool, error) {
@@ -48,14 +52,15 @@ func (d *chatStreamDecoder) decode(f frame) ([]Event, bool, error) {
 		d.done = true
 		return nil, true, nil
 	}
-	if err := checkDocument(data, maxFrameBytes); err != nil {
+	limit := int64(frameLimit(d.frameBytes))
+	if err := checkDocument(data, limit); err != nil {
 		return nil, false, errorf(CodeStreamProtocol, "stream chunk is not strict JSON")
 	}
 	if normalized, changed, nerr := normalizeChatContentParts(data, true, "", false, d.allowImages); nerr != nil {
 		return nil, false, nerr
 	} else if changed {
 		data = normalized
-		if err := checkDocument(data, maxFrameBytes); err != nil {
+		if err := checkDocument(data, limit); err != nil {
 			return nil, false, errorf(CodeStreamProtocol, "normalized stream chunk exceeds its limit")
 		}
 	}
@@ -312,8 +317,11 @@ func (d *chatStreamDecoder) imageParts(raw json.RawMessage) ([]Event, error) {
 	return events, nil
 }
 
-// decodeChatStreamImage reads one image_url output element. Only inline data
-// URLs and HTTPS references become events; unsupported sources remain errors.
+// decodeChatStreamImage reads one image_url output element. Inline supported
+// formats and mislabeled supported bytes keep their canonical media type; an
+// unsupported image source (an unlisted inline format, http://, or an HTTPS
+// reference) becomes the empty-source EventImage the target renders as its one
+// fixed notice. A malformed image or non-image source keeps the strict error.
 func decodeChatStreamImage(raw json.RawMessage) (Event, error) {
 	item, err := decodeObject(raw, "image")
 	if err != nil {
@@ -362,10 +370,10 @@ func decodeChatStreamImage(raw json.RawMessage) (Event, error) {
 			return Event{}, err
 		}
 	}
-	if !strings.HasPrefix(url, "data:") && !strings.HasPrefix(url, "https://") {
-		return Event{}, unsupportedf("image source is not supported")
+	if chatImageSourceNotice(url) {
+		return Event{Kind: EventImage}, nil
 	}
-	part, err := chatImageSource(url, detail)
+	part, err := chatImageSource(url, detail, false)
 	if err != nil {
 		return Event{}, err
 	}
@@ -379,6 +387,82 @@ func decodeChatStreamImage(raw json.RawMessage) (Event, error) {
 		ImageURL:       part.URL,
 		ImageMediaType: part.MediaType,
 	}, nil
+}
+
+// chatImageSourceNotice reports one Chat assistant image source that is
+// well-formed but outside the supported image set: an unlisted
+// `data:image/...;base64` format with a non-empty standard-base64 payload, or
+// an absolute HTTP(S) reference. That source becomes the fixed notice without
+// retaining its URL or bytes. A malformed data URL or reference, invalid or
+// empty base64, a non-image data URL, or an unsupported scheme stays on the
+// strict fallback path.
+func chatImageSourceNotice(ref string) bool {
+	if rest, ok := strings.CutPrefix(ref, "data:"); ok {
+		comma := strings.IndexByte(rest, ',')
+		if comma < 0 {
+			return false
+		}
+		// Match the image parser's parameter-free data-URL grammar.
+		mediaType, ok := strings.CutSuffix(rest[:comma], ";base64")
+		if !ok {
+			return false
+		}
+		subtype, ok := strings.CutPrefix(mediaType, "image/")
+		if !ok || !chatImageNoticeSubtype(subtype) {
+			return false
+		}
+		if _, supported := declaredImageMediaType(mediaType); supported {
+			return false
+		}
+		// Validate the whole standard-base64 syntax without decoding the
+		// payload; a valid unsupported format becomes the notice.
+		_, err := decodeBase64Prefix(rest[comma+1:], 1)
+		return err == nil
+	}
+	// A valid HTTP(S) reference is never fetched or forwarded; it becomes the
+	// same notice. The structural rules match trusted HTTPS media validation.
+	return validNoticeHTTPReference(ref)
+}
+
+// chatImageNoticeSubtype accepts the media-type token characters a data URL
+// subtype may use. The payload and URL are never echoed.
+func chatImageNoticeSubtype(subtype string) bool {
+	if subtype == "" {
+		return false
+	}
+	for i := 0; i < len(subtype); i++ {
+		c := subtype[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '!' || c == '#' || c == '$' || c == '&' || c == '^' || c == '_' || c == '.' || c == '+' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validNoticeHTTPReference applies the same no-fetch URL rules as the trusted
+// HTTPS validator, with http allowed and the provider-file forwarding rule
+// omitted because the notice never carries or fetches the URL.
+func validNoticeHTTPReference(ref string) bool {
+	for i := 0; i < len(ref); i++ {
+		if ref[i] <= 0x20 || ref[i] == 0x7f || ref[i] == '\\' {
+			return false
+		}
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if u.Opaque != "" || u.Hostname() == "" || u.User != nil || strings.Contains(ref, "#") {
+		return false
+	}
+	return true
 }
 
 func emptyDelta(delta object) bool {

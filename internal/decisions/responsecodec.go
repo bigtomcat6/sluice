@@ -263,7 +263,8 @@ const (
 	// ResponsePartImage is one assistant output image. Text carries the bare
 	// base64 payload of an inline image and Name its media type; ID carries the
 	// exact HTTPS source when the image is a URL reference. Exactly one source
-	// is set.
+	// is set, or all three are empty for the fixed notice an unsupported source
+	// becomes.
 	ResponsePartImage
 	// ResponsePartGeminiOpaque is a native Gemini part outside the semantic
 	// model. GeminiRaw carries its exact JSON object and may only be emitted to
@@ -888,19 +889,24 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 			part.Arguments.HasText || part.Arguments.HasJSON ||
 			part.Arguments.Text != "" || part.Arguments.JSON != "" ||
 			part.Signature != "" || part.Opaque != "" || part.GeminiRaw != "" ||
-			(part.Text == "") == (part.ID == "") ||
-			(part.Text == "") != (part.Name == "") {
+			(part.Text == "") != (part.Name == "") ||
+			(part.Text != "" && part.ID != "") {
 			return nil, ErrInvalidArgument
 		}
-		if part.Text != "" {
+		switch {
+		case part.Text != "":
 			if err := putResponsePartString(record, &presence, strings, responsePartPresenceText, part.Text, true, 16, 20); err != nil {
 				return nil, err
 			}
 			if err := putResponsePartString(record, &presence, strings, responsePartPresenceName, part.Name, true, 32, 36); err != nil {
 				return nil, err
 			}
-		} else if err := putResponsePartString(record, &presence, strings, responsePartPresenceID, part.ID, true, 24, 28); err != nil {
-			return nil, err
+		case part.ID != "":
+			if err := putResponsePartString(record, &presence, strings, responsePartPresenceID, part.ID, true, 24, 28); err != nil {
+				return nil, err
+			}
+		default:
+			// No source is the fixed notice; the empty presence word carries it.
 		}
 	case ResponsePartGeminiOpaque:
 		if part.Phase.State != ResponsePhaseAbsent || part.Phase.Value != "" ||
@@ -1393,6 +1399,9 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 			part.Name = name
 		case !hasText && !hasName && hasID:
 			part.ID = id
+		case !hasText && !hasName && !hasID:
+			// The empty source is the fixed notice for an image the cross
+			// decoder could not carry as bytes.
 		default:
 			return ResponsePart{}, responseMalformed("image part has no complete source")
 		}

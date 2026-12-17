@@ -1148,16 +1148,15 @@ func (e *responsesStreamEncoder) encode(ev Event) error {
 		return e.addDone(item, ev.ID)
 	case EventImage:
 		// An image separates text items, but tool arguments can still follow it.
+		// Only a carried inline payload becomes an image item; a reference or an
+		// unsupported source (both have no data) becomes the one fixed notice.
 		if err := e.closeItem(); err != nil {
 			return err
 		}
 		if ev.ImageData != "" {
 			return e.addImage(ev)
 		}
-		if ev.ImageURL != "" {
-			return e.addImageNotice()
-		}
-		return nil
+		return e.addImageNotice()
 	case EventToolStart:
 		if err := e.closeItem(); err != nil {
 			return err
@@ -1457,9 +1456,10 @@ func (e *responsesStreamEncoder) addImage(ev Event) error {
 	return nil
 }
 
-// addImageNotice emits one fixed text notice for an HTTPS image. It carries a
-// real output_text.delta so streaming clients observe the text, and it never
-// contains the source URL.
+// addImageNotice emits one fixed text notice for an image source the target
+// cannot return: an HTTPS/http reference or an unsupported inline format. It
+// carries a real output_text.delta so streaming clients observe the text, and
+// it never contains the source URL or payload.
 func (e *responsesStreamEncoder) addImageNotice() error {
 	if e.imageNotice {
 		return nil

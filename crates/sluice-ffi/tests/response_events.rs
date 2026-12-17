@@ -190,6 +190,11 @@ fn image_parts_round_trip_through_the_envelope() {
         id: "https://images.example.test/a.png".into(),
         ..ResponsePart::default()
     });
+    events.parts.push(ResponsePart {
+        kind: ResponsePartKind::Image,
+        index: 3,
+        ..ResponsePart::default()
+    });
     let blob = encode_envelope(&events).expect("image envelope");
     let decoded = decode_envelope(&blob).expect("image envelope decodes");
     assert_eq!(decoded.parts[1].kind, ResponsePartKind::Image);
@@ -200,6 +205,10 @@ fn image_parts_round_trip_through_the_envelope() {
     assert_eq!(decoded.parts[2].id, "https://images.example.test/a.png");
     assert!(decoded.parts[2].text.is_empty());
     assert!(decoded.parts[2].name.is_empty());
+    assert_eq!(decoded.parts[3].kind, ResponsePartKind::Image);
+    assert!(decoded.parts[3].text.is_empty());
+    assert!(decoded.parts[3].name.is_empty());
+    assert!(decoded.parts[3].id.is_empty());
 }
 
 #[test]

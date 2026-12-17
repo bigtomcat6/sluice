@@ -447,6 +447,49 @@ pub(crate) fn validate_cross_image_wire_source(
     }
 }
 
+/// Decode one Chat assistant output image. `None` is the fixed notice for a
+/// well-formed HTTP(S) reference or an unsupported inline image format. URL
+/// and payload bytes for a notice are discarded, never fetched or forwarded.
+pub(crate) fn chat_response_image_from_wire_source_owned(
+    reference: String,
+) -> Result<Option<ImagePart>, AdapterError> {
+    let Some(rest) = reference.strip_prefix("data:") else {
+        validate_http_media_reference(&reference, true)?;
+        return Ok(None);
+    };
+    if unsupported_inline_image_notice(rest) {
+        return Ok(None);
+    }
+    cross_image_from_wire_source_owned(reference, String::new(), &mut None).map(Some)
+}
+
+fn unsupported_inline_image_notice(rest: &str) -> bool {
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    // Match the image parser's parameter-free data-URL grammar.
+    let Some(media_type) = meta.strip_suffix(";base64") else {
+        return false;
+    };
+    let Some(subtype) = media_type.strip_prefix("image/") else {
+        return false;
+    };
+    if subtype.is_empty()
+        || !subtype.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
+        })
+        || declared_image_media_type(media_type).is_some()
+    {
+        return false;
+    }
+    // Validate the whole standard-base64 syntax without decoding the payload.
+    validate_base64(payload).is_ok()
+}
+
 /// Validate one document wire source without materializing an IR part.
 pub(crate) fn validate_document_wire_data(
     reference: &str,
@@ -521,6 +564,12 @@ fn data_url_comma(raw: &str, what: &str) -> Result<usize, AdapterError> {
 /// Validate one ordinary absolute HTTPS media reference. The string is never
 /// normalized or fetched; the caller keeps the original bytes for sending.
 pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterError> {
+    validate_http_media_reference(reference, false)
+}
+
+/// Validate one absolute HTTP(S) reference without normalizing or fetching it.
+/// Notices allow HTTP and don't need the provider-file forwarding check.
+fn validate_http_media_reference(reference: &str, notice: bool) -> Result<(), AdapterError> {
     if reference.is_empty() {
         return Err(error("media URL must not be empty"));
     }
@@ -536,7 +585,8 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
     if scheme.is_empty() || scheme.contains('/') {
         return Err(error("media URL must be absolute"));
     }
-    if !scheme.eq_ignore_ascii_case("https") {
+    let https = scheme.eq_ignore_ascii_case("https");
+    if !https && !(notice && scheme.eq_ignore_ascii_case("http")) {
         return Err(unsupported("media URL scheme is not supported"));
     }
     let Some(rest) = rest.strip_prefix("//") else {
@@ -555,6 +605,9 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
         ));
     }
     let host = authority_host(authority)?;
+    if notice && !valid_notice_host(host, authority.starts_with('[')) {
+        return Err(error("media URL authority is not valid"));
+    }
     // Go validates path escapes but leaves the raw (possibly signed) query alone.
     let path = rest[authority_end..].split('?').next().unwrap_or_default();
     if path.split('%').skip(1).any(|tail| {
@@ -565,7 +618,7 @@ pub(crate) fn validate_media_reference(reference: &str) -> Result<(), AdapterErr
     }) {
         return Err(error("media URL contains an invalid path escape"));
     }
-    if provider_file_url(host, path) {
+    if !notice && provider_file_url(host, path) {
         return Err(unsupported("media URL names a provider file resource"));
     }
     Ok(())
@@ -597,6 +650,40 @@ fn authority_host(authority: &str) -> Result<&str, AdapterError> {
         return Err(error("media URL port is not numeric"));
     }
     Ok(host)
+}
+
+// Match Go's host escape rules for response notices without changing the
+// request validator. In bracketed hosts `%25` starts an IPv6 zone identifier.
+fn valid_notice_host(host: &str, bracketed: bool) -> bool {
+    let mut bytes = host.bytes();
+    let mut zone = false;
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let (Some(high), Some(low)) = (
+                bytes.next().and_then(hex_value),
+                bytes.next().and_then(hex_value),
+            ) else {
+                return false;
+            };
+            let escaped = (high << 4) | low;
+            if escaped == b'%' {
+                zone |= bracketed;
+            } else if zone {
+                if escaped != b' ' && (!escaped.is_ascii() || !valid_notice_host_byte(escaped)) {
+                    return false;
+                }
+            } else if escaped.is_ascii() {
+                return false;
+            }
+        } else if byte.is_ascii() && !valid_notice_host_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_notice_host_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]<>\"".contains(&byte)
 }
 
 /// A path on a known provider host that addresses a Files API resource is not

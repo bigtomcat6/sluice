@@ -460,9 +460,11 @@ pub enum ResponsePartKind {
     /// One assistant output image. `text` carries the bare base64 payload of an
     /// inline `data:` source and `name` its media type; `id` carries the exact
     /// HTTPS source when the image is a URL reference. Exactly one source is
-    /// set. A Responses target returns the inline payload as an
-    /// `image_generation_call`; Messages and a URL source use one fixed notice
-    /// because neither wire can return the image itself.
+    /// set, or all three are empty for the fixed notice an unsupported source
+    /// (an unlisted inline format, `http://` or an HTTPS reference) becomes. A
+    /// Responses target returns the inline payload as an
+    /// `image_generation_call`; Messages and an empty or URL source use one
+    /// fixed notice because neither wire can return the image itself.
     Image,
     /// A caller-constructed Gemini part outside the semantic model.
     /// `gemini_raw` is its exact JSON object and may only be emitted to
@@ -555,6 +557,15 @@ impl ResponsePart {
         }
     }
 
+    /// The fixed notice an unsupported assistant image becomes. It carries no
+    /// source payload, media type or URL.
+    fn image_notice_event() -> Self {
+        Self {
+            kind: ResponsePartKind::Image,
+            ..Self::default()
+        }
+    }
+
     /// Whether this part carries recognized semantic content rather than a
     /// known empty placeholder. An empty text or thinking block is still a
     /// valid native answer on its own, but it cannot stand in for a skipped
@@ -564,7 +575,9 @@ impl ResponsePart {
     fn carries_usable_content(&self) -> bool {
         match self.kind {
             ResponsePartKind::ToolCall | ResponsePartKind::GeminiOpaque => true,
-            ResponsePartKind::Image => !self.text.is_empty() || !self.id.is_empty(),
+            // Inline bytes, a URL source and the empty-source fixed notice are
+            // all represented output; only the target chooses what it can send.
+            ResponsePartKind::Image => true,
             ResponsePartKind::Text | ResponsePartKind::Thinking => {
                 !self.text.is_empty() || !self.signature.is_empty() || !self.opaque.is_empty()
             }
@@ -2351,10 +2364,12 @@ fn decode_chat_images(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Res
     })
 }
 
-/// Decode one Chat image part. Only an inline `data:image/...` source or an
-/// ordinary HTTPS reference is recognized. HTTP and every other scheme keep
-/// their previous ignored behavior on a tolerant cross-wire decode and their
-/// previous rejection on the strict gateway path.
+/// Decode one Chat image part. An inline `data:image/...` source and an
+/// ordinary HTTPS reference are recognized. An unsupported but well-formed
+/// source (an unlisted inline image format, `http://` or an HTTPS reference)
+/// becomes the fixed notice without retaining the payload or URL. Malformed
+/// image sources and non-image parts keep the previous fallback: skipped on a
+/// tolerant cross-wire decode and rejected on the strict gateway path.
 fn decode_chat_image_part(
     part: &RawObject,
     parts: &mut PartBuilder,
@@ -2408,15 +2423,9 @@ fn decode_chat_image_part(
         }
         return Err(malformed("image part url must not be empty"));
     }
-    let recognized = reference.starts_with("data:") || reference.starts_with("https://");
-    if !recognized {
-        if parts.tolerant() {
-            return Ok(None);
-        }
-        return Err(unsupported("image source is not supported"));
-    }
-    match crate::media::image_from_wire_source_owned(reference, String::new()) {
-        Ok(image) => Ok(Some(ResponsePart::image_event(
+    match crate::media::chat_response_image_from_wire_source_owned(reference) {
+        Ok(None) => Ok(Some(ResponsePart::image_notice_event())),
+        Ok(Some(image)) => Ok(Some(ResponsePart::image_event(
             image.media_type,
             image.data,
             image.url,
@@ -4418,7 +4427,10 @@ fn encode_responses(
                     out.extend(br#","status":"completed","result":"#)?;
                     out.push_string(&part.text)?;
                     out.push(b'}')?;
-                } else if !part.id.is_empty() && !image_notice {
+                } else if !image_notice {
+                    // A URL source and the empty-source fixed notice both take
+                    // this branch: neither the source URL nor an unsupported
+                    // payload may reach the Responses wire.
                     image_notice = true;
                     if !first_output {
                         out.push(b',')?;
@@ -4474,8 +4486,9 @@ fn responses_message_continues(current: &ResponsePart, next: &ResponsePart) -> b
 }
 
 /// Write the one fixed notice used when Responses cannot return the source
-/// image, either because the target is another wire or because the source was
-/// an HTTPS reference that must not be fetched or forwarded.
+/// image, either because the target is another wire, because the source was
+/// an HTTPS/http reference that must not be fetched or forwarded, or because
+/// its inline format is unsupported.
 fn write_responses_notice(
     out: &mut ResponseWriter,
     generated: &mut GeneratedIds,

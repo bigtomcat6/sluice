@@ -63,7 +63,15 @@ func TestNativeStreamFailureFrameCausality(t *testing.T) {
 		known := "data: " + source.known + "\n\n"
 		unknown := "data: " + source.unknown + "\n\n"
 		large := "data: " + strings.TrimSuffix(source.known, "}") + `,"padding":"` + strings.Repeat("x", 70<<10) + `"}` + "\n\n"
-		oversize := strings.Repeat(": padding\n", MaxSSEEventBytes/10+1) + known
+		// Only the image-capable Chat source (to Messages here) gets the 16 MiB
+		// cross-stream bound; every other source keeps the legacy 1 MiB bound.
+		// Compose the over-bound frame from short lines so bytewise and
+		// boundary-split reads stay linear.
+		frameBound := MaxSSEEventBytes
+		if source.id == protocol.OpenAIChat {
+			frameBound = 16 << 20
+		}
+		oversize := strings.Repeat(": padding\n", frameBound/10+1) + known
 		for _, tc := range []struct {
 			name  string
 			first string

@@ -13,11 +13,22 @@ import (
 // Resource bounds mirror config/config.go and gateway/limits.go so a converted
 // exchange can never exceed what the native path admits. They are duplicated
 // here to keep protocol a leaf package: the configuration stack imports
-// protocol.ID and must not be imported back.
+// protocol.ID and must not be imported back. The cross-stream frame override is
+// the one exception: it exists only on the explicit image-capable route and is
+// never a default constructor or legacy/raw-path bound.
 const (
 	maxRequestBytes  = 8 << 20
 	maxResponseBytes = 32 << 20
-	maxFrameBytes    = 1 << 20
+	// maxFrameBytes bounds one SSE event or NDJSON line for every ordinary
+	// constructor. It stays at the legacy 1 MiB so unrelated protocols and
+	// legacy/raw paths keep their previous resource bound.
+	maxFrameBytes = 1 << 20
+	// maxCrossStreamFrameBytes is the one larger frame bound, enabled only by
+	// NewDecoderForTarget/NewEncoderForTarget for the exact Chat-to-Responses
+	// and Chat-to-Messages image routes. One 5 MiB assistant image is about
+	// 7 MiB of base64 in a single data line and must fit that route's raw
+	// framing, Chat JSON validation and Responses output frame.
+	maxCrossStreamFrameBytes = 16 << 20
 	// maxAccumulatedBytes bounds what a stream encoder may hold to rebuild a
 	// whole object (a Responses final response, a buffered tool argument).
 	maxAccumulatedBytes = 32 << 20

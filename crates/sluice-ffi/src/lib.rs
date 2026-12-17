@@ -2377,6 +2377,14 @@ fn parse_records(blob: &[u8]) -> Result<Option<EventRecord>, EventCodecError> {
             data: String::new(),
             url: id.ok_or_else(malformed)?,
         },
+        // The empty source is the fixed notice for an image the cross decoder
+        // could not carry as bytes.
+        EVENT_TAG_IMAGE if presence == 0 => EventRecord::Image {
+            block,
+            media_type: String::new(),
+            data: String::new(),
+            url: String::new(),
+        },
         EVENT_TAG_TOOL_START
             if no_usage
                 && (presence & 0x1f == 12 || presence & 0x1f == 14)

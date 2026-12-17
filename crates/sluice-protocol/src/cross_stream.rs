@@ -1062,8 +1062,12 @@ pub(crate) enum Event {
     },
     /// One assistant output image. Exactly one source is set: `data` with
     /// `media_type` for an inline image, or `url` for an HTTPS reference. A
-    /// Responses target emits the inline payload as an `image_generation_call`;
-    /// Messages and a URL source emit one fixed notice instead.
+    /// source the cross decoder cannot carry as bytes (an unsupported inline
+    /// format, `http://` or an HTTPS reference) is the empty-source fixed
+    /// notice: all three fields are empty and the target never receives the
+    /// source URL or payload. A Responses target emits a carried inline image
+    /// as an `image_generation_call`; Messages and an empty or URL source emit
+    /// one fixed notice instead.
     Image {
         block: BlockId,
         media_type: String,
@@ -1590,7 +1594,11 @@ impl ChatDecoder {
 
     /// Read one Chat image source. Only inline `data:image/...` and ordinary
     /// HTTPS references are recognized. The caller decides whether other
-    /// sources are ignored (`images`) or rejected (a content part).
+    /// sources are ignored (`images`) or rejected (a content part). A
+    /// well-formed source outside the supported image set — an unlisted inline
+    /// format, `http://`, or an HTTPS reference — is returned as the
+    /// empty-source event the target renders as its fixed notice; no URL or
+    /// bytes are retained for it.
     fn image_value(
         &self,
         part: &Map<String, Value>,
@@ -1625,16 +1633,9 @@ impl ChatDecoder {
             }
             return Err(AdapterError::new("openai-chat image url must not be empty"));
         }
-        if !reference.starts_with("data:") && !reference.starts_with("https://") {
-            if self.tolerant {
-                return Ok(None);
-            }
-            return Err(AdapterError::new(
-                "openai-chat image source is not supported",
-            ));
-        }
-        match crate::media::image_from_wire_source_owned(reference, String::new()) {
-            Ok(image) => Ok(Some((image.media_type, image.data, image.url))),
+        match crate::media::chat_response_image_from_wire_source_owned(reference) {
+            Ok(None) => Ok(Some((String::new(), String::new(), String::new()))),
+            Ok(Some(image)) => Ok(Some((image.media_type, image.data, image.url))),
             Err(_) if self.tolerant => Ok(None),
             Err(_) => Err(AdapterError::new(
                 "openai-chat image source is not supported",
@@ -6517,7 +6518,7 @@ impl ResponsesEncoder {
                 block,
                 media_type,
                 data,
-                url,
+                ..
             } => {
                 let mut frames = self.ensure_started();
                 if !data.is_empty() {
@@ -6555,7 +6556,9 @@ impl ResponsesEncoder {
                     while self.done_early.remove(&self.next_done) {
                         self.next_done = self.next_done.saturating_add(1);
                     }
-                } else if !url.is_empty() && !self.image_notice {
+                } else if !self.image_notice {
+                    // A reference or an unsupported inline format is the fixed
+                    // notice; the source URL and payload never reach the wire.
                     self.image_notice = true;
                     frames.extend(self.open_message(block)?);
                     self.retained.reserve(OUTPUT_IMAGE_NOTICE.len())?;
@@ -11331,19 +11334,32 @@ mod tests {
             .expect("a bounded tool call converts");
             assert!(semantic && terminal, "{target:?}");
             assert!(!frames.is_empty(), "{target:?}");
-
-            let error = run(
-                Protocol::OpenAiChat,
-                target,
-                // Many valid argument deltas combine into one oversized target frame.
-                &combined_tool_wire(300 * 1024),
-            )
-            .expect_err("an over-cap target frame must fail before emission");
-            assert!(
-                error.to_string().contains("bound") || error.to_string().contains("frame"),
-                "{target:?}: {error}"
-            );
         }
+
+        // Gemini's SSE frames share the adopted 16 MiB image/stream bound, so
+        // a 300 KiB combined tool call now fits instead of tripping the old
+        // 256 KiB line cap.
+        let (frames, semantic, terminal) = run(
+            Protocol::OpenAiChat,
+            Protocol::Gemini,
+            &combined_tool_wire(300 * 1024),
+        )
+        .expect("the adopted 16 MiB SSE bound carries a combined tool call");
+        assert!(semantic && terminal);
+        assert!(!frames.is_empty());
+
+        // Ollama's NDJSON reader keeps the independent 256 KiB line bound.
+        let error = run(
+            Protocol::OpenAiChat,
+            Protocol::Ollama,
+            // Many valid argument deltas combine into one oversized target frame.
+            &combined_tool_wire(300 * 1024),
+        )
+        .expect_err("an over-cap Ollama target frame must fail before emission");
+        assert!(
+            error.to_string().contains("bound") || error.to_string().contains("frame"),
+            "{error}"
+        );
     }
 
     #[test]

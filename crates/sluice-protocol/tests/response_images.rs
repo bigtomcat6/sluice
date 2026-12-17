@@ -2,9 +2,11 @@
 //! Chat output-image conversion regressions.
 //!
 //! A Chat response can carry generated images through `message.images`,
-//! `delta.images`, or an `image_url` content part. Responses receives a real
-//! `image_generation_call`; Messages and an HTTPS source receive one fixed text
-//! notice. The base64 payload and the source URL never become text.
+//! `delta.images`, or an `image_url` content part. Responses receives a carried
+//! inline image as a real `image_generation_call`; Messages and every source
+//! the decoder cannot carry (an unsupported inline format, `http://` or an
+//! HTTPS reference) receive one fixed text notice. The base64 payload and the
+//! source URL never become text.
 
 use serde_json::{json, Value};
 use sluice_protocol::cross_response::translate_response;
@@ -18,11 +20,21 @@ use sluice_protocol::Protocol;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const PNG_TWO: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+const AVIF: &str = "U1lOVEhFVElDLUFWSUY=";
 const NOTICE: &str = "An image was generated, but this interface cannot return it.";
 const HTTPS: &str = "https://images.example.test/generated.png?sig=one";
 
 fn data_url(payload: &str) -> String {
     format!("data:image/png;base64,{payload}")
+}
+
+fn typed_data_url(media_type: &str, payload: &str) -> String {
+    format!("data:{media_type};base64,{payload}")
+}
+
+fn typed_image_part(media_type: &str, payload: &str) -> Value {
+    json!({"type":"image_url","image_url":{"url":typed_data_url(media_type, payload)}})
 }
 
 fn image_part(payload: &str) -> Value {
@@ -218,6 +230,338 @@ fn tool_calls_survive_next_to_images() {
 }
 
 #[test]
+fn gif_and_mislabeled_supported_images_become_completed_responses_images() {
+    let body = chat_body(
+        json!({
+            "role":"assistant",
+            "content":[
+                {"type":"text","text":"Here"},
+                typed_image_part("image/gif", GIF),
+                // PNG bytes are admitted under a supported but different
+                // declaration; the canonical header wins.
+                typed_image_part("image/jpeg", PNG),
+            ],
+        }),
+        "stop",
+    );
+    let response = translated(Protocol::OpenAiResponses, &body);
+    let images = output_images(&response["output"]);
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0]["status"], "completed");
+    assert_eq!(images[0]["result"], GIF);
+    assert_eq!(images[1]["result"], PNG);
+    assert!(!response.to_string().contains("data:"));
+
+    let messages = translated(Protocol::AnthropicMessages, &body);
+    assert_eq!(messages_text(&messages), format!("Here{NOTICE}"));
+    assert!(!messages.to_string().contains(GIF));
+    assert!(!messages.to_string().contains(PNG));
+
+    let events = stream_chat(
+        Protocol::OpenAiResponses,
+        &[
+            delta(json!({"content":"Here"})),
+            delta(json!({"images":[
+                typed_image_part("image/gif", GIF),
+                typed_image_part("image/jpeg", PNG),
+            ]})),
+        ],
+    );
+    let output = completed_output(&events);
+    assert_eq!(text_of(output), "Here");
+    let images = output_images(output);
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0]["result"], GIF);
+    assert_eq!(images[1]["result"], PNG);
+
+    let events = stream_chat(
+        Protocol::AnthropicMessages,
+        &[delta(
+            json!({"images":[typed_image_part("image/gif", GIF)]}),
+        )],
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| event["delta"]["text"].as_str())
+            .collect::<String>(),
+        NOTICE
+    );
+}
+
+#[test]
+fn unsupported_avif_images_use_one_notice_for_both_targets() {
+    for target in [Protocol::OpenAiResponses, Protocol::AnthropicMessages] {
+        let body = chat_body(
+            json!({
+                "role":"assistant",
+                "content":"Here",
+                "images":[
+                    typed_image_part("image/avif", AVIF),
+                    typed_image_part("image/avif", AVIF),
+                ],
+            }),
+            "stop",
+        );
+        let response = translated(target, &body);
+        let rendered = response.to_string();
+        assert!(!rendered.contains(AVIF), "{target:?} leaked AVIF bytes");
+        match target {
+            Protocol::OpenAiResponses => {
+                assert_eq!(text_of(&response["output"]), format!("Here{NOTICE}"));
+                assert!(output_images(&response["output"]).is_empty());
+            }
+            Protocol::AnthropicMessages => {
+                assert_eq!(messages_text(&response), format!("Here{NOTICE}"));
+            }
+            _ => unreachable!(),
+        }
+
+        let events = stream_chat(
+            target,
+            &[delta(json!({
+                "content":[{"type":"text","text":"Here"}, typed_image_part("image/avif", AVIF)],
+            }))],
+        );
+        let text: String = events
+            .iter()
+            .filter_map(|event| {
+                event["delta"]["text"]
+                    .as_str()
+                    .or_else(|| event["item"]["content"][0]["text"].as_str())
+            })
+            .collect();
+        match target {
+            Protocol::OpenAiResponses => {
+                assert_eq!(text_of(completed_output(&events)), format!("Here{NOTICE}"));
+                assert!(output_images(completed_output(&events)).is_empty());
+            }
+            Protocol::AnthropicMessages => assert_eq!(text, format!("Here{NOTICE}")),
+            _ => unreachable!(),
+        }
+        assert!(!events.iter().any(|event| event.to_string().contains(AVIF)));
+
+        let events = stream_chat(
+            target,
+            &[delta(json!({
+                "images":[typed_image_part("image/avif", AVIF)],
+            }))],
+        );
+        match target {
+            Protocol::OpenAiResponses => {
+                assert_eq!(text_of(completed_output(&events)), NOTICE);
+                assert!(output_images(completed_output(&events)).is_empty());
+            }
+            Protocol::AnthropicMessages => {
+                let text: String = events
+                    .iter()
+                    .filter_map(|event| event["delta"]["text"].as_str())
+                    .collect();
+                assert_eq!(text, NOTICE);
+            }
+            _ => unreachable!(),
+        }
+        assert!(!events.iter().any(|event| event.to_string().contains(AVIF)));
+    }
+}
+
+#[test]
+fn malformed_and_nonimage_data_urls_keep_the_strict_fallback() {
+    for source in [
+        "data:image/png;base64,@@@@".to_string(),
+        "data:text/plain;base64,AAAA".to_string(),
+        "data:image/png,not-base64".to_string(),
+        "data:image/avif;base64,@@@@".to_string(),
+        "data:image/avif;base64,".to_string(),
+        "http://".to_string(),
+        "http:///a.png".to_string(),
+        "https://".to_string(),
+        "https:///a.png".to_string(),
+        "http://user@images.example.test/a.png".to_string(),
+        "http://images.example.test/a.png#fragment".to_string(),
+        "ftp://images.example.test/a.png".to_string(),
+    ] {
+        let content_only = chat_body(
+            json!({
+                "role":"assistant",
+                "content":[{"type":"image_url","image_url":{"url":source}}],
+            }),
+            "stop",
+        );
+        let error = translate_response(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            &content_only,
+        )
+        .expect_err("a malformed image part keeps the no-usable-content refusal");
+        assert!(!error.detail().contains(&source));
+
+        decode_response_events_with_chat_images(
+            Protocol::OpenAiChat,
+            content_only.to_string().as_bytes(),
+        )
+        .expect_err("the strict gateway path keeps rejecting a malformed image");
+
+        let mut translator = StreamTranslator::new(
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            "client-model",
+            "resp",
+        );
+        let chunk = delta(json!({"content":[
+            {"type":"text","text":"kept"},
+            {"type":"image_url","image_url":{"url":source}},
+        ]}));
+        let Err(error) = translator.push(ParsedFrame::Json {
+            event: None,
+            value: &chunk,
+        }) else {
+            panic!("a malformed content image keeps the no-usable-image refusal");
+        };
+        assert!(!error.detail().contains(&source));
+
+        let events = stream_chat(
+            Protocol::OpenAiResponses,
+            &[delta(json!({"images":[
+                {"type":"image_url","image_url":{"url":source}},
+            ]}))],
+        );
+        // A malformed message.images element is ignored, never the notice.
+        assert_eq!(text_of(completed_output(&events)), "");
+        assert!(!events
+            .iter()
+            .any(|event| event.to_string().contains("cannot return it")));
+    }
+
+    let images_only = chat_body(
+        json!({
+            "role":"assistant",
+            "images":[{"type":"image_url","image_url":{"url":"data:image/avif;base64,@@@@"}}],
+        }),
+        "stop",
+    );
+    let events =
+        decode_response_events_cross(Protocol::OpenAiChat, images_only.to_string().as_bytes())
+            .expect("tolerant message.images keeps its previous empty decode");
+    assert!(events
+        .parts
+        .iter()
+        .all(|part| part.kind != ResponsePartKind::Image));
+}
+
+#[test]
+fn malformed_unsupported_sources_do_not_become_the_notice() {
+    for source in [
+        "data:image/avif;base64,@@@@",
+        "data:image/avif;base64,",
+        "data:image/avif;garbage;base64,AAAA",
+        "data:image/avif;charset=utf-8;base64,AAAA",
+        "http://",
+        "http:///a.png",
+        "http://%zz/a.png",
+        "https://%zz/a.png",
+        "https://images%2Fexample.test/a.png",
+        "https://images|example.test/a.png",
+        "https://",
+        "https:///a.png",
+        "http://user@images.example.test/a.png",
+        "http://images.example.test/a.png#fragment",
+        "ftp://images.example.test/a.png",
+    ] {
+        let body = chat_body(
+            json!({
+                "role":"assistant",
+                "content":[
+                    {"type":"text","text":"kept"},
+                    {"type":"image_url","image_url":{"url":source}},
+                ],
+            }),
+            "stop",
+        );
+        let response = translated(Protocol::OpenAiResponses, &body);
+        let rendered = response.to_string();
+        assert_eq!(text_of(&response["output"]), "kept", "{source}");
+        assert!(!rendered.contains(NOTICE), "{source} became the notice");
+        assert!(!rendered.contains(source), "{source} leaked");
+    }
+
+    for source in [
+        typed_data_url("image/avif", AVIF),
+        "http://images.example.test/a.png".to_string(),
+        "https://images.example.test/a.png".to_string(),
+        "http://[fe80::1%25en%30]:8080/a.png".to_string(),
+    ] {
+        let body = chat_body(
+            json!({
+                "role":"assistant",
+                "content":null,
+                "images":[{"type":"image_url","image_url":{"url":source}}],
+            }),
+            "stop",
+        );
+        let response = translated(Protocol::OpenAiResponses, &body);
+        assert_eq!(text_of(&response["output"]), NOTICE, "{source}");
+        assert!(!response.to_string().contains(&source), "{source} leaked");
+    }
+}
+
+#[test]
+fn malformed_streamed_sources_do_not_become_the_notice() {
+    for source in ["data:image/avif;garbage;base64,AAAA", "https://%zz/a.png"] {
+        let events = stream_chat(
+            Protocol::OpenAiResponses,
+            &[delta(json!({
+                "content":"kept",
+                "images":[{"type":"image_url","image_url":{"url":source}}],
+            }))],
+        );
+        assert_eq!(text_of(completed_output(&events)), "kept", "{source}");
+        assert!(!events
+            .iter()
+            .any(|event| event.to_string().contains(source)));
+    }
+}
+
+#[test]
+fn unsupported_images_keep_sibling_tool_calls_and_usage() {
+    let body = chat_body(
+        json!({
+            "role":"assistant",
+            "content":null,
+            "images":[typed_image_part("image/avif", AVIF)],
+            "tool_calls":[{"id":"call_a","type":"function",
+                "function":{"name":"lookup","arguments":"{\"city\":\"A\"}"}}],
+        }),
+        "tool_calls",
+    );
+    let response = translated(Protocol::OpenAiResponses, &body);
+    let output = &response["output"];
+    assert_eq!(text_of(output), NOTICE);
+    assert!(output_images(output).is_empty());
+    let call = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("function call");
+    assert_eq!(call["name"], "lookup");
+    assert_eq!(call["arguments"], "{\"city\":\"A\"}");
+    assert_eq!(response["usage"]["input_tokens"], 7);
+    assert_eq!(response["usage"]["output_tokens"], 3);
+    assert!(!response.to_string().contains(AVIF));
+
+    let messages = translated(Protocol::AnthropicMessages, &body);
+    let blocks = messages["content"].as_array().expect("content blocks");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], NOTICE);
+    assert_eq!(blocks[1]["type"], "tool_use");
+    assert_eq!(blocks[1]["name"], "lookup");
+    assert_eq!(messages["stop_reason"], "tool_use");
+    assert_eq!(messages["usage"]["input_tokens"], 7);
+    assert!(!messages.to_string().contains(AVIF));
+}
+
+#[test]
 fn https_images_become_the_fixed_responses_notice_without_the_url() {
     let body = chat_body(
         json!({
@@ -310,7 +654,7 @@ fn streamed_non_target_pairs_keep_their_previous_image_loss() {
 }
 
 #[test]
-fn streamed_http_images_keep_their_previous_behavior_by_shape() {
+fn streamed_unsupported_images_use_the_fixed_notice_in_every_shape() {
     let http = json!({"type":"image_url","image_url":{"url":"http://images.example.test/a.png"}});
     let events = stream_chat(
         Protocol::OpenAiResponses,
@@ -318,7 +662,20 @@ fn streamed_http_images_keep_their_previous_behavior_by_shape() {
     );
     let output = completed_output(&events);
     assert!(output_images(output).is_empty());
-    assert!(text_of(output).is_empty());
+    assert_eq!(text_of(output), NOTICE);
+    assert!(!events
+        .iter()
+        .any(|event| event.to_string().contains("images.example.test")));
+
+    let kept = stream_chat(
+        Protocol::OpenAiResponses,
+        &[delta(
+            json!({"content":[{"type":"text","text":"kept"}, http]}),
+        )],
+    );
+    let output = completed_output(&kept);
+    assert_eq!(text_of(output), format!("kept{NOTICE}"));
+    assert!(output_images(output).is_empty());
 
     let mut finished = StreamTranslator::new(
         Protocol::OpenAiChat,
@@ -327,27 +684,17 @@ fn streamed_http_images_keep_their_previous_behavior_by_shape() {
         "resp",
     );
     push(&mut finished, &finish_chat());
-    push(&mut finished, &delta(json!({"images":[http.clone()]})));
-    assert!(output_images(completed_output(&finish(&mut finished))).is_empty());
-
-    let mut translator = StreamTranslator::new(
-        Protocol::OpenAiChat,
-        Protocol::OpenAiResponses,
-        "client-model",
-        "resp",
-    );
-    let chunk = delta(json!({"content":[{"type":"text","text":"kept"}, http]}));
-    let Err(error) = translator.push(ParsedFrame::Json {
-        event: None,
-        value: &chunk,
-    }) else {
-        panic!("HTTP images must not unlock the content-array extension");
-    };
+    let error = finished
+        .push(ParsedFrame::Json {
+            event: None,
+            value: &delta(json!({"images":[http]})),
+        })
+        .expect_err("an image after the finish reason is still content after finish");
     assert!(!error.detail().contains("images.example.test"));
 }
 
 #[test]
-fn http_message_images_keep_their_previous_ignored_behavior() {
+fn http_answer_media_use_the_fixed_notice() {
     let body = chat_body(
         json!({
             "role":"assistant",
@@ -358,7 +705,7 @@ fn http_message_images_keep_their_previous_ignored_behavior() {
     );
     let response = translated(Protocol::OpenAiResponses, &body);
     assert!(output_images(&response["output"]).is_empty());
-    assert!(text_of(&response["output"]).is_empty());
+    assert_eq!(text_of(&response["output"]), NOTICE);
     assert!(!response.to_string().contains("images.example.test"));
 
     let content_only = chat_body(
@@ -368,13 +715,13 @@ fn http_message_images_keep_their_previous_ignored_behavior() {
         }),
         "stop",
     );
-    let error = translate_response(
-        Protocol::OpenAiChat,
-        Protocol::OpenAiResponses,
-        &content_only,
-    )
-    .expect_err("an HTTP-only content array keeps its no-usable-content refusal");
-    assert!(!error.detail().contains("images.example.test"));
+    let response = translated(Protocol::OpenAiResponses, &content_only);
+    assert_eq!(text_of(&response["output"]), NOTICE);
+    assert!(!response.to_string().contains("images.example.test"));
+
+    let messages = translated(Protocol::AnthropicMessages, &content_only);
+    assert_eq!(messages_text(&messages), NOTICE);
+    assert!(!messages.to_string().contains("images.example.test"));
 }
 
 #[test]
@@ -462,7 +809,7 @@ fn mixed_content_array_keeps_text_with_empty_annotations() {
 }
 
 #[test]
-fn plain_http_images_keep_their_previous_ignored_behavior() {
+fn plain_http_content_images_keep_sibling_text_and_add_the_notice() {
     let body = chat_body(
         json!({
             "role":"assistant",
@@ -474,7 +821,7 @@ fn plain_http_images_keep_their_previous_ignored_behavior() {
         "stop",
     );
     let response = translated(Protocol::OpenAiResponses, &body);
-    assert_eq!(text_of(&response["output"]), "kept");
+    assert_eq!(text_of(&response["output"]), format!("kept{NOTICE}"));
     assert!(output_images(&response["output"]).is_empty());
     assert!(!response.to_string().contains("images.example.test"));
 }

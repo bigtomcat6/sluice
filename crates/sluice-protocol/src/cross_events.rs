@@ -309,7 +309,9 @@ pub enum EventRecord {
         data: String,
     },
     /// One assistant output image. Exactly one source is set: `data` with
-    /// `media_type` for an inline image, or `url` for an HTTPS reference.
+    /// `media_type` for an inline image, or `url` for an HTTPS reference. All
+    /// three empty is the fixed notice for an unsupported source; the URL or
+    /// payload is never retained in that form.
     Image {
         block: u64,
         media_type: String,

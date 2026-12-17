@@ -12,23 +12,33 @@ import (
 )
 
 const outputImagePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+const outputImageGIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+const outputImageAVIF = "U1lOVEhFVElDLUFWSUY="
 
 func outputImagePart() map[string]any {
+	return outputImageDataURL("image/png", outputImagePNG)
+}
+
+func outputImageDataURL(mediaType, payload string) map[string]any {
 	return map[string]any{
 		"type": "image_url",
 		"image_url": map[string]any{
-			"url": "data:image/png;base64," + outputImagePNG,
+			"url": "data:" + mediaType + ";base64," + payload,
+		},
+	}
+}
+
+func outputImageURL(url string) map[string]any {
+	return map[string]any{
+		"type": "image_url",
+		"image_url": map[string]any{
+			"url": url,
 		},
 	}
 }
 
 func outputImageHTTPS() map[string]any {
-	return map[string]any{
-		"type": "image_url",
-		"image_url": map[string]any{
-			"url": "https://images.example.test/generated.png",
-		},
-	}
+	return outputImageURL("https://images.example.test/generated.png")
 }
 
 func outputChatChunk(delta map[string]any, finish any) map[string]any {
@@ -140,10 +150,13 @@ func outputCompleted(t *testing.T, events []map[string]any) map[string]any {
 }
 
 func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
+	const notice = "An image was generated, but this interface cannot return it."
 	cases := []struct {
-		name    string
-		message map[string]any
-		finish  string
+		name       string
+		message    map[string]any
+		finish     string
+		wantImage  string
+		sourceText string
 	}{
 		{
 			name: "image_only",
@@ -151,7 +164,8 @@ func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
 				"role": "assistant", "content": nil,
 				"images": []any{outputImagePart()},
 			},
-			finish: "stop",
+			finish:    "stop",
+			wantImage: outputImagePNG,
 		},
 		{
 			name: "text_image",
@@ -162,7 +176,9 @@ func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
 					outputImagePart(),
 				},
 			},
-			finish: "stop",
+			finish:     "stop",
+			wantImage:  outputImagePNG,
+			sourceText: "Here",
 		},
 		{
 			name: "tool_image",
@@ -174,13 +190,60 @@ func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
 					"function": map[string]any{"name": "lookup", "arguments": `{"q":1}`},
 				}},
 			},
+			finish:    "tool_calls",
+			wantImage: outputImagePNG,
+		},
+		{
+			name: "tool_notice",
+			message: map[string]any{
+				"role": "assistant", "content": nil,
+				"images": []any{outputImageURL("http://images.example.test/generated.png")},
+				"tool_calls": []any{map[string]any{
+					"id": "call_a", "type": "function",
+					"function": map[string]any{"name": "lookup", "arguments": `{"q":1}`},
+				}},
+			},
 			finish: "tool_calls",
+		},
+		{
+			name: "gif",
+			message: map[string]any{
+				"role": "assistant", "content": nil,
+				"images": []any{outputImageDataURL("image/gif", outputImageGIF)},
+			},
+			finish:    "stop",
+			wantImage: outputImageGIF,
+		},
+		{
+			name: "mislabeled_supported",
+			message: map[string]any{
+				"role": "assistant", "content": nil,
+				"images": []any{outputImageDataURL("image/jpeg", outputImagePNG)},
+			},
+			finish:    "stop",
+			wantImage: outputImagePNG,
 		},
 		{
 			name: "https",
 			message: map[string]any{
 				"role": "assistant", "content": nil,
 				"images": []any{outputImageHTTPS()},
+			},
+			finish: "stop",
+		},
+		{
+			name: "http",
+			message: map[string]any{
+				"role": "assistant", "content": nil,
+				"images": []any{outputImageURL("http://images.example.test/generated.png")},
+			},
+			finish: "stop",
+		},
+		{
+			name: "avif",
+			message: map[string]any{
+				"role": "assistant", "content": nil,
+				"images": []any{outputImageDataURL("image/avif", outputImageAVIF)},
 			},
 			finish: "stop",
 		},
@@ -208,55 +271,49 @@ func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
 				switch target {
 				case protocol.OpenAIResponses:
 					document := outputJSON(t, rec.Body.Bytes())
-					output := outputArray(t, document)
-					switch tc.name {
-					case "image_only":
-						image, _ := output[0].(map[string]any)
-						if image["type"] != "image_generation_call" || image["status"] != "completed" || image["result"] != outputImagePNG {
-							t.Fatalf("image item = %#v", output[0])
+					wantText := tc.sourceText
+					if tc.wantImage == "" {
+						wantText += notice
+					}
+					if outputText(document) != wantText {
+						t.Fatalf("text = %q, want %q", outputText(document), wantText)
+					}
+					images := outputImageItems(t, document)
+					if tc.wantImage == "" {
+						if len(images) != 0 {
+							t.Fatalf("unexpected image items: %#v", images)
 						}
-					case "text_image":
-						if outputText(document) != "Here" {
-							t.Fatalf("text = %q", outputText(document))
+					} else {
+						if len(images) != 1 || images[0]["status"] != "completed" || images[0]["result"] != tc.wantImage {
+							t.Fatalf("image item = %#v", images)
 						}
-						if len(output) != 2 || output[1].(map[string]any)["type"] != "image_generation_call" {
-							t.Fatalf("output = %#v", output)
-						}
-					case "tool_image":
-						if len(output) != 2 || output[0].(map[string]any)["type"] != "image_generation_call" {
-							t.Fatalf("output = %#v", output)
-						}
-						call, _ := output[1].(map[string]any)
-						if call["type"] != "function_call" || call["name"] != "lookup" || call["arguments"] != `{"q":1}` {
-							t.Fatalf("tool item = %#v", output[1])
-						}
-					case "https":
-						if outputText(document) != "An image was generated, but this interface cannot return it." {
-							t.Fatalf("HTTPS notice = %q", outputText(document))
-						}
-						if bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) {
-							t.Fatalf("HTTPS image URL leaked: %s", rec.Body.Bytes())
+					}
+					if bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageAVIF)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte("data:image")) {
+						t.Fatalf("Responses leaked the image source: %s", rec.Body.Bytes())
+					}
+					if tc.name == "tool_image" || tc.name == "tool_notice" {
+						call := outputFunctionCall(t, document)
+						if call["name"] != "lookup" || call["arguments"] != `{"q":1}` {
+							t.Fatalf("tool item = %#v", call)
 						}
 					}
 				case protocol.AnthropicMessages:
 					document := outputJSON(t, rec.Body.Bytes())
-					content, _ := document["content"].([]any)
-					if len(content) == 0 {
-						t.Fatalf("Messages content = %#v", document["content"])
+					if messagesText(document) != tc.sourceText+notice {
+						t.Fatalf("notice text = %q", messagesText(document))
 					}
-					if tc.name == "image_only" || tc.name == "https" {
-						if messagesText(document) != "An image was generated, but this interface cannot return it." {
-							t.Fatalf("notice = %q", messagesText(document))
+					if tc.name == "tool_image" || tc.name == "tool_notice" {
+						content, _ := document["content"].([]any)
+						if len(content) < 2 || content[1].(map[string]any)["type"] != "tool_use" {
+							t.Fatalf("tool block = %#v", content)
 						}
 					}
-					if tc.name == "text_image" && messagesText(document) != "HereAn image was generated, but this interface cannot return it." {
-						t.Fatalf("text = %q", messagesText(document))
-					}
-					if tc.name == "tool_image" && content[1].(map[string]any)["type"] != "tool_use" {
-						t.Fatalf("tool block = %#v", content)
-					}
 					if bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) ||
-						bytes.Contains(rec.Body.Bytes(), []byte(outputImagePNG)) {
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImagePNG)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageGIF)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageAVIF)) {
 						t.Fatalf("Messages leaked image data: %s", rec.Body.Bytes())
 					}
 				}
@@ -265,18 +322,48 @@ func TestDefaultGatewayNonStreamChatOutputImages(t *testing.T) {
 	}
 }
 
+// outputImageItems returns every completed Responses image item.
+func outputImageItems(t *testing.T, document map[string]any) []map[string]any {
+	t.Helper()
+	var images []map[string]any
+	for _, raw := range outputArray(t, document) {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "image_generation_call" {
+			images = append(images, item)
+		}
+	}
+	return images
+}
+
+func outputFunctionCall(t *testing.T, document map[string]any) map[string]any {
+	t.Helper()
+	for _, raw := range outputArray(t, document) {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "function_call" {
+			return item
+		}
+	}
+	t.Fatal("missing function_call item")
+	return nil
+}
+
 func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
+	const notice = "An image was generated, but this interface cannot return it."
 	cases := []struct {
-		name   string
-		delta  []map[string]any
-		finish string
+		name          string
+		delta         []map[string]any
+		finish        string
+		wantImage     string
+		sourceText    string
+		wantFirstText bool
 	}{
 		{
 			name: "image_only",
 			delta: []map[string]any{
 				{"images": []any{outputImagePart()}},
 			},
-			finish: "stop",
+			finish:    "stop",
+			wantImage: outputImagePNG,
 		},
 		{
 			name: "text_image",
@@ -286,7 +373,10 @@ func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
 					outputImagePart(),
 				}},
 			},
-			finish: "stop",
+			finish:        "stop",
+			wantImage:     outputImagePNG,
+			sourceText:    "Here",
+			wantFirstText: true,
 		},
 		{
 			name: "tool_image",
@@ -300,7 +390,43 @@ func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
 					"index": 0, "function": map[string]any{"arguments": `1}`},
 				}}},
 			},
+			finish:    "tool_calls",
+			wantImage: outputImagePNG,
+		},
+		{
+			name: "tool_notice",
+			delta: []map[string]any{
+				{"tool_calls": []any{map[string]any{
+					"index": 0, "id": "call_a", "type": "function",
+					"function": map[string]any{"name": "lookup", "arguments": `{"q":`},
+				}}},
+				{"images": []any{outputImageURL("http://images.example.test/generated.png")}},
+				{"tool_calls": []any{map[string]any{
+					"index": 0, "function": map[string]any{"arguments": `1}`},
+				}}},
+			},
 			finish: "tool_calls",
+		},
+		{
+			name: "gif_images",
+			delta: []map[string]any{
+				{"images": []any{outputImageDataURL("image/gif", outputImageGIF)}},
+			},
+			finish:    "stop",
+			wantImage: outputImageGIF,
+		},
+		{
+			name: "mislabeled_content",
+			delta: []map[string]any{
+				{"content": []any{
+					map[string]any{"type": "text", "text": "Here", "annotations": []any{}},
+					outputImageDataURL("image/jpeg", outputImagePNG),
+				}},
+			},
+			finish:        "stop",
+			wantImage:     outputImagePNG,
+			sourceText:    "Here",
+			wantFirstText: true,
 		},
 		{
 			name: "https",
@@ -308,6 +434,32 @@ func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
 				{"images": []any{outputImageHTTPS(), outputImageHTTPS()}},
 			},
 			finish: "stop",
+		},
+		{
+			name: "http_images",
+			delta: []map[string]any{
+				{"images": []any{outputImageURL("http://images.example.test/generated.png")}},
+			},
+			finish: "stop",
+		},
+		{
+			name: "avif_images",
+			delta: []map[string]any{
+				{"images": []any{outputImageDataURL("image/avif", outputImageAVIF)}},
+			},
+			finish: "stop",
+		},
+		{
+			name: "avif_content",
+			delta: []map[string]any{
+				{"content": []any{
+					map[string]any{"type": "text", "text": "Here", "annotations": []any{}},
+					outputImageDataURL("image/avif", outputImageAVIF),
+				}},
+			},
+			finish:        "stop",
+			sourceText:    "Here",
+			wantFirstText: true,
 		},
 	}
 	for _, target := range []protocol.ID{protocol.OpenAIResponses, protocol.AnthropicMessages} {
@@ -325,42 +477,37 @@ func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
 				if !result.BusinessSuccess {
 					t.Fatal("validated output image did not count as business success")
 				}
-				if tc.name == "image_only" && result.FirstTextAt != nil {
-					t.Fatal("image-only output was counted as answer text")
+				if got := result.FirstTextAt != nil; got != tc.wantFirstText {
+					t.Fatalf("first answer text = %v, want %v", got, tc.wantFirstText)
 				}
 				events := outputEvents(t, rec.Body.Bytes())
 				switch target {
 				case protocol.OpenAIResponses:
 					document := outputCompleted(t, events)
-					output := outputArray(t, document)
-					switch tc.name {
-					case "image_only":
-						image, _ := output[0].(map[string]any)
-						if image["type"] != "image_generation_call" || image["result"] != outputImagePNG {
-							t.Fatalf("image item = %#v", output[0])
+					wantText := tc.sourceText
+					if tc.wantImage == "" {
+						wantText += notice
+					}
+					if outputText(document) != wantText {
+						t.Fatalf("text = %q, want %q", outputText(document), wantText)
+					}
+					images := outputImageItems(t, document)
+					if tc.wantImage == "" {
+						if len(images) != 0 {
+							t.Fatalf("unexpected image items: %#v", images)
 						}
-					case "text_image":
-						if outputText(document) != "Here" || len(output) != 2 {
-							t.Fatalf("output = %#v", output)
-						}
-					case "tool_image":
-						if len(output) != 2 {
-							t.Fatalf("output = %#v", output)
-						}
-						call, _ := output[0].(map[string]any)
+					} else if len(images) != 1 || images[0]["result"] != tc.wantImage {
+						t.Fatalf("image item = %#v", images)
+					}
+					if bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageAVIF)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte("data:image")) {
+						t.Fatalf("Responses leaked the image source: %s", rec.Body.Bytes())
+					}
+					if tc.name == "tool_image" || tc.name == "tool_notice" {
+						call := outputFunctionCall(t, document)
 						if call["arguments"] != `{"q":1}` {
 							t.Fatalf("tool arguments = %#v", call["arguments"])
-						}
-						image, _ := output[1].(map[string]any)
-						if image["type"] != "image_generation_call" {
-							t.Fatalf("image item = %#v", output[1])
-						}
-					case "https":
-						if outputText(document) != "An image was generated, but this interface cannot return it." {
-							t.Fatalf("notice = %q", outputText(document))
-						}
-						if bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) {
-							t.Fatalf("HTTPS URL leaked: %s", rec.Body.Bytes())
 						}
 					}
 					for index, event := range events {
@@ -373,16 +520,26 @@ func TestDefaultGatewayStreamChatOutputImages(t *testing.T) {
 						}
 					}
 				case protocol.AnthropicMessages:
-					if tc.name == "image_only" || tc.name == "https" {
-						if !bytes.Contains(rec.Body.Bytes(), []byte("An image was generated, but this interface cannot return it.")) {
-							t.Fatalf("missing notice: %s", rec.Body.Bytes())
+					var text strings.Builder
+					for _, event := range events {
+						if event["type"] != "content_block_delta" {
+							continue
+						}
+						delta, _ := event["delta"].(map[string]any)
+						if value, ok := delta["text"].(string); ok {
+							text.WriteString(value)
 						}
 					}
+					if text.String() != tc.sourceText+notice {
+						t.Fatalf("notice text = %q, want %q", text.String(), tc.sourceText+notice)
+					}
 					if bytes.Contains(rec.Body.Bytes(), []byte(outputImagePNG)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageGIF)) ||
+						bytes.Contains(rec.Body.Bytes(), []byte(outputImageAVIF)) ||
 						bytes.Contains(rec.Body.Bytes(), []byte("images.example.test")) {
 						t.Fatalf("Messages leaked image data: %s", rec.Body.Bytes())
 					}
-					if tc.name == "tool_image" {
+					if tc.name == "tool_image" || tc.name == "tool_notice" {
 						var arguments strings.Builder
 						for _, event := range events {
 							if event["type"] != "content_block_delta" {
@@ -440,25 +597,67 @@ func TestDefaultGatewayChatImagePairsRequireNonStreamFinish(t *testing.T) {
 	}
 }
 
-func TestDefaultGatewayRejectsChatHTTPOutputImages(t *testing.T) {
-	const url = "http://images.example.test/generated.png"
-	image := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
+func TestDefaultGatewayChatUnsupportedOutputImagesUseTheFixedNotice(t *testing.T) {
+	const notice = "An image was generated, but this interface cannot return it."
+	const httpURL = "http://images.example.test/generated.png"
 	for _, target := range []protocol.ID{protocol.OpenAIResponses, protocol.AnthropicMessages} {
 		for _, tc := range []struct {
 			name   string
 			fields map[string]any
+			leak   string
 		}{
-			{"images", map[string]any{"content": "answer", "images": []any{image}}},
-			{"content", map[string]any{"content": []any{map[string]any{"type": "text", "text": "answer"}, image}}},
+			{"http_images", map[string]any{"content": nil, "images": []any{outputImageURL(httpURL)}}, httpURL},
+			{"http_content", map[string]any{"content": []any{outputImageURL(httpURL)}}, httpURL},
+			{"avif_images", map[string]any{"content": nil, "images": []any{outputImageDataURL("image/avif", outputImageAVIF)}}, outputImageAVIF},
+			{"avif_content", map[string]any{"content": []any{outputImageDataURL("image/avif", outputImageAVIF)}}, outputImageAVIF},
 		} {
-			assertRejected := func(t *testing.T, body []byte, stream bool) {
+			assertNotice := func(t *testing.T, body []byte, stream bool) {
 				t.Helper()
 				result, rec, err := relayPrivacy(t, body, stream, outputRelayOptions(target, stream))
-				if err == nil || result.TerminalState != TerminalFailed || result.ErrorCode != CodeUpstreamProtocolMismatch {
-					t.Fatalf("HTTP image: terminal=%s code=%q err=%v", result.TerminalState, result.ErrorCode, err)
+				if err != nil || result.TerminalState != TerminalCompleted {
+					t.Fatalf("notice conversion failed: terminal=%s code=%q err=%v", result.TerminalState, result.ErrorCode, err)
 				}
-				if strings.Contains(rec.Body.String(), url) || strings.Contains(err.Error(), url) {
-					t.Fatal("HTTP source leaked in the rejection")
+				if !result.BusinessSuccess {
+					t.Fatal("notice output did not count as business success")
+				}
+				if stream && result.FirstTextAt != nil {
+					t.Fatal("notice-only output was counted as answer text")
+				}
+				if strings.Contains(rec.Body.String(), tc.leak) {
+					t.Fatal("unsupported image source leaked into the notice")
+				}
+				switch target {
+				case protocol.OpenAIResponses:
+					var document map[string]any
+					if stream {
+						document = outputCompleted(t, outputEvents(t, rec.Body.Bytes()))
+					} else {
+						document = outputJSON(t, rec.Body.Bytes())
+					}
+					if outputText(document) != notice {
+						t.Fatalf("Responses notice = %q", outputText(document))
+					}
+					if len(outputImageItems(t, document)) != 0 {
+						t.Fatalf("Responses emitted an image item: %s", rec.Body.Bytes())
+					}
+				case protocol.AnthropicMessages:
+					text := ""
+					if stream {
+						for _, event := range outputEvents(t, rec.Body.Bytes()) {
+							if event["type"] != "content_block_delta" {
+								continue
+							}
+							delta, _ := event["delta"].(map[string]any)
+							if value, ok := delta["text"].(string); ok {
+								text += value
+							}
+						}
+					} else {
+						text = messagesText(outputJSON(t, rec.Body.Bytes()))
+					}
+					if text != notice {
+						t.Fatalf("Messages notice = %q", text)
+					}
 				}
 			}
 			t.Run(string(target)+"/"+tc.name+"/nonstream", func(t *testing.T) {
@@ -468,10 +667,10 @@ func TestDefaultGatewayRejectsChatHTTPOutputImages(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				assertRejected(t, body, false)
+				assertNotice(t, body, false)
 			})
 			t.Run(string(target)+"/"+tc.name+"/stream", func(t *testing.T) {
-				assertRejected(t, outputChatSSE(outputChatChunk(tc.fields, nil), outputChatChunk(nil, "stop")), true)
+				assertNotice(t, outputChatSSE(outputChatChunk(tc.fields, nil), outputChatChunk(nil, "stop")), true)
 			})
 		}
 	}

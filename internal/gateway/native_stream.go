@@ -465,7 +465,9 @@ func nativeStreamEventSemantic(event protocol.Event) bool {
 	case protocol.EventToolArgs:
 		return event.Text != ""
 	case protocol.EventImage:
-		return event.ImageData != "" || event.ImageURL != ""
+		// An inline image, a URL reference and the empty-source fixed notice
+		// are all real downstream output.
+		return true
 	}
 	return false
 }

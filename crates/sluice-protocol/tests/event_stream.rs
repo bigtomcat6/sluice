@@ -316,12 +316,12 @@ fn truncated_tail_keeps_the_ordered_valid_prefix() {
     body.extend(std::iter::repeat_n(b'a', 300 * 1024));
     body.push(b'\n');
     let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
-    let step = stream.decode_next(&body, false).expect("valid prefix");
+    let step = stream.decode_next(&body, true).expect("valid prefix");
     let DecodeOutcome::Frame(frame) = step.outcome else {
         panic!("no valid frame before truncation");
     };
     assert!(!frame.records.is_empty());
-    let error = stream.decode_next(&[], false).unwrap_err();
+    let error = stream.decode_next(&[], true).unwrap_err();
     assert_eq!(error.issue, EventCodecIssue::Truncated);
 }
 
@@ -384,7 +384,9 @@ fn truncated_responses_stream_keeps_the_chat_role_prefix() {
 }
 
 #[test]
-fn queued_framing_failure_precedes_the_next_chunk() {
+fn framing_failure_blocks_the_next_chunk() {
+    // The linked stream chunk bound is 8 MiB while the adopted SSE line/event
+    // bound is 16 MiB, so an over-bound line needs more than one bounded feed.
     let mut first_chunk = concat!(
         r#"data: {"choices":[{"index":0,"delta":{"content":"prefix-a"}}]}"#,
         "\n\n",
@@ -393,9 +395,11 @@ fn queued_framing_failure_precedes_the_next_chunk() {
     )
     .as_bytes()
     .to_vec();
-    first_chunk.extend(std::iter::repeat_n(b'a', 300 * 1024));
-    first_chunk.extend_from_slice(b"\n\n");
-    let second_chunk =
+    first_chunk.extend(std::iter::repeat_n(b'a', 7 * 1024 * 1024));
+    let second_chunk = vec![b'a'; 7 * 1024 * 1024];
+    let mut third_chunk = vec![b'a'; 7 * 1024 * 1024];
+    third_chunk.extend_from_slice(b"\n\n");
+    let next_chunk =
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after-error\"}}]}\n\n";
     let mut stream = EventStream::new(Protocol::OpenAiChat, Protocol::AnthropicMessages, "m", "r");
 
@@ -404,7 +408,7 @@ fn queued_framing_failure_precedes_the_next_chunk() {
     let DecodeOutcome::Frame(first) = first.outcome else {
         panic!("first prefix frame missing");
     };
-    let second = stream.decode_next(second_chunk, false).unwrap();
+    let second = stream.decode_next(&[], false).unwrap();
     assert_eq!(
         second.consumed, 0,
         "drain the prefix without reading new input"
@@ -413,11 +417,21 @@ fn queued_framing_failure_precedes_the_next_chunk() {
         panic!("second prefix frame missing");
     };
 
+    let step = stream.decode_next(&second_chunk, false).unwrap();
+    assert_eq!(step.consumed, second_chunk.len());
+    assert!(matches!(step.outcome, DecodeOutcome::NeedInput));
+
     let error = EventCodecError::new(EventCodecIssue::Truncated, EVENT_DETAIL_FRAMING);
     assert_eq!(
         stream
-            .decode_next(second_chunk, false)
-            .expect_err("queued truncation must precede the second chunk"),
+            .decode_next(&third_chunk, false)
+            .expect_err("the third bounded chunk crosses the line bound"),
+        error
+    );
+    assert_eq!(
+        stream
+            .decode_next(next_chunk, false)
+            .expect_err("a failed framing prefix must block the next chunk"),
         error
     );
     let mut output = encode_frame(&mut stream, &first, &[]).frames;

@@ -146,7 +146,7 @@ func (c goNativeStreamCodec) NewDecoder() (nativeStreamDecoder, error) {
 }
 
 func (c goNativeStreamCodec) NewEncoder() (nativeStreamEncoder, error) {
-	encoder, err := protocol.NewEncoder(c.client)
+	encoder, err := protocol.NewEncoderForTarget(c.upstream, c.client)
 	if err != nil {
 		return nil, err
 	}
