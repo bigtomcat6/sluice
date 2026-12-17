@@ -324,6 +324,11 @@ func decodeGeminiPartObject(p object, l *losses, native *GeminiPart, boundary ge
 		if strings.HasPrefix(mediaType, "video/") {
 			return Part{}, false, unsupportedf("video media type is not supported")
 		}
+		// The broader cross-protocol GIF and image/jpg tolerance does not
+		// extend to Gemini's documented inline image set.
+		if mediaType == imageGIF || mediaType == "image/jpg" {
+			return Part{}, false, unsupportedf("image media type is not supported")
+		}
 		part := Part{Kind: PartImage, MediaType: mediaType, Data: data}
 		if err := ValidateImagePart(part); err != nil {
 			return Part{}, false, err
@@ -842,6 +847,9 @@ func geminiParts(m Message, l *losses, allowMedia bool) ([]any, error) {
 			}
 			if p.Signature != "" || p.Opaque != "" {
 				return nil, unsupportedf("signed image content cannot be represented")
+			}
+			if p.MediaType == imageGIF || p.MediaType == "image/jpg" {
+				return nil, unsupportedf("image media type is not supported")
 			}
 			if err := ValidateImagePart(p); err != nil {
 				return nil, err

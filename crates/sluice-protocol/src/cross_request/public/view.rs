@@ -69,6 +69,7 @@ pub(super) struct CanonicalState {
     pub(super) ir: RequestIr,
     pub(super) numbers: RequestNumbers,
     pub(super) losses: RequestLosses,
+    pub(super) strict_image_error: Option<crate::adapter::AdapterError>,
 }
 
 /// A once-validated inbound request. Plans borrow this view; inspection reads
@@ -196,7 +197,7 @@ pub(super) fn decode_canonical(
         numbers: &numbers,
     };
     let mut losses = RequestLosses::default();
-    let ir = decode_request_with(source, &fields, stream, true, &mut losses)
+    let (ir, strict_image_error) = decode_request_with(source, &fields, stream, true, &mut losses)
         .map_err(RequestConversionError::from_adapter)?;
     // Embedded argument strings are opaque at admission; keep the exact
     // target encoder's historical behavior if it later needs to decode one.
@@ -205,6 +206,7 @@ pub(super) fn decode_canonical(
         ir,
         numbers,
         losses,
+        strict_image_error,
     }))
 }
 

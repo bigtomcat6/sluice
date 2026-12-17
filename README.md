@@ -164,8 +164,10 @@ P2 只支持顶层 user 内容中的原生文档，并先保证同协议保真�
   `file_url`。`file_id` 和供应商 Files 资源地址拒绝。
 - Anthropic Messages：`document` 的 base64 PDF、普通 HTTPS URL PDF，或显式
   `text/plain` source；`title`/`context` 保留。`citations` 仅接受省略或
-  `{enabled:false}` 并原样保留；`enabled:true`、null 或未知字段在发送前拒绝，
-  不会静默改成 false。`file_id`、`container_upload` 和非 PDF base64 继续拒绝。
+  `{enabled:false}` 并原样保留；同协议发送时 `enabled:true`、null 或未知字段在
+  发送前拒绝，不会静默改成 false。转到 Chat/Responses 时，内联 PDF 或
+  `text/plain` 文档的 `citations` 提示被忽略（`true`/`false` 均不阻断），URL
+  文档仍按原规则拒绝。`file_id`、`container_upload` 和非 PDF base64 继续拒绝。
 - Gemini generateContent：顶层 user 的 `inlineData` PDF。Gemini Office 的
   generateContent 契约仍未证实，Office 和 `fileData` 均拒绝。
 

@@ -35,13 +35,14 @@ use crate::protocol::Protocol;
 use crate::snapshot::{BodyOverrides, RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
 
 use super::{
-    apply_target_policy, completed_request_losses, encode_request_value_with_removed,
-    resolve_target_max_tokens, restore_carry, validate_chat_responses, validate_messages_chat,
-    validate_responses_chat, validate_target_max, write_chat_messages, write_chat_responses,
-    write_messages_chat, write_messages_responses, write_request_value, write_responses_chat,
-    write_responses_messages, CarryRecord, ChatResponsesShape, EncodeOptions, MessagesChatShape,
-    RequestConversionError, RequestConversionFailure, RequestLoss, RequestLosses, RequestNumbers,
-    RequestReasoning, ResponsesChatShape, TargetPolicy, UnknownField,
+    apply_target_policy, check_original_image_admission, completed_request_losses,
+    encode_request_value_with_removed, resolve_target_max_tokens, restore_carry,
+    validate_chat_responses, validate_messages_chat, validate_responses_chat, validate_target_max,
+    write_chat_messages, write_chat_responses, write_messages_chat, write_messages_responses,
+    write_request_value, write_responses_chat, write_responses_messages, CarryRecord,
+    ChatResponsesShape, EncodeOptions, MessagesChatShape, RequestConversionError,
+    RequestConversionFailure, RequestLoss, RequestLosses, RequestNumbers, RequestReasoning,
+    ResponsesChatShape, TargetPolicy, UnknownField,
 };
 
 pub(super) mod raw;
@@ -451,6 +452,7 @@ fn prepare_canonical(
     numbers: &RequestNumbers,
     options: &PublicRequestOptions<'_>,
 ) -> Result<(serde_json::Value, RequestLosses, PublicRequestOutcome), RequestConversionFailure> {
+    check_original_image_admission(source, target, state.strict_image_error.as_ref())?;
     if source != Protocol::Gemini && options.body_stream != options.stream {
         return Err(RequestConversionError::StreamChanged.into());
     }

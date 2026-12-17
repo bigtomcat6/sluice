@@ -132,11 +132,8 @@ func mediaOpenAIDocument(t *testing.T) {
 					t.Fatalf("encoded order changed: %+v", content)
 				}
 				if content[1].Type != "file" || content[1].File == nil ||
-					content[1].File.FileData != pdf || content[1].File.Filename != "report.pdf" {
-					t.Fatalf("Chat file was not written as bare base64 PDF: %+v", content[1])
-				}
-				if bytes.Contains(out, []byte("data:application/pdf")) {
-					t.Fatalf("Chat encoder invented a data URL: %s", out)
+					content[1].File.FileData != pdfURL || content[1].File.Filename != "report.pdf" {
+					t.Fatalf("Chat file was not written as a PDF data URL: %+v", content[1])
 				}
 
 				round, _, err := DecodeRequest(OpenAIChat, out, RequestOptions{Strict: true})
@@ -148,6 +145,115 @@ func mediaOpenAIDocument(t *testing.T) {
 					t.Fatalf("round-trip document changed: %+v", roundDoc)
 				}
 			})
+		}
+	})
+
+	t.Run("chat_document_filename_and_text_rules", func(t *testing.T) {
+		encodeChat := func(document DocumentInput) struct {
+			Messages []openAIChatDocumentMessageWire `json:"messages"`
+		} {
+			t.Helper()
+			req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &document}}}}}
+			out, _, err := EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Messages []openAIChatDocumentMessageWire `json:"messages"`
+			}
+			if err := json.Unmarshal(out, &wire); err != nil {
+				t.Fatal(err)
+			}
+			return wire
+		}
+
+		wire := encodeChat(DocumentInput{MediaType: documentPDF, Data: pdf})
+		if file := wire.Messages[0].Content[0].File; file == nil || file.FileData != pdfURL || file.Filename != "document.pdf" {
+			t.Fatalf("synthetic filename: %+v", file)
+		}
+		wire = encodeChat(DocumentInput{MediaType: documentPDF, Data: pdf, Title: "Quarterly report"})
+		if file := wire.Messages[0].Content[0].File; file == nil || file.Filename != "Quarterly report.pdf" {
+			t.Fatalf("title filename: %+v", file)
+		}
+		wire = encodeChat(DocumentInput{MediaType: documentPDF, Data: pdf, Title: "Report.PDF"})
+		if file := wire.Messages[0].Content[0].File; file == nil || file.Filename != "Report.PDF" {
+			t.Fatalf("existing pdf suffix: %+v", file)
+		}
+		wire = encodeChat(DocumentInput{MediaType: documentPDF, Data: pdf, Filename: "report.log", Title: "Report"})
+		if file := wire.Messages[0].Content[0].File; file == nil || file.Filename != "report.log" {
+			t.Fatalf("explicit filename precedence: %+v", file)
+		}
+
+		document := DocumentInput{MediaType: documentPDF, Data: pdf, Title: "Quarterly report", Context: "Use the tables.", CitationsEnabled: documentTestBool(false)}
+		wire = encodeChat(document)
+		content := wire.Messages[0].Content
+		if len(content) != 2 || content[0].Text != "Use the tables." || content[1].File == nil || content[1].File.Filename != "Quarterly report.pdf" {
+			t.Fatalf("context and title mapping: %+v", content)
+		}
+
+		textWire := encodeChat(DocumentInput{MediaType: documentText, Data: text, Filename: "notes.txt"})
+		if got := textWire.Messages[0].Content[0].Text; got != "notes.txt\n"+text {
+			t.Fatalf("text document text = %q", got)
+		}
+
+		for _, payload := range []string{
+			`{"type":"file","file":{"file_data":"data:text/plain;base64,/w=="}}`,
+			`{"type":"file","file":{"file_data":"data:text/plain;base64,` + base64.StdEncoding.EncodeToString([]byte{0xff}) + `"}}`,
+		} {
+			body := []byte(`{"model":"m1","messages":[{"role":"user","content":[` + payload + `]}]}`)
+			if _, _, err := DecodeRequest(OpenAIChat, body, RequestOptions{Strict: true}); err == nil {
+				t.Fatal("invalid UTF-8 text document was accepted")
+			}
+		}
+	})
+
+	t.Run("messages_metadata_maps_to_chat", func(t *testing.T) {
+		for _, citations := range []string{"true", "false"} {
+			body := []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[
+			{"type":"text","text":"read"},
+			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"},
+			 "title":"Quarterly report","context":"Use the tables.","citations":{"enabled":` + citations + `}}]}]}`)
+			out, err := ConvertRequest(AnthropicMessages, OpenAIChat, body, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+			if err != nil {
+				t.Fatalf("citations=%s: %v", citations, err)
+			}
+			var wire struct {
+				Messages []openAIChatDocumentMessageWire `json:"messages"`
+			}
+			if err := json.Unmarshal(out.Body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			content := wire.Messages[0].Content
+			if len(content) != 3 || content[0].Text != "read" || content[1].Text != "Use the tables." {
+				t.Fatalf("citations=%s context did not lead the PDF: %+v", citations, content)
+			}
+			if content[2].File == nil || content[2].File.FileData != pdfURL || content[2].File.Filename != "Quarterly report.pdf" {
+				t.Fatalf("citations=%s title did not become the filename: %+v", citations, content[2])
+			}
+			if bytes.Contains(out.Body, []byte("citations")) {
+				t.Fatalf("citations=%s Chat carried a citations flag: %s", citations, out.Body)
+			}
+		}
+
+		for _, citations := range []string{"true", "false"} {
+			textBody := []byte(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[
+				{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain body"},"title":"notes","citations":{"enabled":` + citations + `}}]}]}`)
+			textOut, err := ConvertRequest(AnthropicMessages, OpenAIChat, textBody, RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64})
+			if err != nil {
+				t.Fatalf("text citations=%s: %v", citations, err)
+			}
+			var wire struct {
+				Messages []openAIChatDocumentMessageWire `json:"messages"`
+			}
+			if err := json.Unmarshal(textOut.Body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := wire.Messages[0].Content[0].Text; got != "notes\nplain body" {
+				t.Fatalf("text citations=%s document = %q", citations, got)
+			}
+			if bytes.Contains(textOut.Body, []byte("citations")) {
+				t.Fatalf("text citations=%s Chat carried a citations flag: %s", citations, textOut.Body)
+			}
 		}
 	})
 
@@ -164,7 +270,6 @@ func mediaOpenAIDocument(t *testing.T) {
 			"empty_filename":    userPart(`{"type":"file","file":{"file_data":"` + pdf + `","filename":""}}`),
 			"non_pdf":           userPart(`{"type":"file","file":{"file_data":"` + docxURL + `","filename":"a.docx"}}`),
 			"markdown":          userPart(`{"type":"file","file":{"file_data":"` + markdownURL + `","filename":"a.md"}}`),
-			"text_plain":        userPart(`{"type":"file","file":{"file_data":"` + textURL + `","filename":"a.txt"}}`),
 			"bare_non_pdf":      userPart(`{"type":"file","file":{"file_data":"` + docx + `","filename":"a.docx"}}`),
 			"bad_base64":        userPart(`{"type":"file","file":{"file_data":"!!!!"}}`),
 			"bad_pdf_signature": userPart(`{"type":"file","file":{"file_data":"` + docx + `"}}`),
@@ -198,8 +303,8 @@ func mediaOpenAIDocument(t *testing.T) {
 		}
 	})
 
-	t.Run("chat_ir_metadata_loss_rejected", func(t *testing.T) {
-		base := Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf, Filename: "a.pdf"}}
+	t.Run("chat_ir_metadata_is_mapped", func(t *testing.T) {
+		base := Part{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf}}
 		for name, part := range map[string]Part{
 			"url": func() Part {
 				p := base
@@ -214,38 +319,62 @@ func mediaOpenAIDocument(t *testing.T) {
 				p.Document = &d
 				return p
 			}(),
-			"title": func() Part {
-				p, d := base, *base.Document
-				d.Title = "Report"
-				p.Document = &d
-				return p
-			}(),
-			"context": func() Part {
-				p, d := base, *base.Document
-				d.Context = "Notes"
-				p.Document = &d
-				return p
-			}(),
-			"citations_false": func() Part {
-				p, d := base, *base.Document
-				d.CitationsEnabled = documentTestBool(false)
-				p.Document = &d
-				return p
-			}(),
-			"non_pdf": func() Part {
-				p := base
-				d := *base.Document
-				d.MediaType, d.Data, d.Filename = "text/plain", text, "a.txt"
-				p.Document = &d
-				return p
-			}(),
 		} {
-			t.Run(name, func(t *testing.T) {
+			t.Run("rejected_"+name, func(t *testing.T) {
 				req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{part}}}}
 				if _, _, err := EncodeRequest(OpenAIChat, req, RequestOptions{}); err == nil {
-					t.Fatal("Chat silently dropped document metadata")
+					t.Fatal("Chat dropped a document form it cannot represent")
 				}
 			})
+		}
+
+		document := *base.Document
+		document.Title = "Report"
+		document.Context = "Notes"
+		document.CitationsEnabled = documentTestBool(false)
+		req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{
+			{Kind: PartText, Text: "before"},
+			{Kind: PartDocument, Document: &document},
+		}}}}
+		out, _, err := EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Messages []openAIChatDocumentMessageWire `json:"messages"`
+		}
+		if err := json.Unmarshal(out, &wire); err != nil {
+			t.Fatal(err)
+		}
+		content := wire.Messages[0].Content
+		if len(content) != 3 || content[0].Text != "before" || content[1].Text != "Notes" {
+			t.Fatalf("Messages context did not lead the PDF: %+v", content)
+		}
+		if content[2].File == nil || content[2].File.FileData != pdfURL || content[2].File.Filename != "Report.pdf" {
+			t.Fatalf("Messages title did not become the PDF filename: %+v", content[2])
+		}
+		if bytes.Contains(out, []byte("citations")) {
+			t.Fatalf("Chat carried a citations flag: %s", out)
+		}
+
+		for _, citations := range []bool{false, true} {
+			textDocument := DocumentInput{MediaType: documentText, Data: text, Filename: "a.txt", CitationsEnabled: documentTestBool(citations)}
+			req = &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{
+				{Kind: PartDocument, Document: &textDocument},
+			}}}}
+			out, _, err = EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("text citations=%v: %v", citations, err)
+			}
+			if err := json.Unmarshal(out, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := wire.Messages[0].Content[0].Text; got != "a.txt\n"+text {
+				t.Fatalf("plain-text citations=%v document text = %q", citations, got)
+			}
+			if bytes.Contains(out, []byte("citations")) {
+				t.Fatalf("plain-text citations=%v Chat carried a citations flag: %s", citations, out)
+			}
 		}
 	})
 
@@ -441,27 +570,90 @@ func mediaOpenAIDocument(t *testing.T) {
 			"/input/0/content/0/private")
 	})
 
-	t.Run("responses_ir_metadata_loss_rejected", func(t *testing.T) {
+	t.Run("responses_ir_metadata_is_mapped", func(t *testing.T) {
 		base := &DocumentInput{MediaType: documentPDF, Data: pdf, Filename: "a.pdf"}
 		for name, mutate := range map[string]func(*DocumentInput){
-			"title":            func(d *DocumentInput) { d.Title = "Report" },
-			"context":          func(d *DocumentInput) { d.Context = "Notes" },
-			"citations_false":  func(d *DocumentInput) { d.CitationsEnabled = documentTestBool(false) },
-			"citations_true":   func(d *DocumentInput) { d.CitationsEnabled = documentTestBool(true) },
 			"unknown_mime":     func(d *DocumentInput) { d.MediaType = "application/x-synthetic" },
 			"unknown_filename": func(d *DocumentInput) { d.Filename = "a.exe" },
 			"detail_no_pdf": func(d *DocumentInput) {
 				d.MediaType, d.Data, d.Filename, d.Detail = "text/plain", text, "a.txt", "low"
 			},
 		} {
-			t.Run(name, func(t *testing.T) {
+			t.Run("rejected_"+name, func(t *testing.T) {
 				d := *base
 				mutate(&d)
 				req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &d}}}}}
 				if _, _, err := EncodeRequest(OpenAIResponses, req, RequestOptions{}); err == nil {
-					t.Fatal("Responses silently dropped document metadata")
+					t.Fatal("Responses dropped a document form it cannot represent")
 				}
 			})
+		}
+		for name, document := range map[string]DocumentInput{
+			"url_title":   {URL: "https://example.test/a.pdf", Title: "Report"},
+			"url_context": {URL: "https://example.test/a.pdf", Context: "Notes"},
+			"url_citations_true": {
+				URL: "https://example.test/a.pdf", CitationsEnabled: documentTestBool(true),
+			},
+			"url_citations_false": {
+				URL: "https://example.test/a.pdf", CitationsEnabled: documentTestBool(false),
+			},
+		} {
+			t.Run("rejected_"+name, func(t *testing.T) {
+				d := document
+				req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &d}}}}}
+				if _, _, err := EncodeRequest(OpenAIResponses, req, RequestOptions{}); err == nil {
+					t.Fatal("Responses dropped a metadata form it does not represent")
+				}
+			})
+		}
+
+		document := *base
+		document.Filename = ""
+		document.Title = "Report"
+		document.Context = "Notes"
+		document.CitationsEnabled = documentTestBool(true)
+		req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &document}}}}}
+		out, _, err := EncodeRequest(OpenAIResponses, req, RequestOptions{Strict: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Input []struct {
+				Content []struct {
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					FileData string `json:"file_data"`
+					Filename string `json:"filename"`
+				} `json:"content"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(out, &wire); err != nil {
+			t.Fatal(err)
+		}
+		content := wire.Input[0].Content
+		if len(content) != 2 || content[0].Type != "input_text" || content[0].Text != "Notes" {
+			t.Fatalf("Messages context did not lead the file: %+v", content)
+		}
+		if content[1].Type != "input_file" || content[1].FileData != pdfURL || content[1].Filename != "Report.pdf" {
+			t.Fatalf("Messages title did not become the filename: %+v", content[1])
+		}
+		if bytes.Contains(out, []byte("citations")) {
+			t.Fatalf("Responses carried a citations flag: %s", out)
+		}
+
+		for _, citations := range []bool{false, true} {
+			textDocument := DocumentInput{MediaType: documentText, Data: text, CitationsEnabled: documentTestBool(citations)}
+			req := &Request{Model: "m1", Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: PartDocument, Document: &textDocument}}}}}
+			out, _, err := EncodeRequest(OpenAIResponses, req, RequestOptions{Strict: true})
+			if err != nil {
+				t.Fatalf("text citations=%v: %v", citations, err)
+			}
+			if !bytes.Contains(out, []byte(`"type":"input_file"`)) || !bytes.Contains(out, []byte(`"file_data":"`+textURL+`"`)) {
+				t.Fatalf("text citations=%v did not become an input_file: %s", citations, out)
+			}
+			if bytes.Contains(out, []byte("citations")) || bytes.Contains(out, []byte(`"filename"`)) {
+				t.Fatalf("text citations=%v carried metadata: %s", citations, out)
+			}
 		}
 	})
 
@@ -494,15 +686,25 @@ func mediaOpenAIDocument(t *testing.T) {
 		if err := json.Unmarshal(back.Body, &wire); err != nil {
 			t.Fatal(err)
 		}
-		if wire.Messages[0].Content[0].File == nil || wire.Messages[0].Content[0].File.FileData != pdf {
+		if wire.Messages[0].Content[0].File == nil || wire.Messages[0].Content[0].File.FileData != pdfURL {
 			t.Fatalf("Responses to Chat lost bytes: %+v", wire.Messages[0].Content)
 		}
 
+		textBack, err := ConvertRequest(OpenAIResponses, OpenAIChat, []byte(`{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"`+textURL+`","filename":"a.txt"}]}]}`), RequestOptions{Strict: true})
+		if err != nil {
+			t.Fatalf("Responses text document to Chat: %v", err)
+		}
+		if err := json.Unmarshal(textBack.Body, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if got := wire.Messages[0].Content[0].Text; got != "a.txt\n"+text {
+			t.Fatalf("Responses text document = %q", got)
+		}
+
 		for name, body := range map[string]string{
-			"detail":     `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"` + pdfURL + `","filename":"a.pdf","detail":"high"}]}]}`,
-			"non_pdf":    `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"` + docxURL + `","filename":"a.docx"}]}]}`,
-			"file_url":   `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_url":"https://example.com/a.pdf"}]}]}`,
-			"text_plain": `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"` + textURL + `","filename":"a.txt"}]}]}`,
+			"detail":   `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"` + pdfURL + `","filename":"a.pdf","detail":"high"}]}]}`,
+			"non_pdf":  `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"` + docxURL + `","filename":"a.docx"}]}]}`,
+			"file_url": `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_url":"https://example.com/a.pdf"}]}]}`,
 		} {
 			t.Run("responses_to_chat_"+name, func(t *testing.T) {
 				if _, err := ConvertRequest(OpenAIResponses, OpenAIChat, []byte(body), RequestOptions{}); err == nil {

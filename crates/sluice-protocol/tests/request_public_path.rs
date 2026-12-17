@@ -22,6 +22,60 @@ static ALLOC: CountingAlloc = CountingAlloc;
 
 const MODEL: &str = "wire-large";
 
+#[test]
+fn original_image_admission_is_kept_for_strict_targets() {
+    let overrides = BodyOverrides::new();
+    let options = options(MODEL, false, &overrides);
+    let legacy = reference_options(MODEL, false, None);
+    for (mime, data) in [
+        ("image/gif", "R0lGODlhAQABAAAAACw="),
+        ("image/jpg", "/9j/"),
+        ("image/jpeg", "iVBORw0KGgo="),
+    ] {
+        let url = format!("data:{mime};base64,{data}");
+        for (source, body) in [
+            (
+                Protocol::OpenAiChat,
+                serde_json::json!({"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}]}),
+            ),
+            (
+                Protocol::OpenAiResponses,
+                serde_json::json!({"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]}),
+            ),
+            (
+                Protocol::AnthropicMessages,
+                serde_json::json!({"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":mime,"data":data}}]}]}),
+            ),
+        ] {
+            let body = serde_json::to_vec(&body).unwrap();
+            let (snapshot, _, _) =
+                RequestSnapshot::parse_selected(&body, source, options.hard_cap).unwrap();
+            let view = RequestView::build(source, &snapshot).unwrap();
+            for target in [
+                Protocol::OpenAiResponses,
+                Protocol::Gemini,
+                Protocol::Ollama,
+            ] {
+                if target == Protocol::OpenAiResponses && source != target {
+                    continue;
+                }
+                let mut out = b"prefix".to_vec();
+                let error = encode_public_request(source, target, &snapshot, &options, &mut out)
+                    .expect_err("strict target accepted an originally invalid image");
+                assert_eq!(out, b"prefix");
+                assert!(prepare_public_request(source, target, &snapshot, &options).is_err());
+                assert!(view.prepare(target, &options).is_err());
+                assert_eq!(
+                    convert_request(source, target, &snapshot, &legacy)
+                        .unwrap_err()
+                        .error,
+                    error.error
+                );
+            }
+        }
+    }
+}
+
 fn options<'a>(
     model: &'a str,
     stream: bool,
@@ -1601,6 +1655,598 @@ fn media_and_thinking_shapes_preserve_the_canonical_body() {
         let actual: serde_json::Value = serde_json::from_slice(&actual).unwrap();
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn cross_protocol_request_media_is_valid_json_and_matches_the_canonical_ir() {
+    const PNG: &str = "iVBORw0KGgo=";
+    const PDF: &str = "JVBERi0xLjQK";
+    fn text(source: Protocol, text: &str) -> String {
+        match source {
+            Protocol::OpenAiResponses => {
+                format!(r#"{{"type":"input_text","text":"{text}"}}"#)
+            }
+            _ => format!(r#"{{"type":"text","text":"{text}"}}"#),
+        }
+    }
+    fn image(source: Protocol) -> String {
+        match source {
+            Protocol::OpenAiChat => format!(
+                r#"{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{PNG}"}}}}"#
+            ),
+            Protocol::OpenAiResponses => {
+                format!(r#"{{"type":"input_image","image_url":"data:image/png;base64,{PNG}"}}"#)
+            }
+            Protocol::AnthropicMessages => format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{PNG}"}}}}"#
+            ),
+            _ => unreachable!(),
+        }
+    }
+    fn pdf(source: Protocol) -> String {
+        match source {
+            Protocol::OpenAiChat => format!(
+                r#"{{"type":"file","file":{{"file_data":"data:application/pdf;base64,{PDF}","filename":"report.pdf"}}}}"#
+            ),
+            Protocol::OpenAiResponses => format!(
+                r#"{{"type":"input_file","file_data":"data:application/pdf;base64,{PDF}","filename":"report.pdf"}}"#
+            ),
+            Protocol::AnthropicMessages => format!(
+                r#"{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}}}}"#
+            ),
+            _ => unreachable!(),
+        }
+    }
+    fn body(source: Protocol, stream: bool, parts: &[String]) -> Vec<u8> {
+        let content = parts.join(",");
+        let body = match source {
+            Protocol::OpenAiChat => format!(
+                r#"{{"model":"wire","stream":{stream},"max_tokens":64,"messages":[{{"role":"user","content":[{content}]}}]}}"#
+            ),
+            Protocol::OpenAiResponses => format!(
+                r#"{{"model":"wire","stream":{stream},"max_output_tokens":64,"input":[{{"role":"user","content":[{content}]}}]}}"#
+            ),
+            Protocol::AnthropicMessages => format!(
+                r#"{{"model":"wire","stream":{stream},"max_tokens":64,"messages":[{{"role":"user","content":[{content}]}}]}}"#
+            ),
+            _ => unreachable!(),
+        };
+        body.into_bytes()
+    }
+
+    let sources = [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+    ];
+    let matrix = |source: Protocol, shape: usize| -> Vec<String> {
+        match shape {
+            0 => vec![text(source, "a"), text(source, "b")],
+            1 => vec![text(source, "look"), image(source)],
+            2 => vec![image(source), text(source, "middle"), pdf(source)],
+            _ => vec![text(source, "before"), text(source, ""), image(source)],
+        }
+    };
+    let names = [
+        "text+text",
+        "text+image",
+        "image+text+pdf",
+        "empty-text-middle",
+    ];
+    let overrides = BodyOverrides::new();
+    for stream in [false, true] {
+        for source in sources {
+            for (shape, name) in names.iter().enumerate() {
+                let body = body(source, stream, &matrix(source, shape));
+                for target in sources {
+                    if target == source {
+                        continue;
+                    }
+                    let public = options(MODEL, stream, &overrides);
+                    let (actual, direct) = public_convert(source, target, &body, &public)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "{}->{} {} stream={stream} public encode failed: {error:?}",
+                                source.as_str(),
+                                target.as_str(),
+                                name
+                            )
+                        });
+                    assert!(
+                        direct,
+                        "{}->{} {} stream={stream} should use the borrowed lane",
+                        source.as_str(),
+                        target.as_str(),
+                        name
+                    );
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&actual).unwrap_or_else(|error| {
+                            panic!(
+                                "{}->{} {} stream={stream} is not valid JSON: {error}\n{}",
+                                source.as_str(),
+                                target.as_str(),
+                                name,
+                                String::from_utf8_lossy(&actual)
+                            )
+                        });
+                    assert!(
+                        value.is_object(),
+                        "{}->{} {} stream={stream} is not a JSON object",
+                        source.as_str(),
+                        target.as_str(),
+                        name
+                    );
+                    let expected = reference_value(
+                        source,
+                        target,
+                        &body,
+                        MODEL,
+                        stream,
+                        None,
+                        None,
+                        &BodyOverrides::new(),
+                        &[],
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{}->{} {} stream={stream} canonical reference failed: {error:?}",
+                            source.as_str(),
+                            target.as_str(),
+                            name
+                        )
+                    });
+                    assert_eq!(
+                        value,
+                        expected,
+                        "{}->{} {} stream={stream} direct output drifted from the canonical IR",
+                        source.as_str(),
+                        target.as_str(),
+                        name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn messages_pdf_metadata_and_plain_text_documents_reach_chat() {
+    const PDF: &str = "JVBERi0xLjQK";
+    const PNG: &str = "iVBORw0KGgo=";
+    let overrides = BodyOverrides::new();
+    let public = options(MODEL, false, &overrides);
+    let messages_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},
+             "title":"Quarterly report","context":"Use the tables.","citations":{{"enabled":false}}}}]}}]}}"#
+    );
+    let (out, _) = public_convert(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        messages_pdf.as_bytes(),
+        &public,
+    )
+    .expect("Messages PDF metadata converts to Chat");
+    let value: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let content = &value["messages"][0]["content"];
+    assert_eq!(
+        content[0],
+        serde_json::json!({"type":"text","text":"Use the tables."})
+    );
+    assert_eq!(content[1]["type"], "file");
+    assert_eq!(
+        content[1]["file"]["file_data"],
+        format!("data:application/pdf;base64,{PDF}")
+    );
+    assert_eq!(content[1]["file"]["filename"], "Quarterly report.pdf");
+    assert!(content[1]["file"].get("citations").is_none());
+
+    let titled_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},"title":"Report.PDF"}}]}}]}}"#
+    );
+    let (out, _) = public_convert(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        titled_pdf.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"][0]["file"]["filename"],
+        "Report.PDF"
+    );
+
+    let responses_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_output_tokens":64,"input":[{{"role":"user","content":[
+            {{"type":"input_file","file_data":"data:application/pdf;base64,{PDF}"}}]}}]}}"#
+    );
+    let (out, _) = public_convert(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        responses_pdf.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"][0]["file"],
+        serde_json::json!({
+            "file_data": format!("data:application/pdf;base64,{PDF}"),
+            "filename": "document.pdf",
+        })
+    );
+
+    let messages_text = r#"{"model":"wire","stream":false,"max_tokens":64,"messages":[{"role":"user","content":[
+        {"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain body"},"title":"notes"}]}]}"#;
+    let (out, _) = public_convert(
+        Protocol::AnthropicMessages,
+        Protocol::OpenAiChat,
+        messages_text.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"],
+        serde_json::json!([{"type":"text","text":"notes\nplain body"}])
+    );
+
+    let responses_text = r#"{"model":"wire","stream":false,"max_output_tokens":64,"input":[{"role":"user","content":[
+        {"type":"input_file","file_data":"data:text/plain;base64,SGVsbG8=","filename":"a.txt"}]}]}"#;
+    let (out, _) = public_convert(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        responses_text.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"],
+        serde_json::json!([{"type":"text","text":"a.txt\nHello"}])
+    );
+
+    let chat_file = r#"{"model":"wire","stream":false,"max_tokens":64,"messages":[{"role":"user","content":[
+            {"type":"file","file":{"file_data":"data:text/plain;base64,SGVsbG8=","filename":"a.txt"}}]}]}"#;
+    let (out, _) = public_convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        chat_file.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"],
+        serde_json::json!([{"type":"text","text":"a.txt\nHello"}])
+    );
+
+    let chat_bare_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"file","file":{{"file_data":"{PDF}"}}}}]}}]}}"#
+    );
+    let (out, _) = public_convert(
+        Protocol::OpenAiChat,
+        Protocol::OpenAiChat,
+        chat_bare_pdf.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"][0]["file"],
+        serde_json::json!({
+            "file_data": format!("data:application/pdf;base64,{PDF}"),
+            "filename": "document.pdf",
+        })
+    );
+
+    let chat_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"file","file":{{"file_data":"data:application/pdf;base64,{PDF}","filename":"report.pdf"}}}}]}}]}}"#
+    );
+    let (out, direct) = public_convert(
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        chat_pdf.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    assert!(
+        direct,
+        "Chat PDF with a filename stays on the borrowed lane"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["messages"][0]["content"][0]["title"], "report.pdf");
+
+    let image_pdf = format!(
+        r#"{{"model":"wire","stream":false,"max_output_tokens":64,"input":[{{"role":"user","content":[
+            {{"type":"input_image","image_url":"data:image/png;base64,{PNG}"}},
+            {{"type":"input_file","file_data":"data:application/pdf;base64,{PDF}","filename":"a.pdf"}}]}}]}}"#
+    );
+    let (out, direct) = public_convert(
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiChat,
+        image_pdf.as_bytes(),
+        &public,
+    )
+    .unwrap();
+    assert!(direct, "Responses media keeps its borrowed lane");
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["messages"][0]["content"][1]["file"],
+        serde_json::json!({
+            "file_data": format!("data:application/pdf;base64,{PDF}"),
+            "filename": "a.pdf",
+        })
+    );
+}
+
+#[test]
+fn inline_messages_citations_are_ignored_only_for_chat_and_responses() {
+    const PDF: &str = "JVBERi0xLjQK";
+    let overrides = BodyOverrides::new();
+    for citations in ["true", "false"] {
+        for stream in [false, true] {
+            let body = format!(
+                r#"{{"model":"wire","stream":{stream},"max_tokens":64,"messages":[{{"role":"user","content":[
+                    {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},
+                     "title":"Quarterly report","context":"Use the tables.","citations":{{"enabled":{citations}}}}}]}}]}}"#
+            );
+            for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+                let public = options(MODEL, stream, &overrides);
+                let (out, direct) = public_convert(
+                    Protocol::AnthropicMessages,
+                    target,
+                    body.as_bytes(),
+                    &public,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "citations={citations} stream={stream} target={} failed: {error:?}",
+                        target.as_str()
+                    )
+                });
+                assert!(
+                    !direct,
+                    "citations={citations} stream={stream} target={} took the direct lane; document metadata uses canonical IR",
+                    target.as_str()
+                );
+                let value: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+                assert!(
+                    !value.to_string().contains("citations"),
+                    "citations={citations} stream={stream} target={} carried citations",
+                    target.as_str()
+                );
+                let expected = reference_value(
+                    Protocol::AnthropicMessages,
+                    target,
+                    body.as_bytes(),
+                    MODEL,
+                    stream,
+                    None,
+                    None,
+                    &BodyOverrides::new(),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    value,
+                    expected,
+                    "citations={citations} stream={stream} target={} drifted",
+                    target.as_str()
+                );
+                if target == Protocol::OpenAiChat {
+                    assert_eq!(
+                        value["messages"][0]["content"][0]["text"],
+                        "Use the tables."
+                    );
+                    assert_eq!(
+                        value["messages"][0]["content"][1]["file"]["filename"],
+                        "Quarterly report.pdf"
+                    );
+                } else {
+                    assert_eq!(value["input"][0]["content"][0]["text"], "Use the tables.");
+                    assert_eq!(
+                        value["input"][0]["content"][1]["filename"],
+                        "Quarterly report.pdf"
+                    );
+                }
+            }
+        }
+    }
+
+    // Same-wire Messages keeps its old refusal for enabled citations.
+    let enabled = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},
+             "citations":{{"enabled":true}}}}]}}]}}"#
+    );
+    let public = options(MODEL, false, &overrides);
+    assert!(
+        public_convert(
+            Protocol::AnthropicMessages,
+            Protocol::AnthropicMessages,
+            enabled.as_bytes(),
+            &public
+        )
+        .is_err(),
+        "same-wire Messages must still refuse enabled citations"
+    );
+    let disabled = enabled.replace("\"enabled\":true", "\"enabled\":false");
+    assert!(
+        public_convert(
+            Protocol::AnthropicMessages,
+            Protocol::AnthropicMessages,
+            disabled.as_bytes(),
+            &public
+        )
+        .is_ok(),
+        "same-wire Messages still preserves citations false"
+    );
+
+    // Inline text documents drop the citations hint on the same Chat and
+    // Responses targets, keeping context and title mapping by target.
+    for citations in ["true", "false"] {
+        for stream in [false, true] {
+            let text = format!(
+                r#"{{"model":"wire","stream":{stream},"max_tokens":64,"messages":[{{"role":"user","content":[
+                    {{"type":"document","source":{{"type":"text","media_type":"text/plain","data":"plain body"}},
+                     "title":"notes","context":"Read this.","citations":{{"enabled":{citations}}}}}]}}]}}"#
+            );
+            for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+                let public = options(MODEL, stream, &overrides);
+                let (out, direct) = public_convert(
+                    Protocol::AnthropicMessages,
+                    target,
+                    text.as_bytes(),
+                    &public,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "text citations={citations} stream={stream} target={} failed: {error:?}",
+                        target.as_str()
+                    )
+                });
+                assert!(
+                    !direct,
+                    "text citations={citations} stream={stream} target={} took the direct lane; document metadata uses canonical IR",
+                    target.as_str()
+                );
+                let value: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+                assert!(
+                    !value.to_string().contains("citations"),
+                    "text citations={citations} stream={stream} target={} carried citations",
+                    target.as_str()
+                );
+                let expected = reference_value(
+                    Protocol::AnthropicMessages,
+                    target,
+                    text.as_bytes(),
+                    MODEL,
+                    stream,
+                    None,
+                    None,
+                    &BodyOverrides::new(),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    value,
+                    expected,
+                    "text citations={citations} stream={stream} target={} drifted",
+                    target.as_str()
+                );
+                if target == Protocol::OpenAiChat {
+                    assert_eq!(value["messages"][0]["content"][0]["text"], "Read this.");
+                    assert_eq!(
+                        value["messages"][0]["content"][1]["text"],
+                        "notes\nplain body"
+                    );
+                } else {
+                    assert_eq!(value["input"][0]["content"][0]["text"], "Read this.");
+                    assert_eq!(
+                        value["input"][0]["content"][1]["file_data"],
+                        "data:text/plain;base64,cGxhaW4gYm9keQ=="
+                    );
+                    assert_eq!(value["input"][0]["content"][1]["filename"], "notes");
+                }
+            }
+        }
+    }
+
+    // The new inline text-citation path refuses explicit null title/context
+    // like the Go decoder. Previously admitted source forms keep the historical
+    // null-as-absent behavior.
+    for field in ["title", "context"] {
+        for citations in ["true", "false"] {
+            let body = format!(
+                r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+                    {{"type":"document","source":{{"type":"text","media_type":"text/plain","data":"plain body"}},
+                     "{field}":null,"citations":{{"enabled":{citations}}}}}]}}]}}"#
+            );
+            for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+                let public = options(MODEL, false, &overrides);
+                assert!(
+                    public_convert(
+                        Protocol::AnthropicMessages,
+                        target,
+                        body.as_bytes(),
+                        &public
+                    )
+                    .is_err(),
+                    "text {field}=null citations={citations} must be refused for {}",
+                    target.as_str()
+                );
+            }
+        }
+    }
+
+    let pdf_null = format!(
+        r#"{{"model":"wire","stream":false,"max_tokens":64,"messages":[{{"role":"user","content":[
+            {{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{PDF}"}},
+             "title":null,"context":null}}]}}]}}"#
+    );
+    for target in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+        let public = options(MODEL, false, &overrides);
+        public_convert(
+            Protocol::AnthropicMessages,
+            target,
+            pdf_null.as_bytes(),
+            &public,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "previously admitted PDF null metadata changed for {}: {error:?}",
+                target.as_str()
+            )
+        });
+    }
+
+    // PDF URL metadata keeps the old cross-protocol guards.
+    let messages_url = r#"{"model":"wire","stream":false,"max_tokens":64,"messages":[{"role":"user","content":[
+        {"type":"document","source":{"type":"url","url":"https://example.test/a.pdf"},
+         "title":"Doc","context":"Notes","citations":{"enabled":false}}]}]}"#;
+    assert!(
+        public_convert(
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiResponses,
+            messages_url.as_bytes(),
+            &public
+        )
+        .is_err(),
+        "Messages URL metadata crossed to Responses"
+    );
+    // Same-wire Messages still carries its own URL title/context/citations.
+    let (same, _) = public_convert(
+        Protocol::AnthropicMessages,
+        Protocol::AnthropicMessages,
+        messages_url.as_bytes(),
+        &public,
+    )
+    .expect("same-wire Messages URL metadata stays supported");
+    let same: serde_json::Value = serde_json::from_slice(&same).unwrap();
+    assert_eq!(same["messages"][0]["content"][0]["title"], "Doc");
+    assert_eq!(same["messages"][0]["content"][0]["context"], "Notes");
+    assert_eq!(
+        same["messages"][0]["content"][0]["citations"],
+        serde_json::json!({"enabled":false})
+    );
+
+    let responses_url = r#"{"model":"wire","stream":false,"max_output_tokens":64,"input":[{"role":"user","content":[
+        {"type":"input_file","file_url":"https://example.test/a.pdf","filename":"report.pdf"}]}]}"#;
+    assert!(
+        public_convert(
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            responses_url.as_bytes(),
+            &public
+        )
+        .is_err(),
+        "Responses URL filename crossed to Messages"
+    );
 }
 
 #[test]
