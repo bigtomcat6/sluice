@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
 use crate::response_events::{
-    decode_response_events, decode_response_events_tolerant,
+    decode_response_events, decode_response_events_cross, decode_response_events_tolerant,
     encode_response_events_with_tool_names_counted, ResponseLosses,
 };
 use crate::tool_names::ToolNameMap;
@@ -77,6 +77,10 @@ pub fn translate_response_with_tool_names_counted(
     // semantic variant.
     let events = if from == to {
         decode_response_events(from, &raw)
+    } else if from == Protocol::OpenAiChat
+        && matches!(to, Protocol::OpenAiResponses | Protocol::AnthropicMessages)
+    {
+        decode_response_events_cross(from, &raw)
     } else {
         decode_response_events_tolerant(from, &raw)
     }

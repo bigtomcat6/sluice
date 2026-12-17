@@ -374,6 +374,8 @@ func (anthropicCodec) newStreamEncoder(l *losses) streamEncoder {
 	return &anthropicStreamEncoder{losses: l, openTool: -1}
 }
 
+const anthropicImageNotice = "An image was generated, but this interface cannot return it."
+
 // anthropicStreamEncoder writes the Messages event sequence.
 type anthropicStreamEncoder struct {
 	out      outbuf
@@ -386,6 +388,11 @@ type anthropicStreamEncoder struct {
 	usage    Usage
 	finish   Finish
 	stopSeq  string
+	// imageNotice emits the fixed image text once per response. A notice that
+	// arrives while a tool block is open waits for that block to close so the
+	// trailing tool arguments stay on their own block.
+	imageNotice        bool
+	pendingImageNotice bool
 }
 
 func (e *anthropicStreamEncoder) event(kind string, o *ordered) error {
@@ -414,6 +421,19 @@ func (e *anthropicStreamEncoder) closeBlock() error {
 
 func (e *anthropicStreamEncoder) delta(delta *ordered) error {
 	return e.event("content_block_delta", obj().set("index", e.index).set("delta", delta))
+}
+
+// emitImageNotice writes one complete text block for the image notice. It is
+// deferred while a tool block is open so a later input_json_delta still reaches
+// that tool block.
+func (e *anthropicStreamEncoder) emitImageNotice() error {
+	if err := e.startBlock("text", obj().set("type", "text").set("text", "")); err != nil {
+		return err
+	}
+	if err := e.delta(obj().set("type", "text_delta").set("text", anthropicImageNotice)); err != nil {
+		return err
+	}
+	return e.closeBlock()
 }
 
 func (e *anthropicStreamEncoder) encode(ev Event) error {
@@ -465,6 +485,16 @@ func (e *anthropicStreamEncoder) encode(ev Event) error {
 			return err
 		}
 		return e.closeBlock()
+	case EventImage:
+		if e.imageNotice {
+			return nil
+		}
+		e.imageNotice = true
+		if e.open == "tool_use" {
+			e.pendingImageNotice = true
+			return nil
+		}
+		return e.emitImageNotice()
 	case EventToolStart:
 		if err := e.startBlock("tool_use", obj().set("type", "tool_use").set("id", anthropicToolID(toolCallID(ev.ID))).
 			set("name", ev.Name).set("input", obj())); err != nil {
@@ -494,6 +524,12 @@ func (e *anthropicStreamEncoder) end() error {
 	}
 	if err := e.closeBlock(); err != nil {
 		return err
+	}
+	if e.pendingImageNotice {
+		e.pendingImageNotice = false
+		if err := e.emitImageNotice(); err != nil {
+			return err
+		}
 	}
 	if e.finish == "" {
 		return errorf(CodeStreamTruncated, "stream ended without a stop reason")

@@ -80,6 +80,11 @@ pub const RESPONSE_EVENT_MAX_ENCODED_BYTES: usize = 32 << 20;
 /// Bound on owned part payload retained by one decoded response.
 pub const RESPONSE_EVENT_MAX_RETAINED_BYTES: usize = 64 << 20;
 
+/// The one fixed English notice a target that cannot return an assistant image
+/// receives instead. It never contains a payload or a source URL.
+pub const OUTPUT_IMAGE_NOTICE: &str =
+    "An image was generated, but this interface cannot return it.";
+
 // Leave room for metadata and nested arguments on each ordinary part, but
 // bound map entries even when every name and value takes only a few bytes.
 const RESPONSE_JSON_MAX_MEMBERS: usize = 64 * RESPONSE_EVENT_MAX_PARTS;
@@ -452,6 +457,15 @@ pub enum ResponsePartKind {
     Text,
     Thinking,
     ToolCall,
+    /// One assistant output image. `text` carries the bare base64 payload of an
+    /// inline `data:` source and `name` its media type; `id` carries the exact
+    /// HTTPS source when the image is a URL reference. Exactly one source is
+    /// set, or all three are empty for the fixed notice an unsupported source
+    /// (an unlisted inline format, `http://` or an HTTPS reference) becomes. A
+    /// Responses target returns the inline payload as an
+    /// `image_generation_call`; Messages and an empty or URL source use one
+    /// fixed notice because neither wire can return the image itself.
+    Image,
     /// A caller-constructed Gemini part outside the semantic model.
     /// `gemini_raw` is its exact JSON object and may only be emitted to
     /// Gemini. The strict non-stream decoder never produces this variant.
@@ -533,6 +547,25 @@ impl ResponsePart {
         }
     }
 
+    fn image_event(media_type: String, data: String, url: String) -> Self {
+        Self {
+            kind: ResponsePartKind::Image,
+            name: media_type,
+            text: data,
+            id: url,
+            ..Self::default()
+        }
+    }
+
+    /// The fixed notice an unsupported assistant image becomes. It carries no
+    /// source payload, media type or URL.
+    fn image_notice_event() -> Self {
+        Self {
+            kind: ResponsePartKind::Image,
+            ..Self::default()
+        }
+    }
+
     /// Whether this part carries recognized semantic content rather than a
     /// known empty placeholder. An empty text or thinking block is still a
     /// valid native answer on its own, but it cannot stand in for a skipped
@@ -542,6 +575,9 @@ impl ResponsePart {
     fn carries_usable_content(&self) -> bool {
         match self.kind {
             ResponsePartKind::ToolCall | ResponsePartKind::GeminiOpaque => true,
+            // Inline bytes, a URL source and the empty-source fixed notice are
+            // all represented output; only the target chooses what it can send.
+            ResponsePartKind::Image => true,
             ResponsePartKind::Text | ResponsePartKind::Thinking => {
                 !self.text.is_empty() || !self.signature.is_empty() || !self.opaque.is_empty()
             }
@@ -725,6 +761,25 @@ pub fn decode_response_events_tolerant(
     body: &[u8],
 ) -> Result<ResponseEvents, ResponseEventError> {
     decode_response_events_with_mode(source, body, DecodeMode::Tolerant)
+}
+
+/// Decode one bounded successful response body for the exact Chat-to-
+/// Responses/Messages pairs. The ordinary cross-wire tolerant rules apply,
+/// plus Chat's `message.images` and `image_url` output-image extension.
+pub fn decode_response_events_cross(
+    source: Protocol,
+    body: &[u8],
+) -> Result<ResponseEvents, ResponseEventError> {
+    decode_response_events_with_mode(source, body, DecodeMode::CrossImages)
+}
+
+/// Decode with the gateway's strict rules, admitting Chat output images on
+/// the designated Chat-to-Responses/Messages pairs only.
+pub fn decode_response_events_with_chat_images(
+    source: Protocol,
+    body: &[u8],
+) -> Result<ResponseEvents, ResponseEventError> {
+    decode_response_events_with_mode(source, body, DecodeMode::StrictImages)
 }
 
 fn decode_response_events_with_mode(
@@ -914,7 +969,10 @@ fn ensure_signatures(target: Protocol, parts: &[ResponsePart]) -> Result<(), Res
                     ));
                 }
             }
-            ResponsePartKind::Text | ResponsePartKind::Thinking | ResponsePartKind::ToolCall => {
+            ResponsePartKind::Text
+            | ResponsePartKind::Thinking
+            | ResponsePartKind::ToolCall
+            | ResponsePartKind::Image => {
                 if !part_representable(target, part) {
                     return Err(signature_error(part));
                 }
@@ -983,7 +1041,7 @@ fn omittable_plain_chat_reasoning(events: &ResponseEvents, part: &ResponsePart) 
         && !part.text.is_empty()
         && events.parts.iter().any(|companion| match companion.kind {
             ResponsePartKind::Text => !companion.text.is_empty(),
-            ResponsePartKind::ToolCall => true,
+            ResponsePartKind::ToolCall | ResponsePartKind::Image => true,
             ResponsePartKind::Thinking | ResponsePartKind::GeminiOpaque => false,
         })
 }
@@ -1576,6 +1634,10 @@ enum DecodeMode {
     #[default]
     Strict,
     Tolerant,
+    /// Cross-wire tolerant rules plus Chat's output-image extension.
+    CrossImages,
+    /// Keep the gateway's ordinary strict checks when admitting Chat images.
+    StrictImages,
 }
 
 // Fixed schema positions for a skipped variant that carried no convertible
@@ -1671,7 +1733,14 @@ impl PartBuilder {
     }
 
     fn tolerant(&self) -> bool {
-        self.mode == DecodeMode::Tolerant
+        matches!(self.mode, DecodeMode::Tolerant | DecodeMode::CrossImages)
+    }
+
+    fn chat_images(&self) -> bool {
+        matches!(
+            self.mode,
+            DecodeMode::CrossImages | DecodeMode::StrictImages
+        )
     }
 
     /// Record one skipped semantic variant. Unknown object members alone never
@@ -1800,6 +1869,9 @@ fn decode_chat(
     let raw_message =
         nonnull(&choice, "message").ok_or_else(|| malformed("choice message is required"))?;
     let message = raw_object(raw_message, "choice message must be an object")?;
+    if !parts.tolerant() && !parts.chat_images() && message.contains_key("images") {
+        return Err(unsupported("message contains an unsupported field"));
+    }
     parts.check_fields(
         &message,
         &[
@@ -1810,6 +1882,7 @@ fn decode_chat(
             "refusal",
             "tool_calls",
             "annotations",
+            "images",
         ],
         "message contains an unsupported field",
     )?;
@@ -1872,6 +1945,16 @@ fn decode_chat(
         let refusal = opt_string(&message, "refusal", "message refusal must be a string")?;
         if let Some(text) = refusal.as_deref().filter(|text| !text.is_empty()) {
             parts.push(ResponsePart::text_event(text))?;
+        }
+
+        if let Some(raw_images) = message.get("images").filter(|_| parts.chat_images()) {
+            let before = parts.parts.len();
+            if !is_null(raw_images) {
+                decode_chat_images(raw_images, parts)?;
+            }
+            if !parts.tolerant() && parts.parts.len() == before {
+                return Err(unsupported("message contains an unsupported field"));
+            }
         }
 
         if let Some(raw_calls) = nonnull(&message, "tool_calls") {
@@ -2033,6 +2116,7 @@ fn decode_chat_joinable_content(
     let mut reasoning = String::new();
     let mut structured_thinking = false;
     let mut legacy_refusal = false;
+    let mut image_part = false;
     visit_array_entries(raw, "message content must be an array", |raw_entry| {
         let part = raw_object(raw_entry, "content part must be an object")?;
         let Some(kind) = opt_string(&part, "type", "content part type must be a string")? else {
@@ -2133,6 +2217,21 @@ fn decode_chat_joinable_content(
                 legacy_refusal = true;
                 return Ok(false);
             }
+            "image_url" => {
+                if parts.chat_images() {
+                    // The joined form has no place for an image. The targeted
+                    // per-part decoder keeps the original array and its image.
+                    image_part = true;
+                    return Ok(false);
+                }
+                if parts.tolerant() {
+                    // Full cross-wire tolerance keeps its previous behavior:
+                    // an image part is skipped while text siblings join.
+                    parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                    return Ok(true);
+                }
+                return Err(unsupported("content part type is not supported"));
+            }
             _ => {
                 if parts.tolerant() {
                     parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
@@ -2143,7 +2242,7 @@ fn decode_chat_joinable_content(
         }
         Ok(true)
     })?;
-    if legacy_refusal {
+    if legacy_refusal || image_part {
         return Ok(None);
     }
     Ok(Some(ChatJoinedContent {
@@ -2165,6 +2264,8 @@ fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
         }
         return Ok(());
     }
+    let first_part = parts.parts.len();
+    let mut annotated = false;
     visit_array_entries(raw, "content must be a string or an array", |entry| {
         let part = raw_object(entry, "content part must be an object")?;
         let Some(kind) = opt_string(&part, "type", "content part type must be a string")? else {
@@ -2176,11 +2277,18 @@ fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
         };
         match kind.as_str() {
             "text" => {
-                parts.check_fields(
-                    &part,
-                    &["type", "text"],
-                    "content part contains an unsupported field",
-                )?;
+                let fields: &[&str] = if parts.chat_images() {
+                    &["type", "text", "annotations"]
+                } else {
+                    &["type", "text"]
+                };
+                parts.check_fields(&part, fields, "content part contains an unsupported field")?;
+                if let Some(annotations) = part.get("annotations").filter(|_| !parts.tolerant()) {
+                    annotated = true;
+                    if !empty_or_null_array(annotations) {
+                        return Err(unsupported("content citations cannot be converted"));
+                    }
+                }
                 let Some(text) = opt_string(&part, "text", "text part must be a string")? else {
                     if parts.tolerant() {
                         parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
@@ -2210,6 +2318,19 @@ fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
                     parts.push(ResponsePart::text_event(text))?;
                 }
             }
+            "image_url" => {
+                if !parts.chat_images() {
+                    if parts.tolerant() {
+                        parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
+                        return Ok(true);
+                    }
+                    return Err(unsupported("content part type is not supported"));
+                }
+                match decode_chat_image_part(&part, parts)? {
+                    Some(image) => parts.push(image)?,
+                    None => parts.skip(CHAT_NO_USABLE_CONTENT_PART)?,
+                }
+            }
             _ => {
                 if parts.tolerant() {
                     parts.skip(CHAT_NO_USABLE_CONTENT_PART)?;
@@ -2219,7 +2340,99 @@ fn decode_chat_content(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), Re
             }
         }
         Ok(true)
+    })?;
+    // Empty annotations are admitted here only for the new image-array shape.
+    if annotated
+        && !parts.parts[first_part..]
+            .iter()
+            .any(|part| part.kind == ResponsePartKind::Image)
+    {
+        return Err(unsupported("content part contains an unsupported field"));
+    }
+    Ok(())
+}
+
+/// Decode Chat's `message.images` extension. Each element is the same
+/// `{"type":"image_url","image_url":{"url":...}}` shape a content part uses.
+fn decode_chat_images(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), ResponseEventError> {
+    visit_array_entries(raw, "message images must be an array", |raw_image| {
+        let image = raw_object(raw_image, "message image must be an object")?;
+        if let Some(part) = decode_chat_image_part(&image, parts)? {
+            parts.push(part)?;
+        }
+        Ok(true)
     })
+}
+
+/// Decode one Chat image part. An inline `data:image/...` source and an
+/// ordinary HTTPS reference are recognized. An unsupported but well-formed
+/// source (an unlisted inline image format, `http://` or an HTTPS reference)
+/// becomes the fixed notice without retaining the payload or URL. Malformed
+/// image sources and non-image parts keep the previous fallback: skipped on a
+/// tolerant cross-wire decode and rejected on the strict gateway path.
+fn decode_chat_image_part(
+    part: &RawObject,
+    parts: &mut PartBuilder,
+) -> Result<Option<ResponsePart>, ResponseEventError> {
+    parts.check_fields(
+        part,
+        &["type", "image_url", "index"],
+        "image part contains an unsupported field",
+    )?;
+    if !parts.tolerant()
+        && opt_i64(part, "index", "image index must be an integer")?.is_some_and(|i| i < 0)
+    {
+        return Err(malformed("image index must not be negative"));
+    }
+    let Some(kind) = opt_string(part, "type", "image part type must be a string")? else {
+        if parts.tolerant() {
+            return Ok(None);
+        }
+        return Err(malformed("image part type is required"));
+    };
+    if kind != "image_url" {
+        if parts.tolerant() {
+            return Ok(None);
+        }
+        return Err(unsupported("image part type is not supported"));
+    }
+    let Some(raw_image) = nonnull(part, "image_url") else {
+        if parts.tolerant() {
+            return Ok(None);
+        }
+        return Err(malformed("image part source is required"));
+    };
+    // Official Chat uses an object with `url`; a plain string is the same
+    // reference in a smaller shape.
+    let reference = match serde_json::from_str::<String>(raw_image.get()) {
+        Ok(reference) => reference,
+        Err(_) => {
+            let image = raw_object(raw_image, "image part source must be an object")?;
+            parts.check_fields(
+                &image,
+                &["url", "detail"],
+                "image source contains an unsupported field",
+            )?;
+            let _ = opt_string(&image, "detail", "image detail must be a string")?;
+            required_string(&image, "url", "image part url must be a string")?
+        }
+    };
+    if reference.is_empty() {
+        if parts.tolerant() {
+            return Ok(None);
+        }
+        return Err(malformed("image part url must not be empty"));
+    }
+    match crate::media::chat_response_image_from_wire_source_owned(reference) {
+        Ok(None) => Ok(Some(ResponsePart::image_notice_event())),
+        Ok(Some(image)) => Ok(Some(ResponsePart::image_event(
+            image.media_type,
+            image.data,
+            image.url,
+        ))),
+        Err(_) if parts.tolerant() => Ok(None),
+        Err(_) => Err(unsupported("image source is not supported")),
+    }
 }
 
 fn decode_chat_calls(raw: &RawValue, parts: &mut PartBuilder) -> Result<(), ResponseEventError> {
@@ -3860,6 +4073,10 @@ fn encode_chat(
         .parts
         .iter()
         .any(|part| part.kind == ResponsePartKind::ToolCall);
+    let has_images = events
+        .parts
+        .iter()
+        .any(|part| part.kind == ResponsePartKind::Image && !part.text.is_empty());
     let mut out = ResponseWriter::new();
     out.push(b'{')?;
     out.extend(br#""id":"#)?;
@@ -3914,6 +4131,26 @@ fn encode_chat(
             out.extend(br#","arguments":"#)?;
             out.push_string(call.arguments.wire_text())?;
             out.extend(b"}}")?;
+        }
+        out.push(b']')?;
+    }
+    if has_images {
+        out.extend(br#","images":["#)?;
+        let mut first = true;
+        for image in events
+            .parts
+            .iter()
+            .filter(|part| part.kind == ResponsePartKind::Image && !part.text.is_empty())
+        {
+            if !first {
+                out.push(b',')?;
+            }
+            first = false;
+            out.extend(br#"{"type":"image_url","image_url":{"url":"data:"#)?;
+            out.push_string(&image.name)?;
+            out.extend(br#";base64,"#)?;
+            out.push_string(&image.text)?;
+            out.extend(br#""}}"#)?;
         }
         out.push(b']')?;
     }
@@ -4076,6 +4313,7 @@ fn encode_responses(
     out.extend(br#","output":["#)?;
     let mut text: Vec<&ResponsePart> = Vec::new();
     let mut first_output = true;
+    let mut image_notice = false;
     for part in &events.parts {
         match part.kind {
             ResponsePartKind::Text => {
@@ -4171,6 +4409,36 @@ fn encode_responses(
                 out.push_string(part.arguments.wire_text())?;
                 out.extend(br#","status":"completed"}"#)?;
             }
+            ResponsePartKind::Image => {
+                write_responses_message(
+                    &mut out,
+                    &mut text,
+                    &mut generated,
+                    &mut first_output,
+                    events.facts.finish,
+                )?;
+                if !part.text.is_empty() {
+                    if !first_output {
+                        out.push(b',')?;
+                    }
+                    first_output = false;
+                    out.extend(br#"{"type":"image_generation_call","id":"#)?;
+                    generated.write(&mut out, "ig_")?;
+                    out.extend(br#","status":"completed","result":"#)?;
+                    out.push_string(&part.text)?;
+                    out.push(b'}')?;
+                } else if !image_notice {
+                    // A URL source and the empty-source fixed notice both take
+                    // this branch: neither the source URL nor an unsupported
+                    // payload may reach the Responses wire.
+                    image_notice = true;
+                    if !first_output {
+                        out.push(b',')?;
+                    }
+                    first_output = false;
+                    write_responses_notice(&mut out, &mut generated)?;
+                }
+            }
             ResponsePartKind::GeminiOpaque => {
                 return Err(unrepresentable(
                     "opaque Gemini parts cannot be represented outside Gemini",
@@ -4215,6 +4483,24 @@ fn responses_message_continues(current: &ResponsePart, next: &ResponsePart) -> b
         && current.phase.present == next.phase.present
         && current.phase.null == next.phase.null
         && current.phase.value == next.phase.value
+}
+
+/// Write the one fixed notice used when Responses cannot return the source
+/// image, either because the target is another wire, because the source was
+/// an HTTPS/http reference that must not be fetched or forwarded, or because
+/// its inline format is unsupported.
+fn write_responses_notice(
+    out: &mut ResponseWriter,
+    generated: &mut GeneratedIds,
+) -> Result<(), ResponseEventError> {
+    out.extend(br#"{"type":"message","id":"#)?;
+    generated.write(out, "msg_")?;
+    out.extend(
+        br#","status":"completed","role":"assistant","content":[{"type":"output_text","text":"#,
+    )?;
+    out.push_string(OUTPUT_IMAGE_NOTICE)?;
+    out.extend(br#","annotations":[]}]}"#)?;
+    Ok(())
 }
 
 fn write_responses_message(
@@ -4376,7 +4662,22 @@ fn encode_messages(
     out.push_string(&events.facts.model)?;
     out.extend(br#","content":["#)?;
     let mut first = true;
+    let mut image_notice = false;
     for part in &events.parts {
+        if part.kind == ResponsePartKind::Image {
+            if image_notice {
+                continue;
+            }
+            image_notice = true;
+            if !first {
+                out.push(b',')?;
+            }
+            first = false;
+            out.extend(br#"{"type":"text","text":"#)?;
+            out.push_string(OUTPUT_IMAGE_NOTICE)?;
+            out.push(b'}')?;
+            continue;
+        }
         if !messages_part_emits(events, part, losses)? {
             continue;
         }
@@ -4412,6 +4713,7 @@ fn encode_messages(
                 out.push_compact_object(part.arguments.object_json()?)?;
                 out.push(b'}')?;
             }
+            ResponsePartKind::Image => unreachable!("image parts are written by the notice branch"),
             ResponsePartKind::GeminiOpaque => {
                 return Err(unrepresentable(
                     "opaque Gemini parts cannot be represented outside Gemini",
@@ -4464,6 +4766,7 @@ fn messages_part_emits(
             }
         }
         ResponsePartKind::ToolCall => Ok(true),
+        ResponsePartKind::Image => Ok(false),
         ResponsePartKind::GeminiOpaque => Err(unrepresentable(
             "opaque Gemini parts cannot be represented outside Gemini",
         )),
@@ -4560,6 +4863,9 @@ fn encode_gemini(
                 }
             }
             ResponsePartKind::ToolCall => {}
+            // Gemini output media is outside this slice; keep the previous
+            // lossy behavior instead of failing a mixed response.
+            ResponsePartKind::Image => continue,
             ResponsePartKind::GeminiOpaque => {}
         }
         if !first {
@@ -4600,6 +4906,7 @@ fn encode_gemini(
                 }
                 out.push(b'}')?;
             }
+            ResponsePartKind::Image => unreachable!("image parts are skipped above"),
             ResponsePartKind::GeminiOpaque => {
                 let raw = part
                     .gemini_raw

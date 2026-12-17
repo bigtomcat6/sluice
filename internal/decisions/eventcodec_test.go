@@ -131,6 +131,103 @@ func recordCount(frames []EventDecodeResult) int {
 	return total
 }
 
+func chatImageEventStream() []byte {
+	const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	frames := []string{
+		`data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","content":"Here"},"finish_reason":null}]}`,
+		`data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}}]},"finish_reason":null}]}`,
+		`data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"data: [DONE]",
+	}
+	return []byte(strings.Join(frames, "\n\n") + "\n\n")
+}
+
+func TestEventCodecChatOutputImagesReachResponsesAndMessages(t *testing.T) {
+	const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	const notice = "An image was generated, but this interface cannot return it."
+	for _, target := range []protocol.ID{protocol.OpenAIResponses, protocol.AnthropicMessages} {
+		stream, err := NewEventStream(protocol.OpenAIChat, target, "client-model", "resp")
+		if err != nil {
+			t.Fatalf("%s: new: %v", target, err)
+		}
+		frames := decodeEventFrames(t, stream, chatImageEventStream(), 7)
+		var output [][]byte
+		for _, frame := range frames {
+			encoded, _ := encodeEventFrame(t, stream, frame, nil)
+			output = append(output, encoded...)
+		}
+		end, err := stream.EndOutput()
+		if err != nil {
+			t.Fatalf("%s: end: %v", target, err)
+		}
+		output = append(output, end.Frames...)
+		stream.Close()
+		wire := joined(output)
+		switch target {
+		case protocol.OpenAIResponses:
+			if !strings.Contains(wire, `"image_generation_call"`) || !strings.Contains(wire, payload) {
+				t.Fatalf("Responses did not return the image: %s", wire)
+			}
+		case protocol.AnthropicMessages:
+			if !strings.Contains(wire, notice) {
+				t.Fatalf("Messages did not return the notice: %s", wire)
+			}
+			if strings.Contains(wire, payload) {
+				t.Fatalf("Messages leaked the image payload: %s", wire)
+			}
+		}
+	}
+}
+
+func TestEventCodecChatUnsupportedOutputImagesBecomeTheFixedNotice(t *testing.T) {
+	const notice = "An image was generated, but this interface cannot return it."
+	const avif = "U1lOVEhFVElDLUFWSUY="
+	frames := []string{
+		`data: {"id":"c4","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"role":"assistant","content":"Here"},"finish_reason":null}]}`,
+		`data: {"id":"c4","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{"images":[{"type":"image_url","image_url":{"url":"data:image/avif;base64,` + avif + `"}}]},"finish_reason":null}]}`,
+		`data: {"id":"c4","object":"chat.completion.chunk","created":1,"model":"wire-a","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"data: [DONE]",
+	}
+	body := []byte(strings.Join(frames, "\n\n") + "\n\n")
+	for _, target := range []protocol.ID{protocol.OpenAIResponses, protocol.AnthropicMessages} {
+		stream, err := NewEventStream(protocol.OpenAIChat, target, "client-model", "resp")
+		if err != nil {
+			t.Fatalf("%s: new: %v", target, err)
+		}
+		decoded := decodeEventFrames(t, stream, body, 7)
+		var output [][]byte
+		imageRecords := 0
+		for _, frame := range decoded {
+			for _, record := range frame.Records {
+				if record.Kind == EventImage {
+					imageRecords++
+					if record.ImageData != "" || record.ImageURL != "" || record.ImageMediaType != "" {
+						t.Fatalf("%s: notice image carried a source: %+v", target, record)
+					}
+				}
+			}
+			encoded, _ := encodeEventFrame(t, stream, frame, nil)
+			output = append(output, encoded...)
+		}
+		end, err := stream.EndOutput()
+		if err != nil {
+			t.Fatalf("%s: end: %v", target, err)
+		}
+		output = append(output, end.Frames...)
+		stream.Close()
+		wire := joined(output)
+		if imageRecords != 1 {
+			t.Fatalf("%s: image records = %d, want 1", target, imageRecords)
+		}
+		if !strings.Contains(wire, notice) {
+			t.Fatalf("%s: missing notice: %s", target, wire)
+		}
+		if strings.Contains(wire, avif) || strings.Contains(wire, "data:image") || strings.Contains(wire, `"image_generation_call"`) {
+			t.Fatalf("%s: unsupported image leaked: %s", target, wire)
+		}
+	}
+}
+
 func TestEventCodecChatToMessagesContinuationRewriteAndTeardown(t *testing.T) {
 	body := chatEventStream()
 	stream, err := NewEventStream(protocol.OpenAIChat, protocol.AnthropicMessages, "client-model", "resp")

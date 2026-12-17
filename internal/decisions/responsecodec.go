@@ -118,6 +118,7 @@ const (
 	responsePartTagThinking
 	responsePartTagToolCall
 	responsePartTagGeminiOpaque
+	responsePartTagImage
 )
 
 const (
@@ -259,6 +260,12 @@ const (
 	ResponsePartText ResponsePartKind = iota + 1
 	ResponsePartThinking
 	ResponsePartToolCall
+	// ResponsePartImage is one assistant output image. Text carries the bare
+	// base64 payload of an inline image and Name its media type; ID carries the
+	// exact HTTPS source when the image is a URL reference. Exactly one source
+	// is set, or all three are empty for the fixed notice an unsupported source
+	// becomes.
+	ResponsePartImage
 	// ResponsePartGeminiOpaque is a native Gemini part outside the semantic
 	// model. GeminiRaw carries its exact JSON object and may only be emitted to
 	// Gemini.
@@ -380,21 +387,42 @@ func responseEventsFormatError(want, actual uint32) error {
 	return fmt.Errorf("response events format mismatch: Core requires %d, linked sluice-ffi reports %d; rebuild the Rust static library and Core from the same commit (go run ./scripts/build-ffi --target <host>)", want, actual)
 }
 
+// DecodeCrossResponseEvents decodes one complete successful response body for
+// the exact Chat-to-Responses/Messages pairs. The ordinary strict rules apply,
+// plus Chat's output-image extension. A same-wire or other-pair
+// caller keeps DecodeResponseEvents.
+func DecodeCrossResponseEvents(source protocol.ID, body []byte) (ResponseEvents, error) {
+	return decodeResponseEvents(source, body, true)
+}
+
 // DecodeResponseEvents strictly decodes one complete successful response body.
 // The returned facts, parts and bypass are Go-owned: every string and byte
 // slice is copied before the Rust allocation is released. Go never parses the
 // upstream wire document.
 func DecodeResponseEvents(source protocol.ID, body []byte) (ResponseEvents, error) {
+	return decodeResponseEvents(source, body, false)
+}
+
+func decodeResponseEvents(source protocol.ID, body []byte, cross bool) (ResponseEvents, error) {
 	if len(body) > ResponseEventMaxBodyBytes {
 		return ResponseEvents{}, ErrResponseEventsTooLarge
 	}
 	sourceText := string(source)
 	var out C.SluiceResponseEventsOutput
-	transport := C.sluice_response_events_decode_v2(
-		stringPointer(sourceText), C.size_t(len(sourceText)),
-		bytePointer(body), C.size_t(len(body)),
-		&out,
-	)
+	var transport C.uint32_t
+	if cross {
+		transport = C.sluice_response_events_decode_cross_v2(
+			stringPointer(sourceText), C.size_t(len(sourceText)),
+			bytePointer(body), C.size_t(len(body)),
+			&out,
+		)
+	} else {
+		transport = C.sluice_response_events_decode_v2(
+			stringPointer(sourceText), C.size_t(len(sourceText)),
+			bytePointer(body), C.size_t(len(body)),
+			&out,
+		)
+	}
 	runtime.KeepAlive(sourceText)
 	runtime.KeepAlive(body)
 	if err := classifyResponseTransport(transport); err != nil {
@@ -645,6 +673,8 @@ func responsePartTag(kind ResponsePartKind) (uint8, bool) {
 		return responsePartTagThinking, true
 	case ResponsePartToolCall:
 		return responsePartTagToolCall, true
+	case ResponsePartImage:
+		return responsePartTagImage, true
 	case ResponsePartGeminiOpaque:
 		return responsePartTagGeminiOpaque, true
 	default:
@@ -660,6 +690,8 @@ func responsePartFromTag(tag uint8) (ResponsePartKind, bool) {
 		return ResponsePartThinking, true
 	case responsePartTagToolCall:
 		return ResponsePartToolCall, true
+	case responsePartTagImage:
+		return ResponsePartImage, true
 	case responsePartTagGeminiOpaque:
 		return ResponsePartGeminiOpaque, true
 	default:
@@ -850,6 +882,31 @@ func encodeResponsePart(part ResponsePart, strings *responseStrings) ([]byte, er
 		}
 		if err := putResponsePartString(record, &presence, strings, responsePartPresenceSignature, part.Signature, part.Signature != "", 56, 60); err != nil {
 			return nil, err
+		}
+	case ResponsePartImage:
+		if part.Phase.State != ResponsePhaseAbsent || part.Phase.Value != "" ||
+			part.Namespace != "" ||
+			part.Arguments.HasText || part.Arguments.HasJSON ||
+			part.Arguments.Text != "" || part.Arguments.JSON != "" ||
+			part.Signature != "" || part.Opaque != "" || part.GeminiRaw != "" ||
+			(part.Text == "") != (part.Name == "") ||
+			(part.Text != "" && part.ID != "") {
+			return nil, ErrInvalidArgument
+		}
+		switch {
+		case part.Text != "":
+			if err := putResponsePartString(record, &presence, strings, responsePartPresenceText, part.Text, true, 16, 20); err != nil {
+				return nil, err
+			}
+			if err := putResponsePartString(record, &presence, strings, responsePartPresenceName, part.Name, true, 32, 36); err != nil {
+				return nil, err
+			}
+		case part.ID != "":
+			if err := putResponsePartString(record, &presence, strings, responsePartPresenceID, part.ID, true, 24, 28); err != nil {
+				return nil, err
+			}
+		default:
+			// No source is the fixed notice; the empty presence word carries it.
 		}
 	case ResponsePartGeminiOpaque:
 		if part.Phase.State != ResponsePhaseAbsent || part.Phase.Value != "" ||
@@ -1330,6 +1387,27 @@ func parseResponsePart(record []byte, strings []byte, copied *int) (ResponsePart
 		part.Signature = signature
 		if hasText || hasOpaque || hasPhaseValue || hasGeminiRaw {
 			return ResponsePart{}, responseMalformed("tool part carried kind-inappropriate fields")
+		}
+	case ResponsePartImage:
+		if phaseState != responsePhaseAbsent || origin.Present ||
+			presence&^(responsePartPresenceText|responsePartPresenceID|responsePartPresenceName) != 0 {
+			return ResponsePart{}, responseMalformed("image part carried kind-inappropriate fields")
+		}
+		switch {
+		case hasText && hasName && !hasID:
+			part.Text = text
+			part.Name = name
+		case !hasText && !hasName && hasID:
+			part.ID = id
+		case !hasText && !hasName && !hasID:
+			// The empty source is the fixed notice for an image the cross
+			// decoder could not carry as bytes.
+		default:
+			return ResponsePart{}, responseMalformed("image part has no complete source")
+		}
+		if hasNamespace || hasArgumentsText || hasArgumentsJSON || hasSignature || hasOpaque ||
+			hasPhaseValue || hasGeminiRaw {
+			return ResponsePart{}, responseMalformed("image part carried kind-inappropriate fields")
 		}
 	case ResponsePartGeminiOpaque:
 		if phaseState != responsePhaseAbsent || presence != responsePartPresenceGeminiRaw || !hasGeminiRaw {

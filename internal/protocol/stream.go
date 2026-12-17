@@ -28,6 +28,11 @@ const (
 	// opened and identified by ID. It carries no content and never opens a new
 	// message item; protocols without an assistant phase ignore it.
 	EventPhase
+	// EventImage is one assistant output image. Exactly one source is set:
+	// ImageData with ImageMediaType for inline bytes, or ImageURL for an HTTPS
+	// reference. It carries no text; a target that cannot return it uses the
+	// fixed notice.
+	EventImage
 )
 
 // Event is one decoded stream occurrence. ItemIndex identifies a content item
@@ -67,6 +72,11 @@ type Event struct {
 	// InputTransformations lists only the reasons an upstream reported for
 	// dropping replayed reasoning, carried on the finish event.
 	InputTransformations []string
+	// ImageData and ImageURL are the one image source EventImage carries.
+	// ImageMediaType accompanies ImageData. They are empty on every other kind.
+	ImageData      string
+	ImageURL       string
+	ImageMediaType string
 }
 
 // Frame is one validated native stream frame and the events decoded from it.
@@ -126,6 +136,26 @@ func NewDecoder(id ID) (*Decoder, error) {
 		framer: &framer{ndjson: d.StreamFraming == FramingNDJSON},
 		dec:    c.newStreamDecoder(newLosses(false)),
 	}, nil
+}
+
+// NewDecoderForTarget prepares a decoder for one directed conversation pair.
+// The only target-dependent source extension today is Chat assistant output
+// images: they are admitted for Chat-to-Responses and Chat-to-Messages. Those
+// exact image routes also receive the approved 16 MiB cross-stream frame bound,
+// while NewDecoder keeps every previous same-wire and other-pair 1 MiB bound.
+func NewDecoderForTarget(source, target ID) (*Decoder, error) {
+	d, err := NewDecoder(source)
+	if err != nil {
+		return nil, err
+	}
+	if source == OpenAIChat && (target == OpenAIResponses || target == AnthropicMessages) {
+		d.framer.limit = maxCrossStreamFrameBytes
+		if chat, ok := d.dec.(*chatStreamDecoder); ok {
+			chat.allowImages = true
+			chat.frameBytes = maxCrossStreamFrameBytes
+		}
+	}
+	return d, nil
 }
 
 // Feed decodes the next upstream bytes. Bytes may be split anywhere, including
@@ -234,6 +264,23 @@ func NewEncoder(id ID) (*Encoder, error) {
 	return &Encoder{enc: c.newStreamEncoder(newLosses(false)), id: id}, nil
 }
 
+// NewEncoderForTarget prepares an encoder for one directed conversation pair.
+// Only the Chat-to-Responses image target receives the approved 16 MiB
+// cross-stream output bound; every ordinary constructor and unrelated target
+// keeps the legacy 1 MiB frame bound.
+func NewEncoderForTarget(source, target ID) (*Encoder, error) {
+	e, err := NewEncoder(target)
+	if err != nil {
+		return nil, err
+	}
+	if source == OpenAIChat && target == OpenAIResponses {
+		if responses, ok := e.enc.(*responsesStreamEncoder); ok {
+			responses.out.limit = maxCrossStreamFrameBytes
+		}
+	}
+	return e, nil
+}
+
 // Encode writes one event. Events that only accumulate state (usage, finish)
 // produce no bytes.
 func (e *Encoder) Encode(ev Event) ([]byte, error) {
@@ -280,11 +327,21 @@ func (e *Encoder) Fail(info ErrorInfo) []byte {
 	return e.enc.take()
 }
 
+// frameLimit resolves one optional constructor override against the legacy
+// default. Zero keeps the ordinary 1 MiB bound.
+func frameLimit(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return maxFrameBytes
+}
+
 // framer splits a byte stream into SSE events or NDJSON lines, bounding each
 // frame. It accepts LF and CRLF line ends and any split of the input, including
 // inside a multi-byte character.
 type framer struct {
 	ndjson bool
+	limit  int
 	buf    []byte
 
 	name    string
@@ -328,7 +385,7 @@ func (f *framer) pushTo(p []byte, emit func(frame) error) error {
 		}
 	}
 	f.buf = append(f.buf[:0], f.buf[start:]...)
-	if f.size+len(f.buf) > maxFrameBytes {
+	if f.size+len(f.buf) > frameLimit(f.limit) {
 		return errorf(CodeFrameTooLarge, "stream frame exceeds the size limit")
 	}
 	return nil
@@ -340,7 +397,7 @@ func (f *framer) line(line []byte) (frame, bool, error) {
 		return frame{}, false, errorf(CodeStreamProtocol, "stream frame is not valid UTF-8")
 	}
 	if f.ndjson {
-		if len(line) > maxFrameBytes {
+		if len(line) > frameLimit(f.limit) {
 			return frame{}, false, errorf(CodeFrameTooLarge, "stream frame exceeds the size limit")
 		}
 		trimmed := bytes.TrimSpace(line)
@@ -355,7 +412,7 @@ func (f *framer) line(line []byte) (frame, bool, error) {
 		return fr, ok, nil
 	}
 	f.size += len(line) + 1
-	if f.size > maxFrameBytes {
+	if f.size > frameLimit(f.limit) {
 		return frame{}, false, errorf(CodeFrameTooLarge, "stream frame exceeds the size limit")
 	}
 	if line[0] == ':' {
@@ -393,15 +450,20 @@ func (f *framer) finish() ([]frame, error) {
 	return nil, nil
 }
 
-// outbuf accumulates one encoder's output between takes.
-type outbuf struct{ b bytes.Buffer }
+// outbuf accumulates one encoder's output between takes. A zero limit keeps
+// the ordinary 1 MiB bound; only the exact Chat-to-Responses image target sets
+// the approved 16 MiB override.
+type outbuf struct {
+	b     bytes.Buffer
+	limit int
+}
 
 func (o *outbuf) sse(name string, payload any) error {
 	data, err := marshal(payload)
 	if err != nil {
 		return err
 	}
-	if len(name)+len(data)+len("event: \ndata: \n\n") > maxFrameBytes {
+	if len(name)+len(data)+len("event: \ndata: \n\n") > frameLimit(o.limit) {
 		return errorf(CodeFrameTooLarge, "output event exceeds the size limit")
 	}
 	if name != "" {
@@ -420,7 +482,7 @@ func (o *outbuf) ndjson(payload any) error {
 	if err != nil {
 		return err
 	}
-	if len(data)+1 > maxFrameBytes {
+	if len(data)+1 > frameLimit(o.limit) {
 		return errorf(CodeFrameTooLarge, "output event exceeds the size limit")
 	}
 	o.b.Write(data)

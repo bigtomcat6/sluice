@@ -922,3 +922,106 @@ func TestResponseEventsV2PreservesToolNamespaceAcrossAnArgumentEdit(t *testing.T
 		t.Fatalf("round-trip namespace = %+v", parsed.Parts[0])
 	}
 }
+
+func TestResponseEventsChatOutputImagesReachResponsesAndMessages(t *testing.T) {
+	const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	const notice = "An image was generated, but this interface cannot return it."
+	body := `{"id":"chat_image","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Here","images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}}]},"finish_reason":"stop"}]}`
+	events, err := DecodeCrossResponseEvents(protocol.OpenAIChat, []byte(body))
+	if err != nil {
+		t.Fatalf("cross decode: %v", err)
+	}
+	if len(events.Parts) != 2 || events.Parts[1].Kind != ResponsePartImage {
+		t.Fatalf("decoded parts = %+v", events.Parts)
+	}
+	if events.Parts[1].Text != payload || events.Parts[1].Name != "image/png" || events.Parts[1].ID != "" {
+		t.Fatalf("decoded image part = %+v", events.Parts[1])
+	}
+
+	responses := responseJSON(t, mustEncodeResponseEvents(t, protocol.OpenAIResponses, events))
+	output, _ := responses["output"].([]any)
+	if len(output) != 2 {
+		t.Fatalf("Responses output = %#v", responses["output"])
+	}
+	image, _ := output[1].(map[string]any)
+	if image["type"] != "image_generation_call" || image["status"] != "completed" || image["result"] != payload {
+		t.Fatalf("Responses image item = %#v", output[1])
+	}
+
+	messages := responseJSON(t, mustEncodeResponseEvents(t, protocol.AnthropicMessages, events))
+	content, _ := messages["content"].([]any)
+	if len(content) != 2 {
+		t.Fatalf("Messages content = %#v", messages["content"])
+	}
+	textBlock, _ := content[1].(map[string]any)
+	if textBlock["type"] != "text" || textBlock["text"] != notice {
+		t.Fatalf("Messages notice block = %#v", content[1])
+	}
+	if strings.Contains(string(mustEncodeResponseEvents(t, protocol.AnthropicMessages, events)), payload) {
+		t.Fatal("Messages leaked the image payload")
+	}
+}
+
+func TestResponseEventsChatUnsupportedOutputImagesBecomeTheFixedNotice(t *testing.T) {
+	const notice = "An image was generated, but this interface cannot return it."
+	const avif = "U1lOVEhFVElDLUFWSUY="
+	outputText := func(document map[string]any) string {
+		var text strings.Builder
+		output, _ := document["output"].([]any)
+		for _, raw := range output {
+			item, _ := raw.(map[string]any)
+			if item["type"] != "message" {
+				continue
+			}
+			content, _ := item["content"].([]any)
+			for _, rawPart := range content {
+				part, _ := rawPart.(map[string]any)
+				if value, ok := part["text"].(string); ok {
+					text.WriteString(value)
+				}
+			}
+		}
+		return text.String()
+	}
+	contentText := func(document map[string]any) string {
+		var text strings.Builder
+		content, _ := document["content"].([]any)
+		for _, raw := range content {
+			block, _ := raw.(map[string]any)
+			if value, ok := block["text"].(string); ok {
+				text.WriteString(value)
+			}
+		}
+		return text.String()
+	}
+	body := `{"id":"chat_image","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Here","images":[{"type":"image_url","image_url":{"url":"data:image/avif;base64,` + avif + `"}}]},"finish_reason":"stop"}]}`
+	events, err := DecodeCrossResponseEvents(protocol.OpenAIChat, []byte(body))
+	if err != nil {
+		t.Fatalf("cross decode: %v", err)
+	}
+	if len(events.Parts) != 2 || events.Parts[1].Kind != ResponsePartImage {
+		t.Fatalf("decoded parts = %+v", events.Parts)
+	}
+	if events.Parts[1].Text != "" || events.Parts[1].Name != "" || events.Parts[1].ID != "" {
+		t.Fatalf("notice image carried a source: %+v", events.Parts[1])
+	}
+
+	responses := responseJSON(t, mustEncodeResponseEvents(t, protocol.OpenAIResponses, events))
+	if text := outputText(responses); text != "Here"+notice {
+		t.Fatalf("Responses text = %q", text)
+	}
+	for _, raw := range responses["output"].([]any) {
+		if item, _ := raw.(map[string]any); item["type"] == "image_generation_call" {
+			t.Fatalf("Responses returned an unsupported image: %#v", item)
+		}
+	}
+
+	messages := responseJSON(t, mustEncodeResponseEvents(t, protocol.AnthropicMessages, events))
+	if text := contentText(messages); text != "Here"+notice {
+		t.Fatalf("Messages text = %q", text)
+	}
+	wire := string(mustEncodeResponseEvents(t, protocol.AnthropicMessages, events))
+	if strings.Contains(wire, avif) || strings.Contains(wire, "data:image") {
+		t.Fatalf("Messages leaked the unsupported source: %s", wire)
+	}
+}

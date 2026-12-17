@@ -520,6 +520,13 @@ uint32_t sluice_response_events_decode_v2(
     const uint8_t *body, size_t body_len,
     SluiceResponseEventsOutput *out);
 
+/* Strict decode with Chat output images for Chat-to-Responses/Messages only.
+ * Same envelope and preconditions as decode_v2. */
+uint32_t sluice_response_events_decode_cross_v2(
+    const uint8_t *source_id, size_t source_id_len,
+    const uint8_t *body, size_t body_len,
+    SluiceResponseEventsOutput *out);
+
 /* target_id is a conversation protocol id; events is the fixed envelope. */
 uint32_t sluice_response_events_encode_v1(
     const uint8_t *target_id, size_t target_id_len,

@@ -127,7 +127,14 @@ type goNativeStreamCodec struct {
 }
 
 func (c goNativeStreamCodec) NewDecoder() (nativeStreamDecoder, error) {
-	decoder, err := protocol.NewDecoder(c.upstream)
+	var decoder *protocol.Decoder
+	var err error
+	if c.upstream == protocol.OpenAIChat &&
+		(c.client == protocol.OpenAIResponses || c.client == protocol.AnthropicMessages) {
+		decoder, err = protocol.NewDecoderForTarget(c.upstream, c.client)
+	} else {
+		decoder, err = protocol.NewDecoder(c.upstream)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +146,7 @@ func (c goNativeStreamCodec) NewDecoder() (nativeStreamDecoder, error) {
 }
 
 func (c goNativeStreamCodec) NewEncoder() (nativeStreamEncoder, error) {
-	encoder, err := protocol.NewEncoder(c.client)
+	encoder, err := protocol.NewEncoderForTarget(c.upstream, c.client)
 	if err != nil {
 		return nil, err
 	}

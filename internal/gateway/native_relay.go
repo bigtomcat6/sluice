@@ -437,6 +437,10 @@ func nativeResponseSemantic(resp *protocol.Response) bool {
 			if part.Name != "" || nativePartArguments(part) != "" {
 				return true
 			}
+		case protocol.PartImage:
+			// Inline bytes, a URL source and the empty-source fixed notice are
+			// all represented output; the target renders what it can.
+			return true
 		}
 	}
 	return false

@@ -30,12 +30,14 @@ func NormalizeChatContentParts(data []byte, stream bool, reasoningField string) 
 	if !jsonstrict.ValidUnicode(data) || jsonstrict.CheckNoDuplicateKeys(data) != nil {
 		return data, false, nil
 	}
-	return normalizeChatContentParts(data, stream, reasoningField, false)
+	return normalizeChatContentParts(data, stream, reasoningField, false, false)
 }
 
 // The native codecs have already validated the original document. Only their
 // nonstream decoder admits legacy refusal arrays, with its original parser.
-func normalizeChatContentParts(data []byte, stream bool, reasoningField string, legacyRefusal bool) ([]byte, bool, error) {
+// allowImages keeps an array carrying an assistant image intact for the
+// directed Chat-to-Responses/Messages decoder to parse part by part.
+func normalizeChatContentParts(data []byte, stream bool, reasoningField string, legacyRefusal, allowImages bool) ([]byte, bool, error) {
 	if firstByte(data) != '{' {
 		return data, false, nil
 	}
@@ -72,10 +74,12 @@ func normalizeChatContentParts(data []byte, stream bool, reasoningField string, 
 		reasoningField = "reasoning_content"
 	}
 
-	if err := normalizeChatContentContainer(container, containerName, reasoningField); err == errLegacyChatRefusalPart {
+	if err := normalizeChatContentContainer(container, containerName, reasoningField, allowImages); err == errLegacyChatRefusalPart {
 		if !legacyRefusal {
 			return nil, false, unsupportedf("content part type is not supported")
 		}
+		return data, false, nil
+	} else if err == errChatContentImagePart && allowImages {
 		return data, false, nil
 	} else if err != nil {
 		return nil, false, err
@@ -102,8 +106,8 @@ func normalizeChatContentParts(data []byte, stream bool, reasoningField string, 
 // normalizeChatContentContainer collapses one message/delta content array into
 // its string fields. Existing reasoning aliases are reconciled even when the
 // array carries only text, so the relay restores reasoning in the mapped field.
-func normalizeChatContentContainer(container object, what, reasoningField string) error {
-	text, thinking, err := decodeChatContentArray(container["content"])
+func normalizeChatContentContainer(container object, what, reasoningField string, allowImages bool) error {
+	text, thinking, err := decodeChatContentArray(container["content"], allowImages)
 	if err != nil {
 		return err
 	}
@@ -170,10 +174,14 @@ func normalizeChatContentContainer(container object, what, reasoningField string
 // The native nonstream decoder validates the original array if this is seen.
 var errLegacyChatRefusalPart = errors.New("legacy Chat refusal part")
 
+// errChatContentImagePart tells the directed image-aware stream decoder to
+// keep the original array instead of normalizing it to a string.
+var errChatContentImagePart = errors.New("legacy Chat image part")
+
 // decodeChatContentArray reads an OpenAI-Chat-shaped content array carrying
 // only text and thinking parts. It is deliberately separate from
 // decodeChatContent: request media rules must not widen to response reasoning.
-func decodeChatContentArray(raw json.RawMessage) (string, string, error) {
+func decodeChatContentArray(raw json.RawMessage, allowImages bool) (string, string, error) {
 	items, err := decodeArray(raw, "content")
 	if err != nil {
 		return "", "", err
@@ -231,6 +239,11 @@ func decodeChatContentArray(raw json.RawMessage) (string, string, error) {
 			thinking.WriteString(partThinking)
 		case "refusal":
 			return "", "", errLegacyChatRefusalPart
+		case "image_url":
+			if allowImages {
+				return "", "", errChatContentImagePart
+			}
+			return "", "", unsupportedf("content part type is not supported")
 		default:
 			return "", "", unsupportedf("content part type is not supported")
 		}

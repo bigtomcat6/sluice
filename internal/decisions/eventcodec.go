@@ -270,6 +270,7 @@ const (
 	EventBlockEnd   EventKind = 9
 	EventUsageEvent EventKind = 10
 	EventFinish     EventKind = 11
+	EventImage      EventKind = 12
 )
 
 // EventRecord is one owned decoded record. Index is the stream-order identity
@@ -288,6 +289,14 @@ type EventRecord struct {
 	HasSignature bool
 	ID           string
 	Name         string
+
+	// Image source fields. Exactly one source is set: ImageData with
+	// ImageMediaType for an inline image, or ImageURL for an HTTPS reference.
+	// All empty is the fixed notice for an unsupported source. The other record
+	// fields stay empty on an EventImage.
+	ImageData      string
+	ImageURL       string
+	ImageMediaType string
 
 	StopSequence    string
 	HasStopSequence bool
@@ -886,6 +895,25 @@ func parseEventRecord(record []byte, strings []byte, copied *int) (EventRecord, 
 		return parsed, true
 	case EventFinish:
 		return parsed, (presence == 0 || presence == 16) && validEventFinish(finish)
+	case EventImage:
+		if !noUsage || parsed.HasSignature || blockKind != 0 || toolIndex != 0 {
+			return EventRecord{}, false
+		}
+		switch presence {
+		case 1 | 8:
+			parsed.ImageData = parsed.Text
+			parsed.ImageMediaType = parsed.Name
+			parsed.Text, parsed.Name = "", ""
+		case 4:
+			parsed.ImageURL = parsed.ID
+			parsed.ID = ""
+		case 0:
+			// The empty source is the fixed notice for an unsupported image;
+			// no payload, media type or URL is carried.
+		default:
+			return EventRecord{}, false
+		}
+		return parsed, true
 	default:
 		return EventRecord{}, false
 	}
@@ -1231,7 +1259,11 @@ func encodeEventEdits(mask EventEditMask, edits EventEdits) ([]byte, error) {
 // little-endian envelope. It is immediately consumed by the synchronous FFI
 // call and never retained by Rust.
 func encodeEventRecord(record EventRecord) ([]byte, error) {
-	if record.Kind == 0 || record.Kind > EventFinish {
+	if record.Kind == 0 || record.Kind > EventImage {
+		return nil, malformedEvent()
+	}
+	if record.Kind != EventImage &&
+		(record.ImageData != "" || record.ImageURL != "" || record.ImageMediaType != "") {
 		return nil, malformedEvent()
 	}
 	fixed := make([]byte, eventRecordBytes)
@@ -1355,6 +1387,30 @@ func encodeEventRecord(record EventRecord) ([]byte, error) {
 		}
 		if err := putField(16, record.StopSequence, record.HasStopSequence, 104, 108); err != nil {
 			return nil, err
+		}
+	case EventImage:
+		if record.BlockKind != 0 || record.ToolIndex != 0 ||
+			record.Text != "" || record.Signature != "" || record.HasSignature ||
+			record.ID != "" || record.Name != "" ||
+			record.StopSequence != "" || record.HasStopSequence || record.Finish != 0 {
+			return nil, malformedEvent()
+		}
+		switch {
+		case record.ImageData == "" && record.ImageMediaType == "" && record.ImageURL == "":
+			// The empty source is the fixed notice; it carries no fields.
+		case record.ImageData != "" && record.ImageMediaType != "" && record.ImageURL == "":
+			if err := putField(1, record.ImageData, true, 72, 76); err != nil {
+				return nil, err
+			}
+			if err := putField(8, record.ImageMediaType, true, 96, 100); err != nil {
+				return nil, err
+			}
+		case record.ImageData == "" && record.ImageMediaType == "" && record.ImageURL != "":
+			if err := putField(4, record.ImageURL, true, 88, 92); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, malformedEvent()
 		}
 	}
 	binary.LittleEndian.PutUint16(fixed[4:6], presence)

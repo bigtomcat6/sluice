@@ -163,6 +163,7 @@ pub const EVENT_DETAIL_SCHEMA_RESPONSES_TOOL_NAME: u16 = 23;
 pub const EVENT_DETAIL_SCHEMA_GEMINI_PART_TYPE: u16 = 24;
 pub const EVENT_DETAIL_SCHEMA_GEMINI_FUNCTION_NAME: u16 = 25;
 pub const EVENT_DETAIL_SCHEMA_OLLAMA_FUNCTION_NAME: u16 = 26;
+pub const EVENT_DETAIL_SCHEMA_CHAT_CONTENT_PART: u16 = 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCodecError {
@@ -307,6 +308,16 @@ pub enum EventRecord {
         block: u64,
         data: String,
     },
+    /// One assistant output image. Exactly one source is set: `data` with
+    /// `media_type` for an inline image, or `url` for an HTTPS reference. All
+    /// three empty is the fixed notice for an unsupported source; the URL or
+    /// payload is never retained in that form.
+    Image {
+        block: u64,
+        media_type: String,
+        data: String,
+        url: String,
+    },
     ToolStart {
         block: u64,
         index: u64,
@@ -360,6 +371,17 @@ impl EventRecord {
             Event::Opaque { block, data } => Self::Opaque {
                 block: block.0,
                 data: data.clone(),
+            },
+            Event::Image {
+                block,
+                media_type,
+                data,
+                url,
+            } => Self::Image {
+                block: block.0,
+                media_type: media_type.clone(),
+                data: data.clone(),
+                url: url.clone(),
             },
             Event::ToolNamespace { .. } => return None,
             Event::ToolStart {
@@ -429,6 +451,17 @@ impl EventRecord {
                 block: BlockId(block),
                 data,
             },
+            Self::Image {
+                block,
+                media_type,
+                data,
+                url,
+            } => Event::Image {
+                block: BlockId(block),
+                media_type,
+                data,
+                url,
+            },
             Self::ToolStart {
                 block,
                 index,
@@ -476,6 +509,12 @@ impl EventRecord {
             Self::Thinking { text, .. } => text.len(),
             Self::Signature { signature, .. } => signature.len(),
             Self::Opaque { data, .. } => data.len(),
+            Self::Image {
+                media_type,
+                data,
+                url,
+                ..
+            } => media_type.len() + data.len() + url.len(),
             Self::ToolStart {
                 id,
                 name,
@@ -597,6 +636,7 @@ fn editable_mask(record: &EventRecord) -> EventEditMask {
         EventRecord::Start
         | EventRecord::BlockStart { .. }
         | EventRecord::Opaque { .. }
+        | EventRecord::Image { .. }
         | EventRecord::BlockEnd { .. }
         | EventRecord::Usage(_) => EventEditMask::NONE,
     }
@@ -693,6 +733,7 @@ fn apply_edits(record: &mut EventRecord, mask: EventEditMask, edits: EventEdits)
         EventRecord::Start
         | EventRecord::BlockStart { .. }
         | EventRecord::Opaque { .. }
+        | EventRecord::Image { .. }
         | EventRecord::BlockEnd { .. }
         | EventRecord::Usage(_) => {}
     }
@@ -1047,7 +1088,15 @@ impl EventStream {
         Self {
             source,
             same_wire: source == target,
-            decoder: Decoder::new(source, source != target),
+            decoder: Decoder::new(
+                source,
+                source != target,
+                source == Protocol::OpenAiChat
+                    && matches!(
+                        target,
+                        Protocol::OpenAiResponses | Protocol::AnthropicMessages
+                    ),
+            ),
             encoder: Encoder::new(
                 target,
                 source,
@@ -2281,6 +2330,7 @@ fn upstream_failed_detail(source: Protocol, event: Option<&str>, value: &Value) 
 /// The detail names a fixed member pattern, never an upstream value.
 fn schema_detail(schema: AdapterSchema) -> u16 {
     match schema {
+        AdapterSchema::ChatContentPart => EVENT_DETAIL_SCHEMA_CHAT_CONTENT_PART,
         AdapterSchema::ChatToolType => EVENT_DETAIL_SCHEMA_CHAT_TOOL_TYPE,
         AdapterSchema::ChatToolName => EVENT_DETAIL_SCHEMA_CHAT_TOOL_NAME,
         AdapterSchema::MessagesBlockType => EVENT_DETAIL_SCHEMA_MESSAGES_BLOCK_TYPE,

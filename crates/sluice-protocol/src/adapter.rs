@@ -107,6 +107,7 @@ pub enum AdapterConversion {
 /// member name pattern, never an upstream value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdapterSchema {
+    ChatContentPart,
     ChatToolType,
     ChatToolName,
     MessagesBlockType,
@@ -124,6 +125,7 @@ pub(crate) enum AdapterSchema {
 impl AdapterSchema {
     pub(crate) fn category(self) -> &'static str {
         match self {
+            Self::ChatContentPart => "content part",
             Self::ChatToolType | Self::ChatToolName => "tool call",
             Self::MessagesBlockType => "content block",
             Self::MessagesToolName => "tool call",
@@ -139,6 +141,7 @@ impl AdapterSchema {
 
     pub(crate) fn path(self) -> &'static str {
         match self {
+            Self::ChatContentPart => "choices[].delta.content[].type",
             Self::ChatToolType => "choices[].delta.tool_calls[].type",
             Self::ChatToolName => "choices[].delta.tool_calls[].function.name",
             Self::MessagesBlockType => "content_block.type",

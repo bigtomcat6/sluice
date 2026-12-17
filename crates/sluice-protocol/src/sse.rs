@@ -7,9 +7,9 @@ pub struct SseEvent {
     pub data: String,
 }
 
-/// One ordered framing result. `Truncated` marks the exact position where an
-/// over-bound line or event was discarded, so an ordered consumer can process
-/// every valid frame before it and stop before any frame after it. `feed` and
+/// One ordered framing result. `Truncated` marks an event discarded for
+/// exceeding a bound or containing invalid UTF-8. An ordered consumer can
+/// process every valid frame before it and stop before any frame after it. `feed` and
 /// `finish` keep their historical event-only shape for consumers that forward
 /// bytes and only need the aggregate counter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +31,15 @@ pub struct SseDecoder {
     event: Option<String>,
     data: String,
     event_open: bool,
-    data_truncated: bool,
+    /// Raw wire bytes of the current event, including every line terminator and
+    /// every comment or ignored field. The event bound applies to this total,
+    /// not only to the retained `data` fields.
+    event_bytes: usize,
+    /// A bound was crossed for the current event. Ignore every remaining line
+    /// until its terminating blank line, then report one `Truncated`.
+    discard_event: bool,
+    /// The tail of a line that already crossed the line bound is still being
+    /// read; ignore it through its terminator.
     skip_line: bool,
     finished: bool,
     bom_checked: bool,
@@ -50,7 +58,8 @@ impl SseDecoder {
             event: None,
             data: String::new(),
             event_open: false,
-            data_truncated: false,
+            event_bytes: 0,
+            discard_event: false,
             skip_line: false,
             finished: false,
             bom_checked: true,
@@ -67,7 +76,8 @@ impl SseDecoder {
             event: None,
             data: String::new(),
             event_open: false,
-            data_truncated: false,
+            event_bytes: 0,
+            discard_event: false,
             skip_line: false,
             finished: false,
             bom_checked: false,
@@ -118,7 +128,7 @@ impl SseDecoder {
         }
         let mut out = Vec::new();
         self.frame_pending(&mut out);
-        self.finish_partial_line(&mut out);
+        self.finish_partial_line();
         out
     }
 
@@ -133,7 +143,7 @@ impl SseDecoder {
             self.pending.extend_from_slice(chunk);
             self.frame_pending(&mut out);
         }
-        self.finish_partial_line(&mut out);
+        self.finish_partial_line();
         out
     }
 
@@ -181,37 +191,61 @@ impl SseDecoder {
             if buffer[pos] == b'\r' && buffer.get(pos + 1) == Some(&b'\n') {
                 consumed += 1;
             }
+            let line_bytes = consumed - start;
             start = consumed;
             if self.skip_line {
+                // This terminator ends the tail of an already over-bound line.
                 self.skip_line = false;
                 continue;
             }
+            if line.is_empty() {
+                // The blank separator closes the event: report one truncation
+                // for a discarded event or dispatch a valid one.
+                if self.discard_event {
+                    self.finish_discarded_event(out);
+                } else {
+                    self.event_bytes = 0;
+                    if let Some(item) = self.dispatch() {
+                        out.push(item);
+                    }
+                }
+                continue;
+            }
+            if self.discard_event {
+                // A discarded event never translates a suffix, including a
+                // usage-only data line, before its blank separator.
+                continue;
+            }
             if over_line_bound {
-                self.truncated_events += 1;
-                self.discard_current_event();
-                out.push(SseItem::Truncated);
+                self.begin_event_discard();
+                continue;
+            }
+            self.event_bytes = self.event_bytes.saturating_add(line_bytes);
+            if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                self.begin_event_discard();
                 continue;
             }
             // The line is processed directly from the read buffer; only the
             // retained event data is copied.
-            if let Some(item) = self.process_line(line) {
-                out.push(item);
-            }
+            self.process_line(line);
         }
         start
     }
 
-    fn finish_partial_line(&mut self, out: &mut Vec<SseItem>) {
-        if self.pending.len() > MAX_SSE_LINE_BYTES {
+    fn finish_partial_line(&mut self) {
+        let trailing_cr = self.pending.ends_with(b"\r");
+        if self.pending.len() - usize::from(trailing_cr) > MAX_SSE_LINE_BYTES {
             self.pending.clear();
+            // Even when skipping the line, resolve CR vs. CRLF on the next read.
+            if trailing_cr {
+                self.pending.push(b'\r');
+            }
             self.skip_line = true;
-            self.truncated_events += 1;
-            self.discard_current_event();
-            out.push(SseItem::Truncated);
+            self.begin_event_discard();
         }
     }
 
-    /// Number of over-bound lines/events discarded. Read by the same-protocol
+    /// Number of over-bound or invalid UTF-8 events discarded. Read by the same-protocol
     /// normalizer; ordered consumers get the exact position from [`SseItem`].
     pub fn truncated_events(&self) -> u64 {
         self.truncated_events
@@ -235,7 +269,7 @@ impl SseDecoder {
     /// Call after `finish_framed_ordered` to detect a partial line or an event
     /// that was never closed by a blank line. Neither is a framed EOF.
     pub fn has_unframed_tail(&self) -> bool {
-        !self.pending.is_empty() || self.event_open || self.skip_line
+        !self.pending.is_empty() || self.event_open || self.skip_line || self.discard_event
     }
 
     /// Also salvage an unterminated tail for observation (e.g. usage). An
@@ -253,18 +287,25 @@ impl SseDecoder {
         let mut out = self.finish_framed_ordered();
         if !self.pending.is_empty() && !self.skip_line {
             let line = std::mem::take(&mut self.pending);
-            if line.len() > MAX_SSE_LINE_BYTES {
-                self.truncated_events += 1;
-                // The event this line belonged to is truncated as a whole;
-                // do not dispatch the data accumulated before it.
-                self.discard_current_event();
-                out.push(SseItem::Truncated);
-            } else if let Some(item) = self.process_line(&line) {
-                out.push(item);
+            if !self.discard_event {
+                if line.len() > MAX_SSE_LINE_BYTES {
+                    self.begin_event_discard();
+                } else {
+                    self.event_bytes = self.event_bytes.saturating_add(line.len());
+                    if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                        self.begin_event_discard();
+                    } else {
+                        self.process_line(&line);
+                    }
+                }
             }
         }
         self.pending.clear();
-        if self.data_has_content() || self.event.is_some() {
+        if self.discard_event {
+            // An over-bound event that never reached its blank separator is
+            // still truncated, and still reports exactly one ordered marker.
+            self.finish_discarded_event(&mut out);
+        } else if self.data_has_content() || self.event.is_some() {
             if let Some(item) = self.dispatch() {
                 out.push(item);
             }
@@ -276,23 +317,34 @@ impl SseDecoder {
         !self.data.is_empty()
     }
 
-    /// Forget the event currently being accumulated. A truncated event must
-    /// not dispatch a partial payload built from the lines before the one that
-    /// crossed a bound.
-    fn discard_current_event(&mut self) {
+    /// Forget every byte of the event currently being accumulated. Its suffix
+    /// must not become a new event before the terminating blank line.
+    fn begin_event_discard(&mut self) {
         self.event = None;
         self.data.clear();
         self.event_open = false;
-        self.data_truncated = false;
+        self.event_bytes = 0;
+        self.discard_event = true;
     }
 
-    fn process_line(&mut self, line: &[u8]) -> Option<SseItem> {
-        let text = String::from_utf8_lossy(line);
-        if text.is_empty() {
-            return self.dispatch();
-        }
+    /// Close the discarded event at its blank separator or EOF and report its
+    /// one ordered truncation marker.
+    fn finish_discarded_event(&mut self, out: &mut Vec<SseItem>) {
+        self.discard_event = false;
+        self.skip_line = false;
+        self.event_bytes = 0;
+        self.truncated_events += 1;
+        out.push(SseItem::Truncated);
+    }
+
+    fn process_line(&mut self, line: &[u8]) {
+        // Lossy replacements could expand retained data past the wire bound.
+        let Ok(text) = std::str::from_utf8(line) else {
+            self.begin_event_discard();
+            return;
+        };
         if text.starts_with(':') {
-            return None;
+            return;
         }
         let (field, value) = match text.find(':') {
             Some(idx) => {
@@ -302,36 +354,26 @@ impl SseDecoder {
                 }
                 (&text[..idx], value)
             }
-            None => (text.as_ref(), ""),
+            None => (text, ""),
         };
         self.event_open |= matches!(field, "event" | "data");
         match field {
             "event" => self.event = Some(value.to_string()),
-            "data" if !self.data_truncated => {
-                if self.data.len() + value.len() + 1 > MAX_SSE_EVENT_BYTES {
-                    self.data_truncated = true;
-                    self.data.clear();
-                } else {
-                    if !self.data.is_empty() {
-                        self.data.push('\n');
-                    }
-                    self.data.push_str(value);
+            "data" => {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
                 }
+                self.data.push_str(value);
             }
             _ => {}
         }
-        None
     }
 
     fn dispatch(&mut self) -> Option<SseItem> {
         self.event_open = false;
+        self.event_bytes = 0;
         let event = self.event.take();
         let data = std::mem::take(&mut self.data);
-        let truncated = std::mem::replace(&mut self.data_truncated, false);
-        if truncated {
-            self.truncated_events += 1;
-            return Some(SseItem::Truncated);
-        }
         if data.is_empty() {
             return None;
         }
@@ -349,8 +391,11 @@ fn events_only(items: Vec<SseItem>) -> Vec<SseEvent> {
         .collect()
 }
 
-pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
-pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+// One 5 MiB assistant image is about 7 MiB as bare base64 inside a single SSE
+// data line. Both bounds match the encoder's 16 MiB retained-state budget so a
+// complete image event fits without widening any other stream budget.
+pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Encode one SSE event. `data` must be the exact event payload (no newline
 /// inside unless multi-line). A trailing blank line is appended.
@@ -424,7 +469,11 @@ mod tests {
     #[test]
     fn line_bound_is_independent_of_chunk_partition() {
         let frame = oversized_line_frame(MAX_SSE_LINE_BYTES);
-        for chunk_size in [frame.len(), MAX_SSE_LINE_BYTES, 4096] {
+        // The gateway's real 64 KiB read splits are covered by the dedicated
+        // large-SSE integration test; this unit test keeps the in-place and
+        // one-chunk-boundary partitions without re-scanning a 16 MiB line in
+        // thousands of debug-build chunks.
+        for chunk_size in [frame.len(), MAX_SSE_LINE_BYTES] {
             let items = ordered(&frame.chunks(chunk_size).collect::<Vec<&[u8]>>());
             assert_eq!(
                 items,
@@ -480,9 +529,9 @@ mod tests {
     fn event_bound_is_reported_at_dispatch_with_the_valid_prefix_intact() {
         // Each line is under the line bound; together they exceed the event
         // bound, so truncation is detected when the event is dispatched.
-        let line = "x".repeat(240 * 1024);
+        let line = "x".repeat(MAX_SSE_EVENT_BYTES / 4 + 1);
         let mut wire = b"data: {\"ok\":1}\n\n".to_vec();
-        for _ in 0..5 {
+        for _ in 0..4 {
             wire.extend_from_slice(format!("data: {line}\n").as_bytes());
         }
         wire.push(b'\n');

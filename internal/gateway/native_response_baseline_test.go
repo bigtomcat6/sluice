@@ -286,11 +286,14 @@ func TestNativeThinkingRequirementDefersFirstClientData(t *testing.T) {
 }
 
 // Native response limits keep their fixed gateway categories. A frame above
-// the SSE bound fails before commit, decoder-retained output above its bound
-// fails after the already delivered prefix, and an upstream non-stream body
-// above the fixed response bound never reaches the client.
+// the default protocol stream frame bound fails before commit, decoder-retained
+// output above its bound fails after the already delivered prefix, and an
+// upstream non-stream body above the fixed response bound never reaches the
+// client.
 func TestNativeResponseOverlimitCategories(t *testing.T) {
-	t.Run("frame above the SSE bound", func(t *testing.T) {
+	t.Run("frame above the default stream frame bound", func(t *testing.T) {
+		// Responses-to-Chat is not one of the image-capable Chat source pairs,
+		// so it keeps the legacy 1 MiB frame bound.
 		body := []byte("data: " + strings.Repeat("x", MaxSSEEventBytes) + "\n\n")
 		recorder := httptest.NewRecorder()
 		result, err := Relay(context.Background(), recorder, nativeStreamResponse(t, protocol.OpenAIResponses, body, false), RelayOptions{
