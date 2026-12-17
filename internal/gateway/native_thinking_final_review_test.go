@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -67,21 +68,29 @@ func TestPolicyPreflightKeepsSelectedIntentAndTarget(t *testing.T) {
 	}
 }
 
-// TestPolicyPreflightKeepsStrictSiblings pins the other half of repro 2: the
-// probe may not hide an unrelated member of a governed control just because the
-// selected level overrides that control's thinking value.
-func TestPolicyPreflightKeepsStrictSiblings(t *testing.T) {
+// TestPolicyPreflightToleratesUnknownThinkingSibling pins the other half of
+// repro 2: the probe tolerates an unrelated member of a governed control even
+// though the selected level overrides that control's thinking value. The real
+// selected body strips the unknown member while preserving the known
+// conversation and the forced target level.
+func TestPolicyPreflightToleratesUnknownThinkingSibling(t *testing.T) {
 	request := nativeRequest(t, configured.RequestContext{Protocol: protocol.Gemini, EndpointID: "build"},
 		`{"contents":[{"role":"user","parts":[{"text":"before"}]},{"role":"model","parts":[{"text":"reply"}]}],`+
 			`"generationConfig":{"thinkingConfig":{"thinkingBudget":4096,"unknown":true}}}`)
-	err := ValidateSelectedRequestPolicy(request, matrixTargetRoute(protocol.OpenAIChat, "high"))
-	if err == nil {
-		t.Fatal("policy preflight accepted an unrelated thinking member")
+	route := matrixTargetRoute(protocol.OpenAIChat, "high")
+	if err := ValidateSelectedRequestPolicy(request, route); err != nil {
+		t.Fatalf("policy preflight rejected an unknown thinking sibling: %v", err)
 	}
-	var refusal *upstream.ThinkingUnsupportedError
-	if errors.As(err, &refusal) {
-		t.Fatalf("strict sibling became a thinking refusal: %v", err)
+	selected, err := ValidateSelectedRequestResult(request, route)
+	if err != nil {
+		t.Fatalf("selected request rejected an unknown thinking sibling: %v", err)
 	}
+	if bytes.Contains(selected.Body, []byte(`"unknown"`)) {
+		t.Fatalf("unknown sibling reached the target: %s", selected.Body)
+	}
+	selectedOptionJSONEqual(t, string(selected.Body),
+		`{"messages":[{"content":"before","role":"user"},{"content":"reply","role":"assistant"}],`+
+			`"model":"deepseek-v4-1-flash-1017","reasoning_effort":"high","stream":false}`)
 }
 
 // TestMistralUnlistedModelIsNotTheEmptyStyleException pins repro 3. The official
