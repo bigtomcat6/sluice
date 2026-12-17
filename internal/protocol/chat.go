@@ -70,7 +70,7 @@ func (chatCodec) decodeRequestTop(top object, messages []json.RawMessage, ctx *r
 	calls := map[string]string{}
 	answered := map[string]bool{}
 	for _, raw := range messages {
-		if err := decodeChatMessage(raw, req, l, calls, answered); err != nil {
+		if err := decodeChatMessage(raw, req, l, calls, answered, ctx.strictImages); err != nil {
 			return nil, err
 		}
 	}
@@ -237,7 +237,7 @@ func decodeChatSampling(f *fields, req *Request) error {
 	return nil
 }
 
-func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[string]string, answered map[string]bool) error {
+func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[string]string, answered map[string]bool, strictImages bool) error {
 	m, err := decodeObject(raw, "message")
 	if err != nil {
 		return err
@@ -255,7 +255,7 @@ func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[s
 		if !hasContent {
 			return invalidf("system message content is required")
 		}
-		parts, err := decodeChatContent(content, false)
+		parts, err := decodeChatContent(content, false, false)
 		if err != nil {
 			return err
 		}
@@ -272,7 +272,7 @@ func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[s
 		if !hasContent {
 			return invalidf("user message content is required")
 		}
-		parts, err := decodeChatContent(content, true)
+		parts, err := decodeChatContent(content, true, strictImages)
 		if err != nil {
 			return err
 		}
@@ -301,7 +301,7 @@ func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[s
 			}
 		}
 		if hasContent {
-			contentParts, err := decodeChatContent(content, false)
+			contentParts, err := decodeChatContent(content, false, false)
 			if err != nil {
 				return err
 			}
@@ -354,7 +354,7 @@ func decodeChatMessage(raw json.RawMessage, req *Request, l *losses, calls map[s
 		answered[callID] = true
 		var result []Part
 		if hasContent {
-			if result, err = decodeChatContent(content, false); err != nil {
+			if result, err = decodeChatContent(content, false, false); err != nil {
 				return err
 			}
 		}
@@ -380,7 +380,7 @@ func endsWithToolResult(m Message) bool {
 // Images, PDF files and native audio are accepted only when allowMedia is set,
 // which is reserved for the top level of a user message. Every other media
 // kind and unknown part kinds are always rejected.
-func decodeChatContent(raw json.RawMessage, allowMedia bool) ([]Part, error) {
+func decodeChatContent(raw json.RawMessage, allowMedia, strictImages bool) ([]Part, error) {
 	if firstByte(raw) == '"' {
 		text, err := decodeString(raw, "content")
 		if err != nil {
@@ -425,7 +425,7 @@ func decodeChatContent(raw json.RawMessage, allowMedia bool) ([]Part, error) {
 			if !allowMedia {
 				return nil, unsupportedf("multimodal content cannot be converted")
 			}
-			part, err := decodeChatImagePart(item)
+			part, err := decodeChatImagePart(item, strictImages)
 			if err != nil {
 				return nil, err
 			}
@@ -458,7 +458,7 @@ func decodeChatContent(raw json.RawMessage, allowMedia bool) ([]Part, error) {
 // decodeChatImagePart reads Chat's nested image_url object. Only a URL or a
 // base64 data URL is accepted, plus an explicit auto/low/high detail; the
 // shared image validator owns source and byte checks.
-func decodeChatImagePart(item object) (Part, error) {
+func decodeChatImagePart(item object, strictImages bool) (Part, error) {
 	if len(restOf(item, "type", "image_url")) > 0 {
 		return Part{}, unsupportedf("content part contains an unsupported field")
 	}
@@ -488,7 +488,7 @@ func decodeChatImagePart(item object) (Part, error) {
 	if err != nil {
 		return Part{}, err
 	}
-	part, err := chatImageSource(url, detail)
+	part, err := chatImageSource(url, detail, strictImages)
 	if err != nil {
 		return Part{}, err
 	}
@@ -517,30 +517,9 @@ func decodeChatImageDetail(image object) (string, error) {
 	return "", unsupportedf("image detail is not supported")
 }
 
-// decodeChatDocumentPart reads Chat's user file content part. The shared
-// inspector owns the strict Chat field and PDF-only scope; the second read
-// only materializes the already-validated source and filename into the IR.
+// decodeChatDocumentPart materializes the validated inline file into the IR.
 func decodeChatDocumentPart(item object) (Part, error) {
-	if err := inspectChatDocumentPart(item); err != nil {
-		return Part{}, err
-	}
-	rawFile, ok := item["file"]
-	if !ok {
-		return Part{}, invalidf("document content part source is required")
-	}
-	file, err := decodeObject(rawFile, "file")
-	if err != nil {
-		return Part{}, err
-	}
-	filename, err := documentWireString(file, "filename", "file filename", false)
-	if err != nil {
-		return Part{}, err
-	}
-	ref, err := documentWireString(file, "file_data", "file data", true)
-	if err != nil {
-		return Part{}, err
-	}
-	document, err := documentPartFromWireSource(ref, filename, "", true)
+	_, _, document, err := chatDocumentInput(item)
 	if err != nil {
 		return Part{}, err
 	}
@@ -550,7 +529,7 @@ func decodeChatDocumentPart(item object) (Part, error) {
 // chatImageSource converts Chat's wire URL into exactly one IR source. A data
 // URL is unwrapped without re-encoding its bytes; any other string stays the
 // original URL for the shared validator to audit.
-func chatImageSource(url, detail string) (Part, error) {
+func chatImageSource(url, detail string, strictImages bool) (Part, error) {
 	if !strings.HasPrefix(url, "data:") {
 		return Part{Kind: PartImage, URL: url, Detail: detail}, nil
 	}
@@ -561,6 +540,16 @@ func chatImageSource(url, detail string) (Part, error) {
 	mediaType := strings.TrimSuffix(strings.TrimPrefix(meta, "data:"), ";base64")
 	if !strings.HasPrefix(mediaType, "image/") {
 		return Part{}, unsupportedf("image data URL must carry an image media type")
+	}
+	if strictImages {
+		if err := validateInlineImageStrict(mediaType, data); err != nil {
+			return Part{}, err
+		}
+	} else {
+		var err error
+		if mediaType, err = canonicalImageMediaType(mediaType, data); err != nil {
+			return Part{}, err
+		}
 	}
 	return Part{Kind: PartImage, MediaType: mediaType, Data: data, Detail: detail}, nil
 }
@@ -1008,9 +997,10 @@ func validateChatAudioPart(p Part) error {
 	return nil
 }
 
-// validateChatDocumentPart keeps Chat's file vocabulary to inline PDF only.
-// Chat cannot carry a document URL, detail, title, context or citations flag;
-// those fields are refused rather than dropped.
+// validateChatDocumentPart keeps Chat's file vocabulary to inline PDF and
+// plain-text sources. Chat cannot carry a document URL or detail; a Messages
+// title names the file, its context becomes a preceding text part, and
+// citations are a server behavior hint that this target drops.
 func validateChatDocumentPart(p Part) error {
 	if err := ValidateDocumentPart(p); err != nil {
 		return err
@@ -1019,10 +1009,15 @@ func validateChatDocumentPart(p Part) error {
 	if d.URL != "" {
 		return unsupportedf("Chat file does not support a URL")
 	}
-	if d.MediaType != documentPDF {
-		return unsupportedf("Chat file only supports PDF")
+	if d.MediaType != documentPDF && d.MediaType != documentText {
+		return unsupportedf("Chat file only supports PDF or text/plain")
 	}
-	if d.Detail != "" || d.Title != "" || d.Context != "" || d.CitationsEnabled != nil {
+	if d.Detail != "" {
+		return unsupportedf("document detail cannot be represented")
+	}
+	if d.MediaType == documentText && d.CitationsEnabled != nil {
+		// Citations remain outside Chat's text-document path; only an inline
+		// PDF may drop the hint on a Chat target.
 		return unsupportedf("document metadata cannot be represented")
 	}
 	return nil
@@ -1043,6 +1038,14 @@ func chatUserContent(parts []Part) []any {
 			}
 			out = append(out, obj().set("type", "image_url").set("image_url", image))
 		case PartDocument:
+			d := p.Document
+			if d.Context != "" {
+				out = append(out, obj().set("type", "text").set("text", d.Context))
+			}
+			if d.MediaType == documentText {
+				out = append(out, obj().set("type", "text").set("text", chatTextDocumentText(d)))
+				continue
+			}
 			out = append(out, chatDocumentContent(p))
 		case PartAudio:
 			out = append(out, chatAudioContent(p))
@@ -1059,15 +1062,41 @@ func chatAudioContent(p Part) *ordered {
 		set("input_audio", obj().set("data", a.Data).set("format", a.Format))
 }
 
-// chatDocumentContent writes one Chat file part. file_data is bare base64 as
-// the Chat schema specifies; the PDF bytes and filename are unchanged.
+// chatDocumentContent writes one Chat file part. PDF bytes become the explicit
+// application/pdf data URL Chat expects, and the file always carries a name: an
+// explicit source filename, a Messages title with .pdf, or document.pdf.
 func chatDocumentContent(p Part) *ordered {
 	d := p.Document
-	file := obj().set("file_data", d.Data)
-	if d.Filename != "" {
-		file.set("filename", d.Filename)
-	}
+	file := obj().set("file_data", "data:"+documentPDF+";base64,"+d.Data).
+		set("filename", chatPDFFilename(d))
 	return obj().set("type", "file").set("file", file)
+}
+
+// chatPDFFilename is Chat's required PDF filename rule.
+func chatPDFFilename(d *DocumentInput) string {
+	if d.Filename != "" {
+		return d.Filename
+	}
+	if d.Title == "" {
+		return "document.pdf"
+	}
+	if strings.HasSuffix(strings.ToLower(d.Title), ".pdf") {
+		return d.Title
+	}
+	return d.Title + ".pdf"
+}
+
+// chatTextDocumentText is the Chat text spelling of a plain-text document: its
+// filename or title, a newline, then the body.
+func chatTextDocumentText(d *DocumentInput) string {
+	name := d.Filename
+	if name == "" {
+		name = d.Title
+	}
+	if name == "" {
+		return d.Data
+	}
+	return name + "\n" + d.Data
 }
 
 // chatImageWireURL wraps inline bytes as a data URL without changing them.
@@ -1303,7 +1332,7 @@ func (chatCodec) decodeResponse(body []byte, l *losses) (*Response, error) {
 		}
 	}
 	if raw, ok := message.get("content"); ok {
-		parts, err := decodeChatContent(raw, false)
+		parts, err := decodeChatContent(raw, false, false)
 		if err != nil {
 			return nil, err
 		}

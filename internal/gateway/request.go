@@ -399,7 +399,7 @@ func validateSelectedResponses(req ValidatedRequest, route configured.Route, che
 		}
 		return SelectedRequest{}, errf(CodeInvalidRequest, "the selected request could not be validated")
 	}
-	media, err := req.audit.InspectMedia(protocol.OpenAIResponses, body, limits.HardCapLimit())
+	media, err := protocol.InspectStrictResponsesMediaTop(top)
 	if err != nil {
 		return SelectedRequest{}, selectedProtocolError(err)
 	}
@@ -498,8 +498,14 @@ func finishSelectedChat(req ValidatedRequest, route configured.Route, checkOutpu
 	}
 	// AssembleBody already checked effective stream_options/include_usage without
 	// rejecting vendor options or looking back at the pre-overlay client value.
-	if _, err := selectedMediaCached(req.audit, protocol.OpenAIChat, body, req.bodyLimits().HardCapLimit()); err != nil {
+	limit := req.bodyLimits().HardCapLimit()
+	media, err := selectedMediaCached(req.audit, protocol.OpenAIChat, body, limit)
+	if err != nil {
 		return SelectedRequest{}, err
+	}
+	body, err = protocol.NormalizeSelectedChatMediaWithin(body, top, media, limit)
+	if err != nil {
+		return SelectedRequest{}, selectedProtocolError(err)
 	}
 	return SelectedRequest{Body: body, Thinking: requirement, Lossy: lossy}, nil
 }

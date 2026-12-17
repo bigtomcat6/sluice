@@ -98,9 +98,14 @@ func validateDocumentInput(d DocumentInput) error {
 	}
 	if d.CitationsEnabled != nil {
 		if *d.CitationsEnabled {
-			return unsupportedf("document citations cannot be enabled")
-		}
-		if d.URL == "" && d.MediaType != documentPDF && d.MediaType != documentText {
+			// Only an inline PDF may carry enabled citations across Chat or
+			// Responses; the decoder keeps the flag so those targets can ignore
+			// it. Same-wire Messages and every other media/target keep the old
+			// refusal.
+			if d.URL != "" || d.MediaType != documentPDF {
+				return unsupportedf("document citations cannot be enabled")
+			}
+		} else if d.URL == "" && d.MediaType != documentPDF && d.MediaType != documentText {
 			return unsupportedf("document citations are not supported for this media type")
 		}
 	}
@@ -257,32 +262,37 @@ func parseDocumentDataURL(raw string) (string, string, error) {
 // only inline PDF bytes. Unknown siblings are stripped at the request
 // boundary; this inspector reads only the source members it owns.
 func inspectChatDocumentPart(item object) error {
+	_, _, _, err := chatDocumentInput(item)
+	return err
+}
+
+func chatDocumentInput(item object) (object, string, DocumentInput, error) {
 	// Unknown siblings were already removed by the request boundary. Known
 	// source alternatives this wire cannot carry stay typed refusals.
 	rawFile, ok := item.get("file")
 	if !ok {
-		return invalidf("document content part source is required")
+		return nil, "", DocumentInput{}, invalidf("document content part source is required")
 	}
 	file, err := decodeObject(rawFile, "file")
 	if err != nil {
-		return err
+		return nil, "", DocumentInput{}, err
 	}
 	filename, err := documentWireString(file, "filename", "file filename", false)
 	if err != nil {
-		return err
+		return nil, "", DocumentInput{}, err
 	}
 	ref, err := documentWireString(file, "file_data", "file data", true)
 	if err != nil {
-		return err
+		return nil, "", DocumentInput{}, err
 	}
 	document, err := documentPartFromWireSource(ref, filename, "", true)
 	if err != nil {
-		return err
+		return nil, "", DocumentInput{}, err
 	}
-	if document.MediaType != documentPDF {
-		return unsupportedf("Chat file only supports PDF")
+	if document.MediaType != documentPDF && document.MediaType != documentText {
+		return nil, "", DocumentInput{}, unsupportedf("Chat file only supports PDF or text/plain")
 	}
-	return ValidateDocumentPart(Part{Kind: PartDocument, Document: &document})
+	return file, ref, document, nil
 }
 
 // inspectResponsesDocumentPart validates one input_file item. Exactly one of
@@ -334,7 +344,7 @@ func inspectResponsesDocumentPart(item object) error {
 // PDF base64/url forms and its explicit text/plain form are admitted here;
 // file IDs, container uploads and enabled citations are not. Unknown siblings
 // were already removed by the request boundary.
-func inspectAnthropicDocumentBlock(block object) error {
+func inspectAnthropicDocumentBlock(block object, strict bool) error {
 	title, err := documentWireString(block, "title", "document title", false)
 	if err != nil {
 		return err
@@ -346,6 +356,9 @@ func inspectAnthropicDocumentBlock(block object) error {
 	citations, err := documentCitations(block)
 	if err != nil {
 		return err
+	}
+	if strict && citations != nil && *citations {
+		return unsupportedf("document citations cannot be enabled")
 	}
 	rawSource, ok := block.get("source")
 	if !ok {
@@ -400,8 +413,10 @@ func inspectAnthropicDocumentBlock(block object) error {
 	return ValidateDocumentPart(Part{Kind: PartDocument, Document: &document})
 }
 
-// documentCitations admits only the omitted form or an explicit
-// {"enabled":false}. true is refused before send, never rewritten to false.
+// documentCitations admits the omitted form or a well-formed
+// {"enabled":bool}. Enabled is kept for the caller: only an inline PDF may
+// drop it when converting to Chat or Responses, while same-wire Messages and
+// every other media/target keep the old refusal.
 func documentCitations(block object) (*bool, error) {
 	raw, present := block["citations"]
 	if !present {
@@ -424,9 +439,6 @@ func documentCitations(block object) (*bool, error) {
 	enabled, err := decodeBool(rawEnabled, "document citations enabled")
 	if err != nil {
 		return nil, err
-	}
-	if enabled {
-		return nil, unsupportedf("document citations cannot be enabled")
 	}
 	return &enabled, nil
 }

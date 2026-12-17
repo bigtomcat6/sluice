@@ -142,7 +142,7 @@ func (responsesCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 			return nil, unsupportedFieldf("stream_options", "stream_options requests cannot be converted")
 		}
 	}
-	if err := responsesMessageFields(top, f, req, l); err != nil {
+	if err := responsesMessageFields(top, f, req, l, ctx.strictImages); err != nil {
 		return nil, err
 	}
 	if raw, ok := f.takePresent("prompt_cache_options"); ok {
@@ -169,7 +169,7 @@ func (responsesCodec) decodeRequest(body []byte, ctx *requestContext) (*Request,
 	return req, nil
 }
 
-func responsesMessageFields(top object, f *fields, req *Request, l *losses) error {
+func responsesMessageFields(top object, f *fields, req *Request, l *losses, strictImages bool) error {
 	var err error
 	if raw, ok := f.take("model"); ok {
 		if req.Model, err = decodeString(raw, "model"); err != nil {
@@ -206,7 +206,7 @@ func responsesMessageFields(top object, f *fields, req *Request, l *losses) erro
 			return err
 		}
 		for _, raw := range items {
-			if err := decodeResponsesItem(raw, req, l); err != nil {
+			if err := decodeResponsesItem(raw, req, l, strictImages); err != nil {
 				return err
 			}
 		}
@@ -412,7 +412,7 @@ func decodeResponsesTextRequest(raw json.RawMessage) (*ResponseFormat, *string, 
 	return out, &verbosity, nil
 }
 
-func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
+func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses, strictImages bool) error {
 	item, err := decodeObject(raw, "input item")
 	if err != nil {
 		return err
@@ -428,7 +428,7 @@ func decodeResponsesItem(raw json.RawMessage, req *Request, l *losses) error {
 	}
 	switch kind {
 	case "message":
-		return decodeResponsesMessage(item, req, l)
+		return decodeResponsesMessage(item, req, l, strictImages)
 	case "additional_tools":
 		return decodeResponsesAdditionalTools(item, req, l)
 	case "function_call":
@@ -522,7 +522,7 @@ func decodeResponsesCompactionItem(item object) (Part, error) {
 	return Part{Kind: PartThinking, ID: id, Opaque: ciphertext, Compaction: true, Origin: OpenAIResponses}, nil
 }
 
-func decodeResponsesMessage(item object, req *Request, l *losses) error {
+func decodeResponsesMessage(item object, req *Request, l *losses, strictImages bool) error {
 	role, err := item.requiredStr("role", "message role")
 	if err != nil {
 		return err
@@ -565,7 +565,7 @@ func decodeResponsesMessage(item object, req *Request, l *losses) error {
 	}
 	// Images and files are user content only. Tool results and every other role
 	// keep the text-only contract.
-	parts, err := decodeResponsesContent(rawContent, role == "user")
+	parts, err := decodeResponsesContent(rawContent, role == "user", strictImages)
 	if err != nil {
 		return err
 	}
@@ -601,7 +601,7 @@ func decodeResponsesMessage(item object, req *Request, l *losses) error {
 // decodeResponsesContent reads a string or an array of content parts. Images
 // and files are accepted only where allowMedia is set, which is reserved for a
 // user message; audio and unknown parts are outside this release.
-func decodeResponsesContent(raw json.RawMessage, allowMedia bool) ([]Part, error) {
+func decodeResponsesContent(raw json.RawMessage, allowMedia, strictImages bool) ([]Part, error) {
 	if firstByte(raw) == '"' {
 		text, err := decodeString(raw, "content")
 		if err != nil {
@@ -658,7 +658,7 @@ func decodeResponsesContent(raw json.RawMessage, allowMedia bool) ([]Part, error
 			if !allowMedia {
 				return nil, unsupportedf("multimodal content cannot be converted")
 			}
-			part, err := decodeResponsesImage(item)
+			part, err := decodeResponsesImage(item, strictImages)
 			if err != nil {
 				return nil, err
 			}
@@ -759,7 +759,7 @@ func documentFileExtension(name string) string {
 // source as a bare image_url string: a data URL becomes inline base64, while
 // an ordinary URL keeps its original string. A file_id source and the Chat
 // object form are not part of this release.
-func decodeResponsesImage(item object) (Part, error) {
+func decodeResponsesImage(item object, strictImages bool) (Part, error) {
 	if _, exists := item["file_id"]; exists {
 		return Part{}, unsupportedf("image file sources cannot be converted")
 	}
@@ -780,6 +780,11 @@ func decodeResponsesImage(item object) (Part, error) {
 		if err != nil {
 			return Part{}, err
 		}
+		if !strictImages {
+			if part.MediaType, err = canonicalImageMediaType(part.MediaType, part.Data); err != nil {
+				return Part{}, err
+			}
+		}
 	} else {
 		part.URL = imageURL
 	}
@@ -797,6 +802,11 @@ func decodeResponsesImage(item object) (Part, error) {
 			part.Detail = detail
 		default:
 			return Part{}, invalidf("input_image detail is not recognized")
+		}
+	}
+	if strictImages && part.MediaType != "" {
+		if err := validateInlineImageStrict(part.MediaType, part.Data); err != nil {
+			return Part{}, err
 		}
 	}
 	if err := ValidateImagePart(part); err != nil {
@@ -1002,7 +1012,7 @@ func decodeResponsesCallOutput(item object, req *Request, custom bool) error {
 	if !ok {
 		return invalidf("function_call_output output is required")
 	}
-	content, err := decodeResponsesContent(rawOutput, false)
+	content, err := decodeResponsesContent(rawOutput, false, false)
 	if err != nil {
 		return err
 	}
@@ -1484,6 +1494,9 @@ func responsesUserItems(input []any, parts []Part) ([]any, error) {
 			}
 			content = append(content, item)
 		case PartDocument:
+			if p.Document != nil && p.Document.URL == "" && p.Document.Context != "" {
+				content = append(content, obj().set("type", "input_text").set("text", p.Document.Context))
+			}
 			item, err := responsesDocumentItem(p)
 			if err != nil {
 				return nil, err
@@ -1508,8 +1521,9 @@ func responsesUserItems(input []any, parts []Part) ([]any, error) {
 
 // responsesDocumentItem writes one user input_file. Inline bytes are wrapped
 // back into a data URL; text/plain raw text is re-encoded because the wire form
-// is always base64. An ordinary URL keeps its original string. Fields that
-// Responses cannot express are refused by validateResponsesDocumentPart.
+// is always base64. An ordinary URL keeps its original string. Responses has no
+// title or context: a title names the file, while context was written as a
+// preceding input_text part. Citations are dropped on this target.
 func responsesDocumentItem(p Part) (*ordered, error) {
 	if err := validateResponsesDocumentPart(p); err != nil {
 		return nil, err
@@ -1523,8 +1537,8 @@ func responsesDocumentItem(p Part) (*ordered, error) {
 	} else {
 		item.set("file_data", "data:"+d.MediaType+";base64,"+d.Data)
 	}
-	if d.Filename != "" {
-		item.set("filename", d.Filename)
+	if filename := responseDocumentFilename(d); filename != "" {
+		item.set("filename", filename)
 	}
 	if d.Detail != "" {
 		item.set("detail", d.Detail)
@@ -1532,14 +1546,36 @@ func responsesDocumentItem(p Part) (*ordered, error) {
 	return item, nil
 }
 
+// responseDocumentFilename maps an explicit filename or a Messages title to the
+// optional Responses filename. A PDF title gains .pdf like the Chat rule.
+func responseDocumentFilename(d *DocumentInput) string {
+	if d.Filename != "" {
+		return d.Filename
+	}
+	if d.Title == "" {
+		return ""
+	}
+	if d.MediaType == documentPDF && !strings.HasSuffix(strings.ToLower(d.Title), ".pdf") {
+		return d.Title + ".pdf"
+	}
+	return d.Title
+}
+
 // validateResponsesDocumentPart keeps the Responses field vocabulary and the
 // shared source/allowlist rules together before a document leaves this codec.
+// A URL keeps the old metadata guard; an inline PDF may drop citations while a
+// title names the file and context becomes a preceding text part. Inline text
+// keeps the old citations guard.
 func validateResponsesDocumentPart(p Part) error {
 	if err := ValidateDocumentPart(p); err != nil {
 		return err
 	}
 	d := p.Document
-	if d.Title != "" || d.Context != "" || d.CitationsEnabled != nil {
+	if d.URL != "" {
+		if d.Title != "" || d.Context != "" || d.CitationsEnabled != nil {
+			return unsupportedf("document metadata cannot be represented")
+		}
+	} else if d.MediaType == documentText && d.CitationsEnabled != nil {
 		return unsupportedf("document metadata cannot be represented")
 	}
 	return validateResponsesDocumentInput(*d)

@@ -448,6 +448,7 @@ struct UnknownFields {
     skipped: Option<RequestSchema>,
     usable: bool,
     present: bool,
+    strict_image_error: Option<AdapterError>,
 }
 
 impl Default for UnknownFields {
@@ -459,6 +460,7 @@ impl Default for UnknownFields {
             skipped: None,
             usable: false,
             present: false,
+            strict_image_error: None,
         }
     }
 }
@@ -974,6 +976,7 @@ pub fn decode_request(
         true,
         &mut losses,
     )
+    .map(|(ir, _)| ir)
 }
 
 fn decode_request_with(
@@ -982,7 +985,7 @@ fn decode_request_with(
     stream: bool,
     admission: bool,
     losses: &mut RequestLosses,
-) -> Result<RequestIr, AdapterError> {
+) -> Result<(RequestIr, Option<AdapterError>), AdapterError> {
     let model = snapshot.model().unwrap_or_default();
     let mut ir = RequestIr::from_source(stream, model);
     let mut unknown = UnknownFields::default();
@@ -1046,9 +1049,27 @@ fn decode_request_with(
             return Err(AdapterError::invalid("request has no usable content"));
         }
     }
+    let strict_image_error = unknown.strict_image_error.take();
     ir.unknown_fields = unknown.finish();
     losses.add(RequestLoss::UnknownField, ir.unknown_fields.len());
-    Ok(ir)
+    Ok((ir, strict_image_error))
+}
+
+// A reusable source view accepts the cross-wire grammar. Targets outside that
+// grammar must see the original admission result, not the normalized MIME.
+fn check_original_image_admission(
+    source: Protocol,
+    target: Protocol,
+    error: Option<&AdapterError>,
+) -> Result<(), RequestConversionFailure> {
+    if let Some(error) = error {
+        if source == Protocol::OpenAiResponses && target == source
+            || matches!(target, Protocol::Gemini | Protocol::Ollama)
+        {
+            return Err(RequestConversionError::from_adapter(error.clone()).into());
+        }
+    }
+    Ok(())
 }
 
 /// Encode the IR in one of the native conversation protocols.
@@ -2293,7 +2314,7 @@ fn validate_native_responses_content(
                     )
                     .unsupported_media());
                 }
-                validate_native_responses_image(part)?;
+                validate_native_responses_image(part, liberal)?;
             }
             "input_file" => {
                 if !user {
@@ -2316,7 +2337,10 @@ fn validate_native_responses_content(
     Ok(())
 }
 
-fn validate_native_responses_image(part: &Map<String, Value>) -> Result<(), AdapterError> {
+fn validate_native_responses_image(
+    part: &Map<String, Value>,
+    liberal: bool,
+) -> Result<(), AdapterError> {
     if part.contains_key("file_id") {
         return Err(
             AdapterError::unsupported("image file sources cannot be converted").unsupported_media(),
@@ -2331,7 +2355,11 @@ fn validate_native_responses_image(part: &Map<String, Value>) -> Result<(), Adap
         return Err(AdapterError::invalid("image_url must be a string"));
     };
     let detail = native_image_detail(part)?;
-    media::validate_image_wire_source(reference, &detail)
+    if liberal {
+        media::validate_cross_image_wire_source(reference, &detail)
+    } else {
+        media::validate_strict_image_wire_source(reference, &detail)
+    }
 }
 
 fn validate_native_responses_document(part: &Map<String, Value>) -> Result<(), AdapterError> {
@@ -2660,6 +2688,7 @@ fn decode_chat(
         if let Some(schema) = normalized_unknown.skipped {
             unknown.skip(schema);
         }
+        unknown.strict_image_error = normalized_unknown.strict_image_error;
         false
     };
 
@@ -3296,7 +3325,7 @@ fn decode_chat_image(
     let url = take_required_nonempty_string(&mut image, "url", "image_url url")?;
     let detail = take_optional_detail(&mut image, "image detail")?;
     unknown.pop();
-    media::image_from_wire_source_owned(url, detail)
+    media::cross_image_from_wire_source_owned(url, detail, &mut unknown.strict_image_error)
 }
 
 fn decode_chat_document(
@@ -3315,8 +3344,10 @@ fn decode_chat_document(
     let reference = take_required_nonempty_string(&mut file, "file_data", "file data")?;
     unknown.pop();
     let document = media::document_from_wire_data_owned(reference, filename, String::new(), true)?;
-    if document.media_type != DOCUMENT_PDF {
-        return Err(AdapterError::unsupported("Chat file only supports PDF"));
+    if document.media_type != DOCUMENT_PDF && document.media_type != DOCUMENT_TEXT {
+        return Err(AdapterError::unsupported(
+            "Chat file only supports PDF or text/plain",
+        ));
     }
     Ok(document)
 }
@@ -4095,7 +4126,7 @@ fn decode_responses_image(
     unknown.strip(item, &["type", "image_url", "detail"]);
     let reference = take_required_nonempty_string(item, "image_url", "input_image image_url")?;
     let detail = take_optional_detail(item, "input_image detail")?;
-    media::image_from_wire_source_owned(reference, detail)
+    media::cross_image_from_wire_source_owned(reference, detail, &mut unknown.strict_image_error)
 }
 
 fn decode_responses_document(
@@ -5352,6 +5383,11 @@ fn decode_messages_image(
             part.media_type =
                 take_required_nonempty_string(&mut source, "media_type", "image media type")?;
             part.data = take_required_nonempty_string(&mut source, "data", "image data")?;
+            if unknown.strict_image_error.is_none() {
+                unknown.strict_image_error = part.validate().err();
+            }
+            part.media_type =
+                media::canonical_image_media_type(&part.media_type, &part.data)?.to_owned();
         }
         "url" => {
             unknown.strip(&source, &["type", "url"]);
@@ -5369,7 +5405,7 @@ fn decode_messages_image(
         }
     }
     unknown.pop();
-    part.validate()?;
+    part.validate_cross()?;
     Ok(Some(part))
 }
 
@@ -7474,12 +7510,7 @@ fn document_citations(
         ));
     }
     let enabled = as_bool(raw_enabled, "document citations enabled")?;
-    if enabled {
-        return Err(AdapterError::unsupported(
-            "document citations cannot be enabled",
-        ));
-    }
-    Ok(Some(false))
+    Ok(Some(enabled))
 }
 
 // ---------------------------------------------------------------------------
@@ -7617,7 +7648,7 @@ fn encode_chat(
                         }
                         RequestPart::Document(document) => {
                             has_media = true;
-                            content.push(chat_document_content(document)?);
+                            content.extend(chat_document_parts(document)?);
                         }
                         RequestPart::Audio(audio) => {
                             has_media = true;
@@ -7816,7 +7847,7 @@ fn chat_assistant_message(
 }
 
 fn chat_image_content(image: &ImagePart) -> Result<Value, AdapterError> {
-    image.validate()?;
+    image.validate_cross()?;
     let url = if image.url.is_empty() {
         format!("data:{};base64,{}", image.media_type, image.data)
     } else {
@@ -7833,35 +7864,94 @@ fn chat_image_content(image: &ImagePart) -> Result<Value, AdapterError> {
     Ok(Value::Object(out))
 }
 
-fn chat_document_content(document: &DocumentPart) -> Result<Value, AdapterError> {
+/// The Chat filename for a PDF document. Chat always carries one: an explicit
+/// source filename wins, a Messages title becomes `<title>.pdf`, and the
+/// synthetic fallback is `document.pdf`.
+fn chat_pdf_filename(document: &DocumentPart) -> String {
+    if !document.filename.is_empty() {
+        return document.filename.clone();
+    }
+    if document.title.is_empty() {
+        return "document.pdf".to_owned();
+    }
+    append_pdf_extension(&document.title)
+}
+
+fn append_pdf_extension(title: &str) -> String {
+    if title.to_ascii_lowercase().ends_with(".pdf") {
+        title.to_owned()
+    } else {
+        format!("{title}.pdf")
+    }
+}
+
+/// The Chat text spelling of a plain-text document: its filename or title,
+/// then a newline, then the body. Messages has no filename, so its title names
+/// the text when no explicit filename exists.
+fn chat_text_document_text(document: &DocumentPart) -> String {
+    let name = if !document.filename.is_empty() {
+        &document.filename
+    } else {
+        &document.title
+    };
+    if name.is_empty() {
+        document.data.clone()
+    } else {
+        format!("{name}\n{}", document.data)
+    }
+}
+
+fn chat_document_parts(document: &DocumentPart) -> Result<Vec<Value>, AdapterError> {
     document.validate()?;
     if !document.url.is_empty() {
         return Err(
             AdapterError::unsupported("Chat file does not support a URL").unsupported_media(),
         );
     }
-    if document.media_type != DOCUMENT_PDF {
-        return Err(AdapterError::unsupported("Chat file only supports PDF").unsupported_media());
-    }
-    if !document.detail.is_empty()
-        || !document.title.is_empty()
-        || !document.context.is_empty()
-        || document.citations_enabled.is_some()
-    {
+    if !document.detail.is_empty() {
         return Err(
-            AdapterError::unsupported("document metadata cannot be represented")
+            AdapterError::unsupported("document detail cannot be represented").unsupported_media(),
+        );
+    }
+    // Messages context has no Chat field; it leads the file as its own text
+    // part. Citations are a server behavior hint, not request content, so they
+    // are ignored on a cross-protocol target.
+    let mut parts = Vec::with_capacity(2);
+    if !document.context.is_empty() {
+        parts.push(json!({"type": "text", "text": document.context}));
+    }
+    if document.media_type == DOCUMENT_TEXT {
+        // Citations remain outside Chat's text-document path; only an inline
+        // PDF may drop them on a Chat target.
+        if document.citations_enabled.is_some() {
+            return Err(
+                AdapterError::unsupported("document metadata cannot be represented")
+                    .unsupported_media(),
+            );
+        }
+        parts.push(json!({"type": "text", "text": chat_text_document_text(document)}));
+        return Ok(parts);
+    }
+    if document.media_type != DOCUMENT_PDF {
+        return Err(
+            AdapterError::unsupported("Chat file only supports PDF or text/plain")
                 .unsupported_media(),
         );
     }
     let mut file = Map::new();
-    file.insert("file_data".into(), Value::String(document.data.clone()));
-    if !document.filename.is_empty() {
-        file.insert("filename".into(), Value::String(document.filename.clone()));
-    }
+    file.insert(
+        "file_data".into(),
+        Value::String(format!("data:{DOCUMENT_PDF};base64,{}", document.data)),
+    );
+    file.insert(
+        "filename".into(),
+        Value::String(chat_pdf_filename(document)),
+    );
     let mut out = Map::new();
     out.insert("type".into(), Value::String("file".into()));
     out.insert("file".into(), Value::Object(file));
-    Ok(Value::Object(out))
+    parts.push(Value::Object(out));
+    Ok(parts)
 }
 
 fn chat_audio_content(audio: &AudioPart) -> Result<Value, AdapterError> {
@@ -8186,7 +8276,13 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
                 content.push(json!({"type": "input_text", "text": text}));
             }
             RequestPart::Image(image) => content.push(responses_image_item(image)?),
-            RequestPart::Document(document) => content.push(responses_document_item(document)?),
+            RequestPart::Document(document) => {
+                document.validate()?;
+                if document.url.is_empty() && !document.context.is_empty() {
+                    content.push(json!({"type": "input_text", "text": document.context}));
+                }
+                content.push(responses_document_item(document)?);
+            }
             RequestPart::Audio(audio) => {
                 audio.validate()?;
                 return Err(
@@ -8238,7 +8334,7 @@ fn responses_user_items(input: &mut Vec<Value>, parts: &[RequestPart]) -> Result
 }
 
 fn responses_image_item(image: &ImagePart) -> Result<Value, AdapterError> {
-    image.validate()?;
+    image.validate_cross()?;
     let url = if image.url.is_empty() {
         format!("data:{};base64,{}", image.media_type, image.data)
     } else {
@@ -8255,16 +8351,40 @@ fn responses_image_item(image: &ImagePart) -> Result<Value, AdapterError> {
 
 fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
-    if !document.title.is_empty()
-        || !document.context.is_empty()
-        || document.citations_enabled.is_some()
-    {
+    validate_responses_document(document)?;
+    // A URL document keeps its old metadata guard: Responses cannot carry a
+    // Messages title or context, and neither source may add citations there.
+    // Inline PDFs may drop the citations hint; inline text keeps the old guard.
+    if !document.url.is_empty() {
+        if !document.title.is_empty()
+            || !document.context.is_empty()
+            || document.citations_enabled.is_some()
+        {
+            return Err(
+                AdapterError::unsupported("document metadata cannot be represented")
+                    .unsupported_media(),
+            );
+        }
+    } else if document.media_type == DOCUMENT_TEXT && document.citations_enabled.is_some() {
         return Err(
             AdapterError::unsupported("document metadata cannot be represented")
                 .unsupported_media(),
         );
     }
-    validate_responses_document(document)?;
+    // Responses has no title or context. A title names the inline file like a
+    // Chat filename; context was emitted as a preceding input_text part.
+    // Citations are a server behavior hint and are dropped for inline PDFs.
+    let filename = if !document.filename.is_empty() {
+        document.filename.clone()
+    } else if !document.title.is_empty() {
+        if document.media_type == DOCUMENT_PDF {
+            append_pdf_extension(&document.title)
+        } else {
+            document.title.clone()
+        }
+    } else {
+        String::new()
+    };
     let mut item = Map::new();
     item.insert("type".into(), Value::String("input_file".into()));
     if !document.url.is_empty() {
@@ -8287,8 +8407,8 @@ fn responses_document_item(document: &DocumentPart) -> Result<Value, AdapterErro
             )),
         );
     }
-    if !document.filename.is_empty() {
-        item.insert("filename".into(), Value::String(document.filename.clone()));
+    if !filename.is_empty() {
+        item.insert("filename".into(), Value::String(filename));
     }
     if !document.detail.is_empty() {
         item.insert("detail".into(), Value::String(document.detail.clone()));
@@ -8713,7 +8833,7 @@ fn messages_blocks(
             }
             RequestPart::Image(image) => {
                 if message.role != RequestRole::User {
-                    image.validate()?;
+                    image.validate_cross()?;
                     return Err(
                         AdapterError::unsupported("image content cannot be represented")
                             .unsupported_media(),
@@ -8786,7 +8906,7 @@ fn messages_blocks(
 }
 
 fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
-    image.validate()?;
+    image.validate_cross()?;
     if !image.detail.is_empty() {
         return Err(
             AdapterError::unsupported("image detail cannot be represented").unsupported_media(),
@@ -8809,15 +8929,24 @@ fn anthropic_image_block(image: &ImagePart) -> Result<Value, AdapterError> {
 
 fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterError> {
     document.validate()?;
-    if !document.filename.is_empty() {
+    if !document.detail.is_empty() {
+        return Err(
+            AdapterError::unsupported("document detail cannot be represented").unsupported_media(),
+        );
+    }
+    if !document.url.is_empty() && !document.filename.is_empty() {
+        // A URL document keeps the old guard: Messages cannot carry a Chat or
+        // Responses filename. Only inline files map a filename to a title.
         return Err(
             AdapterError::unsupported("document filename cannot be represented")
                 .unsupported_media(),
         );
     }
-    if !document.detail.is_empty() {
+    if document.citations_enabled == Some(true) {
+        // Same-wire Messages keeps its old refusal; only Chat/Responses targets
+        // drop an inline PDF's enabled-citations hint.
         return Err(
-            AdapterError::unsupported("document detail cannot be represented").unsupported_media(),
+            AdapterError::unsupported("document citations cannot be enabled").unsupported_media(),
         );
     }
     let mut source = Map::new();
@@ -8841,8 +8970,18 @@ fn anthropic_document_block(document: &DocumentPart) -> Result<Value, AdapterErr
     let mut block = Map::new();
     block.insert("type".into(), Value::String("document".into()));
     block.insert("source".into(), Value::Object(source));
-    if !document.title.is_empty() {
-        block.insert("title".into(), Value::String(document.title.clone()));
+    // Chat and Responses carry a filename; Messages names an inline document
+    // with a title instead. An explicit title wins when both exist, while a URL
+    // keeps only the title the source actually carried.
+    let title = if !document.title.is_empty() {
+        Some(document.title.clone())
+    } else if document.url.is_empty() && !document.filename.is_empty() {
+        Some(document.filename.clone())
+    } else {
+        None
+    };
+    if let Some(title) = title {
+        block.insert("title".into(), Value::String(title));
     }
     if !document.context.is_empty() {
         block.insert("context".into(), Value::String(document.context.clone()));
@@ -9965,7 +10104,7 @@ pub(crate) fn convert_request_with_policy(
         }
     }
     let numbers = RequestNumbers::exact();
-    let (mut ir, restore_losses) = prepare_request_ir(source, snapshot, options, &numbers)?;
+    let (mut ir, restore_losses) = prepare_request_ir(source, target, snapshot, options, &numbers)?;
     if removed.contains(&"safety_identifier") {
         // A configured removal owns the field; never revive the Messages
         // metadata.user_id fallback for this target.
@@ -10018,16 +10157,18 @@ pub(crate) fn convert_request_with_policy(
 
 fn prepare_request_ir(
     source: Protocol,
+    target: Protocol,
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
     numbers: &RequestNumbers,
 ) -> Result<(RequestIr, RequestLosses), RequestConversionFailure> {
     let fields = RequestFields { snapshot, numbers };
     let mut source_losses = RequestLosses::default();
-    let mut ir = decode_request_with(source, &fields, options.stream, false, &mut source_losses)
-        .map_err(|error| {
-            RequestConversionFailure::from(RequestConversionError::from_adapter(error))
-        })?;
+    let (mut ir, strict_image_error) =
+        decode_request_with(source, &fields, options.stream, false, &mut source_losses).map_err(
+            |error| RequestConversionFailure::from(RequestConversionError::from_adapter(error)),
+        )?;
+    check_original_image_admission(source, target, strict_image_error.as_ref())?;
     // Every conversation source except Gemini carries its stream flag in the
     // body, and the decoded request is compared against the frozen mode after
     // the source shape is accepted. Gemini selects the mode in the path.
@@ -10093,10 +10234,10 @@ fn encoder_losses(target: Protocol, ir: &RequestIr, options: &EncodeOptions<'_>)
                         losses.add(RequestLoss::Thinking, 1);
                     }
                 }
-                RequestPart::ToolResult(result) => {
-                    if result.is_error && target != Protocol::AnthropicMessages {
-                        losses.add(RequestLoss::ToolError, 1);
-                    }
+                RequestPart::ToolResult(result)
+                    if result.is_error && target != Protocol::AnthropicMessages =>
+                {
+                    losses.add(RequestLoss::ToolError, 1);
                 }
                 _ => {}
             }
@@ -11404,9 +11545,10 @@ enum OpenAiUserPart<'a> {
 }
 
 fn parse_openai_image<'a>(reference: &'a str, detail: &'a str) -> Option<OpenAiImagePart<'a>> {
-    media::validate_image_wire_source(reference, detail).ok()?;
+    media::validate_cross_image_wire_source(reference, detail).ok()?;
     if let Some(rest) = reference.strip_prefix("data:") {
         let (media_type, data) = rest.split_once(";base64,")?;
+        let media_type = media::canonical_image_media_type(media_type, data).ok()?;
         Some(OpenAiImagePart {
             media_type,
             data,
@@ -11663,18 +11805,24 @@ fn write_openai_document(
 ) -> Option<()> {
     if source_responses {
         // Chat has no URL document and no document detail. The canonical
-        // writer also keeps only filename plus the bare base64 payload.
+        // writer also keeps only filename plus the inline data URL; a
+        // plain-text file becomes a text part there, so this borrowed writer
+        // leaves it to the canonical path.
         if !document.url.is_empty() || !document.detail.is_empty() {
             return None;
         }
         if document.media_type != DOCUMENT_PDF {
             return None;
         }
-        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":")
+        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":\"data:")
             .ok()?;
-        write_json_string(out, document.data)?;
-        if !document.filename.is_empty() {
-            out.write_all(b",\"filename\":").ok()?;
+        out.write_all(document.media_type.as_bytes()).ok()?;
+        out.write_all(b";base64,").ok()?;
+        out.write_all(document.data.as_bytes()).ok()?;
+        out.write_all(b"\",\"filename\":").ok()?;
+        if document.filename.is_empty() {
+            write_json_string(out, "document.pdf")?;
+        } else {
             write_json_string(out, document.filename)?;
         }
         out.write_all(b"}}").ok()
@@ -13361,14 +13509,14 @@ fn parse_direct_messages_image(raw: &str) -> Option<MessagesBlockKind<'_>> {
     })?;
     match (kind?, media_type, data, url) {
         ("url", None, None, Some(source)) => {
-            media::validate_image_values("", "", source, "").ok()?;
+            media::validate_cross_image_values("", "", source, "").ok()?;
             Some(MessagesBlockKind::Image {
                 source,
                 media_type: None,
             })
         }
         ("base64", Some(media_type), Some(source), None) => {
-            media::validate_image_values(media_type, source, "", "").ok()?;
+            let media_type = media::canonical_image_media_type(media_type, source).ok()?;
             Some(MessagesBlockKind::Image {
                 source,
                 media_type: Some(media_type),
@@ -14002,12 +14150,15 @@ fn write_messages_user<W: std::io::Write>(
                             return None;
                         };
                         if media_type != DOCUMENT_PDF {
+                            // A plain-text document becomes a Chat text part.
                             return None;
                         }
-                        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":")
+                        out.write_all(b"{\"type\":\"file\",\"file\":{\"file_data\":\"data:")
                             .ok()?;
-                        write_json_string(out, source)?;
-                        out.write_all(b"}}").ok()?;
+                        out.write_all(media_type.as_bytes()).ok()?;
+                        out.write_all(b";base64,").ok()?;
+                        out.write_all(source.as_bytes()).ok()?;
+                        out.write_all(b"\",\"filename\":\"document.pdf\"}}").ok()?;
                     }
                     MessagesBlockKind::Text(raw) => {
                         out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
@@ -15259,10 +15410,18 @@ fn write_chat_to_messages_messages<W: std::io::Write>(
                     continue;
                 }
                 writer.begin(MessagesRole::User)?;
+                let mut first_block = true;
+                let mut open_block = |writer: &mut ChatMessagesWriter<'_, W>| -> Option<()> {
+                    if !std::mem::take(&mut first_block) {
+                        writer.out.write_all(b",").ok()?;
+                    }
+                    Some(())
+                };
                 if raw.starts_with('[') {
                     for part in &shape.user_parts[start..end] {
                         match part {
                             OpenAiUserPart::Text(raw) if raw.len() > 2 => {
+                                open_block(&mut writer)?;
                                 writer.out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
                                 writer.out.write_all(raw.as_bytes()).ok()?;
                                 writer.out.write_all(b"}").ok()?;
@@ -15272,6 +15431,7 @@ fn write_chat_to_messages_messages<W: std::io::Write>(
                                 if !image.detail.is_empty() {
                                     return None;
                                 }
+                                open_block(&mut writer)?;
                                 writer
                                     .out
                                     .write_all(b"{\"type\":\"image\",\"source\":{")
@@ -15291,9 +15451,10 @@ fn write_chat_to_messages_messages<W: std::io::Write>(
                                 writer.out.write_all(b"}}").ok()?;
                             }
                             OpenAiUserPart::Document(document) => {
-                                if !document.filename.is_empty() || !document.detail.is_empty() {
+                                if !document.detail.is_empty() {
                                     return None;
                                 }
+                                open_block(&mut writer)?;
                                 writer
                                     .out
                                     .write_all(b"{\"type\":\"document\",\"source\":{")
@@ -15310,7 +15471,12 @@ fn write_chat_to_messages_messages<W: std::io::Write>(
                                     writer.out.write_all(b",\"data\":").ok()?;
                                     write_json_string(writer.out, document.data)?;
                                 }
-                                writer.out.write_all(b"}}").ok()?;
+                                writer.out.write_all(b"}").ok()?;
+                                if !document.filename.is_empty() {
+                                    writer.out.write_all(b",\"title\":").ok()?;
+                                    write_json_string(writer.out, document.filename)?;
+                                }
+                                writer.out.write_all(b"}").ok()?;
                             }
                         }
                     }
@@ -16930,11 +17096,11 @@ fn write_responses_user_messages_blocks<W: std::io::Write>(
         return write_responses_text_blocks(out, content, first_block);
     }
     for part in parts {
-        if !std::mem::take(first_block) {
-            out.write_all(b",").ok()?;
-        }
         match part {
             OpenAiUserPart::Text(raw) if raw.len() > 2 => {
+                if !std::mem::take(first_block) {
+                    out.write_all(b",").ok()?;
+                }
                 out.write_all(b"{\"type\":\"text\",\"text\":").ok()?;
                 out.write_all(raw.as_bytes()).ok()?;
                 out.write_all(b"}").ok()?;
@@ -16943,6 +17109,9 @@ fn write_responses_user_messages_blocks<W: std::io::Write>(
             OpenAiUserPart::Image(image) => {
                 if !image.detail.is_empty() {
                     return None;
+                }
+                if !std::mem::take(first_block) {
+                    out.write_all(b",").ok()?;
                 }
                 out.write_all(b"{\"type\":\"image\",\"source\":{").ok()?;
                 if !image.url.is_empty() {
@@ -16957,23 +17126,39 @@ fn write_responses_user_messages_blocks<W: std::io::Write>(
                 out.write_all(b"}}").ok()?;
             }
             OpenAiUserPart::Document(document) => {
-                if !document.filename.is_empty() || !document.detail.is_empty() {
+                if !document.detail.is_empty() {
                     return None;
+                }
+                // A URL document keeps the old guard: Messages cannot carry a
+                // Responses filename. Only inline files map it to a title.
+                if !document.url.is_empty() && !document.filename.is_empty() {
+                    return None;
+                }
+                // Messages has an explicit text source form; the borrowed
+                // span is still the base64 payload, so the canonical path owns
+                // the plain-text case.
+                if document.media_type != DOCUMENT_PDF && !document.media_type.is_empty() {
+                    return None;
+                }
+                if !std::mem::take(first_block) {
+                    out.write_all(b",").ok()?;
                 }
                 out.write_all(b"{\"type\":\"document\",\"source\":{").ok()?;
                 if !document.url.is_empty() {
                     out.write_all(b"\"type\":\"url\",\"url\":").ok()?;
                     write_json_string(out, document.url)?;
                 } else {
-                    if document.media_type != DOCUMENT_PDF {
-                        return None;
-                    }
                     out.write_all(b"\"type\":\"base64\",\"media_type\":").ok()?;
                     write_json_string(out, document.media_type)?;
                     out.write_all(b",\"data\":").ok()?;
                     write_json_string(out, document.data)?;
                 }
-                out.write_all(b"}}").ok()?;
+                out.write_all(b"}").ok()?;
+                if !document.filename.is_empty() {
+                    out.write_all(b",\"title\":").ok()?;
+                    write_json_string(out, document.filename)?;
+                }
+                out.write_all(b"}").ok()?;
             }
         }
     }
@@ -18168,6 +18353,23 @@ mod tests {
     }
 
     #[test]
+    fn chat_plain_text_documents_are_text_and_require_utf8() {
+        let raw = r#"{"model":"build","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain;base64,SGVsbG8=","filename":"a.txt"}}]}]}"#;
+        let ir = decode_raw(raw, Protocol::OpenAiChat, false).expect("plain text file is valid");
+        let overrides = BodyOverrides::new();
+        let chat = encode_request_value(Protocol::OpenAiChat, &ir, "wire", &overrides).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            json!([{"type":"text","text":"a.txt\nHello"}])
+        );
+        let invalid = r#"{"model":"build","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain;base64,/w=="}}]}]}"#;
+        assert!(
+            decode_raw(invalid, Protocol::OpenAiChat, false).is_err(),
+            "invalid UTF-8 stays a typed rejection"
+        );
+    }
+
+    #[test]
     fn empty_text_with_image_survives_chat_and_responses_conversion() {
         let raw = r#"{"model":"build","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.test/image.png"}}]}]}"#;
         let ir = decode_raw(raw, Protocol::OpenAiChat, false).expect("empty text is valid");
@@ -18206,21 +18408,30 @@ mod tests {
         let error = decode_value(malformed, Protocol::OpenAiChat, false).unwrap_err();
         assert!(!error.is_unsupported_media(), "{error}");
 
-        for part in [
-            json!({"type":"input_file","file_url":"https://example.test/report.pdf"}),
-            json!({"type":"input_file","file_data":"data:text/plain;base64,SGVsbG8="}),
-        ] {
-            let ir = decode_value(
-                json!({"model":"build","input":[{"role":"user","content":[part]}]}),
-                Protocol::OpenAiResponses,
-                false,
-            )
-            .unwrap();
-            let error =
-                encode_request_value(Protocol::OpenAiChat, &ir, "wire", &BodyOverrides::new())
-                    .unwrap_err();
-            assert!(error.is_unsupported_media(), "{error}");
-        }
+        let text_file = json!({"type":"input_file","file_data":"data:text/plain;base64,SGVsbG8="});
+        let ir = decode_value(
+            json!({"model":"build","input":[{"role":"user","content":[text_file]}]}),
+            Protocol::OpenAiResponses,
+            false,
+        )
+        .unwrap();
+        let chat =
+            encode_request_value(Protocol::OpenAiChat, &ir, "wire", &BodyOverrides::new()).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            json!([{"type":"text","text":"Hello"}])
+        );
+
+        let url_file = json!({"type":"input_file","file_url":"https://example.test/report.pdf"});
+        let ir = decode_value(
+            json!({"model":"build","input":[{"role":"user","content":[url_file]}]}),
+            Protocol::OpenAiResponses,
+            false,
+        )
+        .unwrap();
+        let error = encode_request_value(Protocol::OpenAiChat, &ir, "wire", &BodyOverrides::new())
+            .unwrap_err();
+        assert!(error.is_unsupported_media(), "{error}");
     }
 
     #[test]
@@ -18286,6 +18497,43 @@ mod tests {
     }
 
     #[test]
+    fn gemini_keeps_strict_image_media_while_cross_boundaries_sniff() {
+        const GIF: &str = "R0lGODlhAQABAAAAACw=";
+        const JPEG: &str = "/9j/4A==";
+        let chat_gif = format!(
+            r#"{{"model":"build","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/gif;base64,{GIF}"}}}}]}}]}}"#
+        );
+        let ir = decode_raw(&chat_gif, Protocol::OpenAiChat, false)
+            .expect("Chat accepts GIF across the conversation boundary");
+        assert!(matches!(
+            ir.messages[0].parts.as_slice(),
+            [RequestPart::Image(image)] if image.media_type == "image/gif"
+        ));
+        let error = encode_request_value(Protocol::Gemini, &ir, "gemini", &BodyOverrides::new())
+            .expect_err("Gemini keeps its strict inline image grammar");
+        assert!(error.is_unsupported_media(), "{error}");
+
+        let messages_gif = format!(
+            r#"{{"model":"build","max_tokens":1,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/gif","data":"{GIF}"}}}}]}}]}}"#
+        );
+        let ir = decode_raw(&messages_gif, Protocol::AnthropicMessages, false)
+            .expect("Messages accepts GIF across the conversation boundary");
+        assert!(matches!(
+            ir.messages[0].parts.as_slice(),
+            [RequestPart::Image(image)] if image.media_type == "image/gif"
+        ));
+
+        for (mime, data) in [("image/gif", GIF), ("image/jpg", JPEG)] {
+            let gemini = format!(
+                r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":"{mime}","data":"{data}"}}}}]}}]}}"#
+            );
+            let error = decode_raw(&gemini, Protocol::Gemini, false)
+                .expect_err("Gemini rejects GIF and image/jpg");
+            assert!(error.is_unsupported_media(), "{mime}: {error}");
+        }
+    }
+
+    #[test]
     fn responses_native_media_uses_shared_admission() {
         let missing_source = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]}"#;
         let (snapshot, _, _) =
@@ -18310,11 +18558,24 @@ mod tests {
             .expect_err("malformed image bytes are an invalid payload");
         assert!(error.is_invalid_admission(), "{error}");
 
-        let unsupported_mime = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/gif;base64,R0lGODlhAQABAAAAACw="}]}]}"#;
+        let gif = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/gif;base64,R0lGODlhAQABAAAAACw="}]}]}"#;
+        let (snapshot, _, _) = RequestSnapshot::parse(gif, Protocol::OpenAiResponses).unwrap();
+        let ir = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect("GIF is accepted among the OpenAI conversation protocols");
+        assert!(matches!(
+            ir.messages[0].parts.as_slice(),
+            [RequestPart::Image(image)] if image.media_type == "image/gif"
+        ));
+        assert!(
+            passthrough_responses(&snapshot, "wire", &BodyOverrides::default()).is_err(),
+            "same-protocol Responses passthrough keeps its original image grammar"
+        );
+
+        let unsupported_mime = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/avif;base64,AAAA"}]}]}"#;
         let (snapshot, _, _) =
             RequestSnapshot::parse(unsupported_mime, Protocol::OpenAiResponses).unwrap();
         let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
-            .expect_err("GIF is outside the supported image media types");
+            .expect_err("AVIF is outside the supported image media types");
         assert!(
             error.is_unsupported_media(),
             "unsupported={} invalid={} {error}",
@@ -18322,6 +18583,13 @@ mod tests {
             error.is_invalid_admission()
         );
         assert!(!error.is_invalid_admission(), "{error}");
+
+        let unknown_header = br#"{"model":"build","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"}]}]}"#;
+        let (snapshot, _, _) =
+            RequestSnapshot::parse(unknown_header, Protocol::OpenAiResponses).unwrap();
+        let error = decode_request(Protocol::OpenAiResponses, &snapshot, false)
+            .expect_err("a header outside JPEG, PNG, GIF and WebP is refused");
+        assert!(error.is_invalid_admission(), "{error}");
     }
 
     #[test]
@@ -18343,7 +18611,7 @@ mod tests {
         assert_eq!(target["messages"][0]["content"][0]["type"], "file");
         assert_eq!(
             target["messages"][0]["content"][0]["file"]["file_data"],
-            "JVBERi0xLjQK"
+            "data:application/pdf;base64,JVBERi0xLjQK"
         );
         assert_eq!(
             target["messages"][0]["content"][0]["file"]["filename"],

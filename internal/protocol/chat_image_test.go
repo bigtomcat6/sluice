@@ -16,8 +16,10 @@ func chatImageDataURL(mediaType string) string {
 	switch mediaType {
 	case "image/png":
 		header = []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
-	case "image/jpeg":
+	case "image/jpeg", "image/jpg":
 		header = []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0}
+	case "image/gif":
+		header = []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;")
 	case "image/webp":
 		header = []byte("RIFF\x24\x00\x00\x00WEBPVP8 ")
 	default:
@@ -234,6 +236,51 @@ func TestMediaChatImageTextAndToolPaths(t *testing.T) {
 	}
 }
 
+func TestMediaChatImageGIFAndJPGAlias(t *testing.T) {
+	gif := chatImageDataURL("image/gif")
+	jpg := chatImageDataURL("image/jpg")
+	body := []byte(fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":[
+		{"type":"text","text":"before"},
+		{"type":"image_url","image_url":{"url":%s}},
+		{"type":"image_url","image_url":{"url":%s}}]}]}`,
+		chatImageJSON(t, gif), chatImageJSON(t, jpg)))
+	req, _, err := DecodeRequest(OpenAIChat, body, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) != 1 || len(req.Messages[0].Parts) != 3 {
+		t.Fatalf("parts = %#v", req.Messages)
+	}
+	if req.Messages[0].Parts[1].MediaType != imageGIF {
+		t.Fatalf("GIF media type = %q", req.Messages[0].Parts[1].MediaType)
+	}
+	if req.Messages[0].Parts[2].MediaType != imageJPEG {
+		t.Fatalf("jpg alias media type = %q", req.Messages[0].Parts[2].MediaType)
+	}
+	out, _, err := EncodeRequest(OpenAIChat, req, RequestOptions{Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Messages []struct {
+			Content []struct {
+				ImageURL struct {
+					URL string `json:"url"`
+				} `json:"image_url"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Messages[0].Content[1].ImageURL.URL != gif {
+		t.Fatalf("GIF data URL changed: %q", wire.Messages[0].Content[1].ImageURL.URL)
+	}
+	if wire.Messages[0].Content[2].ImageURL.URL != "data:image/jpeg;base64,"+srcPayload(t, jpg) {
+		t.Fatalf("jpg alias was not normalized: %q", wire.Messages[0].Content[2].ImageURL.URL)
+	}
+}
+
 func TestMediaChatImageRejections(t *testing.T) {
 	validURL := "https://images.example.invalid/secret-token.png?token=SECRETVALUE"
 	image := `{"type":"image_url","image_url":{"url":` + chatImageJSON(t, validURL) + `}}`
@@ -259,7 +306,6 @@ func TestMediaChatImageRejections(t *testing.T) {
 		"number_detail":     `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"https://example.invalid/a.png","detail":1}}]}]}`,
 		"detail_original":   `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"https://example.invalid/a.png","detail":"original"}}]}]}`,
 		"detail_case":       `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"https://example.invalid/a.png","detail":"HIGH"}}]}]}`,
-		"data_url_gif":      `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}}]}]}`,
 		"data_url_avif":     `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"data:image/avif;base64,AAAA"}}]}]}`,
 		"data_url_no_b64":   `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"data:image/png,AAAA"}}]}]}`,
 		"data_url_bad_b64":  `{"model":"m","messages":[{"role":"user","content":[` + dataPrefix + `"data:image/png;base64,!!!!"}}]}]}`,

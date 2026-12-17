@@ -57,6 +57,8 @@ func mediaImageBytes(mediaType, marker string) []byte {
 		return append([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, []byte(marker)...)
 	case "image/jpeg":
 		return append([]byte{0xff, 0xd8, 0xff, 0xe0}, []byte(marker)...)
+	case "image/gif":
+		return append([]byte("GIF89a"), []byte(marker)...)
 	case "image/webp":
 		raw := append([]byte("RIFF\x00\x00\x00\x00WEBP"), []byte(marker)...)
 		return raw
@@ -465,6 +467,16 @@ func TestMediaCoreImages(t *testing.T) {
 					}
 				}
 
+				if in != protocol.Gemini && out != protocol.Gemini && !(in == protocol.OpenAIResponses && out == protocol.OpenAIResponses) {
+					gifData := base64.StdEncoding.EncodeToString([]byte("GIF89a" + strings.Repeat("g", 16)))
+					gifParts := []mediaPart{mediaText("gif"), mediaInline("image/gif", gifData, "")}
+					setJSONReply(t, f, protocolUpstreamResponse(out, false, false))
+					status, _, raw = f.SendClient(t, in, false, protocolSessionID, mediaBody(t, in, false, gifParts...))
+					requireClientSuccess(t, status, raw)
+					sends = f.Upstream.Sends()
+					mediaRequireParts(t, out, sends[len(sends)-1].Body, gifParts)
+				}
+
 				if out == protocol.OpenAIChat || out == protocol.OpenAIResponses || out == protocol.AnthropicMessages {
 					if in == protocol.OpenAIChat || in == protocol.OpenAIResponses || in == protocol.AnthropicMessages {
 						urlParts := []mediaPart{
@@ -487,8 +499,7 @@ func TestMediaCoreImages(t *testing.T) {
 
 func mediaRejectionCases(t *testing.T, in protocol.ID) map[string][]byte {
 	t.Helper()
-	png, jpeg, webp := mediaImageSet(t)
-	_ = webp
+	png, _, _ := mediaImageSet(t)
 	invalid := "REJECTPRIVATEIMAGE"
 	gif := "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
 	text := map[string]any{"type": "text", "text": mediaTextSentinel}
@@ -513,11 +524,11 @@ func mediaRejectionCases(t *testing.T, in protocol.ID) map[string][]byte {
 		cases["invalid_base64"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
 			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + invalid}}}},
 		}})
-		cases["gif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
-			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaDataURL("image/gif", gif)}}}},
+		cases["avif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
+			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaDataURL("image/avif", "AAAA")}}}},
 		}})
-		cases["media_type_mismatch"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
-			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaDataURL("image/png", jpeg.data)}}}},
+		cases["unknown_header"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
+			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaDataURL("image/png", invalid)}}}},
 		}})
 		cases["unknown_field"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
 			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaDataURL("image/png", png.data), "cache_control": mediaURLSentinel}}}},
@@ -554,10 +565,10 @@ func mediaRejectionCases(t *testing.T, in protocol.ID) map[string][]byte {
 				map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + invalid},
 			}},
 		}})
-		cases["gif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_output_tokens": 64, "input": []any{
+		cases["avif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_output_tokens": 64, "input": []any{
 			map[string]any{"type": "message", "role": "user", "content": []any{
 				map[string]any{"type": "input_text", "text": mediaTextSentinel},
-				map[string]any{"type": "input_image", "image_url": mediaDataURL("image/gif", gif)},
+				map[string]any{"type": "input_image", "image_url": mediaDataURL("image/avif", "AAAA")},
 			}},
 		}})
 		cases["unknown_field"] = wireJSON(map[string]any{"model": protocolRouteID, "max_output_tokens": 64, "input": []any{
@@ -580,8 +591,8 @@ func mediaRejectionCases(t *testing.T, in protocol.ID) map[string][]byte {
 		cases["data_url"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
 			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": mediaDataURL("image/png", png.data)}}}},
 		}})
-		cases["gif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
-			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/gif", "data": gif}}}},
+		cases["avif"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
+			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/avif", "data": "AAAA"}}}},
 		}})
 		cases["invalid_base64"] = wireJSON(map[string]any{"model": protocolRouteID, "max_tokens": 64, "messages": []any{
 			map[string]any{"role": "user", "content": []any{text, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": invalid}}}},

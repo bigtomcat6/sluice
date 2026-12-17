@@ -12,6 +12,7 @@ use crate::adapter::AdapterError;
 
 pub(crate) const IMAGE_JPEG: &str = "image/jpeg";
 pub(crate) const IMAGE_PNG: &str = "image/png";
+pub(crate) const IMAGE_GIF: &str = "image/gif";
 pub(crate) const IMAGE_WEBP: &str = "image/webp";
 pub(crate) const DOCUMENT_PDF: &str = "application/pdf";
 pub(crate) const DOCUMENT_TEXT: &str = "text/plain";
@@ -73,6 +74,13 @@ impl ImagePart {
     pub fn validate(&self) -> Result<(), AdapterError> {
         validate_image_values(&self.media_type, &self.data, &self.url, &self.detail)
     }
+
+    /// Validate one image source with the broader Chat/Responses/Messages
+    /// tolerance: GIF and the `image/jpg` alias are admitted, and a supported
+    /// declaration may differ from the actual JPEG/PNG/GIF/WebP header.
+    pub fn validate_cross(&self) -> Result<(), AdapterError> {
+        validate_cross_image_values(&self.media_type, &self.data, &self.url, &self.detail)
+    }
 }
 
 impl DocumentPart {
@@ -114,6 +122,25 @@ pub(crate) fn validate_image_values(
     url: &str,
     detail: &str,
 ) -> Result<(), AdapterError> {
+    validate_image_source(media_type, data, url, detail, validate_inline_image)
+}
+
+pub(crate) fn validate_cross_image_values(
+    media_type: &str,
+    data: &str,
+    url: &str,
+    detail: &str,
+) -> Result<(), AdapterError> {
+    validate_image_source(media_type, data, url, detail, validate_cross_inline_image)
+}
+
+fn validate_image_source(
+    media_type: &str,
+    data: &str,
+    url: &str,
+    detail: &str,
+    inline: fn(&str, &str) -> Result<(), AdapterError>,
+) -> Result<(), AdapterError> {
     if !detail.is_empty() && !valid_image_detail(detail) {
         return Err(unsupported("image detail is not supported"));
     }
@@ -128,7 +155,7 @@ pub(crate) fn validate_image_values(
             "image part must name a URL or inline data with a media type",
         ));
     }
-    validate_inline_image(media_type, data)
+    inline(media_type, data)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -172,9 +199,14 @@ pub(crate) fn validate_document_values(
     }
     if let Some(enabled) = citations_enabled {
         if enabled {
-            return Err(unsupported("document citations cannot be enabled"));
-        }
-        if url.is_empty() && media_type != DOCUMENT_PDF && media_type != DOCUMENT_TEXT {
+            // Only an inline PDF may carry enabled citations across Chat or
+            // Responses; the decoder keeps the flag so those targets can ignore
+            // it. Same-wire Messages and every other media/target keep the old
+            // refusal.
+            if !(url.is_empty() && media_type == DOCUMENT_PDF) {
+                return Err(unsupported("document citations cannot be enabled"));
+            }
+        } else if url.is_empty() && media_type != DOCUMENT_PDF && media_type != DOCUMENT_TEXT {
             return Err(unsupported(
                 "document citations are not supported for this media type",
             ));
@@ -323,14 +355,20 @@ fn video_offset(value: &str, which: &str) -> Result<Option<VideoDuration>, Adapt
     Ok(Some(VideoDuration { seconds, nanos }))
 }
 
-/// Owned image source: a data URL is unwrapped in place so the payload is
-/// moved, not copied, into the IR.
-pub(crate) fn image_from_wire_source_owned(
+/// Owned cross-protocol image source: a data URL is unwrapped in place so the
+/// payload is moved, not copied, into the IR, and the actual header chooses the
+/// canonical MIME.
+pub(crate) fn cross_image_from_wire_source_owned(
     mut reference: String,
     detail: String,
+    strict_error: &mut Option<AdapterError>,
 ) -> Result<ImagePart, AdapterError> {
     let part = if reference.starts_with("data:") {
-        let (media_type, data) = parse_image_data_url_owned(&mut reference)?;
+        if strict_error.is_none() {
+            *strict_error = validate_strict_image_wire_source(&reference, &detail).err();
+        }
+        let (declared, data) = parse_image_data_url_owned(&mut reference)?;
+        let media_type = canonical_image_media_type(&declared, &data)?.to_owned();
         ImagePart {
             media_type,
             data,
@@ -345,7 +383,7 @@ pub(crate) fn image_from_wire_source_owned(
             detail,
         }
     };
-    part.validate()?;
+    part.validate_cross()?;
     Ok(part)
 }
 
@@ -394,16 +432,18 @@ pub(crate) fn audio_from_chat_owned(
     Ok(part)
 }
 
-/// Validate one image wire source without materializing an IR part.
-pub(crate) fn validate_image_wire_source(
+/// Validate one cross-protocol image wire source without materializing an IR
+/// part. GIF, `image/jpg` and a differing supported header are accepted here;
+/// the same-protocol and Gemini paths keep the strict validator.
+pub(crate) fn validate_cross_image_wire_source(
     reference: &str,
     detail: &str,
 ) -> Result<(), AdapterError> {
     if reference.starts_with("data:") {
         let (media_type, data) = parse_image_data_url(reference)?;
-        validate_image_values(media_type, data, "", detail)
+        validate_cross_image_values(media_type, data, "", detail)
     } else {
-        validate_image_values("", "", reference, detail)
+        validate_cross_image_values("", "", reference, detail)
     }
 }
 
@@ -443,8 +483,9 @@ pub(crate) fn document_wire_media_type(reference: &str) -> Result<Option<&str>, 
 fn parse_image_data_url_owned(raw: &mut String) -> Result<(String, String), AdapterError> {
     let comma = data_url_comma(raw, "image")?;
     let media_type = match &raw["data:".len()..comma] {
-        "image/jpeg;base64" => IMAGE_JPEG,
+        "image/jpeg;base64" | "image/jpg;base64" => IMAGE_JPEG,
         "image/png;base64" => IMAGE_PNG,
+        "image/gif;base64" => IMAGE_GIF,
         "image/webp;base64" => IMAGE_WEBP,
         _ => {
             return Err(unsupported(
@@ -645,28 +686,116 @@ pub(crate) fn valid_image_detail(detail: &str) -> bool {
     matches!(detail, "auto" | "low" | "high")
 }
 
+/// The canonical media type a supported image wire declaration names. The
+/// `image/jpg` alias normalizes to `image/jpeg`.
+fn declared_image_media_type(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        IMAGE_JPEG | "image/jpg" => Some(IMAGE_JPEG),
+        IMAGE_PNG => Some(IMAGE_PNG),
+        IMAGE_GIF => Some(IMAGE_GIF),
+        IMAGE_WEBP => Some(IMAGE_WEBP),
+        _ => None,
+    }
+}
+
+fn sniff_image_media_type(header: &[u8]) -> Option<&'static str> {
+    if header.len() >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff {
+        Some(IMAGE_JPEG)
+    } else if header.len() >= PNG_SIGNATURE.len() && &header[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+    {
+        Some(IMAGE_PNG)
+    } else if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
+        Some(IMAGE_GIF)
+    } else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        Some(IMAGE_WEBP)
+    } else {
+        None
+    }
+}
+
+/// Resolve one inline image source to the media type its bytes actually name.
+/// A supported declaration (including the `image/jpg` alias) is required, then
+/// the leading header wins when it names another supported image so a
+/// cross-protocol target never pairs mismatched bytes and label. A header
+/// outside JPEG, PNG, GIF and WebP is still refused.
+pub(crate) fn canonical_image_media_type(
+    media_type: &str,
+    data: &str,
+) -> Result<&'static str, AdapterError> {
+    declared_image_media_type(media_type)
+        .ok_or_else(|| unsupported("image media type is not supported"))?;
+    if data.starts_with("data:") {
+        return Err(unsupported("inline image data must be bare base64"));
+    }
+    let header = decode_base64_prefix(data, 12)?;
+    sniff_image_media_type(&header).ok_or_else(|| error("image data does not match its media type"))
+}
+
 fn validate_inline_image(media_type: &str, data: &str) -> Result<(), AdapterError> {
-    let need = image_header_bytes(media_type)?;
+    validate_strict_inline_image(media_type, data)
+}
+
+fn validate_cross_inline_image(media_type: &str, data: &str) -> Result<(), AdapterError> {
+    canonical_image_media_type(media_type, data).map(|_| ())
+}
+
+/// Validate one image wire source with the original same-protocol Responses
+/// grammar: JPEG, PNG or WebP with a declaration that matches its header. The
+/// cross-protocol GIF and `image/jpg` tolerance is deliberately not applied to
+/// this path.
+pub(crate) fn validate_strict_image_wire_source(
+    reference: &str,
+    detail: &str,
+) -> Result<(), AdapterError> {
+    if reference.starts_with("data:") {
+        if !detail.is_empty() && !valid_image_detail(detail) {
+            return Err(unsupported("image detail is not supported"));
+        }
+        let (media_type, data) = parse_strict_image_data_url(reference)?;
+        return validate_strict_inline_image(media_type, data);
+    }
+    validate_image_values("", "", reference, detail)
+}
+
+fn parse_strict_image_data_url(raw: &str) -> Result<(&'static str, &str), AdapterError> {
+    let rest = raw
+        .strip_prefix("data:")
+        .ok_or_else(|| error("image data URL is not recognized"))?;
+    let comma = rest
+        .find(',')
+        .ok_or_else(|| error("image data URL has no payload"))?;
+    let (meta, payload) = rest.split_at(comma);
+    let media_type = match meta {
+        "image/jpeg;base64" => IMAGE_JPEG,
+        "image/png;base64" => IMAGE_PNG,
+        "image/webp;base64" => IMAGE_WEBP,
+        _ => {
+            return Err(unsupported(
+                "image data URL media type or encoding is not supported",
+            ))
+        }
+    };
+    Ok((media_type, &payload[1..]))
+}
+
+fn validate_strict_inline_image(media_type: &str, data: &str) -> Result<(), AdapterError> {
+    let need = match media_type {
+        IMAGE_JPEG => 3,
+        IMAGE_PNG => PNG_SIGNATURE.len(),
+        IMAGE_WEBP => 12,
+        _ => return Err(unsupported("image media type is not supported")),
+    };
     if data.starts_with("data:") {
         return Err(unsupported("inline image data must be bare base64"));
     }
     let header = decode_base64_prefix(data, need)?;
-    if !image_header_matches(media_type, &header) {
+    if !strict_image_header_matches(media_type, &header) {
         return Err(error("image data does not match its media type"));
     }
     Ok(())
 }
 
-fn image_header_bytes(media_type: &str) -> Result<usize, AdapterError> {
-    match media_type {
-        IMAGE_JPEG => Ok(3),
-        IMAGE_PNG => Ok(PNG_SIGNATURE.len()),
-        IMAGE_WEBP => Ok(12),
-        _ => Err(unsupported("image media type is not supported")),
-    }
-}
-
-fn image_header_matches(media_type: &str, raw: &[u8]) -> bool {
+fn strict_image_header_matches(media_type: &str, raw: &[u8]) -> bool {
     match media_type {
         IMAGE_JPEG => raw.len() >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff,
         IMAGE_PNG => {
@@ -686,8 +815,9 @@ fn parse_image_data_url(raw: &str) -> Result<(&'static str, &str), AdapterError>
         .ok_or_else(|| error("image data URL has no payload"))?;
     let (meta, payload) = rest.split_at(comma);
     let media_type = match meta {
-        "image/jpeg;base64" => IMAGE_JPEG,
+        "image/jpeg;base64" | "image/jpg;base64" => IMAGE_JPEG,
         "image/png;base64" => IMAGE_PNG,
+        "image/gif;base64" => IMAGE_GIF,
         "image/webp;base64" => IMAGE_WEBP,
         _ => {
             return Err(unsupported(
@@ -928,6 +1058,40 @@ mod tests {
     fn rejects_noncanonical_base64_padding_bits() {
         assert!(decode_base64_all("AB==").is_err());
         assert!(decode_base64_all("AAB=").is_err());
+    }
+
+    #[test]
+    fn strict_and_cross_image_validation_are_scoped() {
+        let jpeg = "/9j/4A==";
+        let png = "iVBORw0KGgo=";
+        let gif = "R0lGODlh";
+        for (media_type, data) in [
+            ("image/png", jpeg),
+            ("image/jpeg", png),
+            ("image/gif", gif),
+            ("image/jpg", jpeg),
+        ] {
+            let strict = ImagePart {
+                media_type: media_type.into(),
+                data: data.into(),
+                ..ImagePart::default()
+            };
+            assert!(
+                strict.validate().is_err(),
+                "strict grammar accepted {media_type}"
+            );
+            assert!(
+                strict.validate_cross().is_ok(),
+                "cross grammar rejected {media_type}"
+            );
+        }
+        let unknown = ImagePart {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+            ..ImagePart::default()
+        };
+        assert!(unknown.validate().is_err());
+        assert!(unknown.validate_cross().is_err());
     }
 
     #[test]

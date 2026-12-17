@@ -446,7 +446,7 @@ func protocolUnsupportedImageBody(t *testing.T, in protocol.ID) []byte {
 			"model": protocolRouteID, "max_tokens": 64,
 			"messages": []any{map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": "text", "text": protocolRejectSentinel},
-				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/gif;base64," + gif}},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/avif;base64,AAAA"}},
 			}}},
 		})
 	case protocol.OpenAIResponses:
@@ -454,7 +454,7 @@ func protocolUnsupportedImageBody(t *testing.T, in protocol.ID) []byte {
 			"model": protocolRouteID, "max_output_tokens": 64,
 			"input": []any{map[string]any{"type": "message", "role": "user", "content": []any{
 				map[string]any{"type": "input_text", "text": protocolRejectSentinel},
-				map[string]any{"type": "input_image", "image_url": "data:image/gif;base64," + gif},
+				map[string]any{"type": "input_image", "image_url": "data:image/avif;base64,AAAA"},
 			}}},
 		})
 	case protocol.AnthropicMessages:
@@ -462,7 +462,7 @@ func protocolUnsupportedImageBody(t *testing.T, in protocol.ID) []byte {
 			"model": protocolRouteID, "max_tokens": 64,
 			"messages": []any{map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": "text", "text": protocolRejectSentinel},
-				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/gif", "data": gif}},
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/avif", "data": "AAAA"}},
 			}}},
 		})
 	case protocol.Gemini:

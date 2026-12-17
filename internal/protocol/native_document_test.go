@@ -104,12 +104,36 @@ func TestMediaNativeDocument(t *testing.T) {
 		if err != nil || doc.Messages[0].Parts[0].Document.CitationsEnabled == nil || *doc.Messages[0].Parts[0].Document.CitationsEnabled {
 			t.Fatalf("citations false not preserved: %v %+v", err, doc)
 		}
-		_, _, err = DecodeRequest(AnthropicMessages, []byte(fmt.Sprintf(base, pdf, `{"enabled":true}`)), RequestOptions{Strict: true})
-		assertProtocolCode(t, err, CodeUnsupported)
+		doc, _, err = DecodeRequest(AnthropicMessages, []byte(fmt.Sprintf(base, pdf, `{"enabled":true}`)), RequestOptions{Strict: true})
+		if err != nil || doc.Messages[0].Parts[0].Document.CitationsEnabled == nil || !*doc.Messages[0].Parts[0].Document.CitationsEnabled {
+			t.Fatalf("citations true not retained for cross-protocol targets: %v %+v", err, doc)
+		}
 		_, _, err = EncodeRequest(AnthropicMessages, nativeDocumentRequest(DocumentInput{
 			MediaType: documentPDF, Data: pdf, CitationsEnabled: nativeDocumentBool(true),
 		}), RequestOptions{Strict: true})
 		assertProtocolCode(t, err, CodeUnsupported)
+	})
+
+	t.Run("url_and_text_metadata_guards_stay", func(t *testing.T) {
+		messagesURL := `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.test/a.pdf"},"title":"Doc","context":"Notes","citations":{"enabled":false}}]}]}`
+		if _, err := ConvertRequest(AnthropicMessages, OpenAIResponses, []byte(messagesURL), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+			t.Fatal("Messages URL metadata crossed to Responses")
+		}
+		responsesURL := `{"model":"m1","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_url":"https://example.test/a.pdf","filename":"report.pdf"}]}]}`
+		if _, err := ConvertRequest(OpenAIResponses, AnthropicMessages, []byte(responsesURL), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+			t.Fatal("Responses URL filename crossed to Messages")
+		}
+		for _, citations := range []string{"true", "false"} {
+			textDoc := `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"body"},"citations":{"enabled":` + citations + `}}]}]}`
+			for _, out := range []ID{OpenAIChat, OpenAIResponses} {
+				if _, err := ConvertRequest(AnthropicMessages, out, []byte(textDoc), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+					t.Fatalf("Messages text citations=%s crossed to %s", citations, out)
+				}
+			}
+		}
+		if _, err := ConvertRequest(AnthropicMessages, AnthropicMessages, []byte(fmt.Sprintf(`{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"%s"},"citations":{"enabled":true}}]}]}`, pdf)), RequestOptions{Model: "wire", Strict: true, DefaultMaxTokens: 64}); err == nil {
+			t.Fatal("same-wire Messages accepted enabled citations")
+		}
 	})
 
 	t.Run("anthropic_rejected_sources_and_metadata", func(t *testing.T) {
@@ -126,7 +150,6 @@ func TestMediaNativeDocument(t *testing.T) {
 			"base64 text":          body(document(`{"type":"base64","media_type":"text/plain","data":"`+pdf+`"}`, "")),
 			"text pdf":             body(document(`{"type":"text","media_type":"application/pdf","data":"`+pdf+`"}`, "")),
 			"url data":             body(document(`{"type":"url","url":"data:application/pdf;base64,`+pdf+`"}`, "")),
-			"citations true":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{"enabled":true}`)),
 			"citations null":       body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":null`)),
 			"citations empty":      body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"citations":{}`)),
 			"title null":           body(document(`{"type":"base64","media_type":"application/pdf","data":"`+pdf+`"}`, `,"title":null`)),
@@ -159,8 +182,7 @@ func TestMediaNativeDocument(t *testing.T) {
 		}
 
 		for name, doc := range map[string]DocumentInput{
-			"filename": {MediaType: documentPDF, Data: pdf, Filename: "report.pdf"},
-			"detail":   {MediaType: documentPDF, Data: pdf, Detail: "high"},
+			"detail": {MediaType: documentPDF, Data: pdf, Detail: "high"},
 			"url detail": {
 				URL: docURL, Detail: "high",
 			},
@@ -173,7 +195,16 @@ func TestMediaNativeDocument(t *testing.T) {
 			})
 		}
 
-		_, _, err := EncodeRequest(AnthropicMessages, &Request{
+		filenameDoc := DocumentInput{MediaType: documentPDF, Data: pdf, Filename: "report.pdf"}
+		out, _, err := EncodeRequest(AnthropicMessages, nativeDocumentRequest(filenameDoc), RequestOptions{Strict: true})
+		if err != nil {
+			t.Fatalf("filename to title: %v", err)
+		}
+		if !bytes.Contains(out, []byte(`"title":"report.pdf"`)) {
+			t.Fatalf("filename did not become the Messages title: %s", out)
+		}
+
+		_, _, err = EncodeRequest(AnthropicMessages, &Request{
 			Model: "m1", MaxTokens: int64p(64),
 			Messages: []Message{{Role: RoleAssistant, Parts: []Part{{Kind: PartDocument, Document: &DocumentInput{MediaType: documentPDF, Data: pdf}}}}},
 		}, RequestOptions{Strict: true})

@@ -8,11 +8,13 @@ package integration
 // This release is native-first: Chat accepts an inline PDF file, Responses
 // accepts input_file for PDF/official non-PDF documents or an ordinary
 // file_url, Anthropic accepts base64/URL PDFs and the explicit text source, and
-// Gemini accepts inlineData PDF. Only fields all targets can represent cross a
-// protocol boundary. Provider file IDs/URIs, Chat file URLs, Office in
-// Chat/Anthropic/Gemini, enabled citations, metadata loss and non-user media
-// remain rejected before send. The fake upstream only proves the Router wire
-// contract and admitted metadata; model document understanding is not tested.
+// Gemini accepts inlineData PDF. Cross Chat/Responses/Messages conversion maps
+// a PDF filename/title and a Messages context text part, drops citations, and
+// turns plain text into a Chat text part; Gemini still refuses that metadata.
+// Provider file IDs/URIs, Chat file URLs, Office in Chat/Anthropic/Gemini,
+// enabled citations and non-user media remain rejected before send. The fake
+// upstream only proves the Router wire contract and admitted metadata; model
+// document understanding is not tested.
 
 import (
 	"bytes"
@@ -705,22 +707,10 @@ func TestMediaCoreDocuments(t *testing.T) {
 		nonPDF := documentPDFPart(documentPDFBytes("citation"), "", false)
 		nonPDF.title = documentPrivateSentinel
 		nonPDF.context = "context"
-		cases := []struct {
-			name string
-			in   protocol.ID
-			out  protocol.ID
-			part documentPart
-		}{
-			{"anthropic_to_anthropic", protocol.AnthropicMessages, protocol.AnthropicMessages, nonPDF},
-			{"anthropic_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses, nonPDF},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				tc.part.citations = documentBool(true)
-				body := documentCoreBody(t, tc.in, false, documentTextPart("reads "+documentPrivateSentinel), tc.part)
-				documentRequireRejected(t, tc.in, tc.out, body)
-			})
-		}
+		// Same-wire Messages keeps its old refusal for enabled citations.
+		nonPDF.citations = documentBool(true)
+		body := documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("reads "+documentPrivateSentinel), nonPDF)
+		documentRequireRejected(t, protocol.AnthropicMessages, protocol.AnthropicMessages, body)
 	})
 
 	t.Run("cross_protocol_metadata_loss", func(t *testing.T) {
@@ -729,41 +719,138 @@ func TestMediaCoreDocuments(t *testing.T) {
 		anthropicTitle := documentPDFPart(pdf, "", false)
 		anthropicTitle.title = documentPrivateSentinel
 		anthropicTitle.context = "private context"
-		anthropicFalse := documentPDFPart(pdf, "", false)
-		anthropicFalse.citations = documentBool(false)
 		responsesDetail := documentPDFPart(pdf, documentPrivateSentinel+".pdf", false)
 		responsesDetail.detail = "high"
 		responsesText := documentTextDocumentPart("plain text", documentPrivateSentinel+".txt", "", "", nil)
+		messagesURLMeta := documentPart{url: "https://docs.example.test/a.pdf", title: "Doc", context: "Notes", citations: documentBool(false)}
+		responsesURLName := documentPart{url: "https://docs.example.test/a.pdf", filename: "report.pdf"}
+		messagesTextCited := documentTextDocumentPart("plain text", "", "", "", documentBool(false))
 		cases := []struct {
 			name string
 			in   protocol.ID
 			out  protocol.ID
 			body []byte
 		}{
-			{"chat_filename_to_anthropic", protocol.OpenAIChat, protocol.AnthropicMessages,
-				documentCoreBody(t, protocol.OpenAIChat, false, documentTextPart("x"), chatFile)},
 			{"chat_filename_to_gemini", protocol.OpenAIChat, protocol.Gemini,
 				documentCoreBody(t, protocol.OpenAIChat, false, documentTextPart("x"), chatFile)},
 			{"responses_detail_to_chat", protocol.OpenAIResponses, protocol.OpenAIChat,
 				documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesDetail)},
-			{"anthropic_title_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses,
-				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), anthropicTitle)},
-			{"anthropic_title_to_chat", protocol.AnthropicMessages, protocol.OpenAIChat,
-				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), anthropicTitle)},
 			{"anthropic_title_to_gemini", protocol.AnthropicMessages, protocol.Gemini,
 				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), anthropicTitle)},
-			{"anthropic_citations_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses,
-				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), anthropicFalse)},
-			{"responses_text_to_chat", protocol.OpenAIResponses, protocol.OpenAIChat,
-				documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesText)},
 			{"responses_text_to_gemini", protocol.OpenAIResponses, protocol.Gemini,
 				documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesText)},
+			{"messages_url_metadata_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses,
+				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesURLMeta)},
+			{"responses_url_filename_to_messages", protocol.OpenAIResponses, protocol.AnthropicMessages,
+				documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesURLName)},
+			{"messages_text_citations_to_chat", protocol.AnthropicMessages, protocol.OpenAIChat,
+				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesTextCited)},
+			{"messages_text_citations_to_responses", protocol.AnthropicMessages, protocol.OpenAIResponses,
+				documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), messagesTextCited)},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				documentRequireRejected(t, tc.in, tc.out, tc.body)
 			})
 		}
+	})
+
+	t.Run("cross_protocol_metadata_mapping", func(t *testing.T) {
+		pdf := documentPDFBytes("metadata")
+		chatFile := documentPDFPart(pdf, documentPrivateSentinel+".pdf", false)
+		anthropicTitle := documentPDFPart(pdf, "", false)
+		anthropicTitle.title = documentPrivateSentinel
+		anthropicTitle.context = "private context"
+		anthropicFalse := documentPDFPart(pdf, "", false)
+		anthropicFalse.citations = documentBool(false)
+		responsesText := documentTextDocumentPart("plain text", documentPrivateSentinel+".txt", "", "", nil)
+
+		t.Run("chat_filename_to_anthropic", func(t *testing.T) {
+			f := newProtocolCore(t, protocol.OpenAIChat, protocol.AnthropicMessages)
+			protocolMediaPrivacy(t, f, true, true, nil)
+			setJSONReply(t, f, protocolUpstreamResponse(protocol.AnthropicMessages, false, false))
+			body := documentCoreBody(t, protocol.OpenAIChat, false, documentTextPart("x"), chatFile)
+			status, _, raw := f.SendClient(t, protocol.OpenAIChat, false, protocolSessionID, body)
+			requireClientSuccess(t, status, raw)
+			sends := f.Upstream.Sends()
+			if len(sends) == 0 {
+				t.Fatal("Chat filename to Messages sent nothing")
+			}
+			documentRequireParts(t, protocol.AnthropicMessages, sends[len(sends)-1].Body, []documentPart{
+				documentTextPart("x"),
+				{mediaType: "application/pdf", data: chatFile.data, title: chatFile.filename},
+			})
+		})
+
+		for _, out := range []protocol.ID{protocol.OpenAIResponses, protocol.OpenAIChat} {
+			t.Run("anthropic_title_to_"+string(out), func(t *testing.T) {
+				f := newProtocolCore(t, protocol.AnthropicMessages, out)
+				protocolMediaPrivacy(t, f, true, true, nil)
+				setJSONReply(t, f, protocolUpstreamResponse(out, false, false))
+				body := documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), anthropicTitle)
+				status, _, raw := f.SendClient(t, protocol.AnthropicMessages, false, protocolSessionID, body)
+				requireClientSuccess(t, status, raw)
+				sends := f.Upstream.Sends()
+				if len(sends) != 1 {
+					t.Fatalf("%s Anthropic title sends=%d want=1", out, len(sends))
+				}
+				target := sends[0].Body
+				documentRequireParts(t, out, target, []documentPart{
+					documentTextPart("x"),
+					documentTextPart("private context"),
+					{mediaType: "application/pdf", data: anthropicTitle.data, filename: documentPrivateSentinel + ".pdf"},
+				})
+				if bytes.Contains(target, []byte("citations")) {
+					t.Fatalf("%s target carried a citations flag: %s", out, target)
+				}
+			})
+		}
+
+		t.Run("anthropic_citations_to_responses", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				enabled bool
+			}{{"enabled_true", true}, {"disabled", false}} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newProtocolCore(t, protocol.AnthropicMessages, protocol.OpenAIResponses)
+					protocolMediaPrivacy(t, f, true, true, nil)
+					setJSONReply(t, f, protocolUpstreamResponse(protocol.OpenAIResponses, false, false))
+					part := anthropicFalse
+					part.citations = documentBool(tc.enabled)
+					body := documentCoreBody(t, protocol.AnthropicMessages, false, documentTextPart("x"), part)
+					status, _, raw := f.SendClient(t, protocol.AnthropicMessages, false, protocolSessionID, body)
+					requireClientSuccess(t, status, raw)
+					sends := f.Upstream.Sends()
+					if len(sends) != 1 {
+						t.Fatalf("Anthropic citations %s to Responses sends=%d want=1", tc.name, len(sends))
+					}
+					if bytes.Contains(sends[0].Body, []byte("citations")) {
+						t.Fatalf("Responses carried citations: %s", sends[0].Body)
+					}
+					documentRequireParts(t, protocol.OpenAIResponses, sends[0].Body, []documentPart{
+						documentTextPart("x"),
+						{mediaType: "application/pdf", data: anthropicFalse.data},
+					})
+				})
+			}
+		})
+
+		t.Run("responses_text_to_chat", func(t *testing.T) {
+			f := newProtocolCore(t, protocol.OpenAIResponses, protocol.OpenAIChat)
+			protocolMediaPrivacy(t, f, true, true, nil)
+			setJSONReply(t, f, protocolUpstreamResponse(protocol.OpenAIChat, false, false))
+			body := documentCoreBody(t, protocol.OpenAIResponses, false, documentTextPart("x"), responsesText)
+			status, _, raw := f.SendClient(t, protocol.OpenAIResponses, false, protocolSessionID, body)
+			requireClientSuccess(t, status, raw)
+			sends := f.Upstream.Sends()
+			if len(sends) != 1 {
+				t.Fatalf("Responses text to Chat sends=%d want=1", len(sends))
+			}
+			documentRequireParts(t, protocol.OpenAIChat, sends[0].Body, []documentPart{
+				documentTextPart("x"),
+				documentTextPart(documentPrivateSentinel + ".txt\nplain text"),
+			})
+		})
 	})
 
 	t.Run("file_reference_and_shape_rejections", func(t *testing.T) {

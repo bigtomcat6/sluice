@@ -9,6 +9,7 @@ import (
 const (
 	testJPEGBase64 = "/9j/4A=="
 	testPNGBase64  = "iVBORw0KGgo="
+	testGIFBase64  = "R0lGODlh"
 	testWebPBase64 = "UklGRgAAAABXRUJQ"
 )
 
@@ -20,7 +21,9 @@ func TestMediaImageSources(t *testing.T) {
 		}{
 			{"jpeg inline", Part{Kind: PartImage, MediaType: imageJPEG, Data: testJPEGBase64}},
 			{"png inline", Part{Kind: PartImage, MediaType: imagePNG, Data: testPNGBase64}},
+			{"gif inline", Part{Kind: PartImage, MediaType: imageGIF, Data: testGIFBase64}},
 			{"webp inline", Part{Kind: PartImage, MediaType: imageWebP, Data: testWebPBase64}},
+			{"jpg alias inline", Part{Kind: PartImage, MediaType: "image/jpg", Data: testJPEGBase64}},
 			{"https url", Part{Kind: PartImage, URL: "https://example.com/a.png?b=2&a=1"}},
 			{"ordinary files path on another host", Part{Kind: PartImage, URL: "https://images.example.test/v1/files/a.png"}},
 			{"encoded files path on another host", Part{Kind: PartImage, URL: "https://images.example.test/v1/%66iles/a.png"}},
@@ -55,8 +58,11 @@ func TestMediaImageSources(t *testing.T) {
 			data      string
 		}{
 			{"jpeg", "data:image/jpeg;base64," + testJPEGBase64, imageJPEG, testJPEGBase64},
+			{"jpg alias", "data:image/jpg;base64," + testJPEGBase64, imageJPEG, testJPEGBase64},
 			{"png", "data:image/png;base64," + testPNGBase64, imagePNG, testPNGBase64},
+			{"gif", "data:image/gif;base64," + testGIFBase64, imageGIF, testGIFBase64},
 			{"webp", "data:image/webp;base64," + testWebPBase64, imageWebP, testWebPBase64},
+			{"header wins over declaration", "data:image/png;base64," + testJPEGBase64, imageJPEG, testJPEGBase64},
 		}
 		for _, tc := range wire {
 			t.Run(tc.name+" data url", func(t *testing.T) {
@@ -77,7 +83,7 @@ func TestMediaImageSources(t *testing.T) {
 			{"data url charset", "data:image/png;charset=utf-8;base64," + testPNGBase64, CodeUnsupported},
 			{"data url encoding", "data:image/png;base64x," + testPNGBase64, CodeUnsupported},
 			{"data url non-image", "data:text/plain;base64," + testPNGBase64, CodeUnsupported},
-			{"data url mismatch", "data:image/png;base64," + testJPEGBase64, CodeInvalidBody},
+			{"data url unknown header", "data:image/png;base64,AAAA", CodeInvalidBody},
 			{"data url no payload", "data:image/png;base64", CodeInvalidBody},
 		}
 		for _, tc := range badWire {
@@ -97,8 +103,7 @@ func TestMediaImageSources(t *testing.T) {
 			{"both sources", Part{Kind: PartImage, URL: "https://example.com/a.png", MediaType: imagePNG, Data: testPNGBase64}, CodeInvalidBody},
 			{"media type without data", Part{Kind: PartImage, MediaType: imagePNG}, CodeInvalidBody},
 			{"data without media type", Part{Kind: PartImage, Data: testPNGBase64}, CodeInvalidBody},
-			{"unsupported media", Part{Kind: PartImage, MediaType: "image/gif", Data: "R0lGODlh"}, CodeUnsupported},
-			{"alias media", Part{Kind: PartImage, MediaType: "image/jpg", Data: testJPEGBase64}, CodeUnsupported},
+			{"unsupported media", Part{Kind: PartImage, MediaType: "image/avif", Data: "AAAA"}, CodeUnsupported},
 			{"mime mismatch", Part{Kind: PartImage, MediaType: imageJPEG, Data: testPNGBase64}, CodeInvalidBody},
 			{"truncated signature", Part{Kind: PartImage, MediaType: imagePNG, Data: "iVBORw=="}, CodeInvalidBody},
 			{"bad alphabet", Part{Kind: PartImage, MediaType: imagePNG, Data: "iVBO!w0KGgo="}, CodeInvalidBody},
@@ -400,10 +405,10 @@ func TestMediaImageSources(t *testing.T) {
 				code: CodeUnsupported,
 			},
 			{
-				name: "anthropic mime mismatch",
-				id:   AnthropicMessages,
-				body: `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"` + testPNGBase64 + `"}}]}]}`,
-				code: CodeInvalidBody,
+				name:   "anthropic mime mismatch canonicalizes",
+				id:     AnthropicMessages,
+				body:   `{"model":"m1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"` + testPNGBase64 + `"}}]}]}`,
+				images: 1,
 			},
 			{
 				name:   "anthropic cache control",
