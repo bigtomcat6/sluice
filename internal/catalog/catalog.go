@@ -59,7 +59,9 @@ var builtinTemplates = []Template{
 		BaseURL:   "https://api.commandcode.ai/provider/v1",
 		WireModel: "deepseek/deepseek-v4.1-flash",
 		Limit:     configured.Limit{Context: 1_000_000, Output: 393_216},
-		// configs/live-opencode-profiles.json "session_header": null.
+		// The provider API requires CommandCode-Session-Id on every protocol.
+		// It is not a template header: internal/upstream/native.go derives it
+		// per target from the internal session HMAC and this account's ID.
 		ReasoningField: "reasoning_content",
 		Verified:       true,
 	},

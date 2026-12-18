@@ -285,7 +285,9 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 		t.Fatalf("attempts %d want %d", len(records), len(providers))
 	}
 	// Per-template route/model facts come straight from the frozen catalog. No
-	// template carries a vendor session header: session identity stays internal.
+	// template carries a configured vendor session header: the only session
+	// value on the wire is the Command Code header derived from the internal
+	// HMAC and that target's provider ID.
 	type wantAttempt struct {
 		label, host, path, model string
 	}
@@ -294,6 +296,7 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 		"b": {label: "code.example.invalid", host: "api.commandcode.ai", path: "/provider/v1/chat/completions", model: "deepseek/deepseek-v4.1-flash"},
 		"c": {label: "review.example.invalid", host: "api.deepseek.com", path: "/chat/completions", model: "deepseek-flash"},
 	}
+	var commandCodeSessions []string
 	for i, r := range records {
 		provider := providers[i]
 		want := wants[provider]
@@ -308,6 +311,14 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 		if r.session != "" {
 			t.Fatalf("vendor session identity forwarded at %d", i)
 		}
+		if want.host == "api.commandcode.ai" {
+			if !validCommandCodeSessionID(r.commandCodeSession) {
+				t.Fatalf("command code session header at %d = %q", i, r.commandCodeSession)
+			}
+			commandCodeSessions = append(commandCodeSessions, r.commandCodeSession)
+		} else if r.commandCodeSession != "" {
+			t.Fatalf("command code session header reached %s at %d", want.host, i)
+		}
 		if bodies != nil {
 			var in, out map[string]json.RawMessage
 			_ = json.Unmarshal([]byte(bodies[i]), &in)
@@ -317,6 +328,26 @@ func hotAttempts(t testing.TB, f *configuredCoreFixture, providers, bodies []str
 			}
 		}
 	}
+	if len(commandCodeSessions) > 1 {
+		for _, value := range commandCodeSessions[1:] {
+			if value != commandCodeSessions[0] {
+				t.Fatalf("same session changed command code session header: %q != %q", value, commandCodeSessions[0])
+			}
+		}
+	}
+}
+
+func validCommandCodeSessionID(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func hotUseCode(t testing.TB, f *configuredCoreFixture, provider string, want int) string {

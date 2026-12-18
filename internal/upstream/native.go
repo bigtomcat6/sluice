@@ -1,8 +1,13 @@
 package upstream
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -172,7 +177,43 @@ func trustedInferenceHeaders(route configured.Route, id protocol.ID, credential 
 			header.Set(openScaleWaitForSlotHeader, openScaleWaitForSlotValue)
 		}
 	}
+	// Command Code requires a session ID on every provider API request,
+	// whatever the wire protocol; its catalog template cannot express one and a
+	// custom account has no header configuration. Derive it per target so the
+	// same conversation keeps one value per account without linking accounts.
+	if isCommandCodeBaseURL(route.BaseURL) {
+		header.Set(commandCodeSessionHeader, commandCodeSessionID(sessionHMAC, route.ProviderID))
+	}
 	return header, nil
+}
+
+const (
+	commandCodeBaseHost      = "api.commandcode.ai"
+	commandCodeSessionHeader = "CommandCode-Session-Id"
+	commandCodeSessionDomain = "sluice/commandcode-session/v1"
+)
+
+// isCommandCodeBaseURL matches only the exact configured host, ignoring case
+// and port; lookalike prefix and suffix hosts do not match.
+func isCommandCodeBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && strings.EqualFold(u.Hostname(), commandCodeBaseHost)
+}
+
+// commandCodeSessionID returns hex(HMAC-SHA256(sessionHMAC, domain || NUL ||
+// providerID)). Empty sessionHMAC is not an error here: a fresh random 32-byte
+// value keeps the request well-formed without ever exposing an empty value.
+func commandCodeSessionID(sessionHMAC, providerID string) string {
+	if sessionHMAC == "" {
+		var nonce [32]byte
+		_, _ = rand.Read(nonce[:])
+		return hex.EncodeToString(nonce[:])
+	}
+	mac := hmac.New(sha256.New, []byte(sessionHMAC))
+	mac.Write([]byte(commandCodeSessionDomain))
+	mac.Write([]byte{0})
+	mac.Write([]byte(providerID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // vendorIdentityFields are client identity hints with no trusted standalone
