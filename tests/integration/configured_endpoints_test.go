@@ -69,6 +69,7 @@ type configuredAttempt struct {
 	host, path, model       string
 	auth                    bool
 	url, body, key, session string
+	commandCodeSession      string
 }
 type scriptedConfiguredTransport struct {
 	delegate                      http.RoundTripper
@@ -114,7 +115,7 @@ func (s *scriptedConfiguredTransport) RoundTrip(r *http.Request) (*http.Response
 		var model string
 		_ = json.Unmarshal(body["model"], &model)
 		s.mu.Lock()
-		s.attempts = append(s.attempts, configuredAttempt{host: label, path: r.URL.Path, model: model, auth: r.Header.Get("Authorization") != "", url: r.URL.String(), body: string(b), key: r.Header.Get("Authorization"), session: r.Header.Get("X-Opencode-Session")})
+		s.attempts = append(s.attempts, configuredAttempt{host: label, path: r.URL.Path, model: model, auth: r.Header.Get("Authorization") != "", url: r.URL.String(), body: string(b), key: r.Header.Get("Authorization"), session: r.Header.Get("X-Opencode-Session"), commandCodeSession: r.Header.Get("CommandCode-Session-Id")})
 		fail, block := s.failHost == label, s.blockHost == label || s.blockHost == "*"
 		before, release := s.beforeAttempt, s.attemptRelease
 		override := s.responses[r.Header.Get("Authorization")]
