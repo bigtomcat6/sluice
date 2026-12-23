@@ -54,7 +54,8 @@ func IsOfficialTarget(route configured.Route, target protocol.ID) bool {
 // legal choice of the model rather than evidence that a relay swallowed the
 // thinking request. The official address has no relay in between, and a table
 // model keeps its behavior behind any relay. Relays prefix the wire model with
-// a channel, so only the last path segment names the model.
+// a channel, so only the last path segment names the model, and may spell its
+// version with "-" instead of ".".
 func IsAdaptiveThinkingTarget(route configured.Route) bool {
 	target, ok := selectedTargetProtocol(route)
 	if !ok {
@@ -63,8 +64,7 @@ func IsAdaptiveThinkingTarget(route configured.Route) bool {
 	if IsOfficialTarget(route, target) {
 		return true
 	}
-	_, known := thinking.OfficialModelRule(route.UpstreamModel[strings.LastIndexByte(route.UpstreamModel, '/')+1:])
-	return known
+	return thinking.OfficialModelSpelled(route.UpstreamModel[strings.LastIndexByte(route.UpstreamModel, '/')+1:])
 }
 
 // OfficialSendRequirement applies the official model table's default when the

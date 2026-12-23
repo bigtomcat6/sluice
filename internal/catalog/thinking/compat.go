@@ -3,6 +3,7 @@ package thinking
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 )
 
 // ProtocolOpenAIChat is the wire protocol named by the Chat compatibility table.
@@ -90,6 +91,18 @@ func OfficialAddress(protocol, baseURL string) bool {
 func OfficialModelRule(model string) (OfficialRule, bool) {
 	rule, ok := officialRules[model]
 	return rule, ok
+}
+
+// OfficialModelSpelled reports whether model names a table model, reading "-"
+// and "." as one character.
+func OfficialModelSpelled(model string) bool {
+	plain := strings.ReplaceAll(model, ".", "-")
+	for name := range officialRules {
+		if strings.ReplaceAll(name, ".", "-") == plain {
+			return true
+		}
+	}
+	return false
 }
 
 // Target identifies one exact outbound Chat target. Provider IDs, template IDs

@@ -160,6 +160,8 @@ func (r *relayRun) nativeStream() (RelayResult, error) {
 						continue
 					}
 					event = filtered
+				} else if event.Kind == protocol.EventOpaque && r.dropsSealedReasoning() {
+					continue
 				}
 				restored, err := restore.pushTracked(event)
 				if err != nil {

@@ -113,7 +113,7 @@ official address receives an explicit Chat effort, or a level saved on the
 route, as `reasoning.effort`; the relay decides whether its model accepts it. A
 token budget or an on without a level is still refused before send. A normal
 answer without reasoning tokens never blocks the official address or a listed
-GPT model behind a relay; for other models, three in a row still block the
+GPT model behind a relay (`-` and `.` in its name read alike); for other models, three in a row still block the
 target for ten minutes. Messages, Gemini and Ollama have
 no equivalent member for these hints: they are dropped with a `hint_field` loss
 marker, never with a client error. Other unrepresentable semantics are still
@@ -263,7 +263,10 @@ removal or Gemini skip-signature sentinel is invented. Gemini stream frames can
 make signature ownership ambiguous; when restoration would require rewriting a
 signed candidate, the request fails conservatively instead of guessing. These
 are Router compatibility boundaries, not claims that a vendor universally
-rejects the feature.
+rejects the feature. One response case is dropped instead of rejected: encrypted
+reasoning that a Responses target outside the official address returns to a
+client of another protocol. The answer, tool calls and any readable summary
+are delivered; the reasoning is not carried into the next turn.
 
 Private `router.json` is version 6 for a saved legacy document and version 7
 once explicit model-instance semantics are saved. Every provider carries exactly
