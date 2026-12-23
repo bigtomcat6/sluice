@@ -189,3 +189,30 @@ func containsString(values []string, want string) bool {
 	}
 	return false
 }
+
+// TestChatToolRequestReachesRelayResponses pins the whole body a real Chat
+// client variant (xhigh effort, low verbosity, function tools) produces on a
+// Responses relay that has no verified row.
+func TestChatToolRequestReachesRelayResponses(t *testing.T) {
+	body := `{"model":"client","stream":false,"max_tokens":128,"reasoning_effort":"xhigh","verbosity":"low",` +
+		`"messages":[{"role":"user","content":"hi"}],` +
+		`"tools":[{"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object","properties":{}}}}]}`
+	selected, err := ValidateSelectedRequestResult(
+		officialGatewayRequest(protocol.OpenAIChat, body),
+		configured.Route{
+			ModelID: "client", UpstreamModel: "channel/gpt-6.2-sol", API: "openai-responses",
+			BaseURL: "https://relay-a.example/v1", Limit: configured.Limit{Context: 1 << 20, Output: 4096},
+		},
+	)
+	if err != nil {
+		t.Fatalf("relay Responses target refused the request: %v", err)
+	}
+	var got, want any
+	const expected = `{"model":"channel/gpt-6.2-sol","stream":false,"store":false,"max_output_tokens":128,` +
+		`"reasoning":{"effort":"xhigh"},"text":{"verbosity":"low"},` +
+		`"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],` +
+		`"tools":[{"type":"function","name":"read","description":"d","parameters":{"type":"object","properties":{}}}]}`
+	if json.Unmarshal(selected.Body, &got) != nil || json.Unmarshal([]byte(expected), &want) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("body = %s\nwant   %s", selected.Body, expected)
+	}
+}

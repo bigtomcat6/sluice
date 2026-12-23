@@ -40,6 +40,7 @@ var modelLevels = map[string][]string{
 	"deepseek-v4.1-pro":   defaultLevels,
 	"glm-4.6":             {Follow, "off", "on"},
 	"gpt-oss-120b":        {Follow, "low", "medium", "high"},
+	"gpt-6.3-astra":       officialLevels,
 	"gpt-6.2-astra":       officialLevels,
 	"gpt-6.2-sol":         officialLevels,
 	"gpt-6.1-sol":         officialLevels,

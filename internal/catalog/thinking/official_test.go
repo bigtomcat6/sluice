@@ -14,6 +14,7 @@ var officialCells = map[string]struct {
 	chatTools string
 	max       string
 }{
+	"gpt-6.3-astra": {false, OfficialDefaultMedium, OfficialChatToolsUnsupported, OfficialMaxSupported},
 	"gpt-6.2-astra": {false, OfficialDefaultNonNone, OfficialChatToolsUnsupported, OfficialMaxFollow},
 	"gpt-6.2-sol":   {false, OfficialDefaultNonNone, OfficialChatToolsUnsupported, OfficialMaxFollow},
 	"gpt-6.1-sol":   {false, OfficialDefaultNonNone, OfficialChatToolsUnsupported, OfficialMaxSupported},

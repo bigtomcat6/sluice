@@ -54,6 +54,16 @@ func nativeRuleFor(route configured.Route, target protocol.ID) (thinking.NativeR
 	return thinking.NativeTargetRule(thinking.Target{Protocol: string(target), BaseURL: base, Model: route.UpstreamModel})
 }
 
+// relayResponsesRule is the contract of a Responses target that is neither the
+// official address nor an exact native row. The wire spells an effort the same
+// way everywhere, so an explicit level or an explicit off is sent as
+// reasoning.effort and the upstream decides whether its model accepts it. A
+// token budget or an on without a level has no Responses spelling.
+var relayResponsesRule = thinking.NativeRule{
+	Off:     true,
+	Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max"},
+}
+
 func normalizeSourceEffort(value string) (string, bool) {
 	return normalizeSourceEffortWithin(value, false)
 }
@@ -156,7 +166,7 @@ func ResolveThinking(route configured.Route, source protocol.ID, body json.RawMe
 		if forced {
 			intent, err = forcedChatIntent(route, target, identity)
 		} else {
-			intent, err = followedThinkingIntent(route, source, top, identity)
+			intent, err = followedThinkingIntent(route, source, top, identity, false)
 			if err == nil {
 				err = validateChatFollowedIntent(route, intent, identity)
 			}
@@ -176,6 +186,10 @@ func ResolveThinking(route configured.Route, source protocol.ID, body json.RawMe
 		return resolveOfficialTarget(route, source, target, top, identity, forced, len(allowChatCarry) != 0 && allowChatCarry[0])
 	}
 	rule, known := nativeRuleFor(route, target)
+	relay := !known && target == protocol.OpenAIResponses && (forced || source == protocol.OpenAIChat)
+	if relay {
+		rule, known = relayResponsesRule, true
+	}
 	if forced {
 		if !known {
 			return nil, nil, false, thinkingRefusal(identity, targetControlField(target))
@@ -194,13 +208,13 @@ func ResolveThinking(route configured.Route, source protocol.ID, body json.RawMe
 		// byte-for-byte after overlays; a malformed control is left for the
 		// strict target validation instead of being reclassified here. A
 		// readable intent still travels so the relay does not re-infer it.
-		intent, intentErr := followedThinkingIntent(route, source, top, identity)
+		intent, intentErr := followedThinkingIntent(route, source, top, identity, false)
 		if intentErr != nil {
 			return body, nil, true, nil
 		}
 		return body, intentReasoning(intent), true, nil
 	}
-	intent, err := followedThinkingIntent(route, source, top, identity)
+	intent, err := followedThinkingIntent(route, source, top, identity, relay)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -314,7 +328,10 @@ func validateNativeRuleIntent(rule thinking.NativeRule, target protocol.ID, inte
 	return nil
 }
 
-func followedThinkingIntent(route configured.Route, source protocol.ID, top map[string]json.RawMessage, identity ThinkingTarget) (*nativeIntent, error) {
+// followedThinkingIntent reads the effective client or overlay intent. allowMax
+// admits "max" for OpenAI targets that spell it; every other conversion keeps
+// the generic vocabulary.
+func followedThinkingIntent(route configured.Route, source protocol.ID, top map[string]json.RawMessage, identity ThinkingTarget, allowMax bool) (*nativeIntent, error) {
 	sourceBody := top
 	if source == protocol.OpenAIChat {
 		if overlay, ok := overlayThinkingSource(route); ok {
@@ -323,7 +340,7 @@ func followedThinkingIntent(route configured.Route, source protocol.ID, top map[
 	} else if overlay := nativeThinkingOverlay(route, source); overlay != nil {
 		sourceBody = overlay
 	}
-	return readSourceThinking(source, sourceBody, identity, false)
+	return readSourceThinking(source, sourceBody, identity, allowMax)
 }
 
 // nativeThinkingOverlay mirrors the Chat overlay rule for a native source: the

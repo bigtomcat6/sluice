@@ -100,6 +100,42 @@ func TestOfficialResponsesExplicitThinkingZeroReasoningIsDelivered(t *testing.T)
 	}
 }
 
+// TestAdaptiveModelZeroReasoningNeverBlocks extends the central rule to every
+// place the same model can be reached: a relay forwards the model's own zero, so
+// a streak is not evidence that the relay swallowed the request.
+func TestAdaptiveModelZeroReasoningNeverBlocks(t *testing.T) {
+	const relayBase = "https://relay-a.example/v1"
+	for _, tc := range []struct {
+		name   string
+		target thinkingTarget
+	}{
+		{"official newer model", thinkingTarget{id: "official", baseURL: appOfficialBase, upstream: "gpt-6.3-astra", protocol: protocol.OpenAIResponses}},
+		{"chat relay", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "gpt-6.2-sol"}},
+		{"chat relay with channel", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "channel/gpt-6.2-sol"}},
+		{"responses relay with channel", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "channel/gpt-6.2-sol", protocol: protocol.OpenAIResponses}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &appOfficialCapture{}
+			d, _ := thinkingLegacyDispatcher(t, 1, []thinkingTarget{tc.target}, capture.roundTrip(t, func(*http.Request) *http.Response {
+				return selectedResponsesFixture(tc.target.protocol == protocol.OpenAIResponses, false, "0")
+			}))
+			d.reasoningCarry = testReasoningCarryStore(t)
+			for turn := 1; turn <= 5; turn++ {
+				w, err := thinkingDispatch(d, "adaptive-zero", officialTableZeroBody)
+				if err != nil || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "synthetic-answer") {
+					t.Fatalf("turn %d: status=%d err=%v body=%s", turn, w.Code, err, w.Body)
+				}
+				waitCompletionIdle(t, d.queue)
+			}
+			capture.mu.Lock()
+			defer capture.mu.Unlock()
+			if len(capture.bodies) != 5 {
+				t.Fatalf("sent %d requests, want 5", len(capture.bodies))
+			}
+		})
+	}
+}
+
 // TestNonOfficialThinkingBlockExpiresAndNamesRecovery keeps the proxy behavior:
 // three normal zero-reasoning turns still stop a non-official target, but the
 // learned block now carries an expiry and a client-visible recovery hint, and

@@ -56,6 +56,12 @@ type OfficialRule struct {
 }
 
 var officialRules = map[string]OfficialRule{
+	// Checked 2026-12-23: the model page lists low, medium, high, xhigh and max
+	// without none, and the reasoning guide gives medium as the default. Chat
+	// Completions takes tools only with effort none, so tools need Responses.
+	// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+	// https://developers.openai.com/api/docs/guides/migrate-to-responses
+	"gpt-6.3-astra": {DefaultEffort: OfficialDefaultMedium, ChatTools: OfficialChatToolsUnsupported, Max: OfficialMaxSupported},
 	"gpt-6.2-astra": {DefaultEffort: OfficialDefaultNonNone, ChatTools: OfficialChatToolsUnsupported, Max: OfficialMaxFollow},
 	"gpt-6.2-sol":   {DefaultEffort: OfficialDefaultNonNone, ChatTools: OfficialChatToolsUnsupported, Max: OfficialMaxFollow},
 	"gpt-6.1-sol":   {DefaultEffort: OfficialDefaultNonNone, ChatTools: OfficialChatToolsUnsupported, Max: OfficialMaxSupported},

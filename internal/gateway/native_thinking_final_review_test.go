@@ -122,9 +122,11 @@ func TestMistralUnlistedModelIsNotTheEmptyStyleException(t *testing.T) {
 // TestNativeTargetRulesUseExactIdentity pins repro 4's key: the rule comes from
 // protocol + canonical base + configured wire model. A public alias does not
 // disturb the exact official target, an unlisted wire model there passes its
-// value through, and another protocol or a lookalike base gets no protocol-wide
-// guess. The official address policy also outranks the legacy gpt-5.2 row, so a
-// Chat source still needs an explicit off.
+// value through, and another protocol gets no protocol-wide guess. A lookalike
+// base is an ordinary Responses relay: it never borrows the official address
+// policy, and its upstream judges the saved level. The official address policy
+// also outranks the legacy gpt-5.2 row, so a Chat source still needs an
+// explicit off.
 func TestNativeTargetRulesUseExactIdentity(t *testing.T) {
 	exact := func() configured.Route {
 		route := matrixTargetRoute(protocol.OpenAIResponses, "high")
@@ -156,22 +158,24 @@ func TestNativeTargetRulesUseExactIdentity(t *testing.T) {
 	}
 	requireThinkingRefusal(t, err)
 
-	for name, mutate := range map[string]func(*configured.Route){
-		"lookalike base": func(route *configured.Route) { route.BaseURL = "https://api.openai.com/v2" },
-		"other protocol": func(route *configured.Route) {
-			route.API, route.BaseURL, route.UpstreamModel = "anthropic-messages", "https://api.openai.com/v1", "gpt-5.2"
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			route := exact()
-			mutate(&route)
-			selected, err := ValidateSelectedRequestResult(responses, route)
-			if err == nil || selected.Body != nil {
-				t.Fatalf("unlisted exact target admitted: body=%s", selected.Body)
-			}
-			requireThinkingRefusal(t, err)
-		})
+	// The official address refused this Chat source above; the relay takes it.
+	lookalike := exact()
+	lookalike.BaseURL = "https://api.openai.com/v2"
+	for _, request := range []ValidatedRequest{responses, chat} {
+		selected, err = ValidateSelectedRequestResult(request, lookalike)
+		if err != nil {
+			t.Fatalf("Responses relay refused a saved level: %v", err)
+		}
+		requireExactTargetControl(t, protocol.OpenAIResponses, selected.Body, `{"reasoning":{"effort":"high"}}`)
 	}
+
+	other := exact()
+	other.API, other.BaseURL, other.UpstreamModel = "anthropic-messages", "https://api.openai.com/v1", "gpt-5.2"
+	selected, err = ValidateSelectedRequestResult(responses, other)
+	if err == nil || selected.Body != nil {
+		t.Fatalf("unlisted exact target admitted: body=%s", selected.Body)
+	}
+	requireThinkingRefusal(t, err)
 }
 
 // TestNativeUnknownTargetFollowBoundary pins the official unlisted-model
