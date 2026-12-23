@@ -113,6 +113,7 @@ func TestAdaptiveModelZeroReasoningNeverBlocks(t *testing.T) {
 		{"chat relay", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "gpt-6.2-sol"}},
 		{"chat relay with channel", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "channel/gpt-6.2-sol"}},
 		{"responses relay with channel", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "channel/gpt-6.2-sol", protocol: protocol.OpenAIResponses}},
+		{"responses relay with hyphenated version", thinkingTarget{id: "relay-a", baseURL: relayBase, upstream: "channel/gpt-6-1-sol", protocol: protocol.OpenAIResponses}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capture := &appOfficialCapture{}

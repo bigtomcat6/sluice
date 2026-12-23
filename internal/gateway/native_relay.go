@@ -102,6 +102,9 @@ func (r *relayRun) nativeNonStream() (RelayResult, error) {
 			return r.failResponseLocally(CodeCarryUnavailable, carryWriteDetail)
 		}
 		decoded.Response = carried
+	} else if r.dropsSealedReasoning() {
+		r.observeNativeThinking(decoded.Response)
+		decoded.Response = withoutSealedReasoning(decoded.Response)
 	}
 
 	out := data
@@ -259,6 +262,30 @@ func (r *relayRun) observeNativeThinking(decoded *protocol.Response) {
 			return
 		}
 	}
+}
+
+// dropsSealedReasoning reports a Responses answer whose sealed reasoning has no
+// place to go: no carry will replay it, and the client protocol cannot hold it.
+// Third-party relays return such items as the official API does, so refusing
+// them would fail every answer in which the model reasoned.
+func (r *relayRun) dropsSealedReasoning() bool {
+	return r.carry == nil && r.upstreamID == protocol.OpenAIResponses && r.clientID != protocol.OpenAIResponses
+}
+
+// withoutSealedReasoning removes the ciphertext and keeps any readable summary.
+func withoutSealedReasoning(resp *protocol.Response) *protocol.Response {
+	out := *resp
+	out.Parts = nil
+	for _, part := range resp.Parts {
+		if part.Kind == protocol.PartThinking {
+			part.Opaque = ""
+			if part.Text == "" && part.Signature == "" {
+				continue
+			}
+		}
+		out.Parts = append(out.Parts, part)
+	}
+	return &out
 }
 
 // restoreNativeResponse applies the shared event restoration adapter to a
