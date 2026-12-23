@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"sluice/internal/catalog/thinking"
 	"sluice/internal/configured"
@@ -49,20 +50,21 @@ func IsOfficialTarget(route configured.Route, target protocol.ID) bool {
 	return official
 }
 
-// IsOfficialTableTarget reports whether the route's exact address and wire model
-// select an official table row. Those models may legally choose not to think, so
-// a normal zero-reasoning answer is not evidence that thinking was swallowed.
-func IsOfficialTableTarget(route configured.Route) bool {
-	target := protocol.OpenAIChat
-	if route.API != "" {
-		id, ok := configured.ProtocolForAPI(route.API)
-		if !ok {
-			return false
-		}
-		target = id
+// IsAdaptiveThinkingTarget reports whether a normal zero-reasoning answer is a
+// legal choice of the model rather than evidence that a relay swallowed the
+// thinking request. The official address has no relay in between, and a table
+// model keeps its behavior behind any relay. Relays prefix the wire model with
+// a channel, so only the last path segment names the model.
+func IsAdaptiveThinkingTarget(route configured.Route) bool {
+	target, ok := selectedTargetProtocol(route)
+	if !ok {
+		return false
 	}
-	_, known, official := officialTarget(route, target)
-	return official && known
+	if IsOfficialTarget(route, target) {
+		return true
+	}
+	_, known := thinking.OfficialModelRule(route.UpstreamModel[strings.LastIndexByte(route.UpstreamModel, '/')+1:])
+	return known
 }
 
 // OfficialSendRequirement applies the official model table's default when the
@@ -334,21 +336,6 @@ func ApplyOfficialResponsesToolStrict(body json.RawMessage) (json.RawMessage, er
 	return marshalRawObject(top), nil
 }
 
-// followedOfficialThinkingIntent reads the source intent with the official
-// target's effort vocabulary. Only "max" is widened: it is a valid official
-// level but not a generic conversion effort.
-func followedOfficialThinkingIntent(route configured.Route, source protocol.ID, top map[string]json.RawMessage, identity ThinkingTarget) (*nativeIntent, error) {
-	sourceBody := top
-	if source == protocol.OpenAIChat {
-		if overlay, ok := overlayThinkingSource(route); ok {
-			sourceBody = overlay
-		}
-	} else if overlay := nativeThinkingOverlay(route, source); overlay != nil {
-		sourceBody = overlay
-	}
-	return readSourceThinking(source, sourceBody, identity, true)
-}
-
 // resolveOfficialTarget owns both official protocols' effective thinking. A
 // Chat target receives the single Chat control; a Responses target receives the
 // single Responses control. Only Chat with the private carry path can use
@@ -364,7 +351,7 @@ func resolveOfficialTarget(route configured.Route, source protocol.ID, target pr
 		reasoning, err = officialForcedReasoning(route, target, rule, known, identity)
 	} else {
 		var intent *nativeIntent
-		intent, err = followedOfficialThinkingIntent(route, source, top, identity)
+		intent, err = followedThinkingIntent(route, source, top, identity, true)
 		if err == nil && intent != nil && intent.reasoning != nil {
 			reasoning, err = officialReasoning(target, rule, known, intent.reasoning, false, identity)
 		}

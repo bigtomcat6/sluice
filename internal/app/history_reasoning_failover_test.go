@@ -299,6 +299,54 @@ func TestChatSealFailoverToAnotherOfficialOrigin(t *testing.T) {
 	assertAttemptLosses(t, logs.String(), [][]string{{}, {protocol.LossThinkingSignature}})
 }
 
+// TestChatSealFailoverToRelayResponses is the mixed route a Chat client uses:
+// the official target answers the first turn with a sealed tool call, then
+// fails mid-conversation, and a Responses relay finishes the turn. The relay
+// gets the client's effort and tool history but never the foreign seal.
+func TestChatSealFailoverToRelayResponses(t *testing.T) {
+	const opaque = "SYNTH_OFFICIAL_SEAL_FOR_RELAY"
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var relayBody string
+			net := newUpstreamNet(t)
+			net.serve(testOfficialHost, func(_ *http.Request, body []byte) (int, string) {
+				if strings.Contains(string(body), opaque) {
+					return status, `{"error":{"type":"server_error","message":"synthetic"}}`
+				}
+				return http.StatusOK, `{"id":"resp_seal","status":"completed","model":"gpt-6.2-sol","output":[{"type":"reasoning","id":"rs_seal","summary":[],"encrypted_content":"` + opaque + `"},{"type":"function_call","id":"fc_seal","call_id":"call_RELAY","name":"look","arguments":"{}","status":"completed"}]}`
+			})
+			net.serve("relay-a.example", func(_ *http.Request, body []byte) (int, string) {
+				relayBody = string(body)
+				return http.StatusOK, managedResponsesOK
+			})
+			d, _ := thinkingLegacyDispatcher(t, 2, []thinkingTarget{
+				{id: "official", baseURL: appOfficialBase, upstream: "gpt-6.2-sol", protocol: protocol.OpenAIResponses},
+				{id: "relay-a", baseURL: "https://relay-a.example/v1", upstream: "channel/gpt-6.2-sol", protocol: protocol.OpenAIResponses},
+			}, net)
+			d.reasoningCarry = testReasoningCarryStore(t)
+			w, err := thinkingDispatch(d, "chat-relay-responses", `{"model":"build","stream":false,"reasoning_effort":"xhigh","messages":[{"role":"user","content":"synthetic"}]}`)
+			if err != nil || w.Code != http.StatusOK {
+				t.Fatalf("first turn: status=%d err=%v body=%s", w.Code, err, w.Body)
+			}
+			id := carryTestClientID(t, w.Body.String())
+			waitCompletionIdle(t, d.queue)
+			history := strings.Replace(carryTestHistory(`{"role":"user","content":"synthetic"}`, id), `"reasoning_effort":"high"`, `"reasoning_effort":"xhigh"`, 1)
+			w, err = thinkingDispatch(d, "chat-relay-responses", history)
+			if err != nil || w.Code != http.StatusOK || net.count("relay-a.example") != 1 {
+				t.Fatalf("switch: status=%d relay calls=%d err=%v body=%s", w.Code, net.count("relay-a.example"), err, w.Body)
+			}
+			if strings.Contains(relayBody, opaque) {
+				t.Fatalf("relay received the official seal: %s", relayBody)
+			}
+			for _, want := range []string{`"effort":"xhigh"`, `"type":"function_call"`, `"type":"function_call_output"`} {
+				if !strings.Contains(relayBody, want) {
+					t.Fatalf("relay body lacks %s: %s", want, relayBody)
+				}
+			}
+		})
+	}
+}
+
 // TestMessagesThinkingFailoverToChat is scenario 4: a foreign signed thinking
 // part is dropped before the Chat fallback is sent.
 func TestMessagesThinkingFailoverToChat(t *testing.T) {

@@ -63,9 +63,9 @@ type ThinkingAttempt struct {
 	policy     thinkingPolicy
 	identity   thinkingIdentity
 	generation *thinkingGeneration
-	// official marks an official-address table model, whose normal
-	// zero-reasoning answer is a legal adaptive choice rather than evidence.
-	official bool
+	// adaptive marks a target whose normal zero-reasoning answer is a legal
+	// model choice rather than evidence of swallowed thinking.
+	adaptive bool
 }
 
 func thinkingConfiguration(route configured.Route) thinkingPolicy {
@@ -170,10 +170,9 @@ func (r *Router) ThinkingRefusal(route configured.Route, requirement upstream.Th
 	if r == nil || r.runtime == nil || requirement != upstream.ThinkingSendRequired {
 		return nil
 	}
-	// A table model on the official address may legally choose not to think.
-	// Never let a learned proxy streak block it, even if an older generation
-	// still exists in memory.
-	if upstream.IsOfficialTableTarget(route) {
+	// An adaptive model may legally choose not to think. Never let a learned
+	// proxy streak block it, even if an older generation still exists in memory.
+	if upstream.IsAdaptiveThinkingTarget(route) {
 		return nil
 	}
 	e := &r.runtime.thinking
@@ -248,16 +247,15 @@ func (r *Router) CaptureThinkingAttempt(route configured.Route, requirement upst
 		return attempt
 	}
 	attempt.policy = thinkingConfiguration(route)
-	attempt.official = upstream.IsOfficialTableTarget(route)
+	attempt.adaptive = upstream.IsAdaptiveThinkingTarget(route)
 	e := &r.runtime.thinking
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, confirmed := e.confirmed[attempt.identity]; confirmed {
 		return attempt
 	}
-	if attempt.official {
-		// Official table models adapt their thinking per request. Do not open a
-		// zero streak for an answer that was allowed not to think.
+	if attempt.adaptive {
+		// Do not open a zero streak for an answer that was allowed not to think.
 		return attempt
 	}
 	g := e.policies[attempt.policy]
@@ -285,9 +283,9 @@ func (r *Router) VerifyThinking(attempt ThinkingAttempt, observation gateway.Thi
 	if _, confirmed := e.confirmed[attempt.identity]; confirmed {
 		return false
 	}
-	if attempt.official && normal {
-		// Normal zero reasoning from a table model on the official address is
-		// adaptive behavior, not a swallowed-thinking signal.
+	if attempt.adaptive && normal {
+		// Normal zero reasoning is adaptive behavior here, not a
+		// swallowed-thinking signal.
 		return false
 	}
 	if !normal {

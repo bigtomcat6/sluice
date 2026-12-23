@@ -108,7 +108,13 @@ protocol-specific handling. See [outbound identity](docs/outbound-identity.md).
 Responses also accepts `include` with only `reasoning.encrypted_content`,
 `reasoning.summary`, and Codex's `client_metadata`. The captured opencode v2
 spelling that places `reasoning_effort`, `verbosity` or `textVerbosity` at the
-Responses top level is read as the same hint. Messages, Gemini and Ollama have
+Responses top level is read as the same hint. A Responses relay outside the
+official address receives an explicit Chat effort, or a level saved on the
+route, as `reasoning.effort`; the relay decides whether its model accepts it. A
+token budget or an on without a level is still refused before send. A normal
+answer without reasoning tokens never blocks the official address or a listed
+GPT model behind a relay; for other models, three in a row still block the
+target for ten minutes. Messages, Gemini and Ollama have
 no equivalent member for these hints: they are dropped with a `hint_field` loss
 marker, never with a client error. Other unrepresentable semantics are still
 rejected before send rather than ignored, approximated or emitted as a
