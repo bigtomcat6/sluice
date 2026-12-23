@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sluice/internal/control"
@@ -220,6 +221,17 @@ func TestSnapshotProducerSentinelsAbsent(t *testing.T) {
 	TestHotLogRealRelayFrozenFactsAndAllPrivateSurfaces(t)
 }
 func TestHotSnapshotProducerTruncatesToBounds(t *testing.T) {
+	if raceEnabled {
+		// The ordinary run holds the full read to the product's 1s bound. Race
+		// instrumentation multiplies that CPU time, so on a slow runner the
+		// bound measures the host. A fake clock does not advance while the read
+		// is working, which leaves the capacity invariants and race checks.
+		synctest.Test(t, testHotSnapshotProducerTruncatesToBounds)
+		return
+	}
+	testHotSnapshotProducerTruncatesToBounds(t)
+}
+func testHotSnapshotProducerTruncatesToBounds(t *testing.T) {
 	p, _, st, _ := hotProducer(t)
 	now := time.Date(2026, 10, 7, 8, 0, 0, 0, time.UTC).UnixMilli()
 	p.now = func() time.Time { return time.UnixMilli(now) }
