@@ -205,6 +205,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sluice-media"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sluice-protocol"
 version = "0.0.0"
 dependencies = [

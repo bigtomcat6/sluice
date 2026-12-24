@@ -4,6 +4,7 @@ members = [
     "crates/sluice-conformance",
     "crates/sluice-decision",
     "crates/sluice-ffi",
+    "crates/sluice-media",
     "crates/sluice-protocol",
     "crates/sluice-route",
 ]
