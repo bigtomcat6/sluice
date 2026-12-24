@@ -199,46 +199,54 @@ clamp, renormalize, pick a new winner, or turn an absent field into zero.
   With a reported zero output count, an unreported Gemini `total_tokens` is
   omitted because that field is optional.
 
-  An OpenAI Decisions client result requires `input_tokens`, `output_tokens`,
-  `total_tokens`, `input_tokens_details.cached_tokens`,
+  An OpenAI Decisions client is the one exception to the omission rules above.
+  Its result requires `model`, `total_tokens`,
+  `input_tokens_details.cached_tokens`,
   `input_tokens_details.cache_write_tokens` and
-  `output_tokens_details.reasoning_tokens`. A cross-wire pair whose selected
-  upstream response schema cannot express one of those members is rejected at
-  request preflight, before any credential, capacity, attempt or send: `400`
-  `unsupported_feature`, zero sends, with a diagnostic that names every
-  unexpressible member. Allocation excludes incompatible leaves before
-  credential lookup or capacity selection, leaving compatible siblings eligible.
-  The rejected inbound ← upstream combinations are:
+  `output_tokens_details.reasoning_tokens`, which the other wires report only in
+  part or not at all. Refusing the pair would shut an OpenAI client out of every
+  other upstream, and failing after the send would discard a paid answer, so the
+  gateway fills these slots:
 
-  | Client | Upstream | Members the upstream schema cannot express |
-  | --- | --- | --- |
-  | `openai-decisions` | `system-one` | `total_tokens`, cached, cache-write, reasoning |
-  | `openai-decisions` | `gemini-decisions` | cache-write |
-  | `openai-decisions` | `openrouter-decisions` | `total_tokens`, cache-write, reasoning |
+  | Slot | Value when the upstream does not report it |
+  | --- | --- |
+  | `total_tokens` | `input_tokens` plus `output_tokens`; a reported total always wins |
+  | cached, cache-write and reasoning counters | `0` |
+  | `model` (Gemini only) | the upstream model that was requested |
 
-  These are schema facts, not properties of one reply. A transient omission on
-  a wire that can express the member remains a response-time `502`
-  `upstream_failed` naming the missing field; it never becomes a permanent
-  combination block. The same-wire OpenAI reply is copied unchanged, so an
-  upstream omission stays visible as that upstream's own result.
+  OpenRouter `id`, `provider`, `annotations` and `usage.cost`, and a binary
+  `confidence`, have no OpenAI slot and are left out. Score `label` values come
+  from the levels in the client's own request, because the other wires key a
+  distribution by level index only.
+
+  The filled zeros exist only in the client's body. The usage handed to the
+  gateway for accounting keeps those counters absent. A reply without
+  `input_tokens` or `output_tokens` still fails with `502` `upstream_failed`
+  naming the field, and a missing distribution or confidence is never invented.
+  The same-wire OpenAI reply is copied unchanged.
+
+- Between equal wires a question `type` this gateway does not know is forwarded
+  with all its settings, and its answer is returned without being read; the
+  upstream decides whether it serves the type. The other questions in the request
+  keep their checks. Between different wires an unknown type has no defined
+  mapping and is rejected before sending, naming the question.
 
 ## Directed pair matrix
 
 Rows are client ingress → upstream. A row first applies request preflight,
-then a response representability check on the upstream answer. A row marked as
-rejected at preflight never sends; its response column is empty by design. The
-common subset is shared text and named predicate/noul, string choice and plain
-score; this is not a guarantee of identical model judgments or fully
-translatable usage.
+then a response representability check on the upstream answer. The common
+subset is shared text and named predicate/noul, string choice and plain score;
+this is not a guarantee of identical model judgments or fully translatable
+usage.
 
 | Ingress → upstream | Request | Response and notable refusal boundary |
 | --- | --- | --- |
 | System One → OpenAI | `state` → `input`, map → array with names sorted by UTF-8 bytes, `noul` → `predicate`; reject binary criteria or box | array → map, drop unsupported usage counters; refusal has no System One answer form |
 | System One → Gemini | `state` → `input`, keyed questions; text-only instructions, map textual binary guidance to `true_description`/`false_description`, no box | map → map, map usage names, check pinned serving model; Gemini safety is request-level |
 | System One → OpenRouter | keep keyed request; structured guidance/box only with explicit compatible target capability | keep keyed answers; map usage, check mandatory System One fields; refusal is unrepresentable |
-| OpenAI → System One | Request mapping is defined, but the pair is rejected at preflight: the System One response schema cannot express the total, cached, cache-write and reasoning counters required by the OpenAI result | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
-| OpenAI → Gemini | Request mapping is defined, but the pair is rejected at preflight: the Gemini response schema cannot express the OpenAI cache-write counter | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
-| OpenAI → OpenRouter | Request mapping is defined, but the pair is rejected at preflight: the OpenRouter response schema cannot express the total, cache-write and reasoning counters | Preflight `400` `unsupported_feature`, zero sends; no response is produced |
+| OpenAI → System One | `input` → `state`, array → keyed questions, `predicate` → `noul`; reject unnamed questions, boolean choices, level descriptions, history and cache or safety controls | map → array in question order; labels from the request; fill the total and unreported counters |
+| OpenAI → Gemini | `input` → `input`, array → keyed questions, `predicate` → `noul`; same refusals, and text-only shared input unless images are supported | map → array in question order; name the requested model; fill the unreported counters |
+| OpenAI → OpenRouter | `input` → `state`, array → keyed questions, `predicate` → `noul`; same refusals as System One | map → array in question order; drop OpenRouter metadata; fill the total and unreported counters; map a named refusal |
 | Gemini → System One | `input` → `state`, keyed questions; map `true_description`/`false_description` to textual `criteria.true`/`.false`; reject Gemini-only media/options or unsupported rubric width | map → map; validate Gemini probability range and confidence semantics; use Gemini usage names |
 | Gemini → OpenAI | `input` → `input`, map → sorted array; only supported portable evidence/modality; reject binary guidance (predicate has no criteria) | array → map; reject any individual refusal; map only equivalent usage counters |
 | Gemini → OpenRouter | `input` → `state`, keyed questions; map `true_description`/`false_description` to textual `criteria.true`/`.false`; media only with explicit matching capability | map → map; reject per-question refusal; validate Gemini range/confidence and required fields |
@@ -279,7 +287,7 @@ exposes it as `CodecError.diagnostic`; the FFI returns it in the existing
 version are unchanged), and Core renders it in the inbound protocol's error
 envelope. A response-time usage omission names the missing documented field,
 for example `upstream response is missing required usage field
-"total_tokens" for openai-decisions`. Cross-wire upstream rejections use `upstream_failed`
+"output_tokens" for openai-decisions`. Cross-wire upstream rejections use `upstream_failed`
 with the eligible HTTP status; native System One retains its local mapping
 (422 → `upstream_rejected`, as its runtime tests record). Record an actual
 upstream rejection's status independently of any body; preserve allowed HTTP

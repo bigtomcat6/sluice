@@ -3,12 +3,14 @@
 use crate::error::gemini_prompt_feedback;
 use crate::json::{number_text, JsonDoc, Node, NodeKind, Out};
 use crate::model::{CodecError, Protocol, TargetRoute, TranslatedResponse, Usage};
-use crate::request::{subject, ChoiceValue, QuestionKind};
+use crate::request::{field, subject, ChoiceValue, QuestionKind};
 
 #[derive(Debug, Clone)]
 struct ExpectedQuestion {
     name: String,
-    kind: QuestionKind,
+    /// `None` for a type this crate does not know. Such a question exists only
+    /// between equal wires, where its answer is forwarded without being read.
+    kind: Option<QuestionKind>,
     choices: Vec<ChoiceValue>,
     /// Ordered score labels; an entry is absent only for a structured rubric.
     score: Vec<Option<String>>,
@@ -66,6 +68,8 @@ enum AnswerValue {
         confidence: Option<Option<Number>>,
     },
     Refusal,
+    /// The answer to a question of an unknown type.
+    Unread,
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +117,10 @@ pub(crate) fn translate_response(
     if root.get("error").is_some_and(|error| !error.is_null()) {
         return Err(CodecError::upstream_failed());
     }
-    let parsed = parse_upstream(upstream, &doc, root)?;
+    if upstream != client && expected.iter().any(|question| question.kind.is_none()) {
+        return Err(CodecError::upstream_failed());
+    }
+    let parsed = parse_upstream(upstream, &doc, root, &expected)?;
     validate_correlation(upstream, client, &expected, &parsed.answers)?;
 
     if upstream == client {
@@ -123,7 +130,10 @@ pub(crate) fn translate_response(
         });
     }
 
+    // An OpenAI client is served without OpenRouter's own metadata: failing here
+    // would discard an answer that was already paid for.
     if upstream == Protocol::OpenRouterDecisions
+        && client != Protocol::OpenAiDecisions
         && (parsed.has_openrouter_id
             || parsed.has_openrouter_provider
             || parsed.has_openrouter_annotations)
@@ -131,8 +141,8 @@ pub(crate) fn translate_response(
         return Err(CodecError::upstream_failed());
     }
 
-    let usage = emit_usage(upstream, client, &parsed.usage)?;
-    let model = response_model(upstream, &parsed, target)?;
+    let usage = emit_usage(client, &parsed.usage)?;
+    let model = response_model(upstream, client, &parsed, target)?;
     let answers = emit_answers(client, &expected, &parsed.answers, target)?;
     let mut members = Vec::new();
     if client != Protocol::GeminiDecisions {
@@ -153,15 +163,18 @@ pub(crate) fn translate_response(
 
 fn response_model(
     upstream: Protocol,
+    client: Protocol,
     parsed: &ParsedResponse,
     target: &TargetRoute<'_>,
 ) -> Result<Option<String>, CodecError> {
     if let Some(model) = &parsed.model {
         return Ok(Some(model.clone()));
     }
+    // Gemini never names the serving model, while OpenAI requires a name. The
+    // model that was asked for is the best true answer.
     if upstream == Protocol::GeminiDecisions
         && target.protocol == upstream
-        && target.capabilities.exact_model
+        && (target.capabilities.exact_model || client == Protocol::OpenAiDecisions)
         && !target.model.is_empty()
     {
         return Ok(Some(target.model.to_owned()));
@@ -188,7 +201,7 @@ fn expected_questions(
                 .as_object()
                 .ok_or_else(CodecError::upstream_failed)?;
             for (name, question) in questions {
-                expected.push(expected_map_question(name, question)?);
+                expected.push(expected_map_question(protocol, name, question)?);
             }
         }
         Protocol::OpenAiDecisions => {
@@ -210,21 +223,26 @@ fn expected_questions(
     Ok(expected)
 }
 
-fn expected_map_question(name: &str, question: &Node) -> Result<ExpectedQuestion, CodecError> {
+fn expected_map_question(
+    protocol: Protocol,
+    name: &str,
+    question: &Node,
+) -> Result<ExpectedQuestion, CodecError> {
     if question.as_object().is_none() {
         return Err(CodecError::upstream_failed());
     }
     let kind = kind_from_type(
+        protocol,
         question
             .get("type")
             .and_then(Node::as_str)
             .ok_or_else(CodecError::upstream_failed)?,
-    )?;
+    );
     let mut choices = Vec::new();
     let mut score = Vec::new();
     match kind {
-        QuestionKind::Binary | QuestionKind::Box => {}
-        QuestionKind::Choice => {
+        None | Some(QuestionKind::Binary | QuestionKind::Box) => {}
+        Some(QuestionKind::Choice) => {
             let criteria = question
                 .get("criteria")
                 .and_then(Node::as_object)
@@ -233,7 +251,7 @@ fn expected_map_question(name: &str, question: &Node) -> Result<ExpectedQuestion
                 choices.push(ChoiceValue::Text(value.clone()));
             }
         }
-        QuestionKind::Score => {
+        Some(QuestionKind::Score) => {
             let criteria = question
                 .get("criteria")
                 .and_then(Node::as_array)
@@ -265,16 +283,17 @@ fn expected_openai_question(question: &Node) -> Result<ExpectedQuestion, CodecEr
         .ok_or_else(CodecError::upstream_failed)?
         .to_owned();
     let kind = kind_from_type(
+        Protocol::OpenAiDecisions,
         question
             .get("type")
             .and_then(Node::as_str)
             .ok_or_else(CodecError::upstream_failed)?,
-    )?;
+    );
     let mut choices = Vec::new();
     let mut score = Vec::new();
     match kind {
-        QuestionKind::Binary | QuestionKind::Box => {}
-        QuestionKind::Choice => {
+        None | Some(QuestionKind::Binary | QuestionKind::Box) => {}
+        Some(QuestionKind::Choice) => {
             let options = question
                 .get("choices")
                 .and_then(Node::as_array)
@@ -290,7 +309,7 @@ fn expected_openai_question(question: &Node) -> Result<ExpectedQuestion, CodecEr
                 });
             }
         }
-        QuestionKind::Score => {
+        Some(QuestionKind::Score) => {
             let levels = question
                 .get("levels")
                 .and_then(Node::as_array)
@@ -308,13 +327,14 @@ fn expected_openai_question(question: &Node) -> Result<ExpectedQuestion, CodecEr
     })
 }
 
-fn kind_from_type(value: &str) -> Result<QuestionKind, CodecError> {
+fn kind_from_type(protocol: Protocol, value: &str) -> Option<QuestionKind> {
     match value {
-        "noul" | "predicate" => Ok(QuestionKind::Binary),
-        "choice" => Ok(QuestionKind::Choice),
-        "score" => Ok(QuestionKind::Score),
-        "box" => Ok(QuestionKind::Box),
-        _ => Err(CodecError::upstream_failed()),
+        "predicate" if protocol == Protocol::OpenAiDecisions => Some(QuestionKind::Binary),
+        "noul" if protocol != Protocol::OpenAiDecisions => Some(QuestionKind::Binary),
+        "choice" => Some(QuestionKind::Choice),
+        "score" => Some(QuestionKind::Score),
+        "box" => Some(QuestionKind::Box),
+        _ => None,
     }
 }
 
@@ -322,14 +342,15 @@ fn parse_upstream(
     protocol: Protocol,
     doc: &JsonDoc<'_>,
     root: &Node,
+    expected: &[ExpectedQuestion],
 ) -> Result<ParsedResponse, CodecError> {
     let model = root.get("model").and_then(Node::as_str).map(str::to_owned);
     let answers_node = root
         .get("answers")
         .ok_or_else(CodecError::upstream_failed)?;
     let answers = match protocol {
-        Protocol::OpenAiDecisions => parse_openai_answers(doc, answers_node)?,
-        _ => parse_map_answers(protocol, doc, answers_node)?,
+        Protocol::OpenAiDecisions => parse_openai_answers(doc, answers_node, expected)?,
+        _ => parse_map_answers(protocol, doc, answers_node, expected)?,
     };
     let usage = root
         .get("usage")
@@ -355,6 +376,7 @@ fn parse_map_answers(
     protocol: Protocol,
     doc: &JsonDoc<'_>,
     answers: &Node,
+    expected: &[ExpectedQuestion],
 ) -> Result<Vec<(String, AnswerValue)>, CodecError> {
     let answers = answers
         .as_object()
@@ -365,6 +387,10 @@ fn parse_map_answers(
     let mut parsed = Vec::with_capacity(answers.len());
     for (name, answer) in answers {
         let answer = answer.as_object().ok_or_else(CodecError::upstream_failed)?;
+        if is_unread(expected, name) {
+            parsed.push((name.clone(), AnswerValue::Unread));
+            continue;
+        }
         let kind = answer_kind(answer)?;
         let value = match kind {
             "noul" => {
@@ -449,6 +475,7 @@ fn parse_map_answers(
 fn parse_openai_answers(
     doc: &JsonDoc<'_>,
     answers: &Node,
+    expected: &[ExpectedQuestion],
 ) -> Result<Vec<(String, AnswerValue)>, CodecError> {
     let answers = answers.as_array().ok_or_else(CodecError::upstream_failed)?;
     if answers.is_empty() {
@@ -462,6 +489,10 @@ fn parse_openai_answers(
             .filter(|name| !name.is_empty())
             .ok_or_else(CodecError::upstream_failed)?
             .to_owned();
+        if is_unread(expected, &name) {
+            parsed.push((name, AnswerValue::Unread));
+            continue;
+        }
         let kind = answer_kind(answer)?;
         let value = match kind {
             "predicate" => {
@@ -518,10 +549,10 @@ fn parse_openai_answers(
     Ok(parsed)
 }
 
-fn field<'a>(members: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
-    members
+fn is_unread(expected: &[ExpectedQuestion], name: &str) -> bool {
+    expected
         .iter()
-        .find_map(|(name, value)| (name == key).then_some(value))
+        .any(|question| question.kind.is_none() && question.name == name)
 }
 
 fn answer_kind(answer: &[(String, Node)]) -> Result<&str, CodecError> {
@@ -752,9 +783,9 @@ fn validate_correlation(
                     .explain("upstream answers contain a question name that was not asked")
             })?;
         match answer {
-            AnswerValue::Refusal => {}
+            AnswerValue::Refusal | AnswerValue::Unread => {}
             AnswerValue::Binary { .. } => {
-                if expectation.kind != QuestionKind::Binary {
+                if expectation.kind != Some(QuestionKind::Binary) {
                     return Err(CodecError::upstream_failed().explain(format!(
                         "{} answer type does not match the sent question",
                         subject(Some(index + 1))
@@ -766,7 +797,7 @@ fn validate_correlation(
                 probabilities,
                 ..
             } => {
-                if expectation.kind != QuestionKind::Choice {
+                if expectation.kind != Some(QuestionKind::Choice) {
                     return Err(CodecError::upstream_failed().explain(format!(
                         "{} answer type does not match the sent question",
                         subject(Some(index + 1))
@@ -787,7 +818,7 @@ fn validate_correlation(
                 legend,
                 ..
             } => {
-                if expectation.kind != QuestionKind::Score {
+                if expectation.kind != Some(QuestionKind::Score) {
                     return Err(CodecError::upstream_failed());
                 }
                 if let Some(probabilities) = probabilities {
@@ -798,7 +829,7 @@ fn validate_correlation(
                 }
             }
             AnswerValue::Box { .. } => {
-                if expectation.kind != QuestionKind::Box {
+                if expectation.kind != Some(QuestionKind::Box) {
                     return Err(CodecError::upstream_failed());
                 }
             }
@@ -957,7 +988,6 @@ fn emit_answer(
                     members.push(("confidence".to_owned(), Out::Number(confidence)));
                 }
                 Protocol::OpenAiDecisions => {
-                    reject_non_redundant_confidence(noul, confidence)?;
                     members.push(("type".to_owned(), Out::Str("predicate")));
                     members.push(("name".to_owned(), Out::OwnedStr(question.name.clone())));
                     members.push(("probability".to_owned(), Out::Number(noul.raw.clone())));
@@ -1126,11 +1156,10 @@ fn emit_answer(
                     members.push(("score".to_owned(), Out::Number(score.raw.clone())));
                     members.push(("confidence".to_owned(), Out::Number(confidence.raw.clone())));
                     let mut items = Vec::with_capacity(probabilities.len());
-                    for entry in probabilities {
-                        let label = entry
-                            .label
-                            .as_ref()
-                            .ok_or_else(CodecError::upstream_failed)?;
+                    // The other wires key a distribution by level index only.
+                    // The labels are the ones this client sent.
+                    for (entry, label) in probabilities.iter().zip(&question.score) {
+                        let label = label.as_ref().ok_or_else(CodecError::upstream_failed)?;
                         items.push(Out::Object(vec![
                             ("value".to_owned(), Out::Number(entry.index.to_string())),
                             ("label".to_owned(), Out::OwnedStr(label.clone())),
@@ -1145,6 +1174,8 @@ fn emit_answer(
             }
             Ok(Out::Object(members))
         }
+        // Different wires never get this far with an unknown type.
+        AnswerValue::Unread => Err(CodecError::upstream_failed()),
         AnswerValue::Box { edges, confidence } => {
             if !target.capabilities.boxes
                 || !matches!(client, Protocol::SystemOne | Protocol::OpenRouterDecisions)
@@ -1561,11 +1592,7 @@ fn missing_usage(client: Protocol, field: &'static str) -> CodecError {
     ))
 }
 
-fn emit_usage(
-    upstream: Protocol,
-    client: Protocol,
-    usage: &Usage,
-) -> Result<Option<Out<'static>>, CodecError> {
+fn emit_usage(client: Protocol, usage: &Usage) -> Result<Option<Out<'static>>, CodecError> {
     match client {
         Protocol::SystemOne => {
             let mut members = Vec::new();
@@ -1640,19 +1667,18 @@ fn emit_usage(
             let output = usage
                 .output_tokens
                 .ok_or_else(|| missing_usage(client, "output_tokens"))?;
-            let total = usage
-                .total_tokens
-                .ok_or_else(|| missing_usage(client, "total_tokens"))?;
-            let cached = usage
-                .cached_tokens
-                .ok_or_else(|| missing_usage(client, "input_tokens_details.cached_tokens"))?;
-            let cache_write = usage
-                .cache_write_tokens
-                .ok_or_else(|| missing_usage(client, "input_tokens_details.cache_write_tokens"))?;
-            let reasoning = usage
-                .reasoning_tokens
-                .ok_or_else(|| missing_usage(client, "output_tokens_details.reasoning_tokens"))?;
-            let _ = upstream;
+            // OpenAI requires counters that the other wires do not report. The
+            // client sees zero for those; `TranslatedResponse::usage` keeps
+            // them absent, so nothing is settled on a number nobody measured.
+            let total = match usage.total_tokens {
+                Some(total) => total,
+                None => input
+                    .checked_add(output)
+                    .ok_or_else(CodecError::upstream_failed)?,
+            };
+            let cached = usage.cached_tokens.unwrap_or(0);
+            let cache_write = usage.cache_write_tokens.unwrap_or(0);
+            let reasoning = usage.reasoning_tokens.unwrap_or(0);
             Ok(Some(Out::Object(vec![
                 ("input_tokens".to_owned(), Out::Number(input.to_string())),
                 (
@@ -1969,7 +1995,7 @@ mod tests {
     fn a_transient_usage_omission_names_the_missing_field() {
         let client = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}]}"#;
         let upstream =
-            br#"{"model":"jev-latest","answers":{"check":{"type":"noul","noul":0.5}},"usage":{"input_tokens":2,"output_tokens":0}}"#;
+            br#"{"model":"jev-latest","answers":{"check":{"type":"noul","noul":0.5}},"usage":{"input_tokens":2}}"#;
         let error = translate_response(
             Protocol::SystemOne,
             upstream,
@@ -1983,7 +2009,7 @@ mod tests {
         assert_eq!(
             error.diagnostic.as_deref(),
             Some(
-                "upstream response is missing required usage field \"total_tokens\" for openai-decisions"
+                "upstream response is missing required usage field \"output_tokens\" for openai-decisions"
             )
         );
 
