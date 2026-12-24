@@ -159,7 +159,10 @@ func TestAllocationCloudflareDecisionEligibility(t *testing.T) {
 	}
 }
 
-func TestAllocationDecisionUsageEligibility(t *testing.T) {
+// TestAllocationDecisionRequestEligibility asks a question only an OpenAI target
+// can carry: a choice between booleans. A target that cannot carry it is left
+// out before its credential is read, its capacity is used or anything is sent.
+func TestAllocationDecisionRequestEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		second     protocol.ID
@@ -196,18 +199,17 @@ func TestAllocationDecisionUsageEligibility(t *testing.T) {
 				}
 			}
 			f.transport.set(func(*http.Request) (*http.Response, error) {
-				return hotResponse(200, `{"model":"b-up","answers":[{"type":"predicate","name":"q","probability":1}],"usage":{"input_tokens":2,"output_tokens":0,"total_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`), nil
+				return hotResponse(200, `{"model":"b-up","answers":[{"type":"choice","name":"q","choice":true,"confidence":1,"probabilities":[{"value":true,"probability":1},{"value":false,"probability":0}]}],"usage":{"input_tokens":2,"output_tokens":0,"total_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`), nil
 			})
-			body := json.RawMessage(`{"model":"build","input":"decide","questions":[{"type":"predicate","name":"q","instructions":"?"}]}`)
+			body := json.RawMessage(`{"model":"build","input":"decide","questions":[{"type":"choice","name":"q","instructions":"?","choices":[{"value":true},{"value":false}]}]}`)
 			capture.Store(true)
 			w, err := decisionClientDispatch(f.d, protocol.OpenAIDecisions, body)
 			if w.Code != tc.wantStatus || (err == nil) != (tc.wantStatus == http.StatusOK) {
 				t.Errorf("status=%d body=%s err=%v, want %d", w.Code, w.Body.String(), err, tc.wantStatus)
 			}
 			if tc.wantSends == 0 && (decisionClientErrorCode(w.Body.Bytes()) != "unsupported_feature" ||
-				!strings.Contains(w.Body.String(), "input_tokens_details.cache_write_tokens") ||
-				!strings.Contains(w.Body.String(), "rejected before any upstream send")) {
-				t.Errorf("missing schema preflight reason: %s", w.Body.String())
+				!strings.Contains(w.Body.String(), "question 1 ") || !strings.Contains(w.Body.String(), "boolean")) {
+				t.Errorf("missing preflight reason: %s", w.Body.String())
 			}
 			if reads := incompatibleReads.Load(); reads != 0 {
 				t.Errorf("resolved an incompatible credential %d times", reads)
@@ -225,6 +227,54 @@ func TestAllocationDecisionUsageEligibility(t *testing.T) {
 			if got := countDispatchRows(t, f.db, `SELECT COUNT(*) FROM request_records`); got != tc.wantSends {
 				t.Errorf("request records=%d want %d", got, tc.wantSends)
 			}
+		})
+	}
+}
+
+// TestAllocationOpenAIDecisionClientUsesEveryWire serves an ordinary OpenAI
+// question from the first target although its reply reports fewer counters than
+// OpenAI requires.
+func TestAllocationOpenAIDecisionClientUsesEveryWire(t *testing.T) {
+	for _, tc := range []struct {
+		wire        protocol.ID
+		reply, want string
+	}{
+		{
+			protocol.SystemOne,
+			`{"model":"served","answers":{"q":{"type":"noul","noul":0.75}},"usage":{"input_tokens":3,"output_tokens":4}}`,
+			`"total_tokens":7`,
+		},
+		{
+			protocol.OpenRouterDecisions,
+			`{"id":"gen-1","provider":"p","model":"served","answers":{"q":{"type":"noul","noul":0.75}},"usage":{"input_tokens":3,"output_tokens":4,"cost":0.1}}`,
+			`"total_tokens":7`,
+		},
+		{
+			protocol.GeminiDecisions,
+			`{"answers":{"q":{"type":"noul","noul":0.75,"confidence":0.75}},"usage":{"total_input_tokens":3,"total_output_tokens":0,"total_tokens":3}}`,
+			`"total_tokens":3`,
+		},
+	} {
+		t.Run(string(tc.wire), func(t *testing.T) {
+			doc := allocationAppDocument([]routepolicy.Card{{Group: "pool"}}, allocationSequentialAB(), 1)
+			allocationMainProviderProtocol(&doc, "a", tc.wire)
+			allocationMainProviderProtocol(&doc, "b", protocol.OpenAIDecisions)
+			f := newAllocationAppFixture(t, doc, 25*time.Millisecond, allocationRealClock)
+			f.transport.set(func(*http.Request) (*http.Response, error) { return hotResponse(200, tc.reply), nil })
+			body := json.RawMessage(`{"model":"build","input":"decide","questions":[{"type":"predicate","name":"q","instructions":"?"}]}`)
+			w, err := decisionClientDispatch(f.d, protocol.OpenAIDecisions, body)
+			if err != nil || w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s err=%v", w.Code, w.Body.String(), err)
+			}
+			for _, want := range []string{`"probability":0.75`, `"cache_write_tokens":0`, tc.want} {
+				if !strings.Contains(w.Body.String(), want) {
+					t.Errorf("reply lacks %s: %s", want, w.Body.String())
+				}
+			}
+			if a, b := f.transport.count("a.invalid"), f.transport.count("b.invalid"); a != 1 || b != 0 {
+				t.Errorf("sends a=%d b=%d, want 1 and 0", a, b)
+			}
+			waitCompletionIdle(t, f.d.queue)
 		})
 	}
 }

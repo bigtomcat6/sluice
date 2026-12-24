@@ -12,45 +12,6 @@ const OPENAI_REQUEST_FIELDS: &[&str] = &[
     "safety_identifier",
 ];
 
-/// Response usage members the OpenAI Decisions create reference marks required.
-/// A cross-wire reply to this client can only exist when the selected upstream
-/// response schema can express every one of them; a missing member may never be
-/// guessed, derived from other counters, or filled with zero.
-fn openai_usage_gaps(upstream: Protocol) -> &'static [&'static str] {
-    match upstream {
-        Protocol::OpenAiDecisions => &[],
-        Protocol::SystemOne => &[
-            "total_tokens",
-            "input_tokens_details.cached_tokens",
-            "input_tokens_details.cache_write_tokens",
-            "output_tokens_details.reasoning_tokens",
-        ],
-        // Gemini exposes input, output, total, cached and thought counters. Its
-        // documented response has no cache-write counter.
-        Protocol::GeminiDecisions => &["input_tokens_details.cache_write_tokens"],
-        Protocol::OpenRouterDecisions => &[
-            "total_tokens",
-            "input_tokens_details.cache_write_tokens",
-            "output_tokens_details.reasoning_tokens",
-        ],
-    }
-}
-
-fn reject_incompatible_openai_usage(source: Protocol, target: Protocol) -> Result<(), CodecError> {
-    if source != Protocol::OpenAiDecisions {
-        return Ok(());
-    }
-    let gaps = openai_usage_gaps(target);
-    if gaps.is_empty() {
-        return Ok(());
-    }
-    Err(CodecError::unsupported().explain(format!(
-        "openai-decisions requires response usage fields the selected {} response cannot express: {}; the request was rejected before any upstream send",
-        target.id(),
-        gaps.join(", ")
-    )))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuestionKind {
     Binary,
@@ -193,11 +154,6 @@ pub(crate) fn translate_request(
         return same_wire_request(&doc, root, target);
     }
     let parsed = parse_portable(source, &doc, root)?;
-    // A schema-level usage incompatibility is a property of the pair, not of a
-    // particular upstream reply. Reject it before any credential, capacity,
-    // attempt row or send; a transient omission on a capable wire stays a
-    // response-time failure instead of becoming a permanent combination block.
-    reject_incompatible_openai_usage(source, target.protocol)?;
     emit_request(parsed, target)
 }
 
@@ -312,18 +268,20 @@ fn validate_native_map(
             CodecError::invalid_body()
                 .explain(format!("{} must be a JSON object", subject(Some(ordinal))))
         })?;
-        let mut kind = None;
-        let mut criteria = None;
-        for (member, value) in question {
-            match member.as_str() {
-                "type" => kind = Some(value.as_str().unwrap_or("")),
-                "instructions" => {}
-                "criteria" => criteria = Some(value),
-                _ => {
-                    return Err(CodecError::unsupported()
-                        .explain("question contains a field the selected target cannot represent"))
-                }
-            }
+        let kind = field(question, "type").map(|value| value.as_str().unwrap_or(""));
+        // The body is only forwarded here, so the target is the one to judge a
+        // type this crate does not know, together with its settings.
+        if kind.is_some_and(|kind| {
+            !kind.is_empty() && !matches!(kind, "noul" | "choice" | "score" | "box")
+        }) {
+            continue;
+        }
+        let criteria = field(question, "criteria");
+        if question
+            .iter()
+            .any(|(member, _)| !matches!(member.as_str(), "type" | "instructions" | "criteria"))
+        {
+            return Err(unknown_field(ordinal));
         }
         match kind {
             Some("noul") => {}
@@ -367,10 +325,7 @@ fn validate_native_map(
                         .explain("question type \"box\" requires an explicit box-capable target"));
                 }
             }
-            Some(_) => {
-                return Err(CodecError::unsupported()
-                    .explain("question type is not supported by the selected target"))
-            }
+            Some(_) => return Err(unknown_type(ordinal)),
             None => {
                 return Err(CodecError::invalid_body().explain(format!(
                     "{} field \"type\" is required",
@@ -541,10 +496,7 @@ fn parse_map_question(
             }
             "instructions" => instructions = Some(parse_structured_instructions(doc, value)?),
             "criteria" => criteria = Some(value),
-            _ => {
-                return Err(CodecError::unsupported()
-                    .explain("question contains a field the selected target cannot represent"))
-            }
+            _ => return Err(unknown_field(ordinal)),
         }
     }
     let kind = match kind.ok_or_else(|| {
@@ -557,10 +509,7 @@ fn parse_map_question(
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
         "box" => QuestionKind::Box,
-        _ => {
-            return Err(CodecError::unsupported()
-                .explain("question type is not supported by the selected target"))
-        }
+        _ => return Err(unknown_type(ordinal)),
     };
     let mut binary = BinaryCriteria::default();
     let mut choices = Vec::new();
@@ -836,10 +785,7 @@ fn parse_gemini_question(name: &str, raw: &Node, ordinal: usize) -> Result<Quest
             }
             "instructions" => instructions = Some(parse_gemini_instructions(value)?),
             "criteria" => criteria = Some(value),
-            _ => {
-                return Err(CodecError::unsupported()
-                    .explain("question contains a field the selected target cannot represent"))
-            }
+            _ => return Err(unknown_field(ordinal)),
         }
     }
     let kind = match kind.ok_or_else(|| {
@@ -851,10 +797,7 @@ fn parse_gemini_question(name: &str, raw: &Node, ordinal: usize) -> Result<Quest
         "noul" => QuestionKind::Binary,
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
-        _ => {
-            return Err(CodecError::unsupported()
-                .explain("question type is not supported by the selected target"))
-        }
+        _ => return Err(unknown_type(ordinal)),
     };
     let mut binary = BinaryCriteria::default();
     let mut choices = Vec::new();
@@ -1134,10 +1077,7 @@ fn parse_openai_question(raw: &Node, ordinal: usize) -> Result<Question, CodecEr
             "instructions" => instructions = Some(parse_openai_instructions(value)?),
             "choices" => choices = Some(value),
             "levels" => levels = Some(value),
-            _ => {
-                return Err(CodecError::unsupported()
-                    .explain("question contains a field the selected target cannot represent"))
-            }
+            _ => return Err(unknown_field(ordinal)),
         }
     }
     let name = name
@@ -1153,10 +1093,7 @@ fn parse_openai_question(raw: &Node, ordinal: usize) -> Result<Question, CodecEr
         "predicate" => QuestionKind::Binary,
         "choice" => QuestionKind::Choice,
         "score" => QuestionKind::Score,
-        _ => {
-            return Err(CodecError::unsupported()
-                .explain("question type is not supported by the selected target"))
-        }
+        _ => return Err(unknown_type(ordinal)),
     };
     let mut parsed = Question {
         ordinal,
@@ -1918,6 +1855,26 @@ pub(crate) fn subject(ordinal: Option<usize>) -> String {
     }
 }
 
+fn unknown_type(ordinal: usize) -> CodecError {
+    CodecError::unsupported().explain(format!(
+        "{} field \"type\" is not supported by the selected target",
+        subject(Some(ordinal))
+    ))
+}
+
+fn unknown_field(ordinal: usize) -> CodecError {
+    CodecError::unsupported().explain(format!(
+        "{} contains a field the selected target cannot represent",
+        subject(Some(ordinal))
+    ))
+}
+
+pub(crate) fn field<'a>(members: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
+    members
+        .iter()
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
 fn count_error(ordinal: Option<usize>, field: &str, limit: &str, got: usize) -> CodecError {
     CodecError::invalid_body().explain(format!(
         "{} field \"{field}\" must have {limit} entries (got {got})",
@@ -2224,52 +2181,6 @@ mod tests {
         assert!(decode_base64("aGVsbG8=").is_some());
         assert!(decode_base64("aGVsbG8").is_none());
         assert!(decode_base64("====").is_none());
-    }
-
-    #[test]
-    fn openai_ingress_preflights_usage_against_the_selected_schema() {
-        let body = br#"{"model":"build","input":"evidence","questions":[{"type":"predicate","name":"check","instructions":"Check it"}]}"#;
-        for (upstream, missing) in [
-            (
-                Protocol::SystemOne,
-                &[
-                    "total_tokens",
-                    "input_tokens_details.cached_tokens",
-                    "input_tokens_details.cache_write_tokens",
-                    "output_tokens_details.reasoning_tokens",
-                ][..],
-            ),
-            (
-                Protocol::GeminiDecisions,
-                &["input_tokens_details.cache_write_tokens"][..],
-            ),
-            (
-                Protocol::OpenRouterDecisions,
-                &[
-                    "total_tokens",
-                    "input_tokens_details.cache_write_tokens",
-                    "output_tokens_details.reasoning_tokens",
-                ][..],
-            ),
-        ] {
-            let route = TargetRoute::new(upstream, "wire-model");
-            let error = translate_request(Protocol::OpenAiDecisions, body, &route).unwrap_err();
-            assert_eq!(error.status, 400);
-            assert_eq!(error.code, ErrorCode::UnsupportedFeature);
-            let diagnostic = error.diagnostic.unwrap_or_default();
-            for field in missing {
-                assert!(diagnostic.contains(field), "{diagnostic} missing {field}");
-            }
-            assert!(diagnostic.contains("before any upstream send"));
-        }
-        // The same-wire OpenAI pair is the only one whose response schema can
-        // express every required counter.
-        assert!(translate_request(
-            Protocol::OpenAiDecisions,
-            body,
-            &TargetRoute::new(Protocol::OpenAiDecisions, "gpt-6-luna"),
-        )
-        .is_ok());
     }
 
     #[test]

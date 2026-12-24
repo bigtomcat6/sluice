@@ -56,6 +56,7 @@ documented fields and is not presented as a verbatim vendor response.
 
 | Fixture ID | Source |
 | --- | --- |
+| `response-decision-gemini-decisions-to-openai-decisions-noul` | [Gemini create][gemini-create] noul usage example; [OpenAI create][openai-api] usage |
 | `response-decision-gemini-decisions-to-openrouter-decisions-noul` | [Gemini create][gemini-create] noul usage example; [OpenRouter schema][or-schema] |
 | `response-decision-gemini-decisions-to-system-one-noul` | [Gemini create][gemini-create] noul usage example; [TypeSafe OpenAPI][system] |
 | `response-decision-openai-decisions-to-gemini-decisions-predicate` | [OpenAI create][openai-api] predicate; [Gemini create][gemini-create] |
@@ -63,12 +64,14 @@ documented fields and is not presented as a verbatim vendor response.
 | `response-decision-openai-decisions-to-openrouter-decisions-refusal` | [OpenAI create][openai-api] named refusal; [OpenRouter schema][or-schema] |
 | `response-decision-openai-decisions-to-system-one-predicate` | [OpenAI create][openai-api]; [TypeSafe OpenAPI][system] |
 | `response-decision-openai-decisions-to-system-one-score` | [OpenAI create][openai-api] score example; [TypeSafe OpenAPI][system] |
+| `response-decision-openrouter-decisions-to-openai-decisions-mixed` | [OpenRouter schema][or-schema] mixed answers, `id`, `provider`, `usage.cost`; [OpenAI create][openai-api] |
 | `response-decision-openrouter-decisions-to-system-one-mixed` | [OpenRouter schema][or-schema] mixed answers; [TypeSafe OpenAPI][system] |
 | `response-decision-same-gemini-decisions-noul` | [Gemini create][gemini-create] |
 | `response-decision-same-openai-decisions-predicate` | [OpenAI create][openai-api] |
 | `response-decision-same-openrouter-decisions-mixed` | [OpenRouter schema][or-schema] |
 | `response-decision-same-system-one-choice` | [TypeSafe OpenAPI][system] choice example |
 | `response-decision-system-one-to-gemini-decisions-zero-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output and optional total |
+| `response-decision-system-one-to-openai-decisions-choice` | [TypeSafe OpenAPI][system] choice example; [OpenAI create][openai-api] |
 | `response-decision-system-one-to-openrouter-decisions-box` | [TypeSafe OpenAPI][system] box example; [OpenRouter schema][or-schema] |
 | `response-decision-system-one-to-openrouter-decisions-choice` | [TypeSafe OpenAPI][system] choice example; [OpenRouter schema][or-schema] |
 
@@ -76,13 +79,11 @@ documented fields and is not presented as a verbatim vendor response.
 
 | Fixture ID | Source |
 | --- | --- |
-| `error-decision-gemini-decisions-to-openai-decisions-usage` | [Gemini create][gemini-create] usage; [OpenAI create][openai-api] usage |
 | `error-decision-gemini-decisions-to-openrouter-decisions-feedback` | [Gemini create][gemini-create] `prompt_feedback`; [OpenRouter schema][or-schema] |
 | `error-decision-gemini-decisions-to-system-one-answer-name` | [Gemini create][gemini-create] answers map; [TypeSafe OpenAPI][system] |
 | `error-decision-gemini-decisions-to-system-one-safety` | [Gemini guide][gemini-guide] HTTP 400 safety; [TypeSafe OpenAPI][system] |
 | `error-decision-openai-decisions-to-system-one-refusal` | [OpenAI create][openai-api] refusal; [TypeSafe OpenAPI][system] |
 | `error-decision-openrouter-decisions-to-gemini-decisions-confidence` | [OpenRouter schema][or-schema] confidence; [Gemini create][gemini-create] |
-| `error-decision-openrouter-decisions-to-openai-decisions-usage` | [OpenRouter schema][or-schema] usage; [OpenAI create][openai-api] |
 | `error-decision-openrouter-decisions-to-system-one-429` | [OpenRouter create OpenAPI][or-api] rate limit; [TypeSafe OpenAPI][system] |
 | `error-decision-openrouter-decisions-to-system-one-provenance` | [OpenRouter schema][or-schema] `id`, `provider`, `usage.cost`; [TypeSafe OpenAPI][system] |
 | `error-decision-preflight-binary-criteria-gemini` | [OpenRouter schema][or-schema] structured `criteria`; [Gemini create][gemini-create] string descriptions |
@@ -110,7 +111,6 @@ documented fields and is not presented as a verbatim vendor response.
 | `error-decision-preflight-unsupported-box` | [OpenRouter schema][or-schema] box; [Gemini response models][gemini-api] |
 | `error-decision-same-system-one-422` | [TypeSafe OpenAPI][system] validation detail |
 | `error-decision-system-one-to-gemini-decisions-output` | [TypeSafe OpenAPI][system] usage; [Gemini create][gemini-create] zero output example |
-| `error-decision-system-one-to-openai-decisions-usage` | [TypeSafe OpenAPI][system] usage; [OpenAI create][openai-api] |
 
 ## Conversation media and reasoning source index
 

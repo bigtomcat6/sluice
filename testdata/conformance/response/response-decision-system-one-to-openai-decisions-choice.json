@@ -1,0 +1,77 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-system-one-to-openai-decisions-choice",
+  "description": "System One reports only input and output tokens: add up the total and show zero for the counters it does not report.",
+  "upstream": "system-one",
+  "client": "openai-decisions",
+  "upstream_model": "jev-latest",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "I was charged twice for my subscription this month. Please refund the extra charge.",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "tone",
+        "instructions": "What is the tone of this message?",
+        "choices": [
+          {
+            "value": "angry",
+            "description": "An upset or hostile message"
+          },
+          {
+            "value": "calm",
+            "description": "A neutral or polite message"
+          },
+          {
+            "value": "excited",
+            "description": "An enthusiastic or eager message"
+          }
+        ]
+      }
+    ]
+  },
+  "upstream_body": "{\"model\":\"jev-1.14.0\",\"answers\":{\"tone\":{\"type\":\"choice\",\"choice\":\"angry\",\"confidence\":0.71,\"probabilities\":{\"angry\":0.8,\"calm\":0.19,\"excited\":0.01}}},\"usage\":{\"input_tokens\":381,\"output_tokens\":52}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "jev-1.14.0",
+      "answers": [
+        {
+          "type": "choice",
+          "name": "tone",
+          "choice": "angry",
+          "confidence": 0.71,
+          "probabilities": [
+            {
+              "value": "angry",
+              "probability": 0.8
+            },
+            {
+              "value": "calm",
+              "probability": 0.19
+            },
+            {
+              "value": "excited",
+              "probability": 0.01
+            }
+          ]
+        }
+      ],
+      "usage": {
+        "input_tokens": 381,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 52,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 433
+      }
+    }
+  }
+}

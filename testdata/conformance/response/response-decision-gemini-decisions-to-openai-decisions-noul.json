@@ -1,0 +1,48 @@
+{
+  "format": 2,
+  "kind": "response",
+  "id": "response-decision-gemini-decisions-to-openai-decisions-noul",
+  "description": "Gemini reports neither a model nor cache writes: name the requested model and show zero for the counters it does not report.",
+  "upstream": "gemini-decisions",
+  "client": "openai-decisions",
+  "upstream_model": "gemini-decision-1",
+  "stream": false,
+  "client_body": {
+    "model": "build",
+    "input": "I was charged twice for the same subscription.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "needs_billing_refund",
+        "instructions": "Does this request need a billing refund?"
+      }
+    ]
+  },
+  "upstream_body": "{\"answers\":{\"needs_billing_refund\":{\"type\":\"noul\",\"confidence\":0.97,\"noul\":0.97}},\"usage\":{\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":152}],\"total_input_tokens\":152,\"total_output_tokens\":0,\"total_tokens\":152}}",
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "model": "gemini-decision-1",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "needs_billing_refund",
+          "probability": 0.97
+        }
+      ],
+      "usage": {
+        "input_tokens": 152,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 152
+      }
+    }
+  }
+}
