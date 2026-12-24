@@ -1,0 +1,11 @@
+[package]
+name = "sluice-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure readers for public image, speech, transcription and video wire formats"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
