@@ -19,6 +19,7 @@
 
 #[cfg(test)]
 mod damage;
+pub mod embedding;
 mod error;
 mod fields;
 pub mod image;
