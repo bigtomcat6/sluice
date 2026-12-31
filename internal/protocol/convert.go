@@ -85,6 +85,9 @@ type RequestResult struct {
 	// value-free. The C FFI request ABI is unchanged and does not carry them;
 	// only Go request decode/convert APIs expose this diagnostic.
 	UnknownFields []string
+	// ToolNames is the attempt-local alias table for ordinary Messages names
+	// shortened for a Chat or Responses target. Nil when no name changed.
+	ToolNames *ToolNameMap
 }
 
 type requestContext struct {
@@ -138,6 +141,13 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 	if err := rejectFlatTargetToolCollision(from, to, req.Tools); err != nil {
 		return RequestResult{}, err
 	}
+	var toolNames *ToolNameMap
+	if from == AnthropicMessages && (to == OpenAIChat || to == OpenAIResponses) {
+		toolNames, err = shortenMessagesOrdinaryToolNames(req)
+		if err != nil {
+			return RequestResult{}, err
+		}
+	}
 	if opts.Model != "" {
 		req.Model = opts.Model
 	}
@@ -155,7 +165,7 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 	}
 	return RequestResult{
 		Body: out, Model: req.Model, Stream: req.Stream,
-		Lossy: ctx.losses.list(), UnknownFields: unknown,
+		Lossy: ctx.losses.list(), UnknownFields: unknown, ToolNames: toolNames,
 	}, nil
 }
 
@@ -269,6 +279,10 @@ type ResponseOptions struct {
 	// Invalid usage is observational and never fails an otherwise valid
 	// body, in strict mode too.
 	Strict bool
+	// ToolNames restores ordinary Messages tool aliases when encoding one
+	// complete response back to Messages or Responses. Nil is the ordinary
+	// path.
+	ToolNames *ToolNameMap
 }
 
 // ResponseResult is one converted complete response.
@@ -313,6 +327,7 @@ func EncodeResponse(to ID, resp *Response, opts ResponseOptions) ([]byte, []stri
 	if resp == nil {
 		return nil, nil, errorf(CodeInvalidBody, "response is required")
 	}
+	resp = restoreResponseToolNames(to, resp, opts.ToolNames)
 	l := newLosses(opts.Strict)
 	out, err := dst.encodeResponse(resp, l)
 	if err != nil {
@@ -336,6 +351,7 @@ func ConvertResponse(from, to ID, body []byte, opts ResponseOptions) (ResponseRe
 	if err != nil {
 		return ResponseResult{}, err
 	}
+	resp = restoreResponseToolNames(to, resp, opts.ToolNames)
 	out, err := dst.encodeResponse(resp, l)
 	if err != nil {
 		return ResponseResult{}, err

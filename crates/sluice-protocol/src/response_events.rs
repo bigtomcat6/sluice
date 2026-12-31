@@ -868,7 +868,7 @@ pub fn encode_response_events_with_context_counted(
 }
 
 /// Encode one event response with deterministic identity and clock defaults,
-/// restoring namespace-tool metadata from the selected attempt's map.
+/// restoring mapped tool names from the selected attempt's alias map.
 pub fn encode_response_events_with_tool_names(
     target: Protocol,
     events: &ResponseEvents,
@@ -879,7 +879,7 @@ pub fn encode_response_events_with_tool_names(
 }
 
 /// Encode one event response with deterministic identity and clock defaults,
-/// restoring namespace-tool metadata from the selected attempt's map, and
+/// restoring mapped tool names from the selected attempt's alias map, and
 /// report the exact source content the target wire omitted.
 pub fn encode_response_events_with_tool_names_counted(
     target: Protocol,
@@ -895,7 +895,7 @@ pub fn encode_response_events_with_tool_names_counted(
 }
 
 /// Encode one event response using caller-supplied wire identities and clock
-/// values plus the selected attempt's namespace-tool map. The events
+/// values plus the selected attempt's tool-name alias map. The events
 /// themselves are never mutated.
 pub fn encode_response_events_with_context_and_tool_names(
     target: Protocol,
@@ -908,7 +908,7 @@ pub fn encode_response_events_with_context_and_tool_names(
 }
 
 /// Encode one event response using caller-supplied wire identities and clock
-/// values plus the selected attempt's namespace-tool map, and report the exact
+/// values plus the selected attempt's tool-name alias map, and report the exact
 /// source content the target wire omitted. The events themselves are never
 /// mutated.
 pub fn encode_response_events_with_context_and_tool_names_counted(
@@ -924,7 +924,7 @@ pub fn encode_response_events_with_context_and_tool_names_counted(
     let encoded = match target {
         Protocol::OpenAiChat => encode_chat(events, context),
         Protocol::OpenAiResponses => encode_responses(events, context, tool_names, &mut losses),
-        Protocol::AnthropicMessages => encode_messages(events, context, &mut losses),
+        Protocol::AnthropicMessages => encode_messages(events, context, tool_names, &mut losses),
         Protocol::Gemini => encode_gemini(events, context),
         Protocol::Ollama => encode_ollama(events, context),
     }?;
@@ -4399,8 +4399,10 @@ fn encode_responses(
                 } else if let Some((namespace, name)) = tool_names.restore(&part.name) {
                     out.extend(br#","name":"#)?;
                     out.push_string(name)?;
-                    out.extend(br#","namespace":"#)?;
-                    out.push_string(namespace)?;
+                    if !namespace.is_empty() {
+                        out.extend(br#","namespace":"#)?;
+                        out.push_string(namespace)?;
+                    }
                 } else {
                     out.extend(br#","name":"#)?;
                     out.push_string(&part.name)?;
@@ -4651,6 +4653,7 @@ fn write_responses_usage(
 fn encode_messages(
     events: &ResponseEvents,
     context: &ResponseEncodeContext,
+    tool_names: &ToolNameMap,
     losses: &mut ResponseLosses,
 ) -> Result<Vec<u8>, ResponseEventError> {
     let mut ids = tool_ids(events, context);
@@ -4708,7 +4711,14 @@ fn encode_messages(
                 out.extend(br#"{"type":"tool_use","id":"#)?;
                 write_anthropic_tool_id(&mut ids, &part.id, &mut out)?;
                 out.extend(br#","name":"#)?;
-                out.push_string(&part.name)?;
+                // A native Responses namespace keeps the wire name exact;
+                // only an unnamespaced ordinary call restores a plain alias.
+                let name = if part.namespace.as_deref().is_none_or(str::is_empty) {
+                    tool_names.restore_plain(&part.name).unwrap_or(&part.name)
+                } else {
+                    &part.name
+                };
+                out.push_string(name)?;
                 out.extend(br#","input":"#)?;
                 out.push_compact_object(part.arguments.object_json()?)?;
                 out.push(b'}')?;

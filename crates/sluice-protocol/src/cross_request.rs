@@ -668,6 +668,119 @@ impl RequestIr {
     }
 }
 
+/// Whether this IR carries an ordinary Messages tool name that the flat Chat
+/// or Responses target must shorten. The scan allocates nothing so every
+/// request without a long name keeps its existing borrowed/conversion cost.
+pub(crate) fn messages_tool_names_need_alias(ir: &RequestIr) -> bool {
+    let long = crate::tool_names::plain_tool_name_needs_alias;
+    ir.tools.iter().any(|tool| !tool.custom && long(&tool.name))
+        || matches!(
+            &ir.tool_choice,
+            Some(RequestToolChoice::Tool(name)) if long(name)
+        )
+        || ir
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .any(|part| {
+                matches!(
+                    part,
+                    RequestPart::ToolCall(call) if !call.custom && long(&call.name)
+                )
+            })
+}
+
+/// The one field-shaped refusal for a generated long Messages tool alias
+/// that conflicts with another wire tool identity.
+pub(crate) fn messages_tool_name_collision() -> AdapterError {
+    AdapterError::unsupported_field(
+        "tools",
+        "long tool names collide with an existing tool name",
+    )
+}
+
+/// Shorten every long ordinary tool name in one Messages IR exactly once.
+/// Declaration, named tool choice and replayed tool_use history share one
+/// attempt-local map. A generated alias that matches any other tool identity
+/// in the request (including an undeclared history name or a literal named
+/// choice) is refused rather than conflating two names.
+pub(crate) fn apply_messages_tool_name_aliases(ir: &mut RequestIr) -> Result<(), AdapterError> {
+    if !messages_tool_names_need_alias(ir) {
+        return Ok(());
+    }
+    let long = crate::tool_names::plain_tool_name_needs_alias;
+    let mut aliases: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut literals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    {
+        let mut collect = |name: &str| {
+            if long(name) {
+                let alias = crate::tool_names::shorten_plain_tool_name(name)
+                    .expect("a long ordinary name has a deterministic alias");
+                aliases.insert(name.to_string(), alias);
+            } else {
+                literals.insert(name.to_string());
+            }
+        };
+        for tool in &ir.tools {
+            if !tool.custom {
+                collect(&tool.name);
+            }
+        }
+        if let Some(RequestToolChoice::Tool(name)) = &ir.tool_choice {
+            collect(name);
+        }
+        for message in &ir.messages {
+            for part in &message.parts {
+                if let RequestPart::ToolCall(call) = part {
+                    if !call.custom {
+                        collect(&call.name);
+                    }
+                }
+            }
+        }
+    }
+    let collision = messages_tool_name_collision;
+    let mut seen_aliases: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for alias in aliases.values() {
+        if literals.contains(alias) || !seen_aliases.insert(alias.as_str()) {
+            return Err(collision());
+        }
+    }
+    for tool in &mut ir.tools {
+        if !tool.custom {
+            if let Some(alias) = aliases.get(tool.name.as_str()) {
+                tool.name = alias.clone();
+            }
+        }
+    }
+    if let Some(RequestToolChoice::Tool(name)) = &mut ir.tool_choice {
+        if let Some(alias) = aliases.get(name.as_str()) {
+            *name = alias.clone();
+        }
+    }
+    for message in &mut ir.messages {
+        for part in &mut message.parts {
+            if let RequestPart::ToolCall(call) = part {
+                if !call.custom {
+                    if let Some(alias) = aliases.get(call.name.as_str()) {
+                        call.name = alias.clone();
+                    }
+                }
+            }
+        }
+    }
+    for (original, alias) in &aliases {
+        if !ir
+            .tool_names
+            .insert(alias.clone(), String::new(), original.clone())
+            && ir.tool_names.restore(alias) != Some(("", original.as_str()))
+        {
+            return Err(collision());
+        }
+    }
+    Ok(())
+}
+
 /// Top-level members each source codec consumes. The pinned Sluice codecs
 /// reject every other top-level member instead of dropping it, so an option
 /// that cannot be carried is never silently accepted.
@@ -10042,8 +10155,9 @@ pub struct ConvertedRequest {
     pub body: Vec<u8>,
     pub dropped_hints: bool,
     pub losses: RequestLosses,
-    /// Reversible namespace/custom-tool aliases used by this conversion. Empty
-    /// for every request that declared neither.
+    /// Reversible tool-name aliases used by this conversion: namespace or
+    /// custom flattening and shortened long ordinary Messages names. Empty
+    /// for every request that declared none.
     pub tool_names: crate::tool_names::ToolNameMap,
     /// Value-free paths of unknown source members stripped by the decoder.
     /// Sorted and deduplicated RFC 6901 pointers.
@@ -10087,6 +10201,49 @@ pub fn convert_request(
     )
 }
 
+/// Convert a request and expose the pre-encoder losses for callers that bound
+/// the alias table separately. The companion counts are only needed when the
+/// table is nonempty; borrowed writers never produce aliases.
+pub fn convert_request_with_alias_restore_losses(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Result<(ConvertedRequest, RequestLosses), RequestConversionFailure> {
+    convert_request_with_policy_inner(
+        source,
+        target,
+        snapshot,
+        options,
+        &BodyOverrides::default(),
+        &[],
+        true,
+    )
+}
+
+/// Pre-v2 conversation request spelling for the legacy FFI v1 export, which
+/// discards the attempt alias table. It behaves exactly like
+/// [`convert_request`] except long ordinary Messages tool names on a Chat or
+/// Responses target keep their pre-shortening spelling and produce no plain
+/// alias map. Responses namespace aliasing is unchanged.
+pub fn convert_request_legacy(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+) -> Result<ConvertedRequest, RequestConversionFailure> {
+    convert_request_with_policy_inner(
+        source,
+        target,
+        snapshot,
+        options,
+        &BodyOverrides::default(),
+        &[],
+        false,
+    )
+    .map(|(converted, _)| converted)
+}
+
 /// Internal conversion entry shared by the old public API and the public
 /// request writer. `overrides` and `removed` are target top-level mutations;
 /// when they are empty the borrowed lanes keep their exact old behavior.
@@ -10098,16 +10255,38 @@ pub(crate) fn convert_request_with_policy(
     overrides: &BodyOverrides,
     removed: &[&str],
 ) -> Result<ConvertedRequest, RequestConversionFailure> {
+    convert_request_with_policy_inner(source, target, snapshot, options, overrides, removed, true)
+        .map(|(converted, _)| converted)
+}
+
+fn convert_request_with_policy_inner(
+    source: Protocol,
+    target: Protocol,
+    snapshot: &RequestSnapshot<'_>,
+    options: &RequestOptions<'_>,
+    overrides: &BodyOverrides,
+    removed: &[&str],
+    plain_tool_aliases: bool,
+) -> Result<(ConvertedRequest, RequestLosses), RequestConversionFailure> {
     if !options.strict || options.model.is_empty() {
         return Err(RequestConversionError::InvalidBody.into());
     }
     if overrides.is_empty() && removed.is_empty() {
-        if let Some(result) = convert_request_borrowed(source, target, snapshot, options) {
-            return result;
+        if let Some(result) =
+            convert_request_borrowed(source, target, snapshot, options, plain_tool_aliases)
+        {
+            return result.map(|converted| (converted, RequestLosses::default()));
         }
     }
     let numbers = RequestNumbers::exact();
-    let (mut ir, restore_losses) = prepare_request_ir(source, target, snapshot, options, &numbers)?;
+    let (mut ir, restore_losses) = prepare_request_ir(
+        source,
+        target,
+        snapshot,
+        options,
+        &numbers,
+        plain_tool_aliases,
+    )?;
     if removed.contains(&"safety_identifier") {
         // A configured removal owns the field; never revive the Messages
         // metadata.user_id fallback for this target.
@@ -10149,13 +10328,16 @@ pub(crate) fn convert_request_with_policy(
     })?;
     // Encoder observations exist only after the output was bounded and encoded.
     let losses = completed_request_losses(target, &ir, &encode_options, restore_losses);
-    Ok(ConvertedRequest {
-        body,
-        dropped_hints: losses.hint_field,
-        losses,
-        tool_names: ir.tool_names.clone(),
-        unknown_fields: ir.unknown_fields.clone(),
-    })
+    Ok((
+        ConvertedRequest {
+            body,
+            dropped_hints: losses.hint_field,
+            losses,
+            tool_names: ir.tool_names.clone(),
+            unknown_fields: ir.unknown_fields.clone(),
+        },
+        restore_losses,
+    ))
 }
 
 fn prepare_request_ir(
@@ -10164,6 +10346,7 @@ fn prepare_request_ir(
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
     numbers: &RequestNumbers,
+    plain_tool_aliases: bool,
 ) -> Result<(RequestIr, RequestLosses), RequestConversionFailure> {
     let fields = RequestFields { snapshot, numbers };
     let mut source_losses = RequestLosses::default();
@@ -10185,6 +10368,15 @@ fn prepare_request_ir(
     let mut restore_losses = source_losses;
     restore_carry(&mut ir, options.carry, &mut restore_losses)
         .map_err(RequestConversionFailure::from)?;
+    if plain_tool_aliases
+        && source == Protocol::AnthropicMessages
+        && matches!(target, Protocol::OpenAiChat | Protocol::OpenAiResponses)
+    {
+        apply_messages_tool_name_aliases(&mut ir).map_err(|error| RequestConversionFailure {
+            error: RequestConversionError::from_adapter(error),
+            restore_losses,
+        })?;
+    }
     if let Some(max) = ir.max_tokens {
         if max < 1 || options.output_limit.is_some_and(|limit| max > limit) {
             return Err(RequestConversionFailure {
@@ -10941,6 +11133,54 @@ fn json_string_literal_valid(raw: &str) -> bool {
         }
     }
     index == end
+}
+
+/// Whether one validated raw JSON string literal decodes to a long ordinary
+/// Messages tool name that needs shortening. The scan keeps the common
+/// unescaped path allocation-free and never slices a UTF-8 code point.
+fn raw_plain_tool_name_needs_alias(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let end = bytes.len() - 1;
+    let mut index = 1usize;
+    let mut count = 0usize;
+    while index < end {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            let Some(&escaped) = bytes.get(index + 1) else {
+                return false;
+            };
+            index += 2;
+            match escaped {
+                b'u' => {
+                    let Some(code) = hex4(bytes, index, end) else {
+                        return false;
+                    };
+                    index += 4;
+                    if code > 0x7f || !valid_plain_name_byte(code as u8) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            if !valid_plain_name_byte(byte) {
+                return false;
+            }
+            index += 1;
+        }
+        count += 1;
+        if count > 128 {
+            return false;
+        }
+    }
+    (65..=128).contains(&count)
+}
+
+fn valid_plain_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
 fn simple_string_value(raw: &str) -> Option<&str> {
@@ -13158,6 +13398,7 @@ fn convert_request_borrowed(
     target: Protocol,
     snapshot: &RequestSnapshot<'_>,
     options: &RequestOptions<'_>,
+    plain_tool_aliases: bool,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
     // The historical `convert_request` entry keeps its exact path selection:
     // an explicit intent or token override already forced the general
@@ -13178,7 +13419,7 @@ fn convert_request_borrowed(
             convert_chat_to_responses_raw(snapshot, &policy)
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiChat) => {
-            convert_messages_to_chat_raw(snapshot, &policy)
+            convert_messages_to_chat_raw(snapshot, &policy, plain_tool_aliases)
         }
         _ => None,
     }
@@ -13613,8 +13854,9 @@ fn validate_messages_system(raw: Option<&str>, losses: &mut RequestLosses) -> Op
     }
 }
 
-fn validate_messages_tools(raw: &str, losses: &mut RequestLosses) -> Option<bool> {
+fn validate_messages_tools(raw: &str, losses: &mut RequestLosses) -> Option<(bool, bool)> {
     let mut count = 0usize;
+    let mut needs_aliases = false;
     for_each_element(raw, |element| {
         let mut kind = RawField::Missing;
         let mut name = RawField::Missing;
@@ -13655,6 +13897,7 @@ fn validate_messages_tools(raw: &str, losses: &mut RequestLosses) -> Option<bool
         if raw_name.len() <= 2 || !json_string_literal_valid(raw_name) {
             return None;
         }
+        needs_aliases |= raw_plain_tool_name_needs_alias(raw_name);
         match description {
             RawField::Missing => {}
             RawField::String(raw) if json_string_literal_valid(raw) => {}
@@ -13672,7 +13915,7 @@ fn validate_messages_tools(raw: &str, losses: &mut RequestLosses) -> Option<bool
         count += 1;
         Some(())
     })?;
-    Some(count > 0)
+    Some((count > 0, needs_aliases))
 }
 
 #[derive(Clone)]
@@ -13691,6 +13934,9 @@ struct MessagesChatShape<'a> {
     safety_identifier: Option<Cow<'a, str>>,
     response_format: Option<RequestFormat>,
     has_tools: bool,
+    /// True when one declaration, selected choice or tool_use name needs the
+    /// canonical long-name alias pass. Direct writers fall back only then.
+    needs_tool_aliases: bool,
     tool_choice: Option<MessagesToolChoiceView<'a>>,
     parallel_tool_calls: Option<bool>,
     max_tokens: i64,
@@ -13760,8 +14006,8 @@ fn validate_messages_chat<'a>(
     }
     let mut source_losses = RequestLosses::default();
     let system_parts = validate_messages_system(snapshot.raw_field("system"), &mut source_losses)?;
-    let has_tools = match RawField::parse(snapshot.raw_field("tools")) {
-        RawField::Missing => false,
+    let (has_tools, mut needs_tool_aliases) = match RawField::parse(snapshot.raw_field("tools")) {
+        RawField::Missing => (false, false),
         RawField::Array(raw) => validate_messages_tools(raw, &mut source_losses)?,
         _ => return None,
     };
@@ -13769,6 +14015,9 @@ fn validate_messages_chat<'a>(
         None | Some("null") => (None, None),
         Some(raw) => {
             let (choice, parallel) = parse_messages_tool_choice(raw)?;
+            if let MessagesToolChoiceView::Tool(name) = &choice {
+                needs_tool_aliases |= crate::tool_names::plain_tool_name_needs_alias(name);
+            }
             (Some(choice), parallel)
         }
     };
@@ -13932,6 +14181,7 @@ fn validate_messages_chat<'a>(
                             {
                                 return None;
                             }
+                            needs_tool_aliases |= raw_plain_tool_name_needs_alias(name);
                             let id = simple_string_value(id)?;
                             if seen_calls.contains(&id) {
                                 return None;
@@ -13973,6 +14223,7 @@ fn validate_messages_chat<'a>(
         safety_identifier,
         response_format,
         has_tools,
+        needs_tool_aliases,
         tool_choice,
         parallel_tool_calls,
         max_tokens,
@@ -15646,11 +15897,17 @@ fn messages_to_chat_shape<'a>(
 fn convert_messages_to_chat_raw(
     snapshot: &RequestSnapshot<'_>,
     policy: &TargetPolicy<'_>,
+    plain_tool_aliases: bool,
 ) -> Option<Result<ConvertedRequest, RequestConversionFailure>> {
     let shape = match messages_to_chat_shape(snapshot, policy)? {
         Ok(shape) => shape,
         Err(error) => return Some(Err(error.into())),
     };
+    if plain_tool_aliases && shape.needs_tool_aliases {
+        // Long ordinary Messages names need the canonical reversible alias
+        // pass; short requests keep the borrowed allocation profile.
+        return None;
+    }
     let mut body = RawOutput::new(snapshot.body_len(), policy.hard_cap);
     let numbers = RequestNumbers::exact();
     write_messages_chat(&mut body, snapshot, policy, &numbers, &shape)?;
@@ -18966,21 +19223,24 @@ mod tests {
             Protocol::OpenAiChat,
             Protocol::OpenAiResponses,
             &chat,
-            &options
+            &options,
+            true
         )
         .is_some());
         assert!(convert_request_borrowed(
             Protocol::AnthropicMessages,
             Protocol::OpenAiChat,
             &messages,
-            &options
+            &options,
+            true
         )
         .is_some());
         assert!(convert_request_borrowed(
             Protocol::OpenAiResponses,
             Protocol::OpenAiChat,
             &responses,
-            &options
+            &options,
+            true
         )
         .is_none());
     }

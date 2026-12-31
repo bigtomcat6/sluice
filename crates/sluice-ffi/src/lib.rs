@@ -35,8 +35,9 @@ use sluice_protocol::cross_events::{
     EVENT_STREAM_MAX_FRAME_RECORDS, EVENT_STREAM_MAX_STEP_BYTES,
 };
 use sluice_protocol::cross_request::{
-    convert_request, CarryItem, CarryRecord, RequestConversionError, RequestLoss, RequestLosses,
-    RequestOptions, RequestPhase,
+    convert_request_legacy, convert_request_with_alias_restore_losses, CarryItem, CarryRecord,
+    RequestConversionError, RequestConversionFailure, RequestLoss, RequestLosses, RequestOptions,
+    RequestPhase,
 };
 use sluice_protocol::cross_stream::chat_response_events::{ChatCodecError, ChatResponseCodec};
 use sluice_protocol::response_events::InputTransformation;
@@ -645,26 +646,24 @@ fn set_conversation_field(out: &mut SluiceConversationOutputV2, field: String) {
     out.field = Box::into_raw(boxed) as *mut u8;
 }
 
-fn set_conversation_names(out: &mut SluiceConversationOutputV2, names: &ToolNameMap) {
+/// Publish the alias table only after it encoded completely. A table over the
+/// fixed `TOOL_NAMES_MAX_BYTES` or entry-count bound returns `STATUS_TOO_LARGE`
+/// without writing any output pair; the caller maps it to the typed
+/// conversation `TOO_LARGE` outcome before publishing a successful body.
+fn set_conversation_names(
+    out: &mut SluiceConversationOutputV2,
+    names: &ToolNameMap,
+) -> Result<(), u32> {
     if names.is_empty() {
-        return;
+        return Ok(());
     }
-    match tool_names_codec::encode(names) {
-        Ok(encoded) => {
-            let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
-            let boxed = encoded.into_boxed_slice();
-            out.names_len = boxed.len();
-            out.names = Box::into_raw(boxed) as *mut u8;
-            out.names_count = count;
-        }
-        Err(_) => {
-            // The map was built by this crate's own conversion, so an encode
-            // failure can only be the fixed bound. Report presence without a
-            // pair; the caller treats a non-zero count without bytes as
-            // invalid rather than inventing names.
-            out.names_count = u32::MAX;
-        }
-    }
+    let count = u32::try_from(names.len()).map_err(|_| STATUS_TOO_LARGE)?;
+    let encoded = tool_names_codec::encode(names)?;
+    let boxed = encoded.into_boxed_slice();
+    out.names_len = boxed.len();
+    out.names = Box::into_raw(boxed) as *mut u8;
+    out.names_count = count;
+    Ok(())
 }
 
 fn set_conversation_loss_counts(out: &mut SluiceConversationOutputV2, losses: &RequestLosses) {
@@ -891,7 +890,8 @@ fn conversation_error(out: &mut SluiceConversationOutputV2, error: RequestConver
 
 /// Decode, adjust, restore and encode one conversation request in a single
 /// call. This symbol is additive: it does not change the decision ABI version,
-/// layout or bounds.
+/// layout or bounds. The v1 export keeps the pre-v2 spelling for long ordinary
+/// Messages tool names and never emits an alias table.
 ///
 /// # Safety
 /// Every pointer/length pair must describe a readable range for this call, and
@@ -945,8 +945,9 @@ pub unsafe extern "C" fn sluice_conversation_request_v1(
 }
 
 /// Decode, adjust, restore and encode one conversation request and return the
-/// exact attempt-local namespace/custom-tool alias table. This symbol is additive; the
-/// v1 layout and symbol above stay unchanged and are still the ordinary call.
+/// exact attempt-local alias table, including plain aliases generated for long
+/// ordinary Messages tool names. This symbol is additive; the v1 layout and
+/// symbol above stay unchanged and are still the ordinary call.
 ///
 /// # Safety
 /// Every pointer/length pair must describe a readable range for this call, and
@@ -987,7 +988,9 @@ pub unsafe extern "C" fn sluice_conversation_request_v2(
 }
 
 /// Shared body for the v1 and v2 conversation request exports. The v1 caller
-/// discards the alias table by passing `want_names = false`.
+/// passes `want_names = false`: it keeps the pre-v2 Messages tool-name spelling
+/// and discards the alias table. The v2 caller passes `true` to receive the
+/// generated plain aliases with their table.
 #[allow(clippy::too_many_arguments)]
 unsafe fn conversation_request_inner(
     source_id: *const u8,
@@ -1119,7 +1122,25 @@ unsafe fn conversation_request_inner(
         hard_cap,
         carry: &carry_records,
     };
-    match convert_request(source, target, &snapshot, &request_options) {
+    let converted = if want_names {
+        convert_request_with_alias_restore_losses(source, target, &snapshot, &request_options)
+            .and_then(|(converted, restore_losses)| {
+                // Bound and publish the exact attempt-local table before the
+                // body. A table failure keeps restore losses, not encoder losses.
+                set_conversation_names(out, &converted.tool_names).map_err(|_| {
+                    RequestConversionFailure {
+                        error: RequestConversionError::TooLarge,
+                        restore_losses,
+                    }
+                })?;
+                Ok(converted)
+            })
+    } else {
+        // v1 keeps the pre-v2 behavior: generated plain aliases belong only to
+        // the additive v2 export that can also return their map.
+        convert_request_legacy(source, target, &snapshot, &request_options)
+    };
+    match converted {
         Ok(converted) => {
             out.status = 200;
             out.code = CONVERSATION_CODE_NONE;
@@ -1128,12 +1149,6 @@ unsafe fn conversation_request_inner(
             }
             out.losses = conversation_loss_bits(converted.losses);
             set_conversation_loss_counts(out, &converted.losses);
-            if want_names {
-                // The conversion itself owns the exact flattening map. It is
-                // already immutable and attempt-local; no second decode or source
-                // byte scan is involved.
-                set_conversation_names(out, &converted.tool_names);
-            }
             set_conversation_body(out, converted.body);
             STATUS_OK
         }
@@ -3808,6 +3823,169 @@ mod tests {
             )
         };
         assert_eq!(status, STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn conversation_v1_keeps_messages_tool_names_and_v2_returns_plain_aliases() {
+        let long_name = format!("{}z", "a".repeat(72));
+        let body = format!(
+            r#"{{"model":"wire","max_tokens":64,"tools":[{{"name":"{long_name}","description":"Synthetic lookup.","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"Synthetic question."}}]}}"#
+        );
+        let options = br#"{"model":"wire","stream":false,"strict":true,"chat_reasoning_field":"","default_max_tokens":64}"#;
+        let source = b"anthropic-messages";
+        for target in [&b"openai-chat"[..], &b"openai-responses"[..]] {
+            let mut out1 = SluiceConversationOutput::empty();
+            // SAFETY: every input range and the output are live for the call.
+            let status = unsafe {
+                sluice_conversation_request_v1(
+                    source.as_ptr(),
+                    source.len(),
+                    target.as_ptr(),
+                    target.len(),
+                    options.as_ptr(),
+                    options.len(),
+                    ptr::null(),
+                    0,
+                    body.as_ptr(),
+                    body.len(),
+                    1 << 20,
+                    &mut out1,
+                )
+            };
+            assert_eq!(status, STATUS_OK);
+            assert_eq!((out1.status, out1.code), (200, CONVERSATION_CODE_NONE));
+            // SAFETY: the call initialized the pair for the non-empty body.
+            let v1_body = unsafe { std::slice::from_raw_parts(out1.data, out1.len) };
+            let v1_text = std::str::from_utf8(v1_body).expect("v1 body is UTF-8");
+            let original_field = format!("\"name\":\"{long_name}\"");
+            assert!(
+                v1_text.contains(&original_field),
+                "v1 must keep the original Messages tool name: {v1_text}"
+            );
+            // SAFETY: free the pairs returned by the v1 call exactly once.
+            unsafe {
+                sluice_ffi_buffer_free(out1.data, out1.len);
+                sluice_ffi_buffer_free(out1.field, out1.field_len);
+            }
+
+            let mut out2 = SluiceConversationOutputV2::empty();
+            // SAFETY: every input range and the output are live for the call.
+            let status = unsafe {
+                sluice_conversation_request_v2(
+                    source.as_ptr(),
+                    source.len(),
+                    target.as_ptr(),
+                    target.len(),
+                    options.as_ptr(),
+                    options.len(),
+                    ptr::null(),
+                    0,
+                    body.as_ptr(),
+                    body.len(),
+                    1 << 20,
+                    &mut out2,
+                )
+            };
+            assert_eq!(status, STATUS_OK);
+            assert_eq!((out2.status, out2.code), (200, CONVERSATION_CODE_NONE));
+            assert_eq!(out2.names_count, 1);
+            assert!(out2.names_len > 0 && !out2.names.is_null());
+            let mut names = ToolNameMap::default();
+            // SAFETY: the call initialized names/names_len.
+            let raw_names = unsafe { std::slice::from_raw_parts(out2.names, out2.names_len) };
+            tool_names_codec::decode(&mut names, raw_names).expect("v2 alias table decodes");
+            let alias = names
+                .alias("", &long_name)
+                .expect("plain alias maps the original long name")
+                .to_string();
+            assert_eq!(alias.len(), 64);
+            assert_ne!(alias, long_name);
+            assert_eq!(names.restore_plain(&alias), Some(long_name.as_str()));
+            assert!(!names.is_custom(&alias));
+            // SAFETY: the call initialized the body pair for the non-empty body.
+            let v2_body = unsafe { std::slice::from_raw_parts(out2.data, out2.len) };
+            let v2_text = std::str::from_utf8(v2_body).expect("v2 body is UTF-8");
+            let alias_field = format!("\"name\":\"{alias}\"");
+            assert!(
+                v2_text.contains(&alias_field),
+                "v2 must use the generated alias: {v2_text}"
+            );
+            assert!(
+                !v2_text.contains(&long_name),
+                "v2 must not send the original long name: {v2_text}"
+            );
+            // SAFETY: free the pairs returned by the v2 call exactly once.
+            unsafe {
+                sluice_ffi_buffer_free(out2.data, out2.len);
+                sluice_ffi_buffer_free(out2.field, out2.field_len);
+                sluice_ffi_buffer_free(out2.names, out2.names_len);
+            }
+        }
+    }
+
+    #[test]
+    fn conversation_v2_alias_table_overflow_is_a_typed_failure_without_publication() {
+        use std::fmt::Write as _;
+
+        // 5141 plain entries with 128-byte original names encode to 204 bytes
+        // per entry plus the 4-byte count: 1,048,768 bytes, just over the fixed
+        // 1 MiB alias-table limit. 5140 entries remain within the bound.
+        let suffix = "a".repeat(82);
+        let mut body = String::from(r#"{"model":"wire","max_tokens":64,"tools":["#);
+        for index in 0..5141usize {
+            if index != 0 {
+                body.push(',');
+            }
+            let name = format!("{index:046}{suffix}");
+            write!(
+                &mut body,
+                r#"{{"name":"{name}","input_schema":{{"type":"object"}}}}"#
+            )
+            .unwrap();
+        }
+        // Source cache-control is counted before encoding. The target encoder
+        // would drop both the foreign thinking text and its signature.
+        body.push_str(
+            r#"],"messages":[
+                {"role":"user","content":[{"type":"text","text":"Synthetic question.","cache_control":{"type":"ephemeral"}}]},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"Synthetic reasoning.","signature":"synthetic-signature"},{"type":"text","text":"Synthetic answer."}]},
+                {"role":"user","content":"Synthetic follow-up."}
+            ]}"#,
+        );
+        let options = br#"{"model":"wire","stream":false,"strict":true,"chat_reasoning_field":"","default_max_tokens":64}"#;
+        let source = b"anthropic-messages";
+        let target = b"openai-chat";
+        let mut out = SluiceConversationOutputV2::empty();
+        // SAFETY: every input range and the output are live for the call.
+        let status = unsafe {
+            sluice_conversation_request_v2(
+                source.as_ptr(),
+                source.len(),
+                target.as_ptr(),
+                target.len(),
+                options.as_ptr(),
+                options.len(),
+                ptr::null(),
+                0,
+                body.as_ptr(),
+                body.len(),
+                8 << 20,
+                &mut out,
+            )
+        };
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(out.status, 400);
+        assert_eq!(out.code, CONVERSATION_CODE_TOO_LARGE);
+        assert_eq!(out.flags, 0);
+        assert!(out.data.is_null() && out.len == 0);
+        assert!(out.field.is_null() && out.field_len == 0);
+        assert!(out.names.is_null() && out.names_len == 0);
+        assert_eq!(out.names_count, 0);
+        assert_eq!(out.reserved, 0);
+        assert_eq!(out.cache_control_losses, 1);
+        assert_eq!(out.thinking_losses, 0);
+        assert_eq!(out.thinking_signature_losses, 0);
+        assert_eq!(out.losses, 0);
     }
 
     #[cfg(feature = "alloc-counter")]

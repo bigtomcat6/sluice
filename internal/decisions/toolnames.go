@@ -3,6 +3,7 @@ package decisions
 import (
 	"encoding/binary"
 	"errors"
+	"unicode/utf8"
 
 	"sluice/internal/protocol"
 )
@@ -14,11 +15,17 @@ import (
 //
 // Layout: one uint32 entry count, then for each entry a uint32 length and its
 // UTF-8 bytes for alias, namespace and original name. The high bit of the alias
-// length is the custom-tool flag (0 = function, 1 = Responses custom tool); the
+// length is the custom-tool flag (0 = ordinary, 1 = Responses custom tool); the
 // remaining bits are the alias byte length. Every other length word keeps the
-// high bit clear. A custom-free table is byte-identical to the legacy format
-// because it carries no extra word. A custom top-level tool has an empty
-// namespace; a namespace custom child carries its namespace.
+// high bit clear. Every entry uses the same three length-prefixed strings as
+// the legacy format, so a namespaced-function table keeps its former bytes. An
+// ordinary entry with a non-empty namespace is a namespaced function alias; an
+// ordinary entry with an empty namespace is a plain flat alias for a name that
+// had no namespace. A custom top-level tool carries an empty namespace; a
+// namespace custom child carries its namespace. Older Rust and Go decoders
+// rejected the plain ordinary record. A mixed-version Core rejects it until
+// both the linked Rust static library and the Go Core are rebuilt from the
+// same source; the C layout, symbols and ABI version do not change.
 const (
 	// ToolNamesMaxBytes bounds the complete alias table.
 	ToolNamesMaxBytes = 1 << 20
@@ -40,6 +47,8 @@ func decodeToolNameBlob(raw []byte) (*protocol.ToolNameMap, error) {
 		return nil, ErrInvalidToolNames
 	}
 	entries := make([]protocol.ToolName, 0, count)
+	seenAliases := make(map[string]struct{}, count)
+	seenOriginals := make(map[[2]string]struct{}, count)
 	cursor := 4
 	readLength := func() (uint32, bool) {
 		if cursor+4 > len(raw) {
@@ -55,6 +64,9 @@ func decodeToolNameBlob(raw []byte) (*protocol.ToolNameMap, error) {
 		}
 		value := string(raw[cursor : cursor+int(length)])
 		cursor += int(length)
+		if !utf8.ValidString(value) {
+			return "", false
+		}
 		return value, true
 	}
 	for i := 0; i < count; i++ {
@@ -83,9 +95,18 @@ func decodeToolNameBlob(raw []byte) (*protocol.ToolNameMap, error) {
 		if !ok {
 			return nil, ErrInvalidToolNames
 		}
-		if !custom && namespace == "" {
+		if alias == "" || name == "" {
 			return nil, ErrInvalidToolNames
 		}
+		if _, duplicate := seenAliases[alias]; duplicate {
+			return nil, ErrInvalidToolNames
+		}
+		original := [2]string{namespace, name}
+		if _, duplicate := seenOriginals[original]; duplicate {
+			return nil, ErrInvalidToolNames
+		}
+		seenAliases[alias] = struct{}{}
+		seenOriginals[original] = struct{}{}
 		entries = append(entries, protocol.ToolName{Alias: alias, Namespace: namespace, Name: name, Custom: custom})
 	}
 	if cursor != len(raw) {
@@ -102,7 +123,7 @@ func encodeToolNameBlob(names *protocol.ToolNameMap) ([]byte, error) {
 	raw := make([]byte, 4, 4+len(entries)*24)
 	binary.LittleEndian.PutUint32(raw, uint32(len(entries)))
 	appendString := func(value string) error {
-		if len(value) > int(toolNamesCustomFlag-1) {
+		if len(value) > int(toolNamesCustomFlag-1) || !utf8.ValidString(value) {
 			return ErrInvalidToolNames
 		}
 		var length [4]byte
@@ -111,7 +132,24 @@ func encodeToolNameBlob(names *protocol.ToolNameMap) ([]byte, error) {
 		raw = append(raw, value...)
 		return nil
 	}
+	seenAliases := make(map[string]struct{}, len(entries))
+	seenOriginals := make(map[[2]string]struct{}, len(entries))
 	for _, entry := range entries {
+		if entry.Alias == "" || entry.Name == "" {
+			return nil, ErrInvalidToolNames
+		}
+		if _, duplicate := seenAliases[entry.Alias]; duplicate {
+			return nil, ErrInvalidToolNames
+		}
+		original := [2]string{entry.Namespace, entry.Name}
+		if _, duplicate := seenOriginals[original]; duplicate {
+			return nil, ErrInvalidToolNames
+		}
+		seenAliases[entry.Alias] = struct{}{}
+		seenOriginals[original] = struct{}{}
+		if len(entry.Alias) > int(toolNamesCustomFlag-1) || !utf8.ValidString(entry.Alias) {
+			return nil, ErrInvalidToolNames
+		}
 		aliasLength := uint32(len(entry.Alias))
 		if entry.Custom {
 			aliasLength |= toolNamesCustomFlag

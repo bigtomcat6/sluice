@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Reversible flattening of namespaced function tools and Responses custom
-//! tools.
+//! Reversible flattening of namespaced function tools, Responses custom tools
+//! and long ordinary Messages tool names.
 //!
 //! A Responses request may declare a namespace tool whose nested functions are
 //! addressed by a separate `namespace` member on a function call or choice.
@@ -8,9 +8,11 @@
 //! exposed under a deterministic alias. A Responses custom tool also has one
 //! Chat function declaration; its flat name is the original custom tool name,
 //! and a response must spell the call back as `custom_tool_call` rather than a
-//! function call. The map below is the only authority for the reverse
-//! direction: a response path must restore the exact source pair and kind
-//! before it returns a call to the client.
+//! function call. A Messages ordinary tool name longer than the 64-byte flat
+//! target vocabulary (65–128 valid ASCII name bytes) is shortened the same
+//! way, with an empty namespace record. The map below is the only authority
+//! for the reverse direction: a response path must restore the exact source
+//! pair and kind before it returns a call to the client.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,8 +64,9 @@ pub struct ToolNameMap {
 }
 
 impl ToolNameMap {
-    /// Add one namespaced function. Returns `false` and leaves the map
-    /// unchanged when the alias or the original pair already exists.
+    /// Add one namespaced function, or one plain flat alias with an empty
+    /// namespace. Returns `false` and leaves the map unchanged when the alias
+    /// or the original pair already exists.
     pub fn insert(&mut self, alias: String, namespace: String, name: String) -> bool {
         self.insert_entry(alias, namespace, name, false)
     }
@@ -82,7 +85,7 @@ impl ToolNameMap {
         name: String,
         custom: bool,
     ) -> bool {
-        if alias.is_empty() || name.is_empty() || (!custom && namespace.is_empty()) {
+        if alias.is_empty() || name.is_empty() {
             return false;
         }
         if self.by_alias.contains_key(&alias) {
@@ -132,6 +135,13 @@ impl ToolNameMap {
     /// Restore one alias only when it names a Responses custom tool.
     pub fn restore_custom(&self, alias: &str) -> Option<(&str, &str)> {
         self.is_custom(alias).then(|| self.restore(alias)).flatten()
+    }
+
+    /// Restore one plain flat alias only when it names an ordinary tool with
+    /// no namespace. Namespaced and Responses custom records are not returned.
+    pub fn restore_plain(&self, alias: &str) -> Option<&str> {
+        let (namespace, name) = self.by_alias.get(alias)?;
+        (namespace.is_empty() && !self.custom.contains(alias)).then_some(name.as_str())
     }
 
     /// The alias for one original namespace and function or custom name.
@@ -187,8 +197,32 @@ pub fn flatten_tool_name(namespace: &str, name: &str) -> Option<String> {
         .iter()
         .chain(b"__")
         .chain(name.as_bytes());
+    Some(shortened_alias(joined.copied(), namespace, name))
+}
+
+/// Whether one ordinary Messages tool name exceeds the 64-byte flat target
+/// vocabulary and is a valid ASCII function name within the admitted 128-byte
+/// source bound. Every other name is left unchanged.
+pub fn plain_tool_name_needs_alias(name: &str) -> bool {
+    (65..=128).contains(&name.len()) && name.bytes().all(valid_alias_byte)
+}
+
+/// The deterministic flat spelling for one long ordinary Messages tool name.
+/// Returns `None` for names that are not shortened (64 bytes or fewer, longer
+/// than 128 bytes, or not an ASCII `[A-Za-z0-9_-]` name).
+///
+/// A shortened name is the first 46 bytes of the original followed by `"__"`
+/// and the first 16 lowercase hex digits of SHA-256 over the bytes
+/// `NUL + name` (the same framing as a namespace alias with an empty
+/// namespace).
+pub fn shorten_plain_tool_name(name: &str) -> Option<String> {
+    plain_tool_name_needs_alias(name).then(|| shortened_alias(name.bytes(), "", name))
+}
+
+fn shortened_alias(prefix: impl Iterator<Item = u8>, namespace: &str, name: &str) -> String {
     let mut alias = String::with_capacity(64);
-    for &byte in joined.take(46) {
+    for byte in prefix.take(46) {
+        debug_assert!(byte.is_ascii());
         alias.push(byte as char);
     }
     alias.push_str("__");
@@ -203,7 +237,7 @@ pub fn flatten_tool_name(namespace: &str, name: &str) -> Option<String> {
     }
     debug_assert_eq!(alias.len(), 64);
     debug_assert!(valid_alias(&alias));
-    Some(alias)
+    alias
 }
 
 /// Whether `name` is a plausible flat function name for every conversation
@@ -217,9 +251,9 @@ fn valid_component(component: &str) -> bool {
 }
 
 fn valid_alias(alias: &str) -> bool {
-    !alias.is_empty()
-        && alias.len() <= 64
-        && alias
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    !alias.is_empty() && alias.len() <= 64 && alias.bytes().all(valid_alias_byte)
+}
+
+fn valid_alias_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }

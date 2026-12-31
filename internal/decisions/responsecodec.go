@@ -469,9 +469,12 @@ func EncodeResponseEvents(target protocol.ID, events ResponseEvents) ([]byte, er
 }
 
 // EncodeResponseEventsWithToolNames is EncodeResponseEvents with the selected
-// attempt's immutable namespace-tool map. The map is used only by a Responses
-// target and is never consulted by another target. A nil or empty map takes
-// the ordinary path with no alias allocation.
+// attempt's immutable tool-name map. Responses restores namespace, custom and
+// plain aliases; Messages restores ordinary plain aliases; every other target
+// ignores the map. A nil or empty map takes the ordinary path with no alias
+// allocation. The map must be paired with the Rust static library built from
+// the same source: older decoders reject the plain ordinary record for long
+// Messages names.
 func EncodeResponseEventsWithToolNames(target protocol.ID, events ResponseEvents, names *protocol.ToolNameMap) ([]byte, error) {
 	if names.Len() == 0 {
 		return EncodeResponseEvents(target, events)

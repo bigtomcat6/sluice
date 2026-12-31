@@ -108,8 +108,9 @@ type RelayOptions struct {
 	DecisionModel        string
 	DecisionCapabilities decisions.Capabilities
 	ClientBody           []byte
-	// ToolNames is the selected attempt's immutable namespace-tool map for a
-	// Responses client. Nil keeps the ordinary path unchanged.
+	// ToolNames is the selected attempt's immutable tool-name map for Responses
+	// namespace/custom items and shortened Messages ordinary names. Nil keeps
+	// the ordinary path unchanged.
 	ToolNames *protocol.ToolNameMap
 	// Provisional allows this stream to write its 200 header and buffer every
 	// non-semantic frame until the first semantic frame or completion. The
@@ -478,8 +479,8 @@ type relayRun struct {
 	decisionModel           string
 	decisionCapabilities    decisions.Capabilities
 	clientBody              []byte
-	// toolNames is the selected attempt's immutable namespace-tool map. Nil is
-	// the ordinary path: no map, no lookup, no allocation.
+	// toolNames is the selected attempt's immutable tool-name map. Nil is the
+	// ordinary path: no map, no lookup, no allocation.
 	toolNames *protocol.ToolNameMap
 
 	res             RelayResult

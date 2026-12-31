@@ -747,8 +747,8 @@ impl StreamTranslator {
         )
     }
 
-    /// Build a translator that owns the selected attempt's namespace-tool map.
-    /// It uses the same default interleaving limits as [`Self::new`].
+    /// Build a translator that owns the selected attempt's tool-name alias
+    /// map. It uses the same default interleaving limits as [`Self::new`].
     pub fn new_with_tool_names(
         from: Protocol,
         to: Protocol,
@@ -792,7 +792,7 @@ impl StreamTranslator {
     }
 
     /// Build a translator with explicit interleaving limits and the selected
-    /// attempt's namespace-tool map.
+    /// attempt's tool-name alias map.
     #[allow(clippy::too_many_arguments)]
     pub fn with_limits_and_tool_names(
         from: Protocol,
@@ -4409,6 +4409,7 @@ impl Encoder {
                 response_id,
                 max_waiting_tool_bytes,
                 budget,
+                tool_names,
             )),
             Protocol::Gemini => Self::Gemini(GeminiEncoder::new(from, public_model, response_id)),
             Protocol::Ollama => Self::Ollama(OllamaEncoder::new(public_model, response_id)),
@@ -4793,6 +4794,12 @@ pub(crate) struct MessagesEncoder {
     tool_ids: BTreeSet<String>,
     /// The fixed image notice is emitted once per response.
     image_notice: bool,
+    /// Selected-attempt aliases used to restore plain long Messages names.
+    tool_names: ToolNameMap,
+    /// Tool ordinals whose native Responses function-call namespace is
+    /// nonempty. The namespace event arrives before the identity-bearing
+    /// tool start; it suppresses an ordinary Messages alias restore.
+    native_tool_namespaces: BTreeSet<usize>,
 }
 
 struct InterleaveBlock {
@@ -4946,6 +4953,7 @@ impl MessagesEncoder {
         response_id: &str,
         max_waiting_tool_bytes: usize,
         budget: Arc<InFlightByteBudget>,
+        tool_names: ToolNameMap,
     ) -> Self {
         Self {
             from,
@@ -4973,6 +4981,8 @@ impl MessagesEncoder {
             lease_pending: 0,
             tool_ids: BTreeSet::new(),
             image_notice: false,
+            tool_names,
+            native_tool_namespaces: BTreeSet::new(),
         }
     }
 
@@ -5118,6 +5128,7 @@ impl MessagesEncoder {
         self.blocks.clear();
         self.queue = BlockQueue::default();
         self.tool_ids.clear();
+        self.native_tool_namespaces.clear();
         self.closed_through = None;
         self.waiting_tool_bytes = 0;
         self.image_notice = false;
@@ -5572,7 +5583,12 @@ impl MessagesEncoder {
                 Ok(Encoded::default())
             }
             Event::Image { block, .. } => self.image_notice(block),
-            Event::ToolNamespace { .. } => Ok(Encoded::default()),
+            Event::ToolNamespace { index, namespace } => {
+                if !namespace.is_empty() {
+                    self.native_tool_namespaces.insert(index);
+                }
+                Ok(Encoded::default())
+            }
             Event::Text {
                 block,
                 text,
@@ -5613,7 +5629,7 @@ impl MessagesEncoder {
             }
             Event::ToolStart {
                 block,
-                index: _,
+                index,
                 id,
                 name,
                 signature,
@@ -5629,6 +5645,19 @@ impl MessagesEncoder {
                         "anthropic-messages target cannot represent colliding tool ids",
                     ));
                 }
+                // A plain long-name alias from the selected attempt is
+                // restored to its exact ordinary Messages spelling. A native
+                // Responses namespace keeps the wire name exact; namespaced
+                // and custom map records keep their existing behavior.
+                let native_namespace = self.native_tool_namespaces.remove(&index);
+                let name = if native_namespace {
+                    name
+                } else {
+                    match self.tool_names.restore_plain(&name) {
+                        Some(original) => original.to_string(),
+                        None => name,
+                    }
+                };
                 self.retained.reserve_item(&id)?;
                 self.retained.reserve(name.len())?;
                 self.attach_tool(block, id, name)?;
@@ -6621,9 +6650,12 @@ impl ResponsesEncoder {
                     None
                 };
                 let restored = if pending_namespace.is_none() && custom.is_none() {
-                    self.tool_names
-                        .restore(&name)
-                        .map(|(namespace, name)| (namespace.to_string(), name.to_string()))
+                    self.tool_names.restore(&name).map(|(namespace, name)| {
+                        (
+                            (!namespace.is_empty()).then(|| namespace.to_string()),
+                            name.to_string(),
+                        )
+                    })
                 } else {
                     None
                 };
@@ -6635,7 +6667,7 @@ impl ResponsesEncoder {
                         name.to_string(),
                         true,
                     ),
-                    (None, None, Some((namespace, restored))) => (Some(namespace), restored, false),
+                    (None, None, Some((namespace, restored))) => (namespace, restored, false),
                     (None, None, None) => (None, name, false),
                 };
                 let namespace_charge = if native_namespace {
@@ -10213,6 +10245,7 @@ mod tests {
             "resp_test",
             DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
             Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+            ToolNameMap::default(),
         );
         encoder.retained = Retained::with_limit(400);
         encoder.encode(Event::Start).unwrap();
@@ -10369,6 +10402,7 @@ mod tests {
             "resp_test",
             DEFAULT_MESSAGES_MAX_WAITING_TOOL_BYTES,
             Arc::new(InFlightByteBudget::new(MAX_IN_FLIGHT_WAITING_BYTES)),
+            ToolNameMap::default(),
         );
         encoder
             .encode(Event::ToolStart {
@@ -10401,6 +10435,7 @@ mod tests {
             "resp_test",
             cap,
             budget.clone(),
+            ToolNameMap::default(),
         );
         encoder.encode(Event::Start).unwrap();
         encoder
@@ -10508,6 +10543,7 @@ mod tests {
                 "resp_test",
                 local_cap,
                 budget.clone(),
+                ToolNameMap::default(),
             );
             encoder.encode(Event::Start).unwrap();
             encoder

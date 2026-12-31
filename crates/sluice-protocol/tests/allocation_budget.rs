@@ -108,6 +108,34 @@ fn short_tool_name_aliases_keep_their_bytes_and_one_allocation() {
     assert_eq!(stats.realloc_count, 0);
 }
 
+#[test]
+fn plain_tool_name_shortening_allocates_only_for_long_names() {
+    let short = "a".repeat(64);
+    let (needed, stats) =
+        measure(|| sluice_protocol::tool_names::plain_tool_name_needs_alias(&short));
+    assert!(!needed);
+    assert_eq!(stats.count, 0, "a 64-byte name needs no alias allocation");
+    let (alias, stats) = measure(|| sluice_protocol::tool_names::shorten_plain_tool_name(&short));
+    assert!(alias.is_none());
+    assert_eq!(stats.count, 0, "an unchanged name allocates nothing");
+
+    let invalid = format!("{}.", "a".repeat(64));
+    let (alias, stats) = measure(|| sluice_protocol::tool_names::shorten_plain_tool_name(&invalid));
+    assert!(alias.is_none());
+    assert_eq!(stats.count, 0, "an invalid name allocates nothing");
+
+    let long = format!("{}z", "a".repeat(64));
+    let (alias, stats) = measure(|| sluice_protocol::tool_names::shorten_plain_tool_name(&long));
+    let alias = alias.expect("long name shortens");
+    assert_eq!(alias.len(), 64);
+    assert_eq!(
+        stats.count, 1,
+        "a long plain alias allocates only its 64 bytes"
+    );
+    assert_eq!(stats.bytes, 64);
+    assert_eq!(stats.realloc_count, 0);
+}
+
 /// One measured budget in the two byte modes plus allocation operations.
 #[derive(Clone, Copy)]
 struct Budget {

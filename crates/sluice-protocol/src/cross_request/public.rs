@@ -31,18 +31,20 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::ops::Deref;
 
+use crate::adapter::AdapterError;
 use crate::protocol::Protocol;
 use crate::snapshot::{BodyOverrides, RequestSnapshot, SELECTED_REQUEST_MAX_BYTES};
 
 use super::{
-    apply_target_policy, check_original_image_admission, completed_request_losses,
-    encode_request_value_with_removed, resolve_target_max_tokens, restore_carry,
+    apply_messages_tool_name_aliases, apply_target_policy, check_original_image_admission,
+    completed_request_losses, encode_request_value_with_removed, messages_tool_name_collision,
+    messages_tool_names_need_alias, resolve_target_max_tokens, restore_carry,
     validate_chat_responses, validate_messages_chat, validate_responses_chat, validate_target_max,
     write_chat_messages, write_chat_responses, write_messages_chat, write_messages_responses,
     write_request_value, write_responses_chat, write_responses_messages, CarryRecord,
     ChatResponsesShape, EncodeOptions, MessagesChatShape, RequestConversionError,
-    RequestConversionFailure, RequestLoss, RequestLosses, RequestNumbers, RequestReasoning,
-    ResponsesChatShape, TargetPolicy, UnknownField,
+    RequestConversionFailure, RequestIr, RequestLoss, RequestLosses, RequestNumbers,
+    RequestReasoning, ResponsesChatShape, TargetPolicy, UnknownField,
 };
 
 pub(super) mod raw;
@@ -108,8 +110,9 @@ pub struct PublicRequestOutcome {
     pub dropped_hints: bool,
     /// Every completed request-loss observation.
     pub losses: RequestLosses,
-    /// Reversible namespace/custom-tool aliases used by this conversion. Empty
-    /// for every request that declared neither.
+    /// Reversible tool-name aliases used by this conversion: namespace or
+    /// custom flattening and shortened long ordinary Messages names. Empty
+    /// for every request that declared none.
     pub tool_names: crate::tool_names::ToolNameMap,
     /// Value-free source unknown-member paths stripped by the conversion.
     /// Sorted and deduplicated RFC 6901 pointers.
@@ -397,6 +400,9 @@ fn try_direct<'a>(
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiResponses) => {
             let mut shape = validate_messages_chat(snapshot, true)?;
+            if shape.needs_tool_aliases {
+                return None;
+            }
             if options.removed.contains(&"safety_identifier") {
                 shape.safety_identifier = None;
             }
@@ -405,6 +411,9 @@ fn try_direct<'a>(
         }
         (Protocol::AnthropicMessages, Protocol::OpenAiChat) => {
             let mut shape = validate_messages_chat(snapshot, true)?;
+            if shape.needs_tool_aliases {
+                return None;
+            }
             if options.removed.contains(&"safety_identifier") {
                 shape.safety_identifier = None;
             }
@@ -445,6 +454,123 @@ fn try_direct<'a>(
     Some(Ok((body, policy)))
 }
 
+/// The effective target body can gain top-level fields from public overrides
+/// and defaults after the source alias map was built. A literal tool name or
+/// named choice introduced there must not collide with a generated long-name
+/// alias, or the upstream cannot tell which source identity was called.
+/// The check is skipped for requests with no alias map and inspects only the
+/// fields that overrides/defaults actually replaced.
+fn check_public_override_tool_collisions(
+    target: Protocol,
+    ir: &RequestIr,
+    body: &serde_json::Value,
+    options: &PublicRequestOptions<'_>,
+) -> Result<(), AdapterError> {
+    if ir.tool_names.is_empty() {
+        return Ok(());
+    }
+    let field_replaced = |key: &str, source_present: bool| {
+        options.overrides.get(key).is_some()
+            || (!source_present
+                && !options.removed.contains(&key)
+                && options.overrides.get_default(key).is_some())
+    };
+    let tools_replaced = field_replaced("tools", !ir.tools.is_empty());
+    let choice_replaced = field_replaced("tool_choice", ir.tool_choice.is_some());
+    let messages_replaced = options.overrides.get("messages").is_some();
+    let input_replaced = options.overrides.get("input").is_some();
+    if !tools_replaced && !choice_replaced && !messages_replaced && !input_replaced {
+        return Ok(());
+    }
+    fn response_name(value: &serde_json::Value) -> Option<&str> {
+        let namespace_empty = value
+            .get("namespace")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty);
+        if namespace_empty {
+            value.get("name").and_then(serde_json::Value::as_str)
+        } else {
+            None
+        }
+    }
+    let collides = |name: &str| ir.tool_names.restore_plain(name).is_some();
+    if tools_replaced {
+        if let Some(tools) = body.get("tools").and_then(serde_json::Value::as_array) {
+            for tool in tools {
+                let nested = tool
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(serde_json::Value::as_str);
+                let flat = (tool.get("type").and_then(serde_json::Value::as_str)
+                    != Some("namespace"))
+                .then(|| response_name(tool))
+                .flatten();
+                let name = match target {
+                    Protocol::OpenAiChat => nested.or(flat),
+                    Protocol::OpenAiResponses => flat.or(nested),
+                    _ => None,
+                };
+                if name.is_some_and(collides) {
+                    return Err(messages_tool_name_collision());
+                }
+            }
+        }
+    }
+    if choice_replaced {
+        if let Some(choice) = body.get("tool_choice") {
+            let nested = choice
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(serde_json::Value::as_str);
+            let flat = response_name(choice);
+            let name = match target {
+                Protocol::OpenAiChat => nested.or(flat),
+                Protocol::OpenAiResponses => flat.or(nested),
+                _ => None,
+            };
+            if name.is_some_and(collides) {
+                return Err(messages_tool_name_collision());
+            }
+        }
+    }
+    if target == Protocol::OpenAiChat && messages_replaced {
+        if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
+            for message in messages {
+                let Some(calls) = message
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                for call in calls {
+                    let name = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str);
+                    if name.is_some_and(collides) {
+                        return Err(messages_tool_name_collision());
+                    }
+                }
+            }
+        }
+    }
+    if target == Protocol::OpenAiResponses && input_replaced {
+        if let Some(input) = body.get("input").and_then(serde_json::Value::as_array) {
+            for item in input {
+                let kind = item.get("type").and_then(serde_json::Value::as_str);
+                if !matches!(kind, Some("function_call" | "custom_tool_call")) {
+                    continue;
+                }
+                let name = response_name(item);
+                if name.is_some_and(collides) {
+                    return Err(messages_tool_name_collision());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare_canonical(
     source: Protocol,
     target: Protocol,
@@ -473,6 +599,14 @@ fn prepare_canonical(
         error,
         restore_losses,
     };
+    if source == Protocol::AnthropicMessages
+        && matches!(target, Protocol::OpenAiChat | Protocol::OpenAiResponses)
+        && messages_tool_names_need_alias(&ir)
+    {
+        apply_messages_tool_name_aliases(ir.to_mut())
+            .map_err(RequestConversionError::from_adapter)
+            .map_err(failure)?;
+    }
     let policy = target_policy(options);
     let resolved = resolve_target_max_tokens(target, ir.max_tokens, &policy)
         .map_err(failure)?
@@ -498,6 +632,13 @@ fn prepare_canonical(
         error: RequestConversionError::from_adapter(error),
         restore_losses,
     })?;
+    if source == Protocol::AnthropicMessages
+        && matches!(target, Protocol::OpenAiChat | Protocol::OpenAiResponses)
+    {
+        check_public_override_tool_collisions(target, &ir, &body, options)
+            .map_err(RequestConversionError::from_adapter)
+            .map_err(failure)?;
+    }
     // These two targets carry the limit inside an object that the overlay can
     // replace or remove wholesale. Look at the finalized object, not the IR.
     let nested_max = match target {
@@ -715,12 +856,14 @@ pub(super) fn prepare_view<'a>(
             DirectBody::ChatMessages(ShapeRef::Borrowed(shape)),
             shape.max_tokens,
         )),
-        (ViewBody::Messages(shape), Protocol::OpenAiResponses) => Some((
-            DirectBody::MessagesResponses(ShapeRef::Borrowed(shape)),
-            Some(shape.max_tokens),
-        )),
+        (ViewBody::Messages(shape), Protocol::OpenAiResponses) if !shape.needs_tool_aliases => {
+            Some((
+                DirectBody::MessagesResponses(ShapeRef::Borrowed(shape)),
+                Some(shape.max_tokens),
+            ))
+        }
         (ViewBody::Messages(shape), Protocol::OpenAiChat)
-            if !reasoning_collision || !shape.has_thinking_text =>
+            if !shape.needs_tool_aliases && (!reasoning_collision || !shape.has_thinking_text) =>
         {
             Some((
                 DirectBody::MessagesChat(ShapeRef::Borrowed(shape)),

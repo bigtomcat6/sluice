@@ -459,24 +459,31 @@ uint32_t sluice_response_events_encode_seeded_clock_v1(
     SluiceResponseEventsOutput *out);
 
 /*
- * Namespace-tool and custom-tool alias table carried by additive request v2
- * and seeded response encode exports. The table is one fixed little-endian
- * record: a uint32 entry count followed by alias, namespace and original name
- * uint32 length + UTF-8 byte pairs. The high bit of the alias length is the
- * custom-tool flag (0 = function, 1 = Responses custom tool); the remaining
- * bits are the alias byte length, and every other length word keeps that bit
- * clear. A custom-free table is byte-identical to the legacy format. A custom
- * top-level tool has an empty namespace. The exact count is explicit; a
- * truncated, duplicate or reserved-bit table is rejected rather than inferred.
+ * Alias table carried by additive conversation request v2 and seeded response
+ * encode exports. The table is one fixed little-endian record: a uint32 entry
+ * count followed by alias, namespace and original name uint32 length + UTF-8
+ * byte pairs. The high bit of the alias length is the custom-tool flag
+ * (0 = ordinary, 1 = Responses custom tool); the remaining bits are the alias
+ * byte length, and every other length word keeps that bit clear. Every entry
+ * uses the same three strings as the legacy format, so a namespaced-function
+ * table keeps its former bytes. An ordinary entry with a non-empty namespace
+ * is a namespaced function alias; an ordinary entry with an empty namespace is
+ * a plain flat alias for an ordinary Messages tool name that had no namespace.
+ * A custom top-level tool has an empty namespace; a namespace custom child
+ * carries its namespace. The exact count is explicit; a truncated, duplicate,
+ * empty-alias/original or reserved-bit table is rejected rather than inferred.
+ * Older Rust and Go decoders reject the plain ordinary record, so producer and
+ * decoder must be rebuilt and released together.
  */
 #define SLUICE_TOOL_NAMES_MAX_BYTES (1024u * 1024u)
 #define SLUICE_TOOL_NAMES_MAX_ENTRIES 65536u
 
 /*
  * Encode one fixed response event envelope with the caller's identity seed,
- * UTC encode instant and the selected attempt's namespace/custom-tool alias
- * table. Names and custom kinds are restored only for a Responses target; an
- * empty table keeps the ordinary path. `tool_names` may be NULL only when `tool_names_len` is zero.
+ * UTC encode instant and the selected attempt's alias table. Namespace and
+ * custom kinds are restored for a Responses target; ordinary plain aliases are
+ * restored for Responses and Messages targets. An empty table keeps the
+ * ordinary path. `tool_names` may be NULL only when `tool_names_len` is zero.
  * Output ownership and overlap rules match
  * sluice_response_events_encode_seeded_clock_v1; a malformed table is rejected
  * with SLUICE_FFI_STATUS_INVALID_ARGUMENT and one over either bound with
