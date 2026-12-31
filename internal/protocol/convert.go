@@ -135,6 +135,9 @@ func ConvertRequestWithin(from, to ID, body []byte, opts RequestOptions, limit i
 	if err != nil {
 		return RequestResult{}, err
 	}
+	if err := rejectFlatTargetToolCollision(from, to, req.Tools); err != nil {
+		return RequestResult{}, err
+	}
 	if opts.Model != "" {
 		req.Model = opts.Model
 	}

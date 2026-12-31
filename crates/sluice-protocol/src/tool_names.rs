@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sha2::{Digest, Sha256};
+
 /// A namespace-qualified function or custom name, as declared by a Responses
 /// namespace tool, custom tool or carried on a replayed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,17 +159,51 @@ impl ToolNameMap {
 }
 
 /// The deterministic flat spelling for a namespaced function. Both components
-/// must already be valid target function names and the joined alias must stay
-/// within the 64-byte common OpenAI/Messages bound.
+/// must already be valid target function names.
+///
+/// A joined `namespace + "__" + name` of at most 64 bytes is returned
+/// unchanged. Longer names keep the same 64-byte alias bound:
+///
+/// - the first 46 bytes of the ASCII `namespace + "__" + name` joined spelling,
+/// - then `"__"`,
+/// - then the first 16 lowercase hex digits of SHA-256 over the ASCII bytes
+///   `namespace + NUL + name`.
+///
+/// The Go protocol mirrors this format byte for byte so request admission and
+/// this reversible map agree on every alias.
 pub fn flatten_tool_name(namespace: &str, name: &str) -> Option<String> {
     if !valid_component(namespace) || !valid_component(name) {
         return None;
     }
-    let mut alias = String::with_capacity(namespace.len() + name.len() + 2);
-    alias.push_str(namespace);
+    if namespace.len() + 2 + name.len() <= 64 {
+        let mut alias = String::with_capacity(namespace.len() + name.len() + 2);
+        alias.push_str(namespace);
+        alias.push_str("__");
+        alias.push_str(name);
+        return valid_alias(&alias).then_some(alias);
+    }
+    let joined = namespace
+        .as_bytes()
+        .iter()
+        .chain(b"__")
+        .chain(name.as_bytes());
+    let mut alias = String::with_capacity(64);
+    for &byte in joined.take(46) {
+        alias.push(byte as char);
+    }
     alias.push_str("__");
-    alias.push_str(name);
-    valid_alias(&alias).then_some(alias)
+    let mut digest = Sha256::new();
+    digest.update(namespace.as_bytes());
+    digest.update([0u8]);
+    digest.update(name.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in &digest.finalize()[..8] {
+        alias.push(HEX[usize::from(byte >> 4)] as char);
+        alias.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    debug_assert_eq!(alias.len(), 64);
+    debug_assert!(valid_alias(&alias));
+    Some(alias)
 }
 
 /// Whether `name` is a plausible flat function name for every conversation
