@@ -1068,7 +1068,7 @@ impl EventStream {
     }
 
     /// Build a byte-level stream translator with the selected attempt's
-    /// namespace-tool map for a Responses target.
+    /// tool-name alias map for the target response encoder.
     pub fn new_with_tool_names(
         source: Protocol,
         target: Protocol,

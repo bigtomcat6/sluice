@@ -52,19 +52,29 @@ uint32_t sluice_response_events_encode_seeded_clock_v1(
     SluiceResponseEventsOutput *out);
 
 /*
- * Namespace-tool alias table carried by the additive request v2 and seeded
- * response encode exports. The table is one fixed little-endian record: a
- * uint32 entry count followed by three uint32 length + UTF-8 byte pairs per
- * entry (alias, namespace, original name). The exact count is explicit; a
- * truncated or duplicate table is rejected rather than inferred.
+ * Alias table carried by the additive request v2 and seeded response encode
+ * exports. The table is one fixed little-endian record: a uint32 entry count
+ * followed by three uint32 length + UTF-8 byte pairs per entry (alias,
+ * namespace, original name). The high bit of the alias length is the
+ * custom-tool flag (0 = ordinary, 1 = Responses custom tool); every other
+ * length word keeps that bit clear. An ordinary entry with a non-empty
+ * namespace is a namespaced function alias; an ordinary entry with an empty
+ * namespace is a plain flat alias for an ordinary Messages tool name that had
+ * no namespace. A custom top-level tool has an empty namespace; a namespace
+ * custom child carries its namespace. Every entry uses the same layout as the
+ * legacy format. The exact count is explicit; a truncated, duplicate,
+ * empty-alias/original or reserved-bit table is rejected rather than inferred.
+ * Older Rust and Go decoders reject the plain ordinary record, so producer and
+ * decoder must be rebuilt and released together.
  */
 #define SLUICE_TOOL_NAMES_MAX_BYTES (1024u * 1024u)
 #define SLUICE_TOOL_NAMES_MAX_ENTRIES 65536u
 
 /*
  * Encode one fixed response event envelope with the caller's identity seed,
- * UTC encode instant and the selected attempt's namespace-tool alias table.
- * Names are restored only for a Responses target; an empty table keeps the
+ * UTC encode instant and the selected attempt's alias table. Namespace and
+ * custom kinds are restored for a Responses target; ordinary plain aliases are
+ * restored for Responses and Messages targets. An empty table keeps the
  * ordinary path. tool_names may be NULL only when tool_names_len is zero.
  * Output ownership and overlap rules match
  * sluice_response_events_encode_seeded_clock_v1; a malformed table is rejected

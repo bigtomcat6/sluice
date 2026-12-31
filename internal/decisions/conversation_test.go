@@ -3,6 +3,7 @@ package decisions
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -147,6 +148,40 @@ func TestConversationSerializedOverflowKeepsCompletedRestoreLosses(t *testing.T)
 	}
 	if want := []string{protocol.LossThinkingSignature}; !reflect.DeepEqual(ConversationLosses(err), want) {
 		t.Fatalf("completed restore losses = %v, want %v", ConversationLosses(err), want)
+	}
+}
+
+// TestConversationAliasTableOverflowIsConversationTooLarge covers the FFI
+// publication path when the Rust conversion built more alias bytes than the
+// fixed 1 MiB table allows. The export must publish the typed conversation
+// TOO_LARGE outcome without body, field, names or sentinel count instead of a
+// 200 body whose null names pair the Go decoder would reject as invalid.
+func TestConversationAliasTableOverflowIsConversationTooLarge(t *testing.T) {
+	suffix := strings.Repeat("a", 82)
+	var body strings.Builder
+	body.WriteString(`{"model":"wire","max_tokens":64,"tools":[`)
+	for i := 0; i < 5141; i++ {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		name := fmt.Sprintf("%046d%s", i, suffix)
+		body.WriteString(fmt.Sprintf(`{"name":"%s","input_schema":{"type":"object"}}`, name))
+	}
+	body.WriteString(`],"messages":[{"role":"user","content":"Synthetic question."}]}`)
+	result, err := ConvertRequest(protocol.AnthropicMessages, protocol.OpenAIChat, []byte(body.String()), conversationOptions(8<<20), nil)
+	if result != nil {
+		result.Release()
+		t.Fatal("alias table overflow returned a sendable body")
+	}
+	if !errors.Is(err, ErrConversationTooLarge) {
+		t.Fatalf("overflow error = %v, want conversation too-large", err)
+	}
+	if errors.Is(err, ErrTooLarge) {
+		t.Fatal("alias table overflow must not reuse the 32 MiB decision error")
+	}
+	var failure *ConversationError
+	if !errors.As(err, &failure) || failure.Code != ConversationCodeTooLarge {
+		t.Fatalf("overflow failure = %#v", err)
 	}
 }
 

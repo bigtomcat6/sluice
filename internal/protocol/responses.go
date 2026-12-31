@@ -1311,6 +1311,40 @@ func rejectFlatTargetToolCollision(from, to ID, tools []Tool) error {
 	return nil
 }
 
+// longOrdinaryToolName reports whether one Messages tool name exceeds the
+// 64-byte flat target vocabulary while staying inside the admitted 128-byte
+// source bound and the shared ASCII function-name vocabulary. Every other
+// name is left unchanged.
+func longOrdinaryToolName(name string) bool {
+	if len(name) <= 64 || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// shortenOrdinaryToolName returns the deterministic 64-byte alias for one
+// long ordinary Messages function name. Names outside that feature are
+// returned unchanged so existing validation and output stay exactly as
+// before.
+//
+// The alias is the first 46 bytes of the original name, then "__", then the
+// first 16 lowercase hex digits of SHA-256 over the ASCII NUL-prefixed name.
+// That is the empty-namespace framing of flattenNamespaceToolName's overlong
+// form, with the joined prefix taken from the original name alone.
+func shortenOrdinaryToolName(name string) (string, bool) {
+	if !longOrdinaryToolName(name) {
+		return name, false
+	}
+	digest := sha256.Sum256([]byte("\x00" + name))
+	return name[:46] + "__" + hex.EncodeToString(digest[:8]), true
+}
+
 // flattenNamespaceToolName mirrors the Rust namespace map's deterministic flat
 // alias. Both components must stay within their own 64-byte function-name
 // vocabulary. A joined `namespace__name` alias that fits the common 64-byte
@@ -1874,11 +1908,16 @@ func decodeResponsesOutputItem(raw json.RawMessage) ([]Part, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
+		namespace, err := optionalNamespace(item, "function_call namespace")
+		if err != nil {
+			return nil, false, err
+		}
 		argText, err := item.str("arguments", "function_call arguments")
 		if err != nil {
 			return nil, false, err
 		}
 		part := responsesCallPart(callID, name, argText)
+		part.Namespace = namespace
 		return []Part{part}, false, nil
 	case "reasoning":
 		part, err := decodeResponsesReasoningItem(item)

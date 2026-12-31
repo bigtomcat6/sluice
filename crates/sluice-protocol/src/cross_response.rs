@@ -29,9 +29,10 @@ pub fn translate_response(
 }
 
 /// Translate one complete successful response body with the selected attempt's
-/// namespace-tool map. An alias mapped for this attempt is emitted to
-/// `openai-responses` as its original `name` plus `namespace`; ordinary names
-/// and names outside the map stay unchanged.
+/// tool-name alias map. A namespaced or custom alias for this attempt is
+/// emitted to `openai-responses` as its original `name` plus `namespace`; a
+/// plain ordinary alias is emitted to `anthropic-messages` as its original
+/// name. Ordinary names outside the map stay unchanged.
 pub fn translate_response_with_tool_names(
     from: Protocol,
     to: Protocol,

@@ -129,15 +129,18 @@ uint32_t sluice_conversation_request_v1(
     SluiceConversationOutput *out);
 
 /* Additive conversation request operation that also returns the exact
- * namespace/custom-tool alias table and exact request-loss counts the
- * conversion built. The v1 struct and symbol above stay byte-compatible and
- * unchanged. `names_count` is the exact entry count; `names`/`names_len` own
- * the fixed little-endian table documented by SLUICE_TOOL_NAMES_MAX_BYTES.
- * The high bit of each alias length is the custom-tool flag; a custom-free
- * table keeps the legacy byte layout. The trailing
- * `*_losses` fields are exact occurrence counts; zero means absent. Every
- * non-null pair is freed once with sluice_ffi_buffer_free. An empty table has
- * count 0 and a null pair.
+ * attempt-local alias table, including plain aliases for ordinary long
+ * Messages tool names, and exact request-loss counts the conversion built. The
+ * v1 struct and symbol above stay byte-compatible and unchanged. `names_count`
+ * is the exact entry count; `names`/`names_len` own the fixed little-endian
+ * table documented by SLUICE_TOOL_NAMES_MAX_BYTES. Every entry keeps the legacy
+ * three-string byte layout; the high bit of each alias length is the
+ * custom-tool flag (0 = ordinary, 1 = Responses custom tool), and an ordinary
+ * entry with an empty namespace is a plain flat alias. A table over either
+ * fixed bound returns the typed conversation TOO_LARGE outcome with no body,
+ * field or names pair published. The trailing `*_losses` fields are exact
+ * occurrence counts; zero means absent. Every non-null pair is freed once with
+ * sluice_ffi_buffer_free. An empty table has count 0 and a null pair.
  *
  * Safety precondition, identical to v1: every non-null input pointer must
  * describe a readable range for this call, and `out` must be null or point to

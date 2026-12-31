@@ -3,21 +3,28 @@
 //! response encode additive exports.
 //!
 //! One table is an attempt-local snapshot of the reversible flattening the Rust
-//! request conversion performed for namespaced Responses tools. The format is
-//! deliberately independent of both the decision ABI and every codec envelope:
-//! the caller passes it only on the additive symbols that opted in.
+//! request conversion performed for namespaced Responses tools, custom tools
+//! and plain long-name aliases. The format is deliberately independent of both
+//! the decision ABI and every codec envelope: the caller passes it only on the
+//! additive symbols that opted in.
 //!
 //! Layout:
 //!   u32 entry count
 //!   for each entry: u32 alias length, alias bytes,
 //!                   u32 namespace length, namespace bytes,
 //!                   u32 name length, name bytes
-//! The high bit of the alias length is the custom-tool flag (0 = function,
+//! The high bit of the alias length is the custom-tool flag (0 = ordinary,
 //! 1 = Responses custom tool); the remaining bits are the alias byte length.
-//! All other length words keep the high bit clear. A custom-free table is
-//! byte-identical to the legacy format because it carries no extra word. A
-//! custom top-level tool carries an empty namespace; a namespace custom child
-//! carries its namespace.
+//! All other length words keep the high bit clear. Every entry uses the same
+//! three length-prefixed strings as the legacy format, so a namespaced-function
+//! table keeps its former bytes. An ordinary entry with a non-empty namespace
+//! is a namespaced function alias. An ordinary entry with an empty namespace is
+//! a plain flat alias for a name that had no namespace. A custom top-level tool
+//! carries an empty namespace; a namespace custom child carries its namespace.
+//! Older Rust and Go decoders rejected the plain ordinary record (empty
+//! namespace with the custom bit clear). A mixed-version Core rejects it until
+//! both the linked Rust static library and the Go Core are rebuilt from the
+//! same source; the C layout, symbols and ABI version do not change.
 
 use crate::{bytes, STATUS_INVALID_ARGUMENT, STATUS_TOO_LARGE};
 use sluice_protocol::tool_names::ToolNameMap;
@@ -92,12 +99,15 @@ pub fn decode(map: &mut ToolNameMap, raw: &[u8]) -> Result<(), u32> {
         let alias = read_string_len(raw, &mut cursor, alias_len)?;
         let namespace = read_string(raw, &mut cursor)?;
         let name = read_string(raw, &mut cursor)?;
+        // The map owns entry validation and uniqueness. Ordinary entries may
+        // carry a namespace (namespaced function) or an empty namespace (plain
+        // flat alias); the custom bit alone distinguishes a Responses custom
+        // tool. Empty alias/original names and duplicate entries are rejected
+        // by the map insertion.
         let inserted = if custom {
             map.insert_custom(alias, namespace, name)
-        } else if !namespace.is_empty() {
-            map.insert(alias, namespace, name)
         } else {
-            false
+            map.insert(alias, namespace, name)
         };
         if !inserted {
             return Err(STATUS_INVALID_ARGUMENT);
@@ -169,6 +179,21 @@ mod tests {
         out
     }
 
+    fn flagged_table(entries: &[(&str, bool, &str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (alias, custom, namespace, name) in entries {
+            let alias_len = alias.len() as u32 | if *custom { CUSTOM_ALIAS_FLAG } else { 0 };
+            out.extend_from_slice(&alias_len.to_le_bytes());
+            out.extend_from_slice(alias.as_bytes());
+            for value in [namespace, name] {
+                out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                out.extend_from_slice(value.as_bytes());
+            }
+        }
+        out
+    }
+
     #[test]
     fn custom_free_table_keeps_legacy_bytes() {
         let mut map = ToolNameMap::default();
@@ -213,16 +238,135 @@ mod tests {
 
     #[test]
     fn reserved_flag_on_a_non_alias_length_is_rejected() {
-        let mut raw = legacy_table(&[("alias", "ns", "name")]);
+        let base = legacy_table(&[("alias", "ns", "name")]);
         let namespace_length = 4 + 4 + "alias".len();
-        let broken = u32::from_le_bytes(
-            raw[namespace_length..namespace_length + 4]
-                .try_into()
-                .unwrap(),
-        ) | CUSTOM_ALIAS_FLAG;
-        raw[namespace_length..namespace_length + 4].copy_from_slice(&broken.to_le_bytes());
+        let name_length = namespace_length + 4 + "ns".len();
+        for offset in [namespace_length, name_length] {
+            let mut raw = base.clone();
+            let broken =
+                u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) | CUSTOM_ALIAS_FLAG;
+            raw[offset..offset + 4].copy_from_slice(&broken.to_le_bytes());
+            let mut decoded = ToolNameMap::default();
+            assert_eq!(decode(&mut decoded, &raw), Err(STATUS_INVALID_ARGUMENT));
+        }
+    }
+
+    #[test]
+    fn plain_ordinary_entry_with_empty_namespace_round_trips() {
+        let alias = "synthetic_plain_alias";
+        let name = "synthetic_plain_original_name";
+        let mut map = ToolNameMap::default();
+        assert!(map.insert(alias.into(), String::new(), name.into()));
+        let raw = encode(&map).expect("plain table encodes");
+        assert_eq!(raw, legacy_table(&[(alias, "", name)]));
         let mut decoded = ToolNameMap::default();
-        assert_eq!(decode(&mut decoded, &raw), Err(STATUS_INVALID_ARGUMENT));
+        decode(&mut decoded, &raw).expect("plain table decodes");
+        assert_eq!(decoded, map);
+        assert_eq!(decoded.restore(alias), Some(("", name)));
+        assert!(!decoded.is_custom(alias));
+        assert_eq!(decoded.restore_custom(alias), None);
+        assert_eq!(decoded.alias("", name), Some(alias));
+    }
+
+    #[test]
+    fn plain_record_bytes_and_decode_match_the_go_codec() {
+        let raw = vec![
+            1, 0, 0, 0, // entry count
+            1, 0, 0, 0, b'a', // alias length and bytes, custom bit clear
+            0, 0, 0, 0, // empty namespace length
+            8, 0, 0, 0, b'o', b'r', b'i', b'g', b'i', b'n', b'a', b'l',
+        ];
+        let mut decoded = ToolNameMap::default();
+        decode(&mut decoded, &raw).expect("plain record layout decodes");
+        assert_eq!(decoded.restore("a"), Some(("", "original")));
+        let mut map = ToolNameMap::default();
+        assert!(map.insert("a".into(), String::new(), "original".into()));
+        assert_eq!(encode(&map).expect("plain record encodes"), raw);
+    }
+
+    #[test]
+    fn plain_and_custom_top_level_entries_differ_only_by_the_custom_bit() {
+        let alias = "synthetic_alias";
+        let name = "synthetic_original";
+        let plain = flagged_table(&[(alias, false, "", name)]);
+        let custom = flagged_table(&[(alias, true, "", name)]);
+        assert_eq!(plain.len(), custom.len());
+        let plain_len = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+        let custom_len = u32::from_le_bytes(custom[4..8].try_into().unwrap());
+        assert_eq!(plain_len ^ custom_len, CUSTOM_ALIAS_FLAG);
+
+        let mut plain_map = ToolNameMap::default();
+        decode(&mut plain_map, &plain).expect("plain entry decodes");
+        assert!(!plain_map.is_custom(alias));
+        assert_eq!(plain_map.restore(alias), Some(("", name)));
+        assert_eq!(plain_map.restore_custom(alias), None);
+
+        let mut custom_map = ToolNameMap::default();
+        decode(&mut custom_map, &custom).expect("custom entry decodes");
+        assert!(custom_map.is_custom(alias));
+        assert_eq!(custom_map.restore(alias), Some(("", name)));
+        assert_eq!(custom_map.restore_custom(alias), Some(("", name)));
+    }
+
+    #[test]
+    fn namespace_custom_entry_keeps_its_flag_namespace_and_legacy_size() {
+        let alias = "synthetic_namespace__custom";
+        let namespace = "synthetic_namespace";
+        let name = "custom";
+        let mut map = ToolNameMap::default();
+        assert!(map.insert_custom(alias.into(), namespace.into(), name.into()));
+        let raw = encode(&map).expect("namespace custom table encodes");
+        assert_eq!(raw, flagged_table(&[(alias, true, namespace, name)]));
+        let mut decoded = ToolNameMap::default();
+        decode(&mut decoded, &raw).expect("namespace custom table decodes");
+        assert_eq!(decoded, map);
+        assert_eq!(decoded.restore_custom(alias), Some((namespace, name)));
+    }
+
+    #[test]
+    fn empty_alias_or_original_name_is_rejected() {
+        for raw in [
+            flagged_table(&[("", false, "ns", "name")]),
+            flagged_table(&[("alias", false, "ns", "")]),
+            flagged_table(&[("", true, "", "name")]),
+            flagged_table(&[("alias", true, "", "")]),
+        ] {
+            let mut decoded = ToolNameMap::default();
+            assert_eq!(decode(&mut decoded, &raw), Err(STATUS_INVALID_ARGUMENT));
+        }
+    }
+
+    #[test]
+    fn duplicate_alias_or_original_pair_is_rejected() {
+        for raw in [
+            flagged_table(&[
+                ("alias", false, "ns1", "name1"),
+                ("alias", false, "ns2", "name2"),
+            ]),
+            flagged_table(&[("a1", false, "ns", "same"), ("a2", false, "ns", "same")]),
+            flagged_table(&[("a1", false, "", "original"), ("a2", false, "", "original")]),
+            flagged_table(&[("a1", false, "", "original"), ("a2", true, "", "original")]),
+        ] {
+            let mut decoded = ToolNameMap::default();
+            assert_eq!(decode(&mut decoded, &raw), Err(STATUS_INVALID_ARGUMENT));
+        }
+    }
+
+    #[test]
+    fn truncated_and_trailing_tables_are_rejected() {
+        let raw = legacy_table(&[("alias", "ns", "name")]);
+        let mut decoded = ToolNameMap::default();
+        assert_eq!(
+            decode(&mut decoded, &raw[..raw.len() - 1]),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        let mut decoded = ToolNameMap::default();
+        assert_eq!(
+            decode(&mut decoded, &trailing),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
     }
 
     #[test]

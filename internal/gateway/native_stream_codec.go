@@ -121,8 +121,8 @@ type goNativeStreamCodec struct {
 	upstream   protocol.ID
 	client     protocol.ID
 	classifier upstream.FailureClassifier
-	// toolNames is the selected attempt's immutable namespace-tool map. The
-	// encoder restores a flat alias only when the client wire is Responses.
+	// toolNames is the selected attempt's immutable tool-name map. The encoder
+	// restores a flat alias for Responses and ordinary shortened Messages names.
 	toolNames *protocol.ToolNameMap
 }
 
@@ -150,29 +150,44 @@ func (c goNativeStreamCodec) NewEncoder() (nativeStreamEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.client == protocol.OpenAIResponses && c.toolNames.Len() != 0 {
-		return toolNameRestoreEncoder{inner: encoder, names: c.toolNames}, nil
+	if (c.client == protocol.OpenAIResponses || c.client == protocol.AnthropicMessages) && c.toolNames.Len() != 0 {
+		return toolNameRestoreEncoder{inner: encoder, names: c.toolNames, client: c.client}, nil
 	}
 	return encoder, nil
 }
 
-// toolNameRestoreEncoder restores the selected attempt's namespace/name pair
-// before the Go Responses encoder writes one tool item. A map never crosses
-// into a non-Responses encoder: Chat and Messages have no namespace member.
+// toolNameRestoreEncoder restores the selected attempt's original name before
+// the Go client encoder writes one tool start. Responses restores the original
+// namespace pair and custom item kind; Messages restores only an ordinary flat
+// name that a flat target shortened, without inventing a namespace or custom
+// block. Other events and client kinds are never rewritten.
 type toolNameRestoreEncoder struct {
-	inner nativeStreamEncoder
-	names *protocol.ToolNameMap
+	inner  nativeStreamEncoder
+	names  *protocol.ToolNameMap
+	client protocol.ID
 }
 
 func (e toolNameRestoreEncoder) Encode(event protocol.Event) ([]byte, error) {
 	if event.Kind == protocol.EventToolStart && event.Namespace == "" {
-		if namespace, name, ok := e.names.RestoreCustom(event.Name); ok {
-			event.Name = name
-			event.Namespace = namespace
-			event.Custom = true
-		} else if namespace, name, ok := e.names.Restore(event.Name); ok {
-			event.Name = name
-			event.Namespace = namespace
+		switch e.client {
+		case protocol.OpenAIResponses:
+			if namespace, name, ok := e.names.RestoreCustom(event.Name); ok {
+				event.Name = name
+				event.Namespace = namespace
+				event.Custom = true
+			} else if namespace, name, ok := e.names.Restore(event.Name); ok {
+				event.Name = name
+				event.Namespace = namespace
+			}
+		case protocol.AnthropicMessages:
+			// Only an ordinary empty-namespace entry has a Messages spelling.
+			// A custom or namespaced Responses alias keeps its classification
+			// rather than turning into a Messages tool_use name.
+			if _, _, custom := e.names.RestoreCustom(event.Name); !custom {
+				if namespace, name, ok := e.names.Restore(event.Name); ok && namespace == "" {
+					event.Name = name
+				}
+			}
 		}
 	}
 	return e.inner.Encode(event)

@@ -1456,10 +1456,11 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_clock_v1(
 /// tool alias table.
 ///
 /// `tool_names` is the fixed little-endian table produced by the Rust request
-/// conversion and carried unchanged by the caller. A target other than
-/// Responses ignores it. An empty table keeps the ordinary unnamespaced path.
-/// This is the additive v2-envelope encode; the existing seeded exports stay
-/// v1 and reject a namespace part.
+/// conversion and carried unchanged by the caller. Responses restores
+/// namespace, custom and plain aliases; Messages restores ordinary plain
+/// aliases; every other target ignores it. An empty table keeps the ordinary
+/// unnamespaced path. This is the additive v2-envelope encode; the existing
+/// seeded exports stay v1 and reject a namespace part.
 ///
 /// # Safety
 /// `target_id`, `events`, `created_at` and `tool_names` must describe readable
@@ -1496,7 +1497,8 @@ pub unsafe extern "C" fn sluice_response_events_encode_seeded_clock_names_v1(
 
 /// Shared seeded encode path. `created_at` carries the validated caller clock
 /// range; `None` keeps the deterministic fixture fallback. `tool_names` is the
-/// optional additive alias table.
+/// optional additive alias table; the target decides which plain, namespace or
+/// custom entries it restores.
 #[allow(clippy::too_many_arguments)]
 unsafe fn encode_seeded(
     target_id: *const u8,
