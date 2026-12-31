@@ -120,6 +120,10 @@ type Tool struct {
 	// the Chat target has the agreed function declaration; other targets
 	// refuse the source rather than treating the custom input as a plain schema.
 	Custom bool
+	// generatedAlias marks a Responses namespace child whose joined flat name
+	// exceeded 64 bytes and was shortened with the deterministic hash suffix.
+	// Only these generated aliases need the flat-target collision check.
+	generatedAlias bool
 }
 
 // Tool choice modes.

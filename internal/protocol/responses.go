@@ -1,7 +1,9 @@
 package protocol
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -1239,11 +1241,13 @@ func decodeResponsesNamespaceTools(item object, l *losses) ([]Tool, error) {
 			if err != nil {
 				return nil, err
 			}
+			overlong := len(namespace)+2+len(tool.Name) > 64
 			alias, err := flattenNamespaceToolName(namespace, tool.Name)
 			if err != nil {
 				return nil, err
 			}
 			tool.Name = alias
+			tool.generatedAlias = overlong
 			tools = append(tools, tool)
 			continue
 		}
@@ -1257,6 +1261,7 @@ func decodeResponsesNamespaceTools(item object, l *losses) ([]Tool, error) {
 		if err != nil {
 			return nil, err
 		}
+		overlong := len(namespace)+2+len(name) > 64
 		alias, err := flattenNamespaceToolName(namespace, name)
 		if err != nil {
 			return nil, err
@@ -1267,14 +1272,52 @@ func decodeResponsesNamespaceTools(item object, l *losses) ([]Tool, error) {
 		if err != nil {
 			return nil, err
 		}
+		tool.generatedAlias = overlong
 		tools = append(tools, tool)
 	}
 	return tools, nil
 }
 
+// rejectFlatTargetToolCollision keeps a flat target's single tool name slot
+// unambiguous when a Responses namespace child was shortened to a generated
+// alias that matches another declared tool. Unshortened namespace aliases and
+// ordinary duplicates keep their previous Go conversion behavior. Native
+// Responses passthrough never takes this boundary.
+func rejectFlatTargetToolCollision(from, to ID, tools []Tool) error {
+	if from != OpenAIResponses || to == OpenAIResponses {
+		return nil
+	}
+	hasGenerated := false
+	for i := range tools {
+		if tools[i].generatedAlias {
+			hasGenerated = true
+			break
+		}
+	}
+	if !hasGenerated {
+		return nil
+	}
+	seen := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		generated, duplicate := seen[tool.Name]
+		if !duplicate {
+			seen[tool.Name] = tool.generatedAlias
+			continue
+		}
+		if generated || tool.generatedAlias {
+			return unsupportedFieldf("tools", "namespace functions collide with an existing tool name")
+		}
+	}
+	return nil
+}
+
 // flattenNamespaceToolName mirrors the Rust namespace map's deterministic flat
-// alias. Both components and the joined alias stay within the common
-// function-name vocabulary.
+// alias. Both components must stay within their own 64-byte function-name
+// vocabulary. A joined `namespace__name` alias that fits the common 64-byte
+// bound is returned byte for byte. An overlong joined alias takes the first 46
+// bytes of `namespace + "__" + name`, then `__` and the first 16 lowercase hex
+// digits of SHA-256 over the ASCII `namespace + NUL + name`; the hash suffix
+// keeps pairs that share the same 46-byte prefix distinct.
 func flattenNamespaceToolName(namespace, name string) (string, error) {
 	valid := func(component string) bool {
 		if component == "" || len(component) > 64 {
@@ -1292,10 +1335,11 @@ func flattenNamespaceToolName(namespace, name string) (string, error) {
 		return "", invalidf("namespaced function name cannot be represented")
 	}
 	alias := namespace + "__" + name
-	if len(alias) > 64 {
-		return "", invalidf("namespaced function name cannot be represented")
+	if len(alias) <= 64 {
+		return alias, nil
 	}
-	return alias, nil
+	digest := sha256.Sum256([]byte(namespace + "\x00" + name))
+	return alias[:46] + "__" + hex.EncodeToString(digest[:8]), nil
 }
 
 func decodeResponsesToolChoice(raw json.RawMessage) (*ToolChoice, error) {

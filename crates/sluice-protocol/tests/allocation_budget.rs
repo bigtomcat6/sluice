@@ -84,6 +84,30 @@ fn empty_tool_name_map_lookups_do_not_allocate() {
     assert_eq!(stats.count, 0, "iterating an empty map must not allocate");
 }
 
+#[test]
+fn short_tool_name_aliases_keep_their_bytes_and_one_allocation() {
+    let namespace = "synthetic_namespace";
+    let expected = "synthetic_namespace__lookup";
+    let (alias, stats) =
+        measure(|| sluice_protocol::tool_names::flatten_tool_name(namespace, "lookup"));
+    assert_eq!(alias.as_deref(), Some(expected));
+    assert_eq!(stats.count, 1, "short alias keeps its single allocation");
+    assert_eq!(stats.bytes, expected.len() as u64);
+    assert_eq!(stats.realloc_count, 0);
+
+    let long_namespace = "a".repeat(60);
+    let expected = format!("{}__6fa401d15eecb7e8", "a".repeat(46));
+    let (alias, stats) =
+        measure(|| sluice_protocol::tool_names::flatten_tool_name(&long_namespace, "bcd"));
+    assert_eq!(alias.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        stats.count, 1,
+        "long alias still allocates only its 64 bytes"
+    );
+    assert_eq!(stats.bytes, 64);
+    assert_eq!(stats.realloc_count, 0);
+}
+
 /// One measured budget in the two byte modes plus allocation operations.
 #[derive(Clone, Copy)]
 struct Budget {
